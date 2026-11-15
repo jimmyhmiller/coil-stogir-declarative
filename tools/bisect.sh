@@ -2,9 +2,9 @@
 # Which function does what is being tried go wrong in? Builds the Coil compiler
 # with the trial on for the first N functions only, halving N, and runs the
 # command given (which must succeed with the trial off and fail with it on).
-#   tools/coil-bisect.sh 'build/bin/coil-self check tests/corpus/numerics.coil 2>&1 | grep -q error && exit 1 || exit 0'
+#   scripts/declarative/bisect.sh 'build/bin/coil-self check tests/corpus/numerics.coil 2>&1 | grep -q error && exit 1 || exit 0'
 set -uo pipefail
-tree=${COIL_TREE:-$HOME/Documents/Code/projects/coil/.worktrees/declarative}
+tree=$(cd "$(dirname $0)/../.." && pwd)
 cd "$tree"
 flags=($(scripts/compiler/llvm-link-flags.sh dynamic))
 total=$(DECLARATIVE_SHOW='?' build/bin/coil-candidate emit-obj src/compiler/main.coil --backend native -O2 --no-debug -o build/bisect.o | grep -c '^; ')

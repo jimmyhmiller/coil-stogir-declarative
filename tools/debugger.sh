@@ -4,11 +4,15 @@
 # function alone): at each of the first stops on the program's own functions,
 # the function, the line, the backtrace and the arguments' values must agree.
 # Addresses on the stack are left out: the two lay their frames out differently.
-#   tools/coil-debugger.sh [stops]      (after tools/coil-candidate.sh)
-#   DEBUGGER_OPT=-O0 tools/coil-debugger.sh    ours as the quick compile builds it
+#   scripts/declarative/debugger.sh [stops]      (after python3 scripts/dev.py build candidate)
+#   DEBUGGER_OPT=-O0 scripts/declarative/debugger.sh    ours as the quick compile builds it
+# Known: LLVM's -O0 -g build stops on a function's first line before its
+# arguments are stored, so lldb reads garbage arguments there and this reports
+# those stops as differences (coil-bugs: "LLVM backend at -O0 -g: a breakpoint on
+# a function stops before its arguments are stored").
 set -uo pipefail
 here=$(cd "$(dirname $0)" && pwd)
-tree=${COIL_TREE:-$HOME/Documents/Code/projects/coil/.worktrees/declarative}
+tree=$(cd "$(dirname $0)/../.." && pwd)
 stops=${1:-300}
 work=$(mktemp -d)
 trap 'rm -rf $work' EXIT

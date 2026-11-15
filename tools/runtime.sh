@@ -1,11 +1,11 @@
 #!/bin/zsh
 # Run time of the Coil compiler as built by this backend against the one LLVM
-# built: each checks the compiler's own source. Instructions and cycles are
+# built (the candidate, LLVM at -O3): each checks the compiler's own source. Instructions and cycles are
 # what to compare; wall time moves too much.
-#   tools/coil-runtime.sh            (after tools/coil-selfcheck.sh, which builds coil-self)
-#   tools/coil-runtime.sh profile    also: time by function in each, largest differences first
+#   scripts/declarative/runtime.sh            (after scripts/declarative/selfcheck.sh, which builds coil-self)
+#   scripts/declarative/runtime.sh profile    also: time by function in each, largest differences first
 set -uo pipefail
-tree=${COIL_TREE:-$HOME/Documents/Code/projects/coil/.worktrees/declarative}
+tree=$(cd "$(dirname $0)/../.." && pwd)
 cd "$tree"
 # The least of several runs, the two compilers taking turns: other work on the
 # machine only ever adds, and should add to both alike.
@@ -15,23 +15,23 @@ if [[ "${1:-}" != profile-only ]]; then
   : > build/runtime-ours.txt; : > build/runtime-llvm.txt
   for run in $(seq 1 ${RUNS:-4}); do
     one build/bin/coil-self check src/compiler/main.coil >> build/runtime-ours.txt
-    one build/bin/cmp-llvm-O3 check src/compiler/main.coil >> build/runtime-llvm.txt
+    one build/bin/coil-candidate check src/compiler/main.coil >> build/runtime-llvm.txt
   done
   least build/runtime-ours.txt | awk '{printf "declarative: %.2f s  %.1f G instructions  %.1f G cycles\n", $1, $2, $3}'
   least build/runtime-llvm.txt | awk '{printf "llvm:        %.2f s  %.1f G instructions  %.1f G cycles\n", $1, $2, $3}'
   paste <(least build/runtime-ours.txt) <(least build/runtime-llvm.txt) | awk '{printf "against LLVM (goal 1.10): %.2fx cycles, %.2fx instructions\n", $3/$6, $2/$5}'
 fi
-size build/bin/coil-self build/bin/cmp-llvm-O3 | awk 'NR>1{print "text", $1, $NF}'
+size build/bin/coil-self build/bin/coil-candidate | awk 'NR>1{print "text", $1, $NF}'
 if [[ "${1:-}" == profile* ]]; then
   out=$tree/build/runtime-profile; mkdir -p $out
-  for which in coil-self cmp-llvm-O3; do
+  for which in coil-self coil-candidate; do
     build/bin/$which check src/compiler/main.coil >/dev/null 2>&1 &
     pid=$!
     sleep 0.3
     sample $pid 60 1 -file $out/$which.sample >/dev/null 2>&1
     wait $pid
   done
-  python3 - $out/coil-self.sample $out/cmp-llvm-O3.sample <<'PY'
+  python3 - $out/coil-self.sample $out/coil-candidate.sample <<'PY'
 import re, sys
 def top(path):
     counts, on = {}, False
