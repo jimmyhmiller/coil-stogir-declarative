@@ -2,8 +2,8 @@
 # Run time of the Coil compiler as built by this backend against the one LLVM
 # built (the candidate, LLVM at -O3): each checks the compiler's own source. Instructions and cycles are
 # what to compare; wall time moves too much.
-#   scripts/declarative/runtime.sh            (after scripts/declarative/selfcheck.sh, which builds coil-self)
-#   scripts/declarative/runtime.sh profile    also: time by function in each, largest differences first
+#   scripts/native-backend/runtime.sh            (after scripts/native-backend/selfcheck.sh, which builds coil-self)
+#   scripts/native-backend/runtime.sh profile    also: time by function in each, largest differences first
 set -uo pipefail
 tree=$(cd "$(dirname $0)/../.." && pwd)
 cd "$tree"
@@ -17,7 +17,7 @@ if [[ "${1:-}" != profile-only ]]; then
     one build/bin/coil-self check src/compiler/main.coil >> build/runtime-ours.txt
     one build/bin/coil-candidate check src/compiler/main.coil >> build/runtime-llvm.txt
   done
-  least build/runtime-ours.txt | awk '{printf "declarative: %.2f s  %.1f G instructions  %.1f G cycles\n", $1, $2, $3}'
+  least build/runtime-ours.txt | awk '{printf "native backend: %.2f s  %.1f G instructions  %.1f G cycles\n", $1, $2, $3}'
   least build/runtime-llvm.txt | awk '{printf "llvm:        %.2f s  %.1f G instructions  %.1f G cycles\n", $1, $2, $3}'
   paste <(least build/runtime-ours.txt) <(least build/runtime-llvm.txt) | awk '{printf "against LLVM (goal 1.10): %.2fx cycles, %.2fx instructions\n", $3/$6, $2/$5}'
 fi
@@ -43,7 +43,7 @@ def top(path):
             elif line.strip() == "" and counts: break
     return counts
 ours, theirs = top(sys.argv[1]), top(sys.argv[2])
-print(f"samples (ms): declarative {sum(ours.values())}, llvm {sum(theirs.values())}")
+print(f"samples (ms): native backend {sum(ours.values())}, llvm {sum(theirs.values())}")
 rows = sorted(((ours.get(k, 0) - theirs.get(k, 0), ours.get(k, 0), theirs.get(k, 0), k) for k in set(ours) | set(theirs)), reverse=True)
 print(f"{'more':>6} {'ours':>6} {'llvm':>6}  function")
 for d, a, b, k in rows[:45]: print(f"{d:6} {a:6} {b:6}  {k}")

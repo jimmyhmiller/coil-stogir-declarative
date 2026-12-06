@@ -4,8 +4,8 @@
 # function alone): at each of the first stops on the program's own functions,
 # the function, the line, the backtrace and the arguments' values must agree.
 # Addresses on the stack are left out: the two lay their frames out differently.
-#   scripts/declarative/debugger.sh [stops]      (after python3 scripts/dev.py build candidate)
-#   DEBUGGER_OPT=-O0 scripts/declarative/debugger.sh    ours as the quick compile builds it
+#   scripts/native-backend/debugger.sh [stops]      (after python3 scripts/dev.py build candidate)
+#   DEBUGGER_OPT=-O0 scripts/native-backend/debugger.sh    ours as the quick compile builds it
 set -uo pipefail
 here=$(cd "$(dirname $0)" && pwd)
 tree=$(cd "$(dirname $0)/../.." && pwd)

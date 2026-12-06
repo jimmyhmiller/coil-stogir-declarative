@@ -1,8 +1,8 @@
 # Tools for the native backend
 
-Development tools for the backend in `src/declarative/`, run from anywhere
+Development tools for the backend in `src/native-backend/`, run from anywhere
 after `python3 scripts/dev.py build candidate` (they use
-`build/bin/coil-candidate`). Its tests are `scripts/tests/declarative.py`.
+`build/bin/coil-candidate`). Its tests are `scripts/tests/native-backend.py`.
 
 - `selfcheck.sh` — the compiler built by the backend at -O2 rebuilds itself to
   the same object (`build/bin/coil-self`).

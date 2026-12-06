@@ -4,7 +4,7 @@ first LIMIT stops the function, file and line, the functions of the backtrace,
 and each argument's value (or that it has none). One line per stop, so that
 two builds of one program can be compared.
 
-    xcrun python3 scripts/declarative/debugger-trace.py PROGRAM PREFIX [LIMIT]
+    xcrun python3 scripts/native-backend/debugger-trace.py PROGRAM PREFIX [LIMIT]
 """
 import os
 import subprocess

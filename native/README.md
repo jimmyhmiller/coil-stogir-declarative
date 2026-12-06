@@ -158,7 +158,7 @@ The standalone suite runs the independent clients under LLVM O1 and native O0.
 
 After editing:
 
-    python3 scripts/tests/declarative.py /absolute/path/to/coil
+    python3 scripts/tests/native-backend.py /absolute/path/to/coil
 
 The second client in `toy/storage.pass`, called by `tests/toy.coil`, exercises
 the same declarations with noncompiler data: recursive and unknown-boundary

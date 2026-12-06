@@ -1,7 +1,7 @@
 #!/bin/zsh
 # The Coil compiler built by the backend must work as the one built by LLVM
 # does: built by each, it compiles itself to the same object.
-#   scripts/declarative/selfcheck.sh      (after python3 scripts/dev.py build candidate)
+#   scripts/native-backend/selfcheck.sh      (after python3 scripts/dev.py build candidate)
 set -uo pipefail
 tree=$(cd "$(dirname $0)/../.." && pwd)
 cd "$tree"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Disassemble the `code: xx xx ...` line that `the fuzzer (scripts/tests/declarative.py builds it) run as `fuzz 1 SEED`` prints.
+"""Disassemble the `code: xx xx ...` line that `the fuzzer (scripts/tests/native-backend.py builds it) run as `fuzz 1 SEED`` prints.
 
-    fuzz 1 7 | python3 scripts/declarative/disasm.py [a64|x64]
+    fuzz 1 7 | python3 scripts/native-backend/disasm.py [a64|x64]
 """
 import subprocess, sys, tempfile, os
 arch = sys.argv[1] if len(sys.argv) > 1 else "a64"

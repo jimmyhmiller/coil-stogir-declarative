@@ -2,8 +2,8 @@
 # Coil's corpus and the self-reproduction check under inlining limits far
 # above the defaults: bugs that default settings hide have shown up this way.
 # Also the corpus through the compiler built so.
-#   scripts/declarative/stress.sh             (after python3 scripts/dev.py build candidate)
-#   SMALL=… GROWTH=… ONCE=… scripts/declarative/stress.sh
+#   scripts/native-backend/stress.sh             (after python3 scripts/dev.py build candidate)
+#   SMALL=… GROWTH=… ONCE=… scripts/native-backend/stress.sh
 set -uo pipefail
 here=$(cd "$(dirname $0)" && pwd)
 tree=$(cd "$(dirname $0)/../.." && pwd)
