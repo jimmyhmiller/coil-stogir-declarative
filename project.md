@@ -1,12 +1,13 @@
 # coil-stogir-declarative
 
-> **Moved into Coil (2026-11-15).** The backend's sources, its languages and its
-> tests now live in the Coil repository: `src/declarative/` (sources and
-> languages), `src/compiler/declarative/` (the runtime, the adapter, and the
-> generated Coil, written by `scripts/compiler/gen-declarative.py`),
-> `scripts/tests/declarative.py` (what `tools/check.sh` ran) and
-> `scripts/declarative/` (the development tools). Edit them there; this
-> repository is kept for its history.
+> **Moved into Coil (2026-11-15).** The backend is developed in the Coil
+> repository's `src/native-backend/` (its sources, languages, runtime, adapter
+> and tests; nothing is generated) with its tests run by
+> `scripts/tests/native-backend.py` and its tools in `scripts/native-backend/`.
+> This repository carries that directory at its root, its tools as `tools/` and
+> its test runner as `tools/check.py`, with the history since the move, up to
+> Coil c82910a0c. The summary below describes the standalone project as it was before
+> the move.
 
 ## Summary
 
