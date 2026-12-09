@@ -17,7 +17,7 @@ In these benchmarks, we generated code 8–10× as fast as LLVM at `-O0`, and ou
 
 The backend describes its internals in small domain-specific languages (DSLs). The files in [`backend/`](backend/), [`a64/`](a64/), [`x64/`](x64/), [`direct/`](direct/), [`cir/`](cir/) and [`native/`](native/) define the IR, optimization rules, pass algorithms, calling conventions, and instruction encodings. Coil readers in [`lang/`](lang/) turn those descriptions into Coil modules as Coil compiles them ([`Coil.toml`](Coil.toml) maps each extension to its reader), and [`rt/`](rt/) provides the runtime they use. [`adapter/`](adapter/) takes Coil’s CIR to the backend.
 
-Development happens in the [Coil repository](https://github.com/jimmyhmiller/coil), where the backend lives in [`src/native-backend/`](https://github.com/jimmyhmiller/coil/tree/main/src/native-backend) and runs as `--backend native`. This repository carries that directory at its root, with its history: each commit since the move names the Coil commit it comes from, up to Coil c82910a0c. Coil’s `scripts/native-backend/` is [`tools/`](tools/). See Coil’s [native backend reference](https://github.com/jimmyhmiller/coil/blob/main/docs/reference/NATIVE_BACKEND.md) for current usage and integration details.
+Development happens in the [Coil repository](https://github.com/jimmyhmiller/coil), where the backend lives in [`src/native-backend/`](https://github.com/jimmyhmiller/coil/tree/main/src/native-backend) and runs as `--backend native`. This repository carries that directory at its root, with its history: each commit since the move names the Coil commit it comes from, up to Coil f4bddde8f. Coil’s `scripts/native-backend/` is [`tools/`](tools/). See Coil’s [native backend reference](https://github.com/jimmyhmiller/coil/blob/main/docs/reference/NATIVE_BACKEND.md) for current usage and integration details.
 
 ## What it supports
 
@@ -59,7 +59,7 @@ The calculator defines those nodes in its own `.ir` file and uses a `.flow` file
 
 The suite checks rewrite rules and facts against node semantics, links objects in memory and through the system linker, and exercises calling conventions. It also compares randomly generated programs with reference evaluators for both the direct CIR and optimizing graph paths.
 
-Run the suite on AArch64 macOS or x86-64 Linux with a Coil compiler as recent as the sources (Coil c82910a0c or later):
+Run the suite on AArch64 macOS or x86-64 Linux with a Coil compiler as recent as the sources (Coil f4bddde8f or later):
 
 ```sh
 python3 tools/check.py "$(which coil)"   # --count N: programs each fuzzer runs (6000)

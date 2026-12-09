@@ -6,7 +6,7 @@
 > `scripts/tests/native-backend.py` and its tools in `scripts/native-backend/`.
 > This repository carries that directory at its root, its tools as `tools/` and
 > its test runner as `tools/check.py`, with the history since the move, up to
-> Coil c82910a0c. The summary below describes the standalone project as it was before
+> Coil f4bddde8f. The summary below describes the standalone project as it was before
 > the move.
 
 ## Summary
