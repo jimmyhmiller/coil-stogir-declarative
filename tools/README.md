@@ -19,6 +19,27 @@ after `python3 scripts/dev.py build candidate` (they use
 - The sweep against LLVM over the corpus, demos, stdlib suites and examples is
   `scripts/tests/stogir-x86-sweep.py`.
 
+## Testing one optimization in a function
+
+At `-O2` and above, `DECLARATIVE_OFF` takes a decimal bit mask. The bit
+numbers are listed in [cfg.pass](../backend/cfg.pass). Use
+`DECLARATIVE_SHOW='?'` to list the CIR function names and module indices
+seen by the compiler. For instance, bit 15 controls jump tables.
+
+```sh
+DECLARATIVE_SHOW='?' stogir-cc -O2 -c sqlite3.c -o base.o
+DECLARATIVE_OFF=32768 DECLARATIVE_OFF_FOR=sqlite3VdbeExec \
+    stogir-cc -O2 -c sqlite3.c -o variant.o
+```
+
+`DECLARATIVE_OFF_FOR` takes exact, comma-separated names. An unset or
+empty value leaves the mask applicable to every function. If you also set
+`DECLARATIVE_OFF_AT`, both the name and the module index must match.
+The name filter works for frontends that submit one function at a time
+with index `-1`. It applies when the backend optimizes that function.
+Code already inlined into a different function follows its caller's
+settings. Check that the selected body changed before timing a variant.
+
 ## Comparing code generation and self-hosted runtime on x86-64 Linux
 
 Use a separate, compatible Coil checkout with the current backend in
