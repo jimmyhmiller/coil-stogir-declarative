@@ -10,13 +10,16 @@ use mach as mach
 use alloc as alloc
 use lower as lower
 use frames as frames
+use peephole as peephole
 import target as isa
 import abi as abi
 
 column final-first: Block -> Int      # a block's first final instruction
+column final-limit: Block -> Int      # just beyond the block's final instructions
 column onward: Block -> Block         # for a block that is only a jump: where it jumps
 state final-start: Int                # final instructions follow the selected ones
 tally unplanned: Int                  # a plan to open the frame late that did not hold, here or in alloc
+state block-start: Int                # first final instruction in the current block
 state move-to: [Int]                  # moves to make together: the registers written
 state move-from: [Int]                # and read; -(slot + 1) for a value in the frame or a constant to make again
 state move-wide: [Bool]               # and whether what moves is sixteen bytes
@@ -28,6 +31,12 @@ tally lengthened: Int                  # branches for which that is so
 # more bytes than this, so that code of any length has some out of reach; 0 for
 # what they do reach.
 setting near: Int
+setting pointer-tables: Bool
+state table-targets: [Block]
+setting keep-local-rel32: Bool
+setting control-relocs: Bool
+setting absolute-symbols: Bool
+setting symbol-offsets: Bool
 state code: [Byte]
 state code-bytes: Int
 state reloc-at: [Int]                  # the words that depend on a symbol's address,
@@ -39,10 +48,12 @@ state row-from: [Int]                  # somewhere else in the source, and from 
 
 fn marker(r: Int) -> Int = 0 - r - 1
 
-# The piece that holds `v` at `pos`. Emission moves forward, so this never looks back.
+# Most instructions follow allocation order. A block moved for
+# fallthrough can take a value back to one of its earlier pieces.
 fn here(v: Vreg, pos: Int) -> Piece {
   var p = v.at-piece
   if p == none { p = v.first-piece }
+  else if pos < p.pstart { p = alloc.piece-at(v, pos) }
   while p.next-piece != none and pos >= p.pend { p = p.next-piece }
   v.at-piece = p
   p
@@ -99,7 +110,7 @@ fn finish(i: Inst, k: Int) {
   if frame-at != none and not i.home.framed { return }
   if k < isa.operand-count(op) and alloc.writes?(isa.operand-kind(op, k)) {
     let a = mach.arg(i, k)
-    if a > 0 and id(a).slot != 0 and not alloc.remade?(id(a)) and not (id(a).late and not i.home.cold) and not (cfg.on?(26) and written-again?(i, id(a))) {
+    if a > 0 and id(a).slot != 0 and not alloc.remade?(id(a)) and not id(a).delayed and not (id(a).late and not i.home.cold) and not (cfg.on?(26) and written-again?(i, id(a))) {
       frames.keep(here(id(a), 2 * int(i) + 1).reg - 1, out-slots + id(a).slot - 1, id(a).wide)
     }
   }
@@ -115,11 +126,34 @@ fn move(to: Int, from: Int, wide: Bool) {
   }
 }
 
+# Edge shuffles and the instructions selected as copies can meet here,
+# after allocation. Trace both registers back through a short run of full
+# copies. A call, a partial write, a branch or any other instruction ends
+# the run. In particular no proof carries across a block entry.
+fn already-equal?(to: Int, from: Int) -> Bool {
+  var a = marker(to)
+  var b = marker(from)
+  var at = Inst.count
+  while at >= block-start and at > Inst.count - 8 {
+    let i: Inst = id(at)
+    if i.kind != 1 { return false }
+    if i.copy-to == a { a = i.copy-from }
+    if i.copy-to == b { b = i.copy-from }
+    if a == b { return true }
+    at = at - 1
+  }
+  false
+}
+
+fn copy(to: Int, from: Int) {
+  if not cfg.on?(40) or not already-equal?(to, from) { frames.copy(to, from) }
+}
+
 fn emit-move(to: Int, from: Int, wide: Bool) {
   if 0 - from > alloc.remade() {
     let n: Node = id(0 - from - alloc.remade())
     lower.emit(n, n.tile, marker(to))
-  } else if from < 0 { frames.fetch(to, out-slots + (0 - from) - 1, wide) } else { frames.copy(to, from) }
+  } else if from < 0 { frames.fetch(to, out-slots + (0 - from) - 1, wide) } else { copy(to, from) }
 }
 
 # Every pending move, each source read before anything overwrites it. A ring
@@ -144,7 +178,7 @@ fn flush-moves() {
       var d = -1
       for j in 0..move-to.len { if d < 0 and move-to[j] >= 0 { d = move-to[j] } }
       let aside = if frames.floating?(d) then isa.FSCRATCH else isa.SCRATCH0
-      frames.copy(aside, d)
+      copy(aside, d)
       for j in 0..move-to.len { if move-to[j] >= 0 and move-from[j] == d { move-from[j] = aside } }
     }
   }
@@ -176,7 +210,7 @@ fn bring(p: Block, s: Block) {
     if not to.in-frame and to.reg != 0 {
       if from.in-frame or from.reg == 0 { move(to.reg - 1, 0 - v.slot, v.wide) }
       else { move(to.reg - 1, from.reg - 1, v.wide) }
-    } else if v.late and to.in-frame and not from.in-frame and from.reg != 0 { put-away(v, from.reg) }
+    } else if (v.late or v.delayed) and to.in-frame and not from.in-frame and from.reg != 0 { put-away(v, from.reg) }
   }
   flush-moves()
 }
@@ -210,7 +244,7 @@ fn settled?(p: Block, s: Block) -> Bool {
     let from = change-from[i]
     if not to.in-frame and to.reg != 0 {
       if from.in-frame or from.reg == 0 or from.reg != to.reg { return false }
-    } else if to.owner.late and to.in-frame and not from.in-frame and from.reg != 0 { return false }
+    } else if (to.owner.late or to.owner.delayed) and to.in-frame and not from.in-frame and from.reg != 0 { return false }
   }
   true
 }
@@ -283,6 +317,42 @@ fn unmade?(i: Inst) -> Bool {
   any k in 0..isa.operand-count(i.inst-op): alloc.writes?(isa.operand-kind(i.inst-op, k)) and mach.arg(i, k) > 0 and alloc.remade?(id(mach.arg(i, k))) and alloc.piece-at(id(mach.arg(i, k)), 2 * int(i) + 1).in-frame
 }
 
+# After incoming moves and any frame teardown, a shared dispatch
+# can finish at the jump site.
+fn shortcut?(i: Inst) -> Bool {
+  if i.kind != 2 or debugging or control-relocs or keep-local-rel32 or not cfg.on?(47) { return false }
+  let target = goes(i)
+  if target == 0 { return false }
+  let b: Block = id(target)
+  if b.final-first <= 0 or b.final-first > Inst.count { return false }
+  b.preds.len >= 3 and b.succs.len >= 8 and peephole.redispatch(b.final-first)
+}
+
+# A frame consisting solely of SysV call alignment padding can
+# surround the calls themselves. Keep hot leaf paths stack-free when
+# calls in separate arms cannot share a single late frame opening.
+state pad-calls: Bool
+
+fn local-padding?() -> Bool {
+  if not borrow-frame or frame != 8 or saved != word(0) or object-bytes != 0 or slots != 0 or
+     out-slots != 0 or frame-at != none or not calls or not cfg.on?(14) { return false }
+  var count = 0
+  var leaf = false
+  for b in order {
+    var called = false
+    for k in b.first-inst..b.last-inst + 1 {
+      let i = id(k)
+      if i.calling {
+        if b == order[0] or b.loop-depth != 0 or not peephole.ordinary-call?(i.inst-op) { return false }
+        called = true
+        count = count + 1
+      }
+    }
+    if not called and b.head != none and b.succs.len == 0 { leaf = true }
+  }
+  leaf and count > 0 and count <= 4
+}
+
 fn rewrite(i: Inst, next: Int) {
   if int(i) == dropped or i.gone or unmade?(i) { return }
   emitting-from = i.came-from
@@ -323,18 +393,28 @@ fn rewrite(i: Inst, next: Int) {
   } else if i.kind == 6 {
     # The frame register is where the record is, which is known from the base;
     # in a function that moves the stack pointer, the base must have survived.
-    if dynamic and has-bit(i.also-writes, abi.BASE) { panic("a call writes both registers the frame is found by, in a function that moves the stack pointer") }
+    if dynamic and has-bit(i.also-writes, frames.anchor()) { panic("a call writes both registers the frame is found by, in a function that moves the stack pointer") }
     lower.frame-record(frames.base(), frames.record-slot() * 8)
   } else if i.kind == 7 {
     # Only a function that moves the stack pointer keeps a base, below the record.
-    if dynamic { lower.base-from-frame(marker(abi.BASE), frames.record-slot() * 8) }
+    if dynamic { lower.base-from-frame(marker(frames.anchor()), frames.record-slot() * 8) }
   } else if i.kind == 5 {
+    frames.align-arguments()
     lower.above-arguments(placed(i.copy-to, 2 * int(i) + 1), out-slots * 8)
   } else if i.kind == 13 {
     lower.stack-below(placed(i.copy-to, 2 * int(i)), out-slots * 8)
-  } else if not same-register and not falls-through {
+  } else if i.kind == 1 {
+    if not same-register {
+      copy(0 - placed(i.copy-to, 2 * int(i) + 1) - 1, 0 - placed(i.copy-from, 2 * int(i)) - 1)
+    }
+  } else if not falls-through and not shortcut?(i) {
     if i.kind == 3 and frame > 0 and (frame-at == none or i.home.framed) { frames.leave() }
+    if pad-calls and i.calling { lower.grow-stack(8) }
     mach.emit(op, x0, x1, x2, x3, x4)
+    # A target may fold the load of an indirect callee into the call.
+    # Keep the actual convention, including pins and any variadic count.
+    if i.calling and i.shown-count == 0 { mach.implicit(i.also-reads, i.also-writes) }
+    if pad-calls and i.calling { lower.shrink-stack(8) }
   }
   for k in 0..5 { finish(i, k) }
 }
@@ -342,6 +422,20 @@ fn rewrite(i: Inst, next: Int) {
 # Where a block's code starts, in bytes.
 fn block-offset(b: Block) -> Int =
   if b.final-first > Inst.count then code-bytes else id(b.final-first).offset
+
+# Allocation can insert a reload of the index between the instruction
+# forming the table address and the dispatch itself. Measure the distance
+# from the final layout. A target may address the end of the first entry
+# instead of its beginning by supplying that bias in bytes.
+fn table-offset(i: Inst) -> Int {
+  # A negative operand names the first entry of a shared table.
+  # Nonnegative operands are byte offsets into the following table.
+  var at = if i.a1 < 0 then 0 - i.a1 else int(i) + 1
+  while at <= Inst.count and id(at).inst-op != isa.DISTANCE-TO { at = at + 1 }
+  if at > Inst.count { panic("a table address has no entries") }
+  let base = if isa.TABLE-FROM-END == 1 then i.offset + i.bytes else i.offset
+  (id(at).offset + max(0, i.a1) - base) / isa.CODE-UNIT
+}
 
 # Operand `k` of a final instruction as its encoding wants it. A register is
 # its number; a label the distance from the instruction, known once every
@@ -354,6 +448,7 @@ fn encoded(i: Inst, k: Int, placed: Bool) -> Int {
   if alloc.reg-kind?(kind) { return 0 - a - 1 }
   if kind == isa.K-LABEL { return if placed then block-offset(lands(id(a))) - i.offset else 0 }
   if kind == isa.K-SYMBOL { return 0 }
+  if op == isa.ADDRESS-AHEAD and k == 1 and placed { return table-offset(i) }
   a
 }
 
@@ -416,14 +511,123 @@ fn encode-beyond(i: Inst) {
   isa.encode!(mut code, isa.far-op(i.inst-op), distance(i) - first, 0, 0, 0, 0)
 }
 
-# Every final instruction gets its place, then its bytes.
-fn encode() {
+# Choose shorter branches using the original offsets. A forward target
+# moves back by the amount the branch itself shrinks. A backward target
+# stays where it was. Shrinking any intervening instructions can only
+# reduce the distance. A second scan can pick up jumps brought into
+# range by the first. Skip it if none could have become short.
+fn shorten() -> Bool {
+  var saved = 0
+  var extra = code-bytes + 1
   for at in final-start + 1..Inst.count + 1 {
     let i = id(at)
+    let short = isa.short-op(i.inst-op)
+    if short != 0 {
+      let to = lands(id(label-of(i)))
+      let by = block-offset(to) - i.offset
+      let delta = by - (if by > 0 then i.bytes else 2)
+      if delta >= -128 and delta < 128 {
+        saved = saved + i.bytes - 2
+        i.inst-op = short
+        i.bytes = 2
+      } else {
+        extra = min(extra, if delta < 0 then 0 - 128 - delta else delta - 127)
+      }
+    }
+  }
+  if saved > 0 { place() }
+  saved >= extra
+}
+
+# Jump threading and return folding can remove a block's last edge.
+# Require no fallthrough and no remaining label reference. Mark the
+# first *instruction* since several empty blocks may share a destination.
+column bypassed: Inst -> Bool
+state threaded: Bool
+
+fn retain-target(b: Block) {
+  let at = lands(b).final-first
+  if at > final-start and at <= Inst.count { id(at).bypassed = false }
+}
+
+fn remove-bypassed() {
+  for b in table-targets { retain-target(b) }
+  for at in final-start + 1..Inst.count + 1 {
+    let target = label-of(id(at))
+    if target > 0 { retain-target(id(target)) }
+  }
+  var at = Inst.count
+  while at > final-start + 1 {
+    let i = id(at)
+    if i.bypassed { peephole.drop-bypassed(i, id(at - 1)) }
+    at = at - 1
+  }
+}
+
+# After edge moves have been resolved, some paths through a join are
+# just jumps. The join itself may still need to exist for a fallthrough.
+# Retarget direct branches before measuring distances. Bound the walk
+# for loops containing only jumps and very long chains.
+fn skip-jumps(i: Inst) {
+  let k = isa.operand-count(i.inst-op) - 1
+  if k < 0 or k > 1 or isa.operand-kind(i.inst-op, k) != isa.K-LABEL { return }
+  var target = lands(id(mach.arg(i, k)))
+  var count = 0
+  while count < 8 and target.final-first <= Inst.count {
+    let jump = id(target.final-first)
+    if isa.short-op(jump.inst-op) == 0 or isa.operand-count(jump.inst-op) != 1 { break }
+    let next = lands(id(jump.a0))
+    if next == target { break }
+    jump.bypassed = true
+    threaded = true
+    target = next
+    count = count + 1
+  }
+  if count > 0 {
+    if k == 0 { i.a0 = int(target) } else { i.a1 = int(target) }
+  }
+}
+
+# Every final instruction gets its place, then its bytes.
+fn encode() {
+  let direct = isa.SHORT-BRANCHES != 0 and not keep-local-rel32 and not control-relocs and not debugging and cfg.on?(47)
+  if direct {
+    for index in 0..order.len {
+      let b = order[index]
+      if b.succs.len == 1 {
+        let stop = if index + 1 < order.len then order[index + 1].final-first else Inst.count + 1
+        if stop >= b.final-first + 2 {
+          let last = id(stop - 1)
+          if isa.short-op(last.inst-op) != 0 {
+            peephole.known-branch(last, lands(id(label-of(last))).final-first)
+          }
+        }
+      }
+    }
+  }
+  if pointer-tables and not absolute-symbols and direct and (any b in order: b.succs.len >= 8) { peephole.share-tables(final-start + 1) }
+  for at in final-start + 1..Inst.count + 1 {
+    let i = id(at)
+    if direct and isa.short-op(i.inst-op) != 0 {
+      skip-jumps(i)
+      let to = lands(id(label-of(i)))
+      if to.succs.len == 0 {
+        let copied = peephole.fold-return(i, to.final-first)
+        if copied > 0 {
+          threaded = true
+          id(to.final-first).bypassed = true
+          if copied == 2 { id(to.final-first + 1).bypassed = true }
+        }
+      }
+    }
     i.bytes = isa.size(mut code, i.inst-op, encoded(i, 0, false), encoded(i, 1, false), encoded(i, 2, false), encoded(i, 3, false), encoded(i, 4, false))
   }
+  if threaded { remove-bypassed() }
   place()
   if code-bytes > isa.ALL-REACH or near > 0 { while lengthen() { place() } }
+  # Assembly fragments and rewritten indirect control transfers can
+  # still change layout. Those objects require four-byte relocations.
+  if isa.SHORT-BRANCHES != 0 and not keep-local-rel32 and not control-relocs and cfg.on?(41) { if shorten() { shorten() } }
   var last-from = 0
   for at in final-start + 1..Inst.count + 1 {
     let i = id(at)
@@ -438,10 +642,38 @@ fn encode() {
       # A symbol's bits are filled in when the code is given addresses.
       if field >= 0 {
         reloc-at.push(i.offset + field)
-        reloc-symbol.push(symbol-of(i))
-        reloc-op.push(i.inst-op)
+        let sym = symbol-of(i)
+        if pointer-tables and sym < 0 {
+          reloc-symbol.push((0 - 1 - sym) * 8)
+          reloc-op.push(0 - 3)
+        } else {
+          reloc-symbol.push(sym)
+          reloc-op.push(i.inst-op)
+        }
+      } else if control-relocs and isa.control-kind(i.inst-op) != 0 {
+        # Preserve final physical registers after allocation. The assembler
+        # may replace this instruction with a different-sized sequence.
+        let kind = isa.control-kind(i.inst-op)
+        let reg = if kind == 1 then 0 else encoded(i, 0, true)
+        reloc-at.push(i.offset)
+        reloc-symbol.push(i.bytes * 1024 + kind * 32 + reg)
+        reloc-op.push(0 - 2)
+      } else if keep-local-rel32 and label-of(i) != 0 {
+        # Preserve the destination when assembly can move blocks apart.
+        # The last four bytes are the x86 displacement or the entire
+        # AArch64 branch instruction.
+        reloc-at.push(i.offset + i.bytes - 4)
+        reloc-symbol.push(i.offset + distance(i))
+        reloc-op.push(0 - 1)
       }
     }
+  }
+  # Table offsets are relative to the start of this function's data.
+  # Code offsets use the final layout, after all branch relaxation.
+  for k in 0..table-targets.len {
+    reloc-at.push(8 * k)
+    reloc-symbol.push(block-offset(lands(table-targets[k])))
+    reloc-op.push(0 - 4)
   }
 }
 
@@ -454,7 +686,7 @@ fn plan-holds?() -> Bool {
     if not b.framed {
       for v in b.live-in {
         let p = alloc.piece-at(v, 2 * b.first-inst)
-        if p.in-frame or p.reg == 0 or isa.in-set?(isa.CALLEE-SAVED, p.reg - 1) { return false }
+        if p.in-frame or p.reg == 0 or isa.in-set?(frames.preserved(), p.reg - 1) { return false }
       }
       for at in b.first-inst..b.last-inst + 1 {
         let i = id(at)
@@ -465,7 +697,7 @@ fn plan-holds?() -> Bool {
           let a = mach.arg(i, k)
           if alloc.reg-kind?(kind) and a > 0 {
             let p = alloc.piece-at(id(a), if kind == isa.K-DEF then 2 * at + 1 else 2 * at)
-            if p.in-frame or p.reg == 0 or isa.in-set?(isa.CALLEE-SAVED, p.reg - 1) { return false }
+            if p.in-frame or p.reg == 0 or isa.in-set?(frames.preserved(), p.reg - 1) { return false }
           }
         }
         for p in i.starts-even { if p.in-frame or p.reg == 0 or (p.prev-piece != none and (p.prev-piece.in-frame or p.prev-piece.reg == 0)) { return false } }
@@ -498,6 +730,7 @@ fn open-frame(b: Block) {
 }
 
 fn block-code(b: Block, next: Int) {
+  block-start = b.final-first
   if b == frame-at { open-frame(b) }
   # A block with one way in, from a block with two ways out, takes its values here.
   if b.preds.len == 1 and b.preds[0].succs.len > 1 { bring(b.preds[0], b) }
@@ -534,8 +767,163 @@ fn block-code(b: Block, next: Int) {
   }
 }
 
+# Move a short loop test onto a back edge. Allocation may have left
+# copies or reloads there, followed by a jump back just to execute the
+# test and branch again. Copy final instructions so all register and
+# frame decisions on that edge are already accounted for.
+fn repeat-test(b: Block, next: Int) {
+  if isa.SHORT-BRANCHES == 0 or b.loop-depth == 0 or b.succs.len != 1 or
+     b.final-first > Inst.count { return }
+  let t = lands(b.succs[0])
+  if t.loop-depth != b.loop-depth or t.succs.len != 2 or t.final-first <= 0 or
+     t.final-limit <= t.final-first or t.final-limit > b.final-first or
+     t.final-limit > t.final-first + 4 or goes(id(Inst.count)) != int(t) { return }
+  let x = lands(t.succs[0])
+  let y = lands(t.succs[1])
+  let back = if x.loop-depth > y.loop-depth then x else y
+  let out = if back == x then y else x
+  if back.loop-depth < t.loop-depth or out.loop-depth >= t.loop-depth { return }
+  let end = t.final-limit - 1
+  let at = if turns?(id(end)) then end else end - 1
+  if at <= t.final-first or not turns?(id(at)) { return }
+  let taken = goes(id(at))
+  if taken != int(back) and taken != int(out) { return }
+  if at != end and goes(id(end)) != (if taken == int(back) then int(out) else int(back)) { return }
+  let target = if next == int(back) then int(out) else int(back)
+  let fall = if next == int(back) then int(back) else int(out)
+  peephole.repeat-test(t.final-first, at, end, taken != target, target, if fall == next then 0 else fall)
+}
+
+# Allocation groups the blocks outside a delayed frame before those
+# inside. When the entry branches directly to the frame opening we
+# can leave those early returns at the end and fall into the prologue.
+fn late-layout() {
+  if debugging or control-relocs or keep-local-rel32 or not cfg.on?(62) { return }
+  if frame-at != none and order[0].succs.len == 2 and frame-at.rpo > 1 and not frame-at.cold and
+     (any s in order[0].succs: lands(s) == frame-at) {
+    var rest: [Block] = []
+    for i in 1..frame-at.rpo { rest.push(order[i]) }
+    # Keep a shared return next to the block that restores the frame.
+    # A late copy of the result can then be combined with the epilogue.
+    var at = 1
+    var moved = 0
+    for i in frame-at.rpo..order.len {
+      let b = order[i]
+      order[at] = b
+      at = at + 1
+      if moved == 0 and rest[0].succs.len == 0 and b.framed and b.succs.len == 1 and
+         lands(b.succs[0]) == rest[0] {
+        order[at] = rest[0]
+        at = at + 1
+        moved = 1
+      }
+    }
+    for j in moved..rest.len {
+      order[at] = rest[j]
+      at = at + 1
+    }
+  } else if order.len >= 16 { dispatch-step() }
+  place-loop-exits()
+  rotate-latches()
+}
+
+# A tight loop's back edge can consist of the moves that carry values
+# round to the next iteration. Put those immediately before the body.
+# Initial entry skips the moves, subsequent iterations need only the
+# conditional branch. The exit can still fall through.
+fn rotate-latches() {
+  for i in 1..order.len - 2 {
+    let h = order[i]
+    let b = order[i + 1]
+    if h.loop-depth > 0 and h.succs.len == 2 and h.preds.len == 2 and h.onward == none and
+       b.loop-depth == h.loop-depth and b.preds.len == 1 and b.preds[0] == h and
+       b.succs.len == 1 and b.succs[0] == h and b.onward == none and
+       id(b.last-inst).kind == 2 {
+      let exit = if h.succs[0] == b then h.succs[1] else h.succs[0]
+      if exit.loop-depth < h.loop-depth and lands(exit) == lands(order[i + 2]) {
+        order[i] = b
+        order[i + 1] = h
+      }
+    }
+  }
+}
+
+# A loop exit can acquire a reload or other edge moves in allocation.
+# When neither edge of a latch falls through, put its private exit
+# immediately after the back edge. Restrict the search to nearby blocks
+# and preserve an existing fallthrough after the exit.
+fn loop-exit(b: Block) -> Block {
+  if b.loop-depth == 0 or b.succs.len != 2 or b.last-inst <= b.first-inst or id(b.last-inst).kind != 2 { return none }
+  let branch = id(b.last-inst - 1)
+  if not turns?(branch) { return none }
+  let x: Block = id(goes(branch))
+  let y: Block = id(goes(id(b.last-inst)))
+  if x == none or y == none { return none }
+  let out = if x.loop-depth < y.loop-depth then x else y
+  let back = if out == x then y else x
+  if out.loop-depth >= b.loop-depth or back.loop-depth != b.loop-depth or back.rpo > b.rpo or
+     out.preds.len != 1 or out.succs.len != 1 or out.cold != b.cold or
+     out.rpo <= b.rpo or id(out.last-inst).kind != 2 { return none }
+  out
+}
+
+fn place-loop-exits() {
+  for i in 0..order.len - 1 {
+    let b = order[i]
+    let out = loop-exit(b)
+    if out != none {
+      let limit = min(i + 17, order.len)
+      var next = i + 1
+      while next < limit and order[next].onward != none { next = next + 1 }
+      var at = next + 1
+      while at < limit and order[at] != out { at = at + 1 }
+      if at < limit and (all s in b.succs: lands(s) != order[next]) {
+        let end = lands(out.succs[0])
+        if end.rpo <= b.rpo or end == order[next] {
+          while at > next {
+            order[at] = order[at - 1]
+            at = at - 1
+          }
+          order[next] = out
+        }
+      }
+    }
+  }
+}
+
+# In a large interpreter many handlers jump to one step that advances
+# the program counter and returns to the switch. Put the most heavily
+# shared such step just before the dispatch, replacing a jump on every
+# iteration by one on first entry. Do this only after allocation. The
+# original instruction positions and dominator order still describe
+# values at the edges, and only physical fallthrough has changed.
+fn dispatch-step() {
+  var best: Block = none
+  for h in order {
+    if h.succs.len >= 8 and h.preds.len == 2 and h.rpo > 0 and h.loop-depth > 0 and h.onward == none {
+      for b in h.preds {
+        if b.succs.len == 1 and b.rpo > h.rpo and b.loop-depth == h.loop-depth and b.preds.len >= 8 and
+           b.onward == none and b.cold == h.cold and id(b.last-inst).kind == 2 and
+           (best == none or b.preds.len > best.preds.len) { best = b }
+      }
+    }
+  }
+  if best != none {
+    let dest = best.succs[0].rpo
+    var at = best.rpo
+    while at > dest {
+      order[at] = order[at - 1]
+      at = at - 1
+    }
+    order[dest] = best
+  }
+}
+
 fn run() {
-  frames.settle(used, slots, false)
+  frames.settle(used, slots, explicit-frame or return-signing >= 4)
+  pad-calls = local-padding?()
+  if pad-calls { frame = 0 }
+  if borrow-frame and object-bytes > 0 { alloc.rebase-frame(frames.record-slot() * 8) }
   final-start = Inst.count
   for j in 0..shown-value.len {
     let v: Vreg = id(shown-value[j])
@@ -550,13 +938,33 @@ fn run() {
   }
   if frame > 0 and frame-at == none { frames.enter() }
   find-onward()
+  late-layout()
   for index in 0..order.len {
     let b = order[index]
     # The next block that is code.
     var after = index + 1
     while after < order.len and order[after].onward != none { after = after + 1 }
     b.final-first = Inst.count + 1
-    if b.onward == none { block-code(b, if after < order.len then int(order[after]) else 0) }
+    if b.onward == none {
+      block-code(b, if after < order.len then int(order[after]) else 0)
+      if cfg.on?(44) and not debugging and not control-relocs and not keep-local-rel32 {
+        let follow = index > 0 and b.preds.len == 1 and b.preds[0] == order[index - 1] and b.final-first >= order[index - 1].final-first + 2
+        peephole.run(b.final-first, follow)
+        if cfg.on?(62) and b.succs.len == 1 {
+          if b.loop-depth > 0 { repeat-test(b, if after < order.len then int(order[after]) else 0) }
+          else if Inst.count >= b.final-first + 2 {
+            let t = lands(b.succs[0])
+            if t.final-first > 0 and t.final-limit <= b.final-first and goes(id(Inst.count)) == int(t) {
+              let end = if t.succs.len == 1 then lands(t.succs[0]) else t
+              if end.succs.len == 0 and (end == t or end.final-first == t.final-limit) and end.final-limit <= b.final-first {
+                peephole.call-return(b.final-first, t.final-first, end.final-limit)
+              }
+            }
+          }
+        }
+        b.final-limit = Inst.count + 1
+      }
+    }
   }
   # The entry block's code starts at the frame's opening.
   order[0].final-first = final-start + 1

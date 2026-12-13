@@ -40,6 +40,8 @@
 pass in unit
 use cfg as cfg
 use mach as mach
+use frames as frames
+use peephole as peephole
 import target as isa
 import abi as abi
 
@@ -54,6 +56,9 @@ column hint: Vreg -> Int               # an operand it is copied to or from, or 
 column class: Vreg -> Int              # which kind of register it lives in
 column late: Vreg -> Bool              # it waits in the frame in cold blocks only, and is stored
                                        # where it leaves its register for there
+column induction: Vreg -> Bool
+column delayed: Vreg -> Bool           # many writes feed a join, fewer paths leave the register
+column exit-stores: Vreg -> Int             # upper bound on stores at those register exits
 column wide: Vreg -> Bool              # it holds sixteen bytes: two frame slots, and no
                                        # register a call gives back only half of
 column last-reg: Vreg -> Int           # the register + 1 its latest placed piece got
@@ -191,6 +196,7 @@ state stack: [Block]
 setting checking: Bool
 # The function calls what returns twice: each value keeps a place of its own.
 setting returning-twice: Bool
+setting omit-frame-pointer: Bool
 column held-in: Phys -> Int            # == `boundary`: holds a value at the boundary in hand,
 column holder: Phys -> Vreg            # and which
 state boundary: Int
@@ -225,14 +231,20 @@ fn writes?(kind: Int) -> Bool = kind == isa.K-DEF or kind == isa.K-MOD
 
 # A function that moves the stack pointer as it runs keeps one register to
 # say where its frame is.
-fn allocatable?(r: Int) -> Bool = isa.in-set?(isa.ALLOCATABLE, r) and not (dynamic and r == abi.BASE)
+# On x86-64 every use of the second scratch register (r10) is explicit
+# by selection time. Its fixed ranges protect those instructions and
+# calls. The direct emitter still reserves it, as does AArch64, whose
+# frame loads and stores can introduce new scratch uses after allocation.
+fn allocatable?(r: Int) -> Bool =
+  (isa.in-set?(isa.ALLOCATABLE, r) or (borrow-frame and r == abi.FRAME) or (isa.BORROW-SCRATCH1 == 1 and r == isa.SCRATCH1 and cfg.on?(34))) and
+  not has-bit(word(fixed-registers), r) and not (dynamic and r == frames.anchor())
 
 # What a copy reads, or 0 for an instruction that is not one.
 fn move-source(i: Inst) -> Int = if i.kind == 1 then i.copy-from else 0
 
 # A register `v` may live in: one the allocator may use, of `v`'s class.
 fn fits?(v: Vreg, r: Int) -> Bool =
-  allocatable?(r) and isa.reg-class(r) == v.class and not (v.wide and isa.in-set?(isa.CALLEE-SAVED, r))
+  allocatable?(r) and isa.reg-class(r) == v.class and not (v.wide and isa.in-set?(frames.preserved(), r))
 
 # ---------------------------------------------------------------- where the frame opens
 
@@ -242,11 +254,11 @@ fn fits?(v: Vreg, r: Int) -> Bool =
 fn needs-frame?(b: Block) -> Bool {
   for at in b.first-inst..b.last-inst + 1 {
     let i = id(at)
-    if i.kind >= 4 or i.calling or ((i.also-reads | i.also-writes) & isa.CALLEE-SAVED) != word(0) { return true }
+    if i.kind >= 4 or i.calling or ((i.also-reads | i.also-writes) & frames.preserved()) != word(0) { return true }
     let op = i.inst-op
     for k in 0..isa.operand-count(op) {
       let a = mach.arg(i, k)
-      if reg-kind?(isa.operand-kind(op, k)) and a < 0 and isa.in-set?(isa.CALLEE-SAVED, 0 - a - 1) { return true }
+      if reg-kind?(isa.operand-kind(op, k)) and a < 0 and isa.in-set?(frames.preserved(), 0 - a - 1) { return true }
     }
   }
   false
@@ -319,7 +331,7 @@ fn occurrences() {
       let op = i.inst-op
       # Before the frame is open, no register the caller expects back is to be had.
       if at == b.first-inst and frame-at != none and not b.framed {
-        var rest = isa.CALLEE-SAVED
+        var rest = frames.preserved()
         while rest != word(0) {
           let r = lowest-bit(rest)
           if allocatable?(r) { fixed-range(id(r + 1), 2 * b.first-inst, 2 * b.last-inst + 2) }
@@ -342,8 +354,11 @@ fn occurrences() {
       let source = move-source(i)
       if source != 0 {
         let target = i.copy-to
-        if target > 0 and id(target).hint == 0 { id(target).hint = source }
-        if source > 0 and id(source).hint == 0 { id(source).hint = target }
+        # A physical operand at a call or return gives a definite
+        # preference. A copy to another virtual register can disappear
+        # in coalescing, leaving no preference for the whole range.
+        if target > 0 and (id(target).hint == 0 or (cfg.on?(45) and source < 0 and id(target).hint > 0)) { id(target).hint = source }
+        if source > 0 and (id(source).hint == 0 or (cfg.on?(45) and target < 0 and id(source).hint > 0)) { id(source).hint = target }
       }
     }
   }
@@ -368,27 +383,29 @@ fn live-into(v: Vreg, b: Block) {
   }
 }
 
-fn liveness() {
-  for v in Vreg {
-    for w in v.writes {
-      let b = id(w).home
-      if b.write-mark != int(v) {
-        b.write-mark = int(v)
-        b.write-first = w
-      }
+fn find-live(v: Vreg) {
+  for w in v.writes {
+    let b = id(w).home
+    if b.write-mark != int(v) {
+      b.write-mark = int(v)
+      b.write-first = w
     }
-    for r in v.reads {
+  }
+  for r in v.reads {
+    let b = id(r).home
+    if not (b.write-mark == int(v) and b.write-first < r) { live-into(v, b) }
+  }
+  # Shown in cold blocks only, it is as if read there.
+  if not v.shown-hot {
+    for r in v.shown-at {
       let b = id(r).home
       if not (b.write-mark == int(v) and b.write-first < r) { live-into(v, b) }
     }
-    # Shown in cold blocks only, it is as if read there.
-    if not v.shown-hot {
-      for r in v.shown-at {
-        let b = id(r).home
-        if not (b.write-mark == int(v) and b.write-first < r) { live-into(v, b) }
-      }
-    }
   }
+}
+
+fn liveness() {
+  for v in Vreg { find-live(v) }
 }
 
 # `v`, which a call shows, must be in its place at the top of `b`, and of every
@@ -779,11 +796,21 @@ fn coalesce() {
       if i.gone { i.kind = 0 }
     }
     opened.clear()
-    for v in b.live-in { opened.push(same(v)) }
+    # A copy was a use of its source before the join. Once it is
+    # gone, the joined value need not be live on every edge leading
+    # to that copy. Keeping the old union can introduce a reload from
+    # a slot already reused by another value in a cold successor.
+    for v in b.live-in {
+      if v.joined-to == none and not v.grown { opened.push(v) }
+    }
     b.live-in.clear()
     for v in opened { b.live-in.push(v) }
     opened.clear()
     b.write-mark = 0
+    b.live-mark = 0
+  }
+  for v in Vreg {
+    if v.grown and v.joined-to == none { find-live(v) }
   }
   for k in 0..shown-value.len { shown-value[k] = renamed(shown-value[k]) }
 }
@@ -1066,11 +1093,23 @@ fn try-whole(p: Piece) -> Bool {
     place-in(p, want)
     return true
   }
+  # Avoid opening another callee-save slot for a short temporary.
+  # Keep preserved registers available for live ranges crossing calls.
+  var preserved = -1
   for r in Phys {
-    if int(r) - 1 != want and throughout?(r, p) {
-      place-in(p, int(r) - 1)
-      return true
+    let reg = int(r) - 1
+    if reg != want and (preserved < 0 or not isa.in-set?(frames.preserved(), reg)) and throughout?(r, p) {
+      if cfg.on?(45) and isa.in-set?(frames.preserved(), reg) {
+        preserved = reg
+      } else {
+        place-in(p, reg)
+        return true
+      }
     }
+  }
+  if preserved >= 0 {
+    place-in(p, preserved)
+    return true
   }
   false
 }
@@ -1091,6 +1130,33 @@ fn try-while(p: Piece) -> Bool {
       }
     }
   }
+  # A preserved register may carry a value that is only needed
+  # beyond the hot part of a loop. Letting that value wait until its
+  # next use can keep a more frequent operand live through a conflict.
+  if until < p.pend and best >= 0 and p.owner.slot == 0 and p.owner.weight >= 32 and cfg.on?(46) {
+    let site: Inst = id(until / 2)
+    if site.home.loop-depth > 0 and not site.home.cold {
+      var victim = -1
+      var least = p.owner.weight / 4
+      for r in Phys {
+        let reg = int(r) - 1
+        if r.live != none and isa.in-set?(frames.preserved(), reg) and fits?(p.owner, reg) and
+           not r.live.owner.induction and r.live.owner.weight < least and needed-next(r.live, pos) > until and
+           not clash?(r.idle, p) and meeting(r.fixed, p.ranges, far()) == 0 {
+          victim = reg
+          least = r.live.owner.weight
+        }
+      }
+      if victim >= 0 {
+        take(p, victim)
+        return true
+      }
+    }
+  }
+  # Leaving a value in a register for just one instruction can force
+  # a store followed immediately by a reload. Compare all next uses
+  # before picking a register that is about to be needed again.
+  if cfg.on?(57) and until < p.pend and until <= pos + 4 { return false }
   if best < 0 { return false }
   place-in(p, best)
   if until < p.pend { to-frame-from(p, until) }
@@ -1222,10 +1288,20 @@ fn take(p: Piece, best: Int) {
 # less than the piece's value is read and written: better that a value wanted
 # after a loop waits than that one wanted every time round is fetched every
 # time round. What rules a register out soonest is asked first.
+# Evicting a value carried around a loop costs a store for every
+# definition, in addition to any loads. Avoid exchanging it for a
+# temporary with fewer uses, especially in another arm of the loop.
+fn evict-cost(v: Vreg, pos: Int) -> Int {
+  if v.induction { return far() }
+  let cost = waiting-cost(v, pos)
+  if not cfg.on?(46) or v.slot != 0 or cost <= 1 { return cost }
+  max(cost, v.weight)
+}
+
 fn take-whole(p: Piece) -> Bool {
   let pos = p.pstart
   let end = p.pend
-  let worth = p.owner.weight
+  let worth = if p.owner.induction then far() else p.owner.weight
   var best = -1
   var least = 0                        # what it costs to give up,
   var needed = 0                       # and where it is next needed
@@ -1237,7 +1313,7 @@ fn take-whole(p: Piece) -> Bool {
       if r.live != none {
         need = needed-next(r.live, pos)
         if need < end { ok = false } else {
-          cost = waiting-cost(r.live.owner, pos)
+          cost = evict-cost(r.live.owner, pos)
           ok = cost < worth
         }
       }
@@ -1247,7 +1323,7 @@ fn take-whole(p: Piece) -> Bool {
         for a in nearby {
           if ok and meeting(a.ranges, p.ranges, far()) != 0 {
             need = min(need, needed-next(a, pos))
-            let more = waiting-cost(a.owner, pos)
+            let more = evict-cost(a.owner, pos)
             cost = cost + more
             if need < end or more >= worth or (best >= 0 and cost > least) { ok = false }
           }
@@ -1275,6 +1351,7 @@ fn take-last-needed(p: Piece) {
   for r in Phys {
     if fits?(p.owner, int(r) - 1) {
       var need = if r.live != none then needed-next(r.live, pos) else far()
+      if r.live != none and r.live.owner.induction { need = min(need, pos + 1) }
       if need > needed {
         let x = meeting(r.fixed, p.ranges, far())
         if x != 0 { need = min(need, x) }
@@ -1296,6 +1373,30 @@ fn take-last-needed(p: Piece) {
   if until < p.pend { to-frame-from(p, until) }
 }
 
+# A preserved register can keep an induction value through the switch.
+# If its current occupant can wait, split that occupant at this point
+# and let it compete for another register the next time it is needed.
+fn keep-across-arms(p: Piece) -> Bool {
+  if not p.owner.induction or p.owner.slot != 0 { return false }
+  let pos = p.pstart
+  var best = -1
+  var last = pos + 4
+  for r in Phys {
+    let reg = int(r) - 1
+    if isa.in-set?(frames.preserved(), reg) and fits?(p.owner, reg) and
+       r.live != none and not r.live.owner.induction and not clash?(r.idle, p) {
+      let need = needed-next(r.live, pos)
+      if need > last and meeting(r.fixed, p.ranges, far()) == 0 {
+        best = reg
+        last = need
+      }
+    }
+  }
+  if best < 0 { return false }
+  take(p, best)
+  true
+}
+
 # A register free for all of the piece's life; or one whose holder can wait
 # that long; or one free for a while; or the one whose holder is needed last.
 # What has a place in the frame already is given one to the end of the run of
@@ -1305,7 +1406,7 @@ fn place(p: Piece) {
   advance(p.pstart)
   if p.pend > run-over and p.owner.slot != 0 { to-frame-from(p, run-over) }
   if try-whole(p) { return }
-  if take-whole(p) { return }
+  if take-whole(p) or keep-across-arms(p) { return }
   if not try-while(p) { take-last-needed(p) }
 }
 
@@ -1405,7 +1506,43 @@ fn settle-start(b: Block) {
   }
 }
 
+# A loop with a large dispatch table has many paths back to its head.
+# Keeping a rarely used loop invariant in a register there makes each
+# returning path restore it. Let the arms that consume it reload instead.
+fn wait-for-arm(b: Block) {
+  let pos = 2 * b.first-inst
+  advance(pos)
+  for a in active {
+    let v = a.owner
+    # A single shared backedge restores the incoming register on every
+    # iteration. If that register is clobbered by calls in the arms,
+    # leave the invariant in its spill slot until an arm actually uses it.
+    let shared = b.preds.len == 2 and v.writes.len == 1 and not isa.in-set?(frames.preserved(), a.reg - 1)
+    if not v.induction and a.pstart < pos and (v.reads.len < b.succs.len or shared) and
+       next-need(a, pos) > 2 * b.last-inst + 1 {
+      to-frame-from(a, pos)
+    }
+  }
+}
+
+# A counter or pointer advanced on the backedge of a large dispatch loop
+# is updated on every iteration, even when it only has one static use.
+# Let the allocator prefer keeping it through the individual arms.
+fn favor-induction() {
+  for b in order {
+    if b.head is LOOP and b.succs.len >= 16 {
+      for n in users(b.head) {
+        if n is PHI and n.in(0) == b.head and n.arity == 3 and (n.in(2) is ADD or n.in(2) is SUB) {
+          let v = same(id(int(n)))
+          v.induction = true
+        }
+      }
+    }
+  }
+}
+
 fn scan() {
+  if cfg.on?(59) { favor-induction() }
   for p in Piece { if p.pstart != 0 { enqueue(p) } }
   run-over = far()
   if continuing {
@@ -1428,6 +1565,9 @@ fn scan() {
     if b != none and b.run-end != 0 and int(i) == b.first-inst {
       run-over = if b.run-closed then b.run-end else far()
       if b.run-from != none { settle-start(b) }
+    }
+    if b != none and b.succs.len >= 16 and int(i) == b.first-inst and b.head is LOOP and cfg.on?(39) and (frame-at == none or b.framed) {
+      wait-for-arm(b)
     }
     for p in i.starts-even { place(p) }
     for p in i.starts-odd { place(p) }
@@ -1512,6 +1652,41 @@ fn place-shown() {
   for v in Vreg {
     if v.shown-at.len > 0 and v.slot == 0 { v.slot = new-slot(false) }
     if v.shown-at.len > 0 and remade?(v) { panic("register allocation: a constant is shown in the frame") }
+  }
+}
+
+# Weight the cost of a save by how often it executes. In particular, a
+# store on the way out of a loop is cheaper than one on its back edge.
+fn store-cost(b: Block) -> Int =
+  if b.cold then 1 else 4 << (3 * min(b.loop-depth, 6))
+
+# A value defined on many incoming paths can stay in a register through
+# the join, yet have to wait in the frame on some paths beyond it. Save it
+# on those paths instead of writing through on every incoming path. Keep
+# the full lifetime for slot sharing since any block can now use its slot.
+fn delay-stores() {
+  if returning-twice or frame-at != none or not cfg.on?(38) { return }
+  for k in 0..change-to.len {
+    let p = change-to[k]
+    if p.in-frame and not change-from[k].in-frame {
+      let v = p.owner
+      v.exit-stores = v.exit-stores + store-cost(id(p.pstart / 2).home)
+    }
+  }
+  for v in Vreg {
+    if v.slot != 0 and not v.late and not remade?(v) and v.shown-at.len == 0 and v.writes.len >= 2 {
+      var p = v.first-piece
+      while p != none {
+        if p.in-frame {
+          let i: Inst = id(p.pstart / 2)
+          if p.pstart > 2 * i.home.first-inst { v.exit-stores = v.exit-stores + store-cost(i.home) }
+        }
+        p = p.next-piece
+      }
+      var cost = 0
+      for at in v.writes { cost = cost + store-cost(id(at).home) }
+      v.delayed = v.exit-stores < cost
+    }
   }
 }
 
@@ -1603,9 +1778,8 @@ fn share-places() {
 
 # And where each of those is stored.
 fn stow-late() {
-  if not some-cold { return }
   for v in Vreg {
-    var p = if v.late then v.first-piece else none
+    var p = if v.late or v.delayed then v.first-piece else none
     while p != none {
       if p.in-frame { stow(p) }
       p = p.next-piece
@@ -1649,7 +1823,7 @@ fn want-at(v: Vreg, p: Piece, at: Int) -> Piece {
 
 # What may be made to wait without storing it for that: it is in the frame
 # wherever it is written, or is made again.
-fn may-wait?(v: Vreg) -> Bool = v.pieces > 0 and v.slot != 0 and not v.late
+fn may-wait?(v: Vreg) -> Bool = v.pieces > 0 and v.slot != 0 and not v.late and not v.delayed
 
 fn drop-unwanted() {
   if not cfg.on?(28) { return }
@@ -1799,7 +1973,63 @@ fn check() {
   }
 }
 
+# Track the existing frame operands, before any virtual register can
+# become RBP. Only commit the conversion when all uses are understood.
+state frame-refs: [Int]
+state frame-offsets: [Int]
+
+fn redirects-frame?() -> Bool {
+  let fp = 0 - abi.FRAME - 1
+  let sp = 0 - abi.STACK - 1
+  # Even a distinct double slot for every register must fit the final
+  # displacement. Ordinary offsets start at or below the object top.
+  let room = 2147483647 - object-bytes - out-slots * 8 - next-vreg * 16 - 512
+  if room < 0 { return false }
+  for b in order {
+    for at in b.first-inst..b.last-inst + 1 {
+      let i = id(at)
+      if has-bit(i.also-reads | i.also-writes, abi.FRAME) { return false }
+      if i.a0 == fp or i.a1 == fp or i.a2 == fp or i.a3 == fp or i.a4 == fp {
+        let op = i.inst-op
+        for k in 0..isa.operand-count(op) {
+          if mach.arg(i, k) == fp and reg-kind?(isa.operand-kind(op, k)) {
+            let offset = peephole.frame-disp(op, k)
+            if object-bytes == 0 or offset == 0 or mach.arg(i, offset) > room { return false }
+            frame-refs.push(at)
+            frame-offsets.push(offset)
+          }
+        }
+      }
+    }
+  }
+  for k in 0..frame-refs.len {
+    let i = id(frame-refs[k])
+    let offset = frame-offsets[k]
+    if offset == 1 { i.a0 = sp }
+    else if offset == 3 { i.a2 = sp }
+    else { i.a1 = sp }
+  }
+  true
+}
+
+fn rebase-frame(top: Int) {
+  for k in 0..frame-refs.len {
+    let i = id(frame-refs[k])
+    let offset = frame-offsets[k]
+    if offset == 1 { i.a1 = i.a1 + top }
+    else if offset == 2 { i.a2 = i.a2 + top }
+    else if offset == 3 { i.a3 = i.a3 + top }
+    else { i.a4 = i.a4 + top }
+  }
+}
+
 fn run() {
+  # With a fixed SP and no frame-relative operands, SysV x86-64
+  # can omit the frame record. RBP then participates in allocation
+  # and shrink wrapping just like any other preserved register.
+  borrow-frame = omit-frame-pointer and abi.RETURN-SLOTS == 1 and shown-value.len == 0 and
+                 not dynamic and not explicit-frame and not returning-twice and
+                 not debugging and trace-pc == 0 and pinned-writes == word(0) and redirects-frame?()
   some-cold = any b in order: b.cold
   continuing = cfg.on?(24)
   check-frame-plan()
@@ -1816,6 +2046,7 @@ fn run() {
   index-pieces()
   find-changes()
   find-late()
+  delay-stores()
   drop-unwanted()
   find-lives()
   stow-late()

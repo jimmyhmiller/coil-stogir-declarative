@@ -21,6 +21,7 @@ COIL and run:
     hand-built functions compiled straight from CIR;
   - optimized: hand-built functions through the optimizer (level 2), each run
     and, on AArch64, its code checked for what the optimizer must leave out;
+  - memory: ordering across barriers and temporary records selected by a branch;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
   - scale: functions of thousands of ways into one block, compiled with 1000
@@ -61,7 +62,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded", "narrow", "far", "scale"]
+SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded", "memory", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
@@ -183,8 +184,13 @@ def main() -> int:
         run([aot], "link, linked by the system linker")
     print("ok   link: in memory and by the system linker, twice")
 
-    out = run([build("cir-fuzz"), args.count], "cir-fuzz")
-    print(f"ok   cir-fuzz: {out.strip().splitlines()[-1]}")
+    # The generated executable images and their arenas live until exit.
+    # Bound peak memory independently of the number of seeds requested.
+    cir_fuzz = build("cir-fuzz")
+    for start in range(1, args.count + 1, CHUNK):
+        n = min(CHUNK, args.count + 1 - start)
+        run([cir_fuzz, n, start], f"cir-fuzz seeds {start}..{start + n - 1}", timeout=300)
+    print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
 
     fuzz = build("fuzz")
     fired: dict[str, int] = {}

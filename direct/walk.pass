@@ -20,6 +20,7 @@ column label: Block -> Label           # where its code starts
 column edge-from: Label -> Block       # for the code of a way into a block with phis: from where,
 column edge-target: Label -> Block     # and to where
 state edges: [Label]                   # the ways into blocks with phis written after the block
+state guarded: Bool                   # the highest word belongs to the frame guard
 state stubs: [Label]                   # the ways out of a function with a frame, written after the body:
 state stub-kind: [Int]                 # 0 a return, 1 a tail call of symbol `stub-arg`, 2 one through x16
 state stub-arg: [Int]
@@ -302,13 +303,23 @@ fn survey() {
     v.uses = v.uses + 1
   }
   through-memory = false
+  result-address = 0
   for k in 0..arg-count() {
     let a = arg-value(k)
     a.home = id(1)
-    if has-bit(arg-passing(k), 8) { through-memory = true }
+    if has-bit(arg-passing(k), 8) {
+      through-memory = true
+      # Under SysV AMD64 the hidden first argument is also an
+      # implicit result in RAX. Keep it live all the way to each exit.
+      if abi.INDIRECT-RESULT < 0 { result-address = int(a) }
+    }
     if a.type == REF { refuse(11) }
   }
-  with-frame = false
+  # Choosing an addressing rule can assign an object its offset. Reserve
+  # the guard before selecting any rule, even for earlier parameters.
+  guarded = any v in Value: v is GUARDADDR
+  if guarded { object-bytes = 8 }
+  with-frame = guarded or return-signing >= 4
   # Calls so far in the region, for what lives across one.
   var called = 0
   # The blocks in the order they are written, which puts the block that
@@ -327,7 +338,7 @@ fn survey() {
     for k in b.first..b.end {
       let v = inst-at(k)
       if v.type == REF { refuse(11) }
-      if v is CALL or v is ALLOCA or v is TAILCALL or v is MEMCPY or v is MEMZERO or v is MEMCPYV or v is MEMMOVEV or v is MEMSETV { with-frame = true }
+      if v is CALL or v is ALLOCA or v is FRAMEADDR or v is TAILCALL or v is MEMCPY or v is MEMZERO or v is MEMCPYV or v is MEMMOVEV or v is MEMSETV { with-frame = true }
       if v is CALL or v is TAILCALL or v is MEMCPYV or v is MEMMOVEV or v is MEMSETV or (v is MEMCPY and v.imm > 128) or (v is MEMZERO and v.imm > 128) or wide-division?(v) { calling = true }
       # The stack pointer moved as the function runs: the frame is found from
       # a register of its own.
@@ -376,7 +387,10 @@ fn survey() {
           r.def-calls = called
         }
       }
-      if v is RET and not results-fit?(v) { refuse(8) }
+      if v is RET {
+        if not results-fit?(v) { refuse(8) }
+        if result-address > 0 and v.arity == 0 { reads(id(result-address), b, false, k, called) }
+      }
     }
     # A call whose results go, through nothing but phis and jumps, to a
     # return of them is in tail position: its block's way out is never taken.
@@ -417,6 +431,7 @@ fn survey() {
     }
   }
   settle-rules()
+  frames.align-outgoing()
 }
 
 # ---------------------------------------------------------------- fixed registers
@@ -433,8 +448,8 @@ fn fixable?(v: Value) -> Bool =
 
 fn pool(c: Int) -> Word {
   var set = isa.ALLOCATABLE & isa.class-registers(c)
-  if dynamic { set = clear-bit(set, abi.BASE) }
-  set = regs.without(set, pinned-writes)
+  if dynamic { set = clear-bit(set, frames.anchor()) }
+  set = regs.without(set, pinned-writes | word(fixed-registers))
   if calling {
     set = set & isa.CALLEE-SAVED
     for k in 0..2 { if set != word(0) { set = clear-bit(set, highest-bit(set)) } }
@@ -890,8 +905,8 @@ fn moves(b: Block, s: Block, registers: Bool) {
       var j = 0
       while to[j] == 0 { j = j + 1 }
       let p: Value = id(to[j])
-      slots = slots + (if regs.wide?(p) then 2 else 1)
-      let aside = slots - (if regs.wide?(p) then 1 else 0)
+      slots = slots + (if regs.two-slots?(p) then 2 else 1)
+      let aside = slots - (if regs.two-slots?(p) then 1 else 0)
       copy-slot(p, out-slots + aside - 1)
       for k in 0..to.len { if to[k] != 0 and from[k] == to[j] { from[k] = 0 - aside } }
     }
@@ -910,23 +925,23 @@ fn move(x: Int, p: Int, registers: Bool) {
   }
   let into = if phi.fixed != 0 then phi.fixed - 1 else if phi.float then isa.FSCRATCH else isa.SCRATCH0
   if x < 0 {
-    frames.fetch(into, out-slots + (0 - x) - 1, false)
+    frames.fetch(into, out-slots + (0 - x) - 1, phi.type == V128)
   } else {
     let v: Value = id(x)
     if regs.remade?(v) { sel.emit(v, sel.choose(v), marker(into)) }
     else if v.reg != 0 and (registers or v.fixed != 0) {
       if phi.fixed == 0 {
-        frames.keep(v.reg - 1, regs.slot-of(phi), false)
+        frames.keep(v.reg - 1, regs.slot-of(phi), phi.type == V128)
         if registers { regs.done(v) }
         mach.done-temps()
         return
       }
       if v.reg - 1 != into { frames.copy(into, v.reg - 1) }
     }
-    else { frames.fetch(into, regs.slot-of(v), false) }
+    else { frames.fetch(into, regs.slot-of(v), phi.type == V128) }
     if registers { regs.done(v) }
   }
-  if phi.fixed == 0 { frames.keep(into, regs.slot-of(phi), false) }
+  if phi.fixed == 0 { frames.keep(into, regs.slot-of(phi), phi.type == V128) }
   mach.done-temps()
 }
 
@@ -973,12 +988,12 @@ fn copy-slot(p: Value, at: Int) {
     return
   }
   if p.fixed != 0 {
-    frames.keep(p.fixed - 1, at, false)
+    frames.keep(p.fixed - 1, at, p.type == V128)
     return
   }
   let scratch = if p.float then isa.FSCRATCH else isa.SCRATCH0
-  frames.fetch(scratch, regs.slot-of(p), false)
-  frames.keep(scratch, at, false)
+  frames.fetch(scratch, regs.slot-of(p), p.type == V128)
+  frames.keep(scratch, at, p.type == V128)
 }
 
 # ---------------------------------------------------------------- calls, parameters, returns
@@ -1007,7 +1022,10 @@ fn begin-placing() {
 # The room for the arguments just placed: a multiple of the most that any of the
 # function's calls asks of theirs, so that they are aligned as the stack pointer is.
 fn room-for-arguments() {
-  if widest > 16 { room-unit = max(room-unit, widest / 8) }
+  if widest > 16 {
+    room-unit = max(room-unit, widest / 8)
+    if abi.RETURN-SLOTS == 1 { dynamic = true }
+  }
   out-slots = max(out-slots, (stack-bytes + 7) / 8)
   if room-unit > 0 { out-slots = (out-slots + room-unit - 1) / room-unit * room-unit }
 }
@@ -1019,6 +1037,8 @@ fn bytes-of(v: Value) -> Int =
 # The next one's place, as the convention and `how` (rt.graph's PASS-… bits)
 # say: a register, or -(n + 1) for n bytes above the stack pointer as the
 # call is made.
+setting aapcs64: Bool
+
 fn place(float: Bool, bytes: Int, how: Word) -> Int {
   let with = int(how & word(255))
   placed-copy = false
@@ -1045,8 +1065,12 @@ fn place(float: Bool, bytes: Int, how: Word) -> Int {
   }
   if has-bit(how, 8) and abi.INDIRECT-RESULT >= 0 { return abi.INDIRECT-RESULT }
   let unnamed = has-bit(how, 9)
+  let grouped = following > 0 or with > 0
   if following > 0 { following = following - 1 }
-  else if not (unnamed and abi.VARIADIC-ON-STACK) {
+  else if not (unnamed and abi.VARIADIC-ON-STACK and not aapcs64) {
+    # AAPCS64 C.8 rounds a 16-byte-aligned integral argument up to
+    # the next even general-purpose register, even for an unnamed arg.
+    if aapcs64 and not float and has-bit(how, 10) { ints = (ints + 1) & (0 - 2) }
     # A group (this and the `with` after it, `other` of them of the other
     # kind) is in registers only if there are enough of both kinds for all of it.
     let other = int((how >> word(24)) & word(255))
@@ -1063,11 +1087,14 @@ fn place(float: Bool, bytes: Int, how: Word) -> Int {
     following = with
     if abi.REGISTERS-CLOSE { if float { floats = abi.FLOAT-ARGS } else { ints = abi.INT-ARGS } }
   }
-  let slot = if abi.STACK-PACKED and not unnamed then width else max(width, 8)
+  let slot = if abi.STACK-PACKED and (if aapcs64 then float and grouped else not unnamed) then width else max(width, 8)
   placed-bytes = if float then width else slot
   let align = if has-bit(how, 10) then 16 else slot
   let at = (stack-bytes + align - 1) / align * align
   stack-bytes = at + slot
+  # A homogeneous aggregate on the stack has its in-memory layout.
+  # Round up only after its last member, not after each 32-bit float.
+  if aapcs64 and following == 0 { stack-bytes = (stack-bytes + 7) / 8 * 8 }
   0 - at - 1
 }
 
@@ -1236,6 +1263,8 @@ fn return-out(v: Value, last: Bool) {
   var floats-out = 0
   # The registers results go in are emptied of anything else first.
   var into = word(0)
+  let hidden = result-address > 0 and v.arity == 0
+  if hidden { into = set-bit(into, abi.int-result(0)) }
   for i in 0..v.arity {
     let x = v.in(i)
     let r = if x.float then abi.float-result(floats-out) else abi.int-result(ints-out)
@@ -1249,6 +1278,7 @@ fn return-out(v: Value, last: Bool) {
   }
   regs.clobbers(into)
   forbidden = word(0)
+  if hidden { read-into(id(result-address), abi.int-result(0)) }
   ints-out = 0
   floats-out = 0
   for i in 0..v.arity {
@@ -1308,6 +1338,7 @@ fn out-by(kind: Int, arg: Int) {
 # returns: the block's way out is a jump, and each block it goes through, up to
 # a return, holds nothing but phis and a jump. A function that returns through
 # memory, and a call of more than one result, are left as they are.
+state result-address: Int              # the hidden argument to return, or zero
 state through-memory: Bool             # the function's result is written to memory its caller gives
 
 fn tail-of(b: Block) -> Value {
@@ -1519,7 +1550,7 @@ fn onto-stack(x: Value, at: Int) {
   let from = if x.reg != 0 then x.reg - 1 else if x.float and not placed-copy then isa.FSCRATCH else isa.SCRATCH0
   if x.reg == 0 {
     if regs.remade?(x) { sel.emit(x, sel.choose(x), marker(from)) }
-    else { frames.fetch(from, regs.slot-of(x), false) }
+    else { frames.fetch(from, regs.slot-of(x), x.type == V128) }
   }
   if placed-copy {
     var done = 0
@@ -1557,6 +1588,7 @@ fn room(v: Value) {
     regs.done(x)
     lower.reserve(n)
   }
+  frames.align-arguments()
   let out = regs.write(v)
   lower.above-arguments(out, out-slots * 8)
   if align > 16 { lower.align-up(out, out, align) }
@@ -1622,14 +1654,14 @@ fn shim-call(v: Value) {
   # frame register from the stack pointer, the base from the frame register,
   # each by the frame's size, which is known once the body is written once.
   let writes = shim-writes(v)
-  if has-bit(writes, abi.FRAME) or (dynamic and has-bit(writes, abi.BASE)) {
+  if has-bit(writes, abi.FRAME) or (dynamic and has-bit(writes, frames.anchor())) {
     if not known-frame { rewrite = true }
     else {
       if has-bit(writes, abi.FRAME) {
-        if dynamic and has-bit(writes, abi.BASE) { panic("a call writes both registers the frame is found by, in a function that moves the stack pointer") }
+        if dynamic and has-bit(writes, frames.anchor()) { panic("a call writes both registers the frame is found by, in a function that moves the stack pointer") }
         lower.frame-record(frames.base(), frames.record-slot() * 8)
       }
-      if dynamic and has-bit(writes, abi.BASE) { lower.base-from-frame(marker(abi.BASE), frames.record-slot() * 8) }
+      if dynamic and has-bit(writes, frames.anchor()) { lower.base-from-frame(marker(frames.anchor()), frames.record-slot() * 8) }
     }
   }
   if v.aux != 255 and v.uses > 0 {
@@ -1805,7 +1837,7 @@ fn reset(again: Bool) {
     for r in 0..holder.len { holder[r] = 0 }
     # Where frame objects are, with how much room they take, start over
     # together (a rule's guard may have placed one as it was chosen).
-    object-bytes = 0
+    object-bytes = if guarded then 8 else 0
   }
   stubs.clear()
   stub-kind.clear()

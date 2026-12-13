@@ -3,10 +3,13 @@
 pass in unit
 use cfg as cfg
 use mach as mach
+use frames as frames
 use lower as lower
 import target as isa
 import abi as abi
 
+setting trace-pc: Int                  # coverage callback, symbol plus one
+state explicit-frame: Bool              # the function asks for its frame address
 state frame-at: Block                 # where the frame is opened, if that is not the function's start
 column framed: Block -> Bool          # the frame is open here: `frame-at` dominates the block
 column pair-with: Node -> Node        # for the first of two loads or stores done together: the second
@@ -14,8 +17,8 @@ column pair-second: Node -> Bool      # the second of such a two,
 column pair-first: Node -> Node       # and its first
 column pair-base: Node -> Node        # for the first: the address both are offsets from,
 column pair-at: Node -> Int           # and the first's offset
-column sum: Node -> Node               # for a branch on whether a sum or difference overflows: that sum, made by it
-column summed: Node -> Bool            # such a sum, and the test: neither is made by itself
+column sum: Node -> Node               # the arithmetic result made by an overflow branch
+column summed: Node -> Bool            # that result and its test are emitted by the branch
 column homed: Node -> Bool            # for an argument: put in its frame object where the function begins
 tally paired: Int                     # how many such twos there were
 tally tabled: Int                     # how many switches went by a table
@@ -147,13 +150,18 @@ fn begin-placing() {
 # The room for the arguments just placed: a multiple of the most that any of the
 # function's calls asks of theirs, so that they are aligned as the stack pointer is.
 fn room-for-arguments() {
-  if widest > 16 { room-unit = max(room-unit, widest / 8) }
+  if widest > 16 {
+    room-unit = max(room-unit, widest / 8)
+    if abi.RETURN-SLOTS == 1 { dynamic = true }
+  }
   out-slots = max(out-slots, (stack-bytes + 7) / 8)
   if room-unit > 0 { out-slots = (out-slots + room-unit - 1) / room-unit * room-unit }
 }
 
 # The next argument's place: a register, or -(n + 1) for n bytes above the
 # stack pointer as the call is made. `how` is what its shape says of it.
+setting aapcs64: Bool
+
 fn place(type: Int, how: Word) -> Int {
   let with = int(how & word(255))
   placed-copy = false
@@ -173,8 +181,12 @@ fn place(type: Int, how: Word) -> Int {
   if has-bit(how, 8) and abi.INDIRECT-RESULT >= 0 { return abi.INDIRECT-RESULT }
   let float = float-type?(id(type))
   let unnamed = has-bit(how, 9)
+  let grouped = following > 0 or with > 0
   if following > 0 { following = following - 1 }
-  else if not (unnamed and abi.VARIADIC-ON-STACK) {
+  else if not (unnamed and abi.VARIADIC-ON-STACK and not aapcs64) {
+    # AAPCS64 C.8 rounds a 16-byte-aligned integral argument up to
+    # the next even general-purpose register, even for an unnamed arg.
+    if aapcs64 and not float and has-bit(how, 10) { ints = (ints + 1) & (0 - 2) }
     # A group (this and the `with` after it, `other` of them of the other
     # kind) is in registers only if there are enough of both kinds for all of it.
     let other = int((how >> word(24)) & word(255))
@@ -193,11 +205,14 @@ fn place(type: Int, how: Word) -> Int {
   }
   # A floating value is written as wide as it is; an integer fills its place.
   let bytes = type-bytes(id(type))
-  let slot = if abi.STACK-PACKED and not unnamed then bytes else max(bytes, 8)
+  let slot = if abi.STACK-PACKED and (if aapcs64 then float and grouped else not unnamed) then bytes else max(bytes, 8)
   placed-bytes = if float then bytes else slot
   let align = if has-bit(how, 10) then 16 else slot
   let at = (stack-bytes + align - 1) / align * align
   stack-bytes = at + slot
+  # A homogeneous aggregate on the stack has its in-memory layout.
+  # Round up only after its last member, not after each 32-bit float.
+  if aapcs64 and following == 0 { stack-bytes = (stack-bytes + 7) / 8 * 8 }
   0 - at - 1
 }
 
@@ -330,8 +345,8 @@ fn pinned-call(n: Node) {
     lower.frame-record(0 - abi.STACK - 1, 0)
     mach.mark-restore(6)
   }
-  if has-bit(writes, abi.BASE) {
-    lower.base-from-frame(0 - abi.BASE - 1, 0)
+  if has-bit(writes, frames.anchor()) {
+    lower.base-from-frame(0 - frames.anchor() - 1, 0)
     mach.mark-restore(7)
   }
   for u in users(n) {
@@ -424,11 +439,30 @@ fn table-switch(n: Node, low: Int, high: Int) {
   tabled = tabled + 1
   let v = n.in(1)
   let otherwise = first u in users(n): u is DEFAULT
-  lower.table-jump(if v.bits == 64 then 1 else 0, lower.extended(v, 0), low, high - low, int(otherwise.block-of))
-  for k in low..high + 1 {
-    let to = first u in users(n): u is CASE and int(u.payload) == k
-    lower.table-entry(int(if to == none then otherwise.block-of else to.block-of))
+  # Build the destinations once. Scanning the whole use list for every
+  # entry made a dense N-way dispatch take quadratic time.
+  # A default leading straight to UNREACHABLE means the input must
+  # name a case. No implicit narrowing: other tables still test the full
+  # value, including those with a default that does useful work.
+  let stop = cfg.follower(otherwise)
+  let full = low == 0 and not keep-local-rel32 and cfg.on?(42) and cfg.on?(16) and stop != none and stop is TRAP
+  var destinations: [Block] = []
+  for k in low..high + 1 { destinations.push(otherwise.block-of) }
+  for u in users(n) {
+    if u is CASE { destinations[int(u.payload) - low] = u.block-of }
   }
+  let local = if keep-local-rel32 then 1 else 0
+  let w = if v.bits == 64 then 1 else 0
+  if pointer-tables and absolute-symbols {
+    # The kernel's object analyzer decodes all of .text, including bytes
+    # after unconditional jumps. Keep the case addresses in .rodata.
+    lower.table-jump(w, lower.extended(v, 0), low, high - low, int(otherwise.block-of), 0 - 1 - table-targets.len)
+    for target in destinations { table-targets.push(target) }
+    return
+  }
+  if full { lower.bounded-table-jump(w, lower.extended(v, 0)) }
+  else { lower.table-jump(w, lower.extended(v, 0), low, high - low, int(otherwise.block-of), local) }
+  for k in 0..destinations.len { lower.table-entry(int(destinations[k]), if local == 1 then 0 else (k + 1) * 4) }
 }
 
 # A switch: its value against each case in turn, then the default.
@@ -470,6 +504,38 @@ fn result-of?(n: Node, c: Node) -> Bool {
   n is ADD and n.bits == 64 and n.in(0) == c.in(0) and n.in(1) is CONST and c.in(1) is CONST and n.in(1).payload == word(0) - c.in(1).payload
 }
 
+# Multiplying two positive operands can also test y > MAX / x.
+# The quotient and comparison must both be covered by the branch's
+# tile. Otherwise another instruction still needs their own results.
+fn find-product(n: Node, c: Node) {
+  if c.uses != 1 or c.block-of != n.block-of { return }
+  var x = c.in(0)
+  var y = c.in(1)
+  if not (c is SMULO or c is UMULO) {
+    if c.needed { return }
+    let signed = c is LT or c is LE
+    let reversed = c is LE or c is ULE
+    let d = if reversed then y else x
+    if (signed and not (d is SDIV)) or (not signed and not (d is UDIV)) or
+       d.needed or not mach.fusable(d, n) or not (d.in(0) is CONST) { return }
+    let k = int(d.in(0).payload)
+    if signed {
+      if not ((d.bits == 64 and k == 9223372036854775807) or (d.bits == 32 and k == 2147483647)) { return }
+    } else if not (k == 0 - 1 or (d.bits == 32 and k == 4294967295)) { return }
+    if reversed { y = x }
+    x = d.in(1)
+    if not mach.safe-divisor(x, n, signed) or (signed and not mach.safe-divisor(y, n, true)) { return }
+  }
+  let p = first u in users(x): u is MUL and u.type == x.type and
+          ((u.in(0) == x and u.in(1) == y) or (u.in(0) == y and u.in(1) == x)) and
+          u.needed and u.tile != 0 and not u.summed and not lower.local?(u)
+  if p == none or p.block-of == none or p.block-of == n.block-of or not cfg.dominates(n.block-of, p.block-of) { return }
+  n.sum = p
+  p.summed = true
+  c.summed = true
+  fused = fused + 1
+}
+
 # A branch on whether a sum or difference overflows, the sum itself wanted past
 # it: one instruction makes the sum and the flags the branch is on. The sum is
 # then made where the branch is, which is before everything that reads it:
@@ -477,6 +543,10 @@ fn result-of?(n: Node, c: Node) -> Bool {
 fn find-sum(n: Node) {
   if not (n is IF) { return }
   let c = n.in(1)
+  if c is SMULO or c is UMULO or c is LT or c is LE or c is ULT or c is ULE {
+    find-product(n, c)
+    return
+  }
   if not (c is SADDO or c is UADDO or c is SSUBO or c is USUBO) or c.uses != 1 or c.block-of != n.block-of { return }
   let s = first u in users(c.in(0)): result-of?(u, c) and u.needed and u.tile != 0 and not u.summed and not lower.local?(u)
   if s == none or s.block-of == none or s.block-of == n.block-of or not cfg.dominates(n.block-of, s.block-of) { return }
@@ -488,6 +558,15 @@ fn find-sum(n: Node) {
 
 fn sum-branch(n: Node) {
   let c = n.in(1)
+  if n.sum is MUL {
+    let p = n.sum
+    let kind = if c is UMULO or c is ULT or c is ULE then 5 else 4
+    let failed = if c is LE or c is ULE then 0 else 1
+    lower.product-flags(kind, if p.bits == 64 then 1 else 0, int(p), lower.operand(p.in(0)), lower.operand(p.in(1)))
+    lower.overflow-branch(kind, mach.target(n, failed))
+    lower.jump(mach.target(n, 1 - failed))
+    return
+  }
   let wide = if c.in(0).bits == 64 then 1 else 0
   let kind = if c is SADDO then 0 else if c is UADDO then 1 else if c is SSUBO then 2 else 3
   if c.in(1) is CONST and int(c.in(1).payload) >= 0 and int(c.in(1).payload) < 4096 { lower.sum-flags-of(kind, wide, int(n.sum), lower.operand(c.in(0)), int(c.in(1).payload)) }
@@ -529,13 +608,25 @@ fn transfer(d: Int, s: Int, like: Node) {
   if like.float { lower.move-float(d, s) } else { lower.move(d, s) }
 }
 
+# Selection can give a cast its input's register. Follow those aliases
+# before deciding whether the edge reads a phi it also overwrites, just
+# as lower.operand does when emitting the actual moves.
+fn reads-other-phi?(u: Node, h: Node, k: Int) -> Bool {
+  if not phi-of?(u, h) { return false }
+  var v = u.in(k + 1)
+  while v != none and not (v is PHI) and not lower.local?(v) {
+    v = lower.alias-of(v)
+  }
+  v != none and v != u and phi-of?(v, h)
+}
+
 # The moves that give a region's phis their values on the edge from `b`. Where
 # one phi's value is another phi of the same region, every value is read
 # before any phi is written.
 fn phi-moves(b: Block, s: Block) {
   let k = b.way-at
   let h = s.head
-  let cyclic = any u in users(h): phi-of?(u, h) and phi-of?(u.in(k + 1), h) and u.in(k + 1) != u
+  let cyclic = any u in users(h): reads-other-phi?(u, h, k)
   if cyclic {
     var temps: [Int] = []
     for u in users(h) {
@@ -589,6 +680,9 @@ fn closed?(e: Block) -> Bool =
 # before `frame-at` after all.
 fn plan-frame() {
   frame-at = none
+  explicit-frame = any n in Node: not n.dead and (n is FRAMEADDR or n is GUARDADDR)
+  if explicit-frame and (any n in Node: not n.dead and n is GUARDADDR) { object-bytes = 8 }
+  if explicit-frame or trace-pc != 0 or return-signing >= 4 { return }
   # What calls show is stored wherever it is written, which asks for the frame.
   if not cfg.on?(14) or (any n in Node: not n.dead and n is CALL and (any i in 2..n.arity: shown?(n, i))) { return }
   var e: Block = none
@@ -617,8 +711,29 @@ fn run() {
   plan-frame()
   next-vreg = Node.count
   if cfg.on?(12) { for b in order { pair-up(b) } }
+  # A plain load with one data use and one control successor may be
+  # consumed by its user. The user will still request the load's register
+  # if no memory-operand rule matches. It may only fold within this block,
+  # across pure operations and other plain loads.
+  let fold-loads = isa.MEMORY-OPERANDS != 0 and cfg.on?(35) and not debugging
   for b in order {
-    for n in b.seq { if cfg.control?(n) or n is PHI { mach.need(n) } }
+    var group = 1
+    for n in b.seq {
+      if cfg.control?(n) or n is PHI {
+        if fold-loads and n is LOAD and n.payload == 0 {
+          if n.uses == 2 and n.pair-with == none and not n.pair-second and cfg.follower(n) != none {
+            n.memory-group = group
+          } else { mach.need(n) }
+        } else {
+          # An IF can compare the last plain read directly in memory.
+          # A plain store can read and update a word in one instruction.
+          # End the group here so a later user cannot fold across a write.
+          if fold-loads and (n is IF or (n is STORE and n.payload == 0)) { n.memory-group = group }
+          mach.need(n)
+          group = group + 1
+        }
+      } else if fold-loads { n.memory-group = group }
+    }
   }
   while worklist.len > 0 { choose(worklist.pop()) }
   if cfg.on?(21) { for b in order { find-sum(b.last) } }
@@ -642,6 +757,16 @@ fn run() {
   for b in order {
     b.first-inst = Inst.count + 1
     emitting = b
+    # Insert block callbacks only after folding the control flow. Early
+    # callbacks would keep dead arms and joins alive and obstruct jump
+    # threading. The entry call is in the IR, after the argument saves.
+    if trace-pc != 0 and b != cfg.entry() {
+      emitting-from = 0
+      lower.call-symbol(trace-pc - 1)
+      mach.mark-call()
+      mach.implicit(word(0), if abi.LINK >= 0 then set-bit(isa.CALLER-SAVED, abi.LINK) else isa.CALLER-SAVED)
+      calls = true
+    }
     var prologue = b == cfg.entry() and homed != none
     for n in b.seq {
       emitting-from = if prologue then 0 else origin(n)
@@ -677,4 +802,5 @@ fn run() {
     }
     b.last-inst = Inst.count
   }
+  frames.align-outgoing()
 }

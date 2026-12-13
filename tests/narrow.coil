@@ -9,6 +9,7 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
+(import "native-backend.rt.bits" :as bv)
 (import "native-backend.rt.graph" :as graph)
 (import "native-backend.rt.jit" :as jit)
 (import "native-backend.backend.nodes" :as ir)
@@ -53,10 +54,120 @@
           (graph/set-input! (mut g) (ir/return! (mut g) (ir/default! (mut g) switch) 1) 1 zero)))
     g))
 
+;;; A back edge assigns current+1 to current and the low bits of the
+;;; *previous* current to last. Truncation can be a register alias. The
+;;; edge must read current before either phi is written, in both orders.
+(defn previous-counter [(t i32) (reverse bool) (quick bool)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        start (ir/start! (mut g))
+        end (ir/param! (mut g) ir/T-I64 0)
+        head (ir/loop! (mut g) 2)
+        a (ir/phi! (mut g) (if reverse t ir/T-I64) head 2)
+        b (ir/phi! (mut g) (if reverse ir/T-I64 t) head 2)
+        current (if reverse b a)
+        last (if reverse a b)
+        test (ir/if! (mut g) head (ir/lt! (mut g) current end))
+        back (ir/true! (mut g) test)
+        out (ir/false! (mut g) test)
+        one (ir/const! (mut g) ir/T-I64 1)]
+    (graph/set-input! (mut g) head 0 start)
+    (graph/set-input! (mut g) head 1 back)
+    (graph/set-input! (mut g) current 1 one)
+    (graph/set-input! (mut g) current 2 (ir/add! (mut g) ir/T-I64 current one))
+    (graph/set-input! (mut g) last 1 (ir/const! (mut g) t 77))
+    (graph/set-input! (mut g) last 2 (ir/trunc! (mut g) t current))
+    (graph/set-input! (mut g) (ir/return! (mut g) out 1) 1 (ir/zext! (mut g) ir/T-I64 last))
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (if quick (plans/quick (mut cx)) (plans/default (mut cx)))
+      (let [at (jit/map-bytes (.code cx))
+            f (primitive/cast (fnptr (cc/C) [i64] i64) (.base at))]
+        (if (and (= (f 1) 77) (and (= (f 2) 1) (= (f 31) 30))) 0
+            (do (println "overwritten phi {} reverse={} quick={} got {} for 31" (ir/type-name t) reverse quick (f 31)) 1))))))
+
+(defn division [(t i32) (quick bool) (rem bool) (k u64)] (-> i64)
+  ;; SDIV and SREM interpret both operands as signed, regardless of the
+  ;; storage type. Seed 108054 exposed SREM(u8, 255) as division by 255.
+  (let [(mut g) (graph/create (malloc-allocator))
+        start (ir/start! (mut g))
+        input (ir/param! (mut g) t 0)
+        constant (ir/const! (mut g) t k)
+        result (if rem (ir/srem! (mut g) t input constant) (ir/sdiv! (mut g) t input constant))
+        bits (ir/type-bits t)
+        mask (bv/mask bits)
+        half (<< (: 1 u64) (cast u64 (- bits 1)))
+        (mut wrong) 0]
+    (graph/set-input! (mut g) (ir/return! (mut g) start 1) 1
+                      (if (= bits 64) result (ir/zext! (mut g) ir/T-U64 result)))
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (if quick (plans/quick (mut cx)) (plans/default (mut cx)))
+      (let [at (jit/map-bytes (.code cx))
+            f (primitive/cast (fnptr (cc/C) [u64] u64) (.base at))]
+        (for v [(: 0 u64) 1 2 97 (- half 1) half (+ half 1) (- mask 2) (- mask 1) mask]
+          (let [x (primitive/cast u64 (bv/signed v bits))
+                y (primitive/cast u64 (bv/signed k bits))
+                want (& mask (if rem (bv/srem x y) (bv/sdiv x y)))
+                got (f (| v (& (: 0x55AA55AA55AA55AA u64) (^ mask (: 0xFFFFFFFFFFFFFFFF u64)))))]
+            (when (!= got want)
+              (println "{} remainder={} quick={} {:x} by {:x} got {:x}, expected {:x}" (ir/type-name t) rem quick v k got want)
+              (set! wrong (+ (load wrong) 1)))))))
+    (load wrong)))
+
+;;; A dense dispatch with live upper input bits. The truncated word is
+;;; the only part that may contribute to an index, even with no range test.
+(defn table [(t i32) (quick bool) (bounded bool)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        start (ir/start! (mut g))
+        arg (ir/param! (mut g) ir/T-I64 0)
+        x (if (= t ir/T-I64) arg (ir/trunc! (mut g) t arg))
+        s (ir/switch! (mut g) start x)
+        other (ir/default! (mut g) s)
+        (mut bad) 0]
+    (for k (range 0 8)
+      (let [arm (ir/case! (mut g) (cast u64 k) s)]
+        (graph/set-input! (mut g) (ir/return! (mut g) arm 1) 1
+                         (ir/const! (mut g) ir/T-I64 (cast u64 (+ 9 (* k 37)))))))
+    (if bounded (do (ir/trap! (mut g) other) 0)
+        (do (graph/set-input! (mut g) (ir/return! (mut g) other 1) 1 (ir/const! (mut g) ir/T-I64 800)) 0))
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (if quick (plans/quick (mut cx)) (plans/default (mut cx)))
+      (let [at (jit/map-bytes (.code cx))
+            f (primitive/cast (fnptr (cc/C) [i64] i64) (.base at))]
+        (for k (range 0 (if bounded 8 11))
+          (let [high (if (= t ir/T-I64) 0 (<< 7 35))
+                want (if (< k 8) (+ 9 (* k 37)) 800)
+                got (f (+ k high))]
+            (when (!= want got)
+              (println "switch {} bounded={} quick={} input={} got {} expected {}" (ir/type-name t) bounded quick k got want)
+              (set! bad (+ (load bad) 1)))))
+        (load bad)))))
+
 (defn main [] (-> i64)
   (let [types [ir/T-I8 ir/T-U8 ir/T-I16 ir/T-U16]
         (mut wrong) 0
         (mut asked) 0]
+    (for t [ir/T-U8 ir/T-U16 ir/T-U32 ir/T-I64]
+      (for bounded [false true]
+        (for quick [false true]
+          (set! wrong (+ (load wrong) (table (cast i32 t) quick bounded))))))
+    (for t [ir/T-U8 ir/T-U16 ir/T-U32]
+      (for order [false true]
+        (for quick [false true]
+          (set! wrong (+ (load wrong) (previous-counter (cast i32 t) order quick))))))
+    (for t [ir/T-U8 ir/T-I8 ir/T-U16 ir/T-I16 ir/T-U32 ir/T-I32 ir/T-U64 ir/T-I64]
+      (let [ty (cast i32 t)
+            bits (ir/type-bits ty)
+            mask (bv/mask bits)
+            half (<< (: 1 u64) (cast u64 (- bits 1)))]
+        (for k [(: 0 u64) 1 3 (- half 1) half (+ half 1) (- mask 2) (- mask 1) mask]
+          (for quick [false true]
+            (for rem [false true]
+              (set! wrong (+ (load wrong) (division ty quick rem k))))))))
     (for [which 0 4]
       (let [t (cast i32 (get types which))
             bits (ir/type-bits t)

@@ -25,6 +25,7 @@
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
 (import "native.asm" :as asm)
+(import "native.buf" :as buf)
 (import "native-backend.rt.graph" :as graph)
 (import "native-backend.rt.clock" :as clock)
 (import "native-backend.backend.nodes" :as ir)
@@ -70,7 +71,7 @@
 ;;;                            of the plan took, printed when the compile ends
 (defstruct Settings
   [(check bool) (show (ptr i8)) (only i64) (trial i64) (off i64) (off-at i64) (small i64) (growth i64) (threads i64) (once i64)
-   (times bool) (near i64)])
+   (times bool) (near i64) (literals (ptr graph/Literals))])
 
 (extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
 
@@ -89,6 +90,12 @@
 (const SMALL 40)
 (const DEEPEST 5)
 (const GROWTH 1200)
+;;; Preserve room for accessors and explicit inline requests even in a
+;;; large function. Bound that growth separately from ordinary calls.
+(const EXTRA-GROWTH 12000)
+;;; Copying a small wrapper with many outgoing calls can duplicate whole
+;;; call trees. Count these once per callee in the module scan.
+(const MANY-CALLS 10)
 ;;; And for a private function called from one place only: the most
 ;;; instructions it may have, and how many such may go into one function.
 ;;; (Measured on the Coil compiler: at 300 the text is 8% smaller and the
@@ -108,7 +115,8 @@
             :threads (tuned c"DECLARATIVE_THREADS" 0)
             :once (tuned c"DECLARATIVE_ONCE" ONCE-SIZE)
             :times (!= (primitive/cast u64 (getenv c"DECLARATIVE_TIMES")) 0)
-            :near (tuned c"DECLARATIVE_NEAR" 0)))
+            :near (tuned c"DECLARATIVE_NEAR" 0)
+            :literals (primitive/cast (ptr graph/Literals) 0)))
 
 ;;; The settings that change the code, as text: for whoever keeps code under a
 ;;; key (Coil's units). How much is put in place, and what is left out or only
@@ -175,6 +183,7 @@
    ; calls of it the module's functions make; and whether any takes its address.
    (private (ArrayList bool))
    (calls (ArrayList i32))
+   (outgoing (ArrayList i32))
    (taken (ArrayList bool))
    (compiled (ArrayList Compiled))          ; by symbol
    (order (ArrayList u32))                  ; the functions' symbols, in the order they were added
@@ -190,7 +199,8 @@
   (let [a (malloc-allocator)]
     (Module :functions (ArrayList::new [(ptr cir/Func)] a) :never (ArrayList::new [bool] a)
             :always (ArrayList::new [bool] a) :private (ArrayList::new [bool] a)
-            :calls (ArrayList::new [i32] a) :taken (ArrayList::new [bool] a) :compiled (ArrayList::new [Compiled] a)
+            :calls (ArrayList::new [i32] a) :outgoing (ArrayList::new [i32] a)
+            :taken (ArrayList::new [bool] a) :compiled (ArrayList::new [Compiled] a)
             :order (ArrayList::new [u32] a) :position (ArrayList::new [i64] a)
             :wave (ArrayList::new [u32] a) :settings (settings-read)
             :ta (primitive/cast (ptr asm/Asm) 0) :level 0 :next 0)))
@@ -202,6 +212,7 @@
   (free! (mut (.always m)))
   (free! (mut (.private m)))
   (free! (mut (.calls m)))
+  (free! (mut (.outgoing m)))
   (free! (mut (.taken m)))
   (free! (mut (.compiled m)))
   (free! (mut (.position m)))
@@ -218,6 +229,7 @@
     (push! (mut (.always m)) false)
     (push! (mut (.private m)) false)
     (push! (mut (.calls m)) 0)
+    (push! (mut (.outgoing m)) 0)
     (push! (mut (.taken m)) false)
     (push! (mut (.position m)) -1)
     (push! (mut (.compiled m)) (compiled-none)))
@@ -233,16 +245,19 @@
 ;;; whatever its size: the module is then no larger for it, and one function fewer.
 (defn module-count! [(m (ptr Module))] (-> void)
   (for symbol (.order m)
-    (let [f (get (.functions m) (cast i64 symbol))]
+    (let [f (get (.functions m) (cast i64 symbol))
+          (mut outgoing) (: 0 i32)]
       (for v (range 0 (i64-of (cir/value-count f)))
         (let [x (cir/val f (cast u32 v))
               op (cast i64 (.op x))
+              call (or (= op cop/OP-CALL) (= op cop/OP-TAILCALL))
               to (.imm x)]
+          (when call (set! outgoing (+ outgoing 1)))
           (when (and (>= to 0) (< to (len (.functions m))))
-            (cond (or (= op cop/OP-CALL) (= op cop/OP-TAILCALL))
-                    (do (set! (mut (.calls m)) to (+ (get (.calls m) to) 1)) 0)
+            (cond call (do (set! (mut (.calls m)) to (+ (get (.calls m) to) 1)) 0)
                   (= op cop/OP-SYM) (do (set! (mut (.taken m)) to true) 0)
-                  :else 0)))))))
+                  :else 0))))
+      (set! (mut (.outgoing m)) (cast i64 symbol) outgoing))))
 
 ;;; What one function being compiled has had put in place of its calls: how
 ;;; many instructions, and the functions being put in place, outermost first.
@@ -250,13 +265,17 @@
 ;;; frame's addresses get out was put in place in it (`escaped`), and that it
 ;;; ends some way by going straight to another function, or round to its own
 ;;; start, with its frame given back or used again (`tails`).
-(defstruct Budget [(grown i64) (once i64) (active (ArrayList u32)) (escaped bool) (tails bool)])
+(defstruct Budget [(grown i64) (extra i64) (once i64) (active (ArrayList u32)) (escaped bool) (tails bool)])
 
 ;;; The library routines compiled code calls. While a function is compiled a
 ;;; routine is the symbol RUNTIME + its place here; it becomes the assembler's
 ;;; symbol when the code is put there, so that the assembler's symbols are made
 ;;; in the module's order however many threads compile.
 (const RUNTIME 0x40000000)
+;;; Private to Compiled. Placement converts both kinds to standard
+;;; assembler relocations with local symbols, even in shared libraries.
+(const TABLE-BASE 254)
+(const TABLE-ENTRY 255)
 (const ROUTINES 7)
 
 (defn routine-name [(k i64)] (-> String)
@@ -276,7 +295,7 @@
     (panic "native backend: {} is not a library routine it knows" name)))
 
 (defstruct Adapter
-  [(f (ptr cir/Func))
+  [(rare bool) (f (ptr cir/Func))
    (ta (ptr asm/Asm))
    (g graph/Graph)
    (a (dyn Allocator))
@@ -456,10 +475,17 @@
         (= bytes 8) W
         :else (fail (.f s) "an integer that is not 1, 2, 4 or 8 bytes")))
 
+;;; Some clients compile individual functions without an assembler.
+(defn keep-branches? [(ta (ptr asm/Asm))] (-> bool)
+  (and (!= (primitive/cast u64 ta) 0) (.keep-local-rel32 ta)))
+
 ;;; A symbol's address: where it is, if this module defines it, or read from
 ;;; the table of addresses if it does not.
 (defn symbol-address [(s (mut Adapter)) (symbol u32)] (-> i32)
-  (if (through-table? (.ta s) symbol (.module s))
+  ;; A private definition may still be waiting for the reference that
+  ;; makes it live. It is just as local as an already emitted definition.
+  (if (and (through-table? (.ta s) symbol (.module s))
+           (= (graph/unique-size (.g s) (cast u64 symbol)) 0))
       (ir/extern! (mut (.g s)) (cast u64 symbol))
       (ir/symbol! (mut (.g s)) (cast u64 symbol))))
 
@@ -467,11 +493,22 @@
 ;;; module does not define, and, where a shared object's own symbols may be
 ;;; taken over by another's (ELF), whatever is not private to it.
 (defn through-table? [(ta (ptr asm/Asm)) (symbol u32) (m (ptr Module))] (-> bool)
-  (let [at (cast i64 symbol)]
-    (or (and (target/machine-pick false true) (!= (.binding (asm/sym-at ta symbol)) (: 0 u8)))
-        (and (= (.sect (asm/sym-at ta symbol)) -1)
-             (or (= (primitive/cast u64 m) 0) (>= at (len (.functions m)))
-                 (= (primitive/cast u64 (get (.functions m) at)) 0))))))
+  (let [at (cast i64 symbol)
+        entry (asm/sym-at ta symbol)]
+    ;; An undefined weak address may resolve to zero, out of range of
+    ;; an ADRP from a high kernel address, even with -fno-pic.
+    (or (and (.aapcs64 ta) (= (.binding entry) (: 2 u8)) (< (.sect entry) 0))
+        (and (not (.direct-symbols ta)) (not (.local-address entry))
+             (or (and (target/machine-pick false true) (!= (.binding entry) (: 0 u8))
+                      ;; The module image builder lists interposable definitions
+                      ;; as undefined. Its strong definitions bind locally, so
+                      ;; their addresses can use direct RIP-relative operands.
+                      ;; A single function's assembler has no such guarantee.
+                      (or (= (primitive/cast u64 m) 0) (< (.sect entry) 0)
+                          (!= (.binding entry) (: 1 u8))))
+                 (and (= (.sect entry) -1)
+                      (or (= (primitive/cast u64 m) 0) (>= at (len (.functions m)))
+                          (= (primitive/cast u64 (get (.functions m) at)) 0))))))))
 
 ;;; A parameter of the graph, the next one, passed as `how` says.
 (defn next-param! [(s (mut Adapter)) (type i32) (how u64)] (-> i32)
@@ -788,12 +825,43 @@
           (or (= name "bcmp") (= name "strlen") (= name "strcmp") (= name "strncmp") (= name "memchr")) graph/READS
           :else 0)))
 
+;;; A non-interposable definition that only reads memory need not clobber
+;;; a caller's available loads. Inspect a bounded body at calls left after
+;;; inlining. Stop at any opaque effect, including a volatile load, or at
+;;; another call unless its library contract is already known.
+(defn reads-only-body? [(s (mut Adapter)) (symbol i64)] (-> bool)
+  (block :done
+    (let [m (.module s)]
+      (when (or (= (primitive/cast u64 m) 0) (< symbol 0) (>= symbol (len (.functions m)))
+                (not (get (.private m) symbol)))
+        (return-from :done false))
+      (let [f (get (.functions m) symbol)]
+        (when (or (= (primitive/cast u64 f) 0) (.returns-twice f) (> (len (.insts f)) 96))
+          (return-from :done false))
+        (for v (range 0 (i64-of (cir/value-count f)))
+          (let [x (cir/val f (cast u32 v))
+                op (cast i64 (.op x))
+                role (cops/role op)]
+            (when (or (< role 0) (= role cops/ROLE-STORE) (= role cops/ROLE-EFFECT)
+                      (= op cop/OP-SHIMCALL) (= op cop/OP-TLSADDR)
+                      (and (= role cops/ROLE-LOAD) (cir/volatile? f (cast u32 v))))
+              (return-from :done false))
+            (when (or (= role cops/ROLE-CALL) (= role cops/ROLE-TAILCALL))
+              (when (< (.imm x) 0) (return-from :done false))
+              (let [kind (known-routine (.name (asm/sym-at (.ta s) (cast u32 (.imm x)))))]
+                (unless (or (= kind graph/READS) (= kind graph/COMPARES))
+                  (return-from :done false))))))
+        true))))
+
 (defn callee [(s (mut Adapter)) (v u32)] (-> i32)
   (let [x (cir/val (.f s) v)]
     (if (= (.imm x) -1)
         (value (mut s) (cir/operand (.f s) x 0))
         (let [kind (known-routine (.name (asm/sym-at (.ta s) (cast u32 (.imm x)))))]
-          (when (!= kind 0) (graph/routine-is! (mut (.g s)) (cast u64 (.imm x)) kind))
+          (if (!= kind 0)
+              (graph/routine-is! (mut (.g s)) (cast u64 (.imm x)) kind)
+              (when (reads-only-body? (mut s) (.imm x))
+                (graph/routine-is! (mut (.g s)) (cast u64 (.imm x)) graph/READS)))
           (ir/symbol! (mut (.g s)) (cast u64 (.imm x)))))))
 
 ;;; The next result of call node `call` of CIR type `ty`, for CIR value `v`:
@@ -1004,6 +1072,8 @@
         (= predicate cir/F-ULE) (negated (mut s) (ir/flt! (mut (.g s)) b a))
         (= predicate cir/F-UGT) (negated (mut s) (ir/fle! (mut (.g s)) a b))
         (= predicate cir/F-UGE) (negated (mut s) (ir/flt! (mut (.g s)) a b))
+        (= predicate cir/F-SLT) (ir/fslt! (mut (.g s)) a b)
+        (= predicate cir/F-SLE) (ir/fsle! (mut (.g s)) a b)
         :else (fail (.f s) "a floating comparison the backend does not know")))
 
 ;; ---------------------------------------------------------------- 128-bit integers
@@ -1348,6 +1418,51 @@
                                      (value (mut s) (cir/operand f x 2))))
       (or (= op cop/OP-ADDO) (= op cop/OP-SUBO) (= op cop/OP-MULO))
         (define-truth! (mut s) v (overflow (mut s) op (value (mut s) a) (value (mut s) b) (.imm x) (!= (.imm2 x) 0)))
+      (= op cop/OP-TLSADDR) (define! (mut s) v (ir/tlsaddr! (mut (.g s)) (cast u64 (.imm x))))
+      (= op cop/OP-GUARDADDR) (define! (mut s) v (ir/guardaddr! (mut (.g s))))
+      (or (= op cop/OP-FSLOAD) (= op cop/OP-GSLOAD))
+        (let [addr (value (mut s) a)
+              read (if (= op cop/OP-FSLOAD)
+                       (ir/fsload! (mut (.g s)) (.c s) addr)
+                       (ir/gsload! (mut (.g s)) (.c s) addr))]
+          (set! (.c s) read)
+          (define! (mut s) v read))
+      (= op cop/OP-FRAMEADDR) (define! (mut s) v (ir/frameaddr! (mut (.g s))))
+      (= op cop/OP-ISCONST) (define! (mut s) v (ir/isconst! (mut (.g s)) (value (mut s) a)))
+      ; SIMD arithmetic.
+      (= op cop/OP-VSPLAT32) (define! (mut s) v (ir/vsplat32! (mut (.g s)) (value (mut s) a)))
+      (= op cop/OP-VFADD32) (define! (mut s) v (ir/vfadd32! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VFSUB32) (define! (mut s) v (ir/vfsub32! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VFMUL32) (define! (mut s) v (ir/vfmul32! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VFDIV32) (define! (mut s) v (ir/vfdiv32! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VSPLAT64) (define! (mut s) v (ir/vsplat64! (mut (.g s)) (value (mut s) a)))
+      (= op cop/OP-VFADD64) (define! (mut s) v (ir/vfadd64! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VFSUB64) (define! (mut s) v (ir/vfsub64! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VFMUL64) (define! (mut s) v (ir/vfmul64! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VFDIV64) (define! (mut s) v (ir/vfdiv64! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VCEQ8) (define! (mut s) v (ir/vceq8! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VSAD8) (define! (mut s) v (ir/vsad8! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VADD8) (define! (mut s) v (ir/vadd8! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VADD64) (define! (mut s) v (ir/vadd64! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      ;; The graph extracts i64 lanes. CIR's machine-sized integer
+      ;; values use W, including the operands of scalar arithmetic.
+      (= op cop/OP-VADD16) (define! (mut s) v (ir/vadd16! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VADD32) (define! (mut s) v (ir/vadd32! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VSUB8) (define! (mut s) v (ir/vsub8! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VSUB16) (define! (mut s) v (ir/vsub16! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VSUB32) (define! (mut s) v (ir/vsub32! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VSUB64) (define! (mut s) v (ir/vsub64! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VMUL16) (define! (mut s) v (ir/vmul16! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VCEQ16) (define! (mut s) v (ir/vceq16! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VCEQ32) (define! (mut s) v (ir/vceq32! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VCGT8) (define! (mut s) v (ir/vcgt8! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VCGT16) (define! (mut s) v (ir/vcgt16! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VCGT32) (define! (mut s) v (ir/vcgt32! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VAND) (define! (mut s) v (ir/vand! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VOR) (define! (mut s) v (ir/vor! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VXOR) (define! (mut s) v (ir/vxor! (mut (.g s)) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-VLOW64) (define! (mut s) v (ir/bitcast! (mut (.g s)) W (ir/vlow64! (mut (.g s)) (value (mut s) a))))
+      (= op cop/OP-VHIGH64) (define! (mut s) v (ir/bitcast! (mut (.g s)) W (ir/vhigh64! (mut (.g s)) (value (mut s) a))))
       ; Floating point.
       (= op cop/OP-FADD) (define! (mut s) v (ir/fadd! (mut (.g s)) type (value (mut s) a) (value (mut s) b)))
       (= op cop/OP-FSUB) (define! (mut s) v (ir/fsub! (mut (.g s)) type (value (mut s) a) (value (mut s) b)))
@@ -1371,6 +1486,8 @@
         (define! (mut s) v (ir/fma! (mut (.g s)) type (value (mut s) a) (value (mut s) b)
                                     (value (mut s) (cir/operand f x 2))))
       (= op cop/OP-FCMP) (define-truth! (mut s) v (float-compare (mut s) (.imm x) (value (mut s) a) (value (mut s) b)))
+      (= op cop/OP-HFEXT) (define! (mut s) v (ir/hfext! (mut (.g s)) type (value (mut s) a)))
+      (= op cop/OP-HFTRUNC) (define! (mut s) v (ir/hftrunc! (mut (.g s)) (value (mut s) a)))
       (= op cop/OP-FPEXT) (define! (mut s) v (ir/fext! (mut (.g s)) ir/T-F64 (value (mut s) a)))
       (= op cop/OP-FPTRUNC) (define! (mut s) v (ir/ftrunc! (mut (.g s)) ir/T-F32 (value (mut s) a)))
       (= op cop/OP-SITOFP) (define! (mut s) v (ir/sitof! (mut (.g s)) type (value (mut s) a)))
@@ -1429,6 +1546,18 @@
                               (value (mut s) (cir/operand f x 2))))
       (or (= op cop/OP-ATOMIC-RMW) (= op cop/OP-CMPXCHG) (= op cop/OP-ATOMIC-LOAD) (= op cop/OP-ATOMIC-STORE))
         (shared! (mut s) v)
+      (= op cop/OP-XDIV)
+        (let [pinned (ir/xdiv! (mut (.g s)) W (cast u64 (.imm x)) (.c s) (value (mut s) a) (value (mut s) b))]
+          (set! (.c s) pinned)
+          (define! (mut s) v pinned))
+      (= op cop/OP-OBSERVE)
+        (let [x0 (value (mut s) a)
+              pinned (ir/observe! (mut (.g s)) (graph/ty (.g s) x0) (.c s) x0)]
+          (set! (.c s) pinned)
+          (define! (mut s) v pinned))
+      (= op cop/OP-PREFETCH)
+        (set! (.c s) (ir/prefetch! (mut (.g s)) (cast u64 (.imm x)) (.c s) (value (mut s) a)))
+      (= op cop/OP-ORDER) (set! (.c s) (ir/order! (mut (.g s)) (.c s)))
       (= op cop/OP-FENCE) (set! (.c s) (ir/fence! (mut (.g s)) (.c s)))
       (= op cop/OP-SHIMCALL) (pinned-call! (mut s) v)
       :else (fail f "an operation the backend does not know"))))
@@ -1461,7 +1590,17 @@
           (for i (range 0 (i64-of (.nops x))) (return-values! (mut s) (mut values) (cir/operand f x (cast u32 i))))
           (return! (mut s) values))
       (= op cop/OP-UNREACHABLE) (do (ir/trap! (mut (.g s)) (.c s)) 0)
-      (= op cop/OP-TAILCALL) (tail-call! (mut s) v)
+      (= op cop/OP-TAILCALL)
+        ; In a wrapper expanded at the call site, the callee returns to the
+        ; wrapper's continuation. The outer function still owns its frame.
+        ; Apply the ordinary call's recursion, ABI and growth checks here too.
+        (if (= (.depth s) 0)
+            (tail-call! (mut s) v)
+            (let [(mut back) (ArrayList::new [i32] (.a s))]
+              (call-out! (mut s) v)
+              (for i (range 0 (cast i64 (.aux x)))
+                (return-values! (mut s) (mut back) (+ v (cast u32 i))))
+              (return! (mut s) back)))
       :else (fail f "a block does not end in a branch, a switch, a return or a trap"))))
 
 ;; ---------------------------------------------------------------- out
@@ -1477,6 +1616,8 @@
           (= name "got-pageoff12") asm/R-GOT-PAGEOFF12
           (= name "plt32") asm/R-PLT32
           (= name "pc32") asm/R-PCREL32
+          (= name "abs32s") asm/R-ABS32S
+          (= name "gottpoff") asm/R-GOTTPOFF
           (= name "gotpcrel") asm/R-GOTPCREL32
           :else (fail f "the assembler has no relocation of this kind"))))
 
@@ -1527,15 +1668,37 @@
     (st/begin! (mut cx))
     (set! (.trial cx) (or (< (.trial settings) 0) (< index (.trial settings))))
     (set! (.off cx) (if (or (< (.off-at settings) 0) (= index (.off-at settings))) (.off settings) 0))
+    (when (and (!= (primitive/cast u64 (.ta s)) 0) (.no-jump-tables (.ta s)))
+      (set! (.off cx) (| (.off cx) (<< 1 15))))
+    (when (and (!= (primitive/cast u64 (.ta s)) 0) (.no-implicit-simd (.ta s)))
+      (set! (.off cx) (| (.off cx) (<< 1 37))))
     (set! (.near-routines cx) true)
+    (set! (.omit-frame-pointer cx) (and (!= (primitive/cast u64 (.ta s)) 0) (.omit-frame-pointer (.ta s))))
     (set! (.checking cx) (.check settings))
     (set! (.near cx) (.near settings))
-    (set! (.debugging cx) (.debug s))
+    (set! (.debugging cx) (and (.debug s) (not (.optimize-debug (.ta s)))))
+    (set! (.keep-local-rel32 cx) (keep-branches? (.ta s)))
+    (set! (.return-signing cx) (if (= (primitive/cast u64 (.ta s)) 0) 0 (.return-signing (.ta s))))
+    (set! (.aapcs64 cx) (and (!= (primitive/cast u64 (.ta s)) 0) (.aapcs64 (.ta s))))
+    (set! (.control-relocs cx) (and (!= (primitive/cast u64 (.ta s)) 0) (.control-relocs (.ta s))))
+    (set! (.pointer-tables cx) (and (!= (primitive/cast u64 (.ta s)) 0) (.pointer-tables (.ta s))))
+    ;; Module image builders consume the symbol numbers in Compiled
+    ;; directly. Only the assembler path decodes a packed displacement.
+    (set! (.symbol-offsets cx) (and (!= (primitive/cast u64 (.ta s)) 0)
+                                   (= (primitive/cast u64 (.module s)) 0)))
+    (set! (.absolute-symbols cx) (and (!= (primitive/cast u64 (.ta s)) 0) (.absolute-symbols (.ta s))))
+    (set! (.fixed-registers cx) (if (= (primitive/cast u64 (.ta s)) 0) 0 (.fixed-registers (.ta s))))
     (set! (.returning-twice cx) (.returns-twice (.f s)))
+    (set! (.trace-pc cx) (.trace-pc (.f s)))
     (set! (.self-symbol cx) (+ (.self s) 1))
     (set! (.copy-routine cx) (+ (cast i64 (routine "memcpy")) 1))
     (set! (.fill-routine cx) (+ (cast i64 (routine "memset")) 1))
     (plans/default (mut cx))
+    ;; The plan can append nodes and grow the graph's backing arrays.
+    ;; Dump the final graph, including newly introduced phis.
+    (when (showing? (mut s))
+      (println "; {} as compiled" (.name (.f s)))
+      (ir/dump (.g cx)))
     (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx))
     (clear! (mut (.shown out)))
     (for x (.told cx) (push! (mut (.shown out)) x))
@@ -1550,8 +1713,6 @@
                (row-at (ArrayList i64)) (row-from (ArrayList i64))] (-> void)
   (let [f (.f s)]
     (when (showing? (mut s))
-      (println "; {} as compiled" (.name f))
-      (ir/dump (.g s))
       (print "code:")
       (for b code (print " {:02x}" b))
       (println ""))
@@ -1563,7 +1724,10 @@
     (for i (range 0 (len reloc-at))
       (push! (mut (.reloc-at out)) (get reloc-at i))
       (push! (mut (.reloc-symbol out)) (get reloc-symbol i))
-      (push! (mut (.reloc-kind out)) (reloc-kind f (get reloc-op i))))
+      (let [op (get reloc-op i)]
+        (push! (mut (.reloc-kind out)) (cond (= op -1) asm/R-LOCAL32 (= op -2) asm/R-CONTROL
+                                             (= op -3) TABLE-BASE (= op -4) TABLE-ENTRY
+                                             :else (reloc-kind f op)))))
     (clear! (mut (.rows out)))
     (clear! (mut (.marks out)))
     (clear! (mut (.objects out)))
@@ -1600,17 +1764,49 @@
                    (- 0 (get object-at (cast i64 n)))
                    0))))))
 
+;;; The high word of a PC-relative memory operand is its field offset.
+;;; Other relocations include full-width local distances and table entries.
+(defn reloc-target [(packed i64) (kind i64)] (-> i64)
+  (if (= kind asm/R-PCREL32) (& packed 0xffffffff) packed))
+
 ;;; Puts compiled code in the assembler's text, as `symbol`.
 (defn place-code! [(ta (ptr asm/Asm)) (symbol u32) (c (ptr Compiled))] (-> void)
   (unless (.done c) (panic "native backend: a function is put in place before it is compiled"))
+  ; Zero bytes decode as a two-byte add on x86. An odd-sized gap would
+  ; consume the next function's first byte in a linear disassembler.
+  (when (target/machine-pick false true)
+    (let [b (asm/sect-buf ta asm/SEC-TEXT)]
+      (while (!= (& (.len b) (- isa/ALIGN 1)) 0) (buf/emit8! b (: 144 u8)))))
   (let [code (.code c)
-        at (asm/sect-append! ta asm/SEC-TEXT (.data code) (len code) isa/ALIGN)]
-    (for i (range 0 (len (.reloc-at c)))
-      (let [named (get (.reloc-symbol c) i)
+        at (asm/sect-append! ta asm/SEC-TEXT (.data code) (len code) isa/ALIGN)
+        nr (len (.reloc-at c))
+        (mut count) nr
+        (mut table) (: 0 u32)]
+    (while (and (> count 0) (= (get (.reloc-kind c) (- count 1)) TABLE-ENTRY))
+      (set! count (- count 1)))
+    (when (< count nr)
+      (let [section (if (.absolute-symbols ta) asm/SEC-CONST asm/SEC-DATA-CONST)
+            data (asm/sect-buf ta section)
+            anchor (asm/sym-add-anon! ta asm/SEC-TEXT at 0)]
+        (buf/align-to! data 8)
+        (set! table (asm/sym-add-anon! ta section (.len data) (* 8 (- nr count))))
+        (for i (range count nr)
+          (asm/reloc! ta section (.len data) anchor asm/R-ABS64 (get (.reloc-symbol c) i))
+          (buf/emit64! data (: 0 u64)))))
+    (for i (range 0 count)
+      (let [packed (get (.reloc-symbol c) i)
+            kind (get (.reloc-kind c) i)
+            named (reloc-target packed kind)
+            addend (if (= kind asm/R-PCREL32) (>> packed 32) 0)
             to (if (>= named RUNTIME)
                    (asm/runtime-sym! ta (routine-name (- named RUNTIME)))
                    (cast u32 named))]
-        (asm/reloc! ta asm/SEC-TEXT (+ at (get (.reloc-at c) i)) to (get (.reloc-kind c) i) 0)))
+        (cond (or (= kind asm/R-LOCAL32) (= kind asm/R-CONTROL))
+              (asm/reloc! ta asm/SEC-TEXT (+ at (get (.reloc-at c) i)) symbol kind named)
+              (= kind TABLE-BASE)
+              (asm/reloc! ta asm/SEC-TEXT (+ at (get (.reloc-at c) i)) table
+                          (if (.absolute-symbols ta) asm/R-ABS32S asm/R-PCREL32) named)
+              :else (asm/reloc! ta asm/SEC-TEXT (+ at (get (.reloc-at c) i)) to kind addend))))
     (asm/sym-def! ta symbol asm/SEC-TEXT at (len code))))
 
 ;;; An adapter for `f`, building into graph `g`.
@@ -1624,7 +1820,7 @@
 (defn adapter-empty [(g graph/Graph) (lists (dyn Allocator))] (-> Adapter)
   (let [a lists]
     (Adapter
-      :f (primitive/cast (ptr cir/Func) 0) :ta (primitive/cast (ptr asm/Asm) 0) :g g :a a
+      :rare false :f (primitive/cast (ptr cir/Func) 0) :ta (primitive/cast (ptr asm/Asm) 0) :g g :a a
       :node (ArrayList::new [i32] a) :high (ArrayList::new [i32] a) :truth (ArrayList::new [i32] a)
       :seen (ArrayList::new [u8] a) :first-out (ArrayList::new [i32] a)
       :targets (ArrayList::new [u32] a) :backward (ArrayList::new [bool] a) :arrival (ArrayList::new [i32] a)
@@ -1741,6 +1937,11 @@
           (when (= (.sharing (.g s)) graph/SHARE-LEAVES) (graph/mark-block! (mut (.g s)) head)))
         ; What a cold block starts at, if it starts a block of the graph, is cold;
         ; and, once the block is built, all that was made for it.
+        ; Do not spend the caller's budget on the reporting path of a
+        ; failed check. Fold direct accessors as usual.
+        (set! (.rare s) (or (.cold bb)
+                            (and (> (len (.order s)) 1)
+                                 (= (cast i64 (.op (cir/val f (.term bb)))) cop/OP-UNREACHABLE))))
         (when (.cold bb)
           (when (!= (get (.merge s) at) 0) (graph/cold! (mut (.g s)) (get (.merge s) at)))
           (when (head? (.g s) (.c s)) (graph/cold! (mut (.g s)) (.c s))))
@@ -1947,6 +2148,13 @@
         (when (or (= (primitive/cast u64 callee) 0) (get (.never m) symbol)) (return-from :done false))
         (let [size (len (.insts callee))
               always (get (.always m) symbol)
+              ; Forwarders and accessors replace a call and often disappear
+              ; entirely. Let them survive a few more levels of wrappers.
+              ; Charge at least one unit so even a tree of tiny calls is bounded.
+              tiny (<= size 12)
+              cost (if tiny (+ 1 (/ size 4)) size)
+              growth (.growth (.settings s))
+              extra (> (+ (.grown budget) cost) growth)
               ; Only into the function being compiled itself: one put in place
               ; of several calls would take this with it to each.
               once (and (= (.depth s) 0) (get (.private m) symbol)
@@ -1956,11 +2164,18 @@
                     ; Its frame is what a call that returns twice comes back to.
                     (.returns-twice callee)
                     (!= (len (.args callee)) (i64-of (.nops x)))
-                    (>= (.depth s) DEEPEST)
+                    (>= (.depth s) (if tiny 9 DEEPEST))
                     ; Its frame would be this function's, which is given back early.
                     (and (.frame-escapes callee) (.tails budget))
-                    (and (not always) (not once) (> size (.small (.settings s))))
-                    (and (not once) (> (+ (.grown budget) size) (.growth (.settings s)))))
+                    (and (not always)
+                         (or (.rare s)
+                             (and (not once)
+                                  (or (> size (.small (.settings s)))
+                                      (and (not tiny) (>= (cast i64 (get (.outgoing m) symbol)) MANY-CALLS))))))
+                    ; A deliberately lowered growth limit still applies to every call.
+                    (and extra (not once)
+                         (or (< growth GROWTH) (not (or always tiny))
+                             (> (+ (.extra budget) cost) EXTRA-GROWTH))))
             (return-from :done false))
           (for active (.active budget) (when (= (i64-of active) symbol) (return-from :done false)))
           ; Each argument must be what the parameter is, and all of them named.
@@ -1981,7 +2196,9 @@
                 (when (wide? (mut s) a) (set! (mut (.high inner)) p (value-high (mut s) a)))))
             (when (.frame-escapes callee) (set! (.escaped budget) true))
             (push! (mut (.active budget)) (cast u32 symbol))
-            (if once (set! (.once budget) (+ (.once budget) size)) (set! (.grown budget) (+ (.grown budget) size)))
+            (cond once (set! (.once budget) (+ (.once budget) size))
+                  extra (set! (.extra budget) (+ (.extra budget) cost))
+                  :else (set! (.grown budget) (+ (.grown budget) cost)))
             (set! (.g inner) (.g s))
             (body! (mut inner) (.c s))
             (set! (.g s) (.g inner))
@@ -2026,13 +2243,14 @@
   (let [work (primitive/alloc-stack scratch/ScratchArena)]
     (scratch/ScratchArena::init-with-capacity work (malloc-allocator) 65536)
     (let [a (allocator work)
-          (mut budget) (Budget :grown 0 :once 0 :active (ArrayList::new [u32] a) :escaped false :tails false)
+          (mut budget) (Budget :grown 0 :extra 0 :once 0 :active (ArrayList::new [u32] a) :escaped false :tails false)
           ; Past the functions a trial is on for, the limits tried are not used either.
           (mut limits) settings
           (mut s) (do (when (and (>= (.trial settings) 0) (>= index (.trial settings)))
                         (set! (.small limits) SMALL)
                         (set! (.growth limits) GROWTH))
                       (adapter f ta (graph-for a level) a module limits (primitive/cast (ptr Budget) (mut budget)) 0))]
+      (set! (.literals (.g s)) (.literals settings))
       (push! (mut (.active budget)) symbol)
       ; Each call of a function whose call returns twice keeps a frame of its
       ; own, for that return to come back to: none goes round a loop instead.
@@ -2065,6 +2283,7 @@
    (s Adapter)
    (out Compiled)
    (dx dst/State)
+   (literals graph/Literals)
    ; How many functions were compiled, and their CIR instructions.
    (direct i64)
    (direct-insts i64)
@@ -2085,9 +2304,29 @@
     (set! (.dx w) (dst/create heap))
     (set! (.out w) (compiled-none))
     (set! (.settings w) (settings-read))
+    (set! (.literals w) (graph/Literals :sizes (ArrayList::new [i64] heap) :index (ArrayList::new [i64] heap) :bytes (ArrayList::new [u8] heap)))
     (set! (.direct-times w) (ArrayList::new [i64] heap))
     (set! (.track w) (ArrayList::new [u32] heap))
     w))
+
+;;; Publish storage identity independently of immutability. Only local,
+;;; non-interposable definitions with distinct storage are eligible.
+(defn unique-object! [(w (ptr Work)) (symbol u32) (size i64)] (-> void)
+  (let [l (field w literals)]
+    (set! (.literals (.settings w)) l)
+    (while (<= (len (.sizes l)) (cast i64 symbol)) (push! (mut (.sizes l)) 0))
+    (set! (mut (.sizes l)) (cast i64 symbol) size)))
+
+;;; For a sequence of functions compiled with the same symbol table.
+;;; The caller appends exactly `size` bytes to the returned buffer.
+(defn immutable-data! [(w (ptr Work)) (symbol u32) (size i64)] (-> (ptr (ArrayList u8)))
+  (let [l (field w literals)
+        pair (* 2 (cast i64 symbol))]
+    (set! (.literals (.settings w)) l)
+    (while (<= (len (.index l)) (+ pair 1)) (push! (mut (.index l)) 0))
+    (set! (mut (.index l)) pair (len (.bytes l)))
+    (set! (mut (.index l)) (+ pair 1) size)
+    (field l bytes)))
 
 (defn work-free! [(w (ptr Work))] (-> void)
   (when (.times (.settings w))
@@ -2101,6 +2340,9 @@
         (let [k (+ (+ (len dplans/QUICK-STEPS) 1) i)]
           (eprintln "  direct, around: {} {}" (get AROUND i) (if (> (len t) k) (/ (get t k) 1000000) 0))))
       (eprintln "  direct bodies written again: {}" (.rewritten (.dx w)))))
+  (free! (mut (.sizes (.literals w))))
+  (free! (mut (.index (.literals w))))
+  (free! (mut (.bytes (.literals w))))
   (free! (mut (.direct-times w)))
   (free! (mut (.track w)))
   (compiled-free! (field w out))
@@ -2140,6 +2382,12 @@
 
 ;;; What the compile straight from CIR is told before it compiles `f` into `cx`.
 (defn direct-setup! [(cx (ptr dst/State)) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (debug bool)] (-> void)
+  (set! (.keep-local-rel32 cx) (keep-branches? ta))
+  (set! (.return-signing cx) (if (= (primitive/cast u64 ta) 0) 0 (.return-signing ta)))
+  (set! (.aapcs64 cx) (and (!= (primitive/cast u64 ta) 0) (.aapcs64 ta)))
+  (set! (.control-relocs cx) (and (!= (primitive/cast u64 ta) 0) (.control-relocs ta)))
+  (set! (.absolute-symbols cx) (and (!= (primitive/cast u64 ta) 0) (.absolute-symbols ta)))
+  (set! (.fixed-registers cx) (if (= (primitive/cast u64 ta) 0) 0 (.fixed-registers ta)))
   (set! (.near-calls cx) true)
   (set! (.near-routines cx) true)
   ; For a debugger: where in the source each piece of code comes from.
@@ -2336,8 +2584,11 @@
 (defn references! [(m (ptr Module)) (symbol u32) (out (mut (ArrayList u32)))] (-> void)
   (let [c (elem (mut (.compiled m)) (cast i64 symbol))]
     (unless (.done c) (panic "native backend: a function's references are asked before it is compiled"))
-    (for named (.reloc-symbol c)
-      (when (< named RUNTIME) (push! (mut out) (cast u32 named))))))
+    (for i (range 0 (len (.reloc-symbol c)))
+      (let [kind (get (.reloc-kind c) i)
+            named (reloc-target (get (.reloc-symbol c) i) kind)]
+        (when (and (< named RUNTIME) (< kind TABLE-BASE) (!= kind asm/R-LOCAL32))
+          (push! (mut out) (cast u32 named)))))))
 
 ;;; Puts the compiled function `symbol` of the module in the assembler's text.
 (defn place! [(m (ptr Module)) (ta (ptr asm/Asm)) (symbol u32)] (-> void)

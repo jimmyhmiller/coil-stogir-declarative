@@ -3,6 +3,7 @@
 # allow, and between those the block in the fewest loops.
 pass in unit
 use cfg as cfg
+import target as isa
 
 column early-done: Node -> Bool
 column late-done: Node -> Bool
@@ -12,9 +13,9 @@ column members: Block -> [Node]       # the floating nodes scheduled into a bloc
 column steps: Block -> [Node]         # those that came there from the way round a loop
 column out-seen: Block -> Int         # == `out-walk`: on a way on from the loop in hand
 state out-walk: Int
-column spread: Block -> Node          # a part of the function starts here: the constant last made for it,
+column spread: Block -> Node          # a part of the function starts here: the value last made for it,
 column spread-as: Block -> Node       # and the node that is it there
-state parts: [Block]                  # those of the constant in hand
+state parts: [Block]                  # those of the value in hand
 state part-user: [Node]               # its uses
 state part-slot: [Int]
 tally stepped: Int                    # ways round that became nothing but the branch back
@@ -84,11 +85,27 @@ fn make-near(n: Node) {
   for p in parts { settle(p.spread-as, p, p.spread-as.block-of) }
 }
 
+# A field address passed to just one call inside a loop is often
+# otherwise only used as an instruction displacement. Hoisting the
+# address can force a reload on every iteration, even on paths that
+# never call the function. Form it where it is passed instead.
+fn address-argument?(n: Node, latest: Block) -> Bool {
+  if latest.loop-depth < 2 or not (n is ADD) or n.bits != 64 or n.in(0).uses < 3 or not (n.in(1) is CONST) or n.uses > 8 { return false }
+  var calls = 0
+  for e in edges(n) {
+    let u = edge-user(e)
+    if u is CALL and u.block-of == latest { calls = calls + 1 }
+    else if not ((u is LOAD or u is STORE) and edge-slot(e) == 1) { return false }
+  }
+  calls == 1
+}
+
 # Between two blocks it may be in, `n` is in the one in the fewest loops, and of
 # those the latest.
 fn settle(n: Node, earliest: Block, latest: Block) {
   var best = latest
   while best.shallower != none and best.shallower.dom-depth >= earliest.dom-depth { best = best.shallower }
+  if best != latest and cfg.on?(62) and address-argument?(n, latest) { best = latest }
   n.block-of = best
   best.members.push(n)
 }
@@ -107,13 +124,23 @@ fn late(n: Node) {
   n.block-of = none
   if lca != none {
     if not cfg.dominates(earliest, lca) { panic("a node's uses are not dominated by its inputs") }
-    if n is CONST and lca.dom-count > near() and cfg.on?(30) { make-near(n) } else { settle(n, earliest, lca) }
+    # An expression shared by a few of many switch arms would otherwise
+    # run before dispatch, even for arms that never use it. Recompute cheap
+    # pure expressions near their uses, just as for distant constants. Since
+    # lca dominates more than near() blocks, each part is at or below lca.
+    # Include the high half of a multiply. Constant division lowers to
+    # this operation and shifts. Moving just the shifts would still
+    # force every arm to pay for the multiply and keep the result live.
+    let spread = cfg.on?(33) and lca.succs.len >= 5 and
+      (plain?(n) or n is COND or n is EQ or n is NE or n is LT or n is LE or n is ULT or n is ULE or n is UMULH or n is SMULH)
+    if lca.dom-count > near() and (spread or (n is CONST and cfg.on?(30))) { make-near(n) }
+    else { settle(n, earliest, lca) }
   }
 }
 
-# Something in the control chain that may write memory.
+# Something in the control chain across which a load must stay put.
 fn writes-memory?(n: Node) -> Bool =
-  n is STORE or n is CALL or n is COPY or n is FILL or n is ATOMIC-STORE or n is RESERVE or n is RELEASE or n is X87 or cfg.update?(n)
+  n is STORE or n is CALL or cfg.clobbers-memory?(n)
 
 # A load whose value is used only down one of the ways its block ends in is
 # made there instead, if nothing after it in its block could write what it
@@ -248,7 +275,11 @@ fn place-next(n: Node, b: Block) {
   for p in users(n) {
     if p is PHI and p.in(0) is LOOP {
       next = true
-      for u in users(p) { if u != n and not pinned?(u) and u.block-of == b { place(u, b) } }
+      # A phi passed to a sibling still needs its old register on the
+      # back edge. Scheduling all its uses first only lengthens temporaries.
+      if not (any u in users(p): u is PHI and u.in(0) == p.in(0) and u != p) {
+        for u in users(p) { if u != n and not pinned?(u) and u.block-of == b { place(u, b) } }
+      }
     }
   }
   if next { place(n, b) }
@@ -277,12 +308,99 @@ fn order-block(b: Block) {
   while c != none and cfg.chain?(c) {
     place(c, b)
     for u in users(c) { if u is RESULT { place(u, b) } }
+    # Bring a load's sole conversion to the load. Moving the load
+    # to the conversion could cross a call, a write or a branch.
+    if isa.MEMORY-OPERANDS != 0 and cfg.on?(43) and c is LOAD and c.payload == 0 and c.uses == 2 and not debugging {
+      for u in users(c) {
+        if u is SEXT and u.bits == 64 and not u.placed {
+          u.block-of = b
+          place(u, b)
+        }
+      }
+    }
     c = cfg.follower(c)
+  }
+  # Keep induction steps near the branch. A use of the old pointer
+  # can be folded into later arithmetic, extending its live range beyond
+  # the load on the control chain. Updating it early then costs a spill.
+  if b.loop-depth > 0 {
+    for n in b.members {
+      if not (n is ADD and n.in(1) is CONST) { place-next(n, b) }
+    }
   }
   for n in b.steps { place-next(n, b) }
   for n in b.members { place-next(n, b) }
   for n in b.members { place(n, b) }
   if c != none { place(c, b) }
+}
+
+# On the equal side of a comparison we already know the value of the
+# load. If every other read of it is there, using the existing register
+# lets the branch compare memory directly. Keep the control chain intact.
+fn equal-load(b: Block) {
+  if not (b.last is IF) { return }
+  let test = b.last.in(1)
+  if not (test is EQ or test is NE) or test.uses != 1 { return }
+  let i = if test.in(1) is LOAD then 1 else 0
+  let l = test.in(i)
+  let v = test.in(1 - i)
+  if not (l is LOAD) or l.payload != 0 or l.uses < 3 or l.uses > 12 or l.block-of != b or
+     l.float or l.bits < 8 or l.bits > 64 or l.type != v.type or not (v is PARAM or v is PHI) { return }
+  var equal: Block = none
+  for s in b.succs {
+    if s.preds.len == 1 and ((test is EQ and s.head is TRUE) or (test is NE and s.head is FALSE)) { equal = s }
+  }
+  if equal == none { return }
+  var reads: [Node] = []
+  var slots: [Int] = []
+  for e in edges(l) {
+    let u = edge-user(e)
+    let k = edge-slot(e)
+    if u != test and not (u is REGION or u is LOOP or (k == 0 and cfg.control?(u))) {
+      let at = if u is PHI then phi-way(u, k) else u.block-of
+      if at == none or not cfg.dominates(equal, at) { return }
+      reads.push(u)
+      slots.push(k)
+    }
+  }
+  for j in 0..reads.len { set-input(reads[j], slots[j], v) }
+}
+
+# Start a loop's integer sum with terms available from memory. This
+# shortens the chain after a dependent shift or multiply and preserves
+# the original memory order. Narrow additions are represented by a
+# machine-word add followed by a low-bit mask. All intermediate sums
+# must be private and reduced modulo the same power of two.
+fn sum-mask(n: Node) -> Int {
+  if not (n is AND and n.in(1) is CONST) { return 0 }
+  let bits = int(n.in(1).payload)
+  if bits == 255 or bits == 65535 or bits == 4294967295 then bits else 0
+}
+
+fn delayed?(x: Node, b: Block) -> Bool =
+  x.block-of == b and (x is XOR or x is MUL or x is SHL or x is SHR or x is SAR or x is OR)
+
+fn start-sum(n: Node, b: Block) {
+  if not (n is ADD) or n.uses != 1 or n.float { return }
+  let load = n.in(1)
+  if not ((load is ZEXT and load.in(0) is LOAD) or load is LOAD) { return }
+  var mask = 0
+  for u in users(n) { mask = sum-mask(u) }
+  if mask == 0 { return }
+  var outer = n
+  for step in 0..4 {
+    let reduced = outer.in(0)
+    if reduced.uses != 1 or reduced.block-of != b or sum-mask(reduced) != mask { return }
+    let inner = reduced.in(0)
+    if not (inner is ADD) or inner.uses != 1 or inner.block-of != b or inner.type != n.type { return }
+    let k = if delayed?(inner.in(1), b) then 1 else 0
+    let slow = inner.in(k)
+    if not delayed?(slow, b) or slow.type != load.type { return }
+    set-input(outer, 1, slow)
+    set-input(inner, k, load)
+    if k == 0 { return }
+    outer = inner
+  }
 }
 
 fn build() {
@@ -297,8 +415,12 @@ fn build() {
       if any u in users(n): u.block-of != none and u.block-of.loop-depth > n.block-of.loop-depth { n.kept = true }
     }
   }
+  if isa.MEMORY-OPERANDS != 0 and cfg.on?(35) and not debugging { for b in order { equal-load(b) } }
   for b in order { sink-loads(b) }
   if cfg.on?(19) { for b in order { step(b) } }
+  if isa.MEMORY-OPERANDS != 0 and cfg.on?(43) and not debugging {
+    for b in order { if b.loop-depth > 0 { for n in b.members { start-sum(n, b) } } }
+  }
   for b in order { order-block(b) }
 }
 

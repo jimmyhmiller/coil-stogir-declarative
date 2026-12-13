@@ -1,0 +1,215 @@
+;;; Control-sensitive memory transformations. Some ordering failures
+;;; cannot be caught by running single-threaded random programs.
+(module tests.memory)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.backend.nodes" :as ir)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.a64.unit" :as st) (import "native-backend.x64.unit" :as st))
+(target/machine-pick (import "native-backend.a64.plans" :as plans) (import "native-backend.x64.plans" :as plans))
+
+(defn barrier! [(g (mut graph/Graph)) (kind i64) (control i32) (ptr i32)] (-> i32)
+  (cond (= kind 0) (ir/order! (mut g) control)
+        (= kind 1) (ir/fence! (mut g) control)
+        :else (ir/atomic-load! (mut g) ir/T-I64 control ptr)))
+
+;;; A sequence counter retry loop. The first version must be reloaded
+;;; every iteration. The data load cannot sink past the second barrier.
+(defn ordered [(kind i64)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        s (ir/start! (mut g))
+        p (ir/param! (mut g) ir/T-PTR 0)
+        data (ir/add! (mut g) ir/T-PTR p (ir/const! (mut g) ir/T-PTR 8))
+        h (ir/loop! (mut g) 2)
+        a (ir/load-node! (mut g) ir/T-I64 0 h p)
+        f (barrier! (mut g) kind a p)
+        value (ir/load-node! (mut g) ir/T-I64 0 f data)
+        z (barrier! (mut g) kind value p)
+        b (ir/load-node! (mut g) ir/T-I64 0 z p)
+        test (ir/if! (mut g) b (ir/ne! (mut g) a b))]
+    (graph/set-input! (mut g) h 0 s)
+    ;; Keep the last read of one iteration distinct from the first
+    ;; of the next, even when the back edge has a single predecessor.
+    (graph/set-input! (mut g) h 1 (ir/order! (mut g) (ir/true! (mut g) test)))
+    (graph/set-input! (mut g) (ir/return! (mut g) (ir/false! (mut g) test) 1) 1 value)
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (plans/default (mut cx))
+      (if (and (and (= (graph/input (.g cx) a 0) h) (= (graph/input (.g cx) f 0) a))
+               (and (= (graph/input (.g cx) value 0) f)
+                    (and (= (graph/input (.g cx) z 0) value) (= (graph/input (.g cx) b 0) z)))) 0
+          (do (println "load moved through synchronization {}" kind)
+              (println "h={} a={} f={} v={} z={} b={}" h a f value z b)
+              (println "inputs {} {} {} {} {}" (graph/input (.g cx) a 0) (graph/input (.g cx) f 0)
+                        (graph/input (.g cx) value 0) (graph/input (.g cx) z 0) (graph/input (.g cx) b 0)) 1)))))
+
+;;; Either branch builds a small record. Reading its fields after a
+;;; merge can use the fields as values and drop the temporary slots.
+;;; A store of the first field before the split instead must survive.
+(defn record-choice [(early bool)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        s (ir/start! (mut g))
+        x (ir/param! (mut g) ir/T-I64 0)
+        zero (ir/const! (mut g) ir/T-I64 0)
+        one (ir/const! (mut g) ir/T-I64 1)
+        two (ir/const! (mut g) ir/T-I64 2)
+        off (ir/const! (mut g) ir/T-PTR 8)
+        left (ir/slot! (mut g) 16)
+        right (ir/slot! (mut g) 16)
+        pre (if early (ir/store-node! (mut g) 0 s left one) s)
+        test (ir/if! (mut g) pre (ir/lt! (mut g) x zero))
+        yes (ir/true! (mut g) test)
+        no (ir/false! (mut g) test)
+        l (if early yes (ir/store-node! (mut g) 0 yes left one))
+        r (ir/store-node! (mut g) 0 no right two)
+        a (ir/store-node! (mut g) 0 l (ir/add! (mut g) ir/T-PTR left off) x)
+        b (ir/store-node! (mut g) 0 r (ir/add! (mut g) ir/T-PTR right off) two)
+        meet (ir/region! (mut g) 2)
+        p (ir/phi! (mut g) ir/T-PTR meet 2)
+        u (ir/load-node! (mut g) ir/T-I64 0 meet p)
+        v (ir/load-node! (mut g) ir/T-I64 0 u (ir/add! (mut g) ir/T-PTR p off))]
+    (graph/set-input! (mut g) meet 0 a)
+    (graph/set-input! (mut g) meet 1 b)
+    (graph/set-input! (mut g) p 1 left)
+    (graph/set-input! (mut g) p 2 right)
+    (graph/set-input! (mut g) (ir/return! (mut g) v 1) 1 (ir/add! (mut g) ir/T-I64 u v))
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (plans/default (mut cx))
+      (let [at (jit/map-bytes (.code cx))
+            f (primitive/cast (fnptr (cc/C) [i64] i64) (.base at))]
+        (if (and (and (= (f -12) -11) (= (f 99) 4))
+                 (or early (and (graph/dead? (.g cx) u) (graph/dead? (.g cx) v)))) 0
+            (do (println "record choice early={} got {} and {}" early (f -12) (f 99)) 1))))))
+
+;;; Two adjacent updates. A load from the high lane can cross the
+;;; low store. A potentially aliasing read, ordering edge or volatile
+;;; access must preserve both independent scalar stores.
+(defn adjacent [(kind i64)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        s (ir/start! (mut g))
+        p (ir/param! (mut g) ir/T-PTR 0)
+        other (ir/param! (mut g) ir/T-PTR 1)
+        q (ir/add! (mut g) ir/T-PTR p (ir/const! (mut g) ir/T-PTR 8))
+        factor (ir/param! (mut g) ir/T-F64 2)
+        x (ir/load-node! (mut g) ir/T-F64 0 s p)
+        low (ir/store-node! (mut g) (if (= kind 3) 1 0) x p (ir/fmul! (mut g) ir/T-F64 x factor))
+        mid (if (= kind 1) (ir/order! (mut g) low) low)
+        y (ir/load-node! (mut g) ir/T-F64 (if (= kind 4) 1 0) mid (if (= kind 2) other q))
+        high (ir/store-node! (mut g) 0 y q (ir/fmul! (mut g) ir/T-F64 y factor))]
+    (ir/return! (mut g) high 0)
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (plans/default (mut cx))
+      (let [paired (target/machine-pick false (= kind 0))
+            ty (graph/ty (.g cx) (graph/input (.g cx) high 2))]
+        (if (and (= (graph/dead? (.g cx) low) paired)
+                 (= ty (if paired ir/T-V128 ir/T-F64))) 0
+            (do (println "adjacent stores case {} unexpected type {}" kind ty) 1))))))
+
+;;; Read two words before storing either one. With a store between the
+;;; reads, the second source may alias the first destination. Also try a
+;;; volatile read and a caller that forbids implicit SIMD.
+(defn copied [(kind i64)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        s (ir/start! (mut g))
+        p (ir/param! (mut g) ir/T-PTR 0)
+        dst (ir/param! (mut g) ir/T-PTR 1)
+        off (ir/const! (mut g) ir/T-PTR 8)
+        q (ir/add! (mut g) ir/T-PTR p off)
+        tail (ir/add! (mut g) ir/T-PTR dst off)
+        x (ir/load-node! (mut g) ir/T-U64 0 s p)
+        early (if (= kind 1) (ir/store-node! (mut g) 0 x dst x) x)
+        y (ir/load-node! (mut g) ir/T-U64 (if (= kind 2) 1 0) early q)
+        first (if (= kind 1) y (ir/store-node! (mut g) 0 y dst x))
+        last (ir/store-node! (mut g) 0 first tail y)]
+    (ir/return! (mut g) last 0)
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (when (= kind 3) (set! (.off cx) (<< 1 37)))
+      (plans/default (mut cx))
+      (let [paired (target/machine-pick false (= kind 0))
+            ty (graph/ty (.g cx) (graph/input (.g cx) last 2))]
+        (if (= ty (if paired ir/T-V128 ir/T-U64)) 0
+            (do (println "adjacent copies case {} unexpected type {}" kind ty) 1))))))
+
+;;; Reserve the usual x86 dynamic frame base and three other preserved
+;;; registers. The frame has to use the one remaining register.
+(defn fixed-frame [] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        s (ir/start! (mut g))
+        n (ir/param! (mut g) ir/T-U64 0)
+        p (ir/reserve! (mut g) s n)
+        w (ir/store-node! (mut g) 1 p p n)
+        x (ir/load-node! (mut g) ir/T-U64 1 w p)
+        mask (target/machine-pick 0 0x7008)]
+    (graph/set-input! (mut g) (ir/return! (mut g) x 1) 1 x)
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (set! (.fixed-registers cx) mask)
+      (plans/default (mut cx))
+      (let [at (jit/map-bytes (.code cx))
+            f (primitive/cast (fnptr (cc/C) [u64] u64) (.base at))]
+        (if (and (= (& (primitive/cast i64 (.saved cx)) mask) 0)
+                 (and (= (f 16) 16) (= (f 113) 113))) 0
+            (do (println "fixed register in dynamic frame: {}" (.saved cx)) 1))))))
+
+;;; Read the loop limit through p. The store to q in the body can
+;;; change it. Test skipping the loop, distinct pointers, and p == q.
+(defn limit-in-memory [(vol bool)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        s (ir/start! (mut g))
+        p (ir/param! (mut g) ir/T-PTR 0)
+        q (ir/param! (mut g) ir/T-PTR 1)
+        zero (ir/const! (mut g) ir/T-I64 0)
+        one (ir/const! (mut g) ir/T-I64 1)
+        three (ir/const! (mut g) ir/T-I64 3)
+        h (ir/loop! (mut g) 2)
+        i (ir/phi! (mut g) ir/T-I64 h 2)
+        n (ir/load-node! (mut g) ir/T-I64 (if vol 1 0) h p)
+        test (ir/if! (mut g) n (ir/lt! (mut g) i n))
+        w (ir/store-node! (mut g) 0 (ir/true! (mut g) test) q three)
+        next (ir/add! (mut g) ir/T-I64 i one)]
+    (graph/set-input! (mut g) h 0 s)
+    (graph/set-input! (mut g) h 1 w)
+    (graph/set-input! (mut g) i 1 zero)
+    (graph/set-input! (mut g) i 2 next)
+    (graph/set-input! (mut g) (ir/return! (mut g) (ir/false! (mut g) test) 1) 1 i)
+    (let [(mut cx) (st/create g (malloc-allocator))]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (plans/default (mut cx))
+      (let [at (jit/map-bytes (.code cx))
+            f (primitive/cast (fnptr (cc/C) [(ptr i64) (ptr i64)] i64) (.base at))
+            limit (primitive/alloc-static i64)
+            out (primitive/alloc-static i64)]
+        (store! limit 0)
+        (store! out 9)
+        (let [empty (f limit out)
+              before (load out)]
+          (store! limit 6)
+          (let [distinct (f limit out)
+                same (f limit limit)]
+            (jit/release! at)
+            (if (and (and (= empty 0) (= before 9))
+                     (and (and (= distinct 6) (= (load out) 3))
+                          (and (= same 3) (= (load limit) 3)))) 0
+                (do (println "limit volatile={} results {} {} {}" vol empty distinct same) 1))))))))
+
+(defn main [] (-> i64)
+  (let [(mut wrong) (+ (record-choice true) (record-choice false))]
+    (set! wrong (+ (load wrong) (fixed-frame)))
+    (set! wrong (+ (load wrong) (+ (limit-in-memory false) (limit-in-memory true))))
+    (for [kind 0 3] (set! wrong (+ (load wrong) (ordered kind))))
+    (for [kind 0 4] (set! wrong (+ (load wrong) (copied kind))))
+    (for [kind 0 5] (set! wrong (+ (load wrong) (adjacent kind))))
+    (println "memory: {} failures" (load wrong))
+    (load wrong)))

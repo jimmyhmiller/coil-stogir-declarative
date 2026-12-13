@@ -9,6 +9,7 @@ import target as isa
 
 tally halved: Int
 tally settled: Int
+tally joined: Int
 
 # How many cases a switch may have and still be compared with each in turn.
 fn few() -> Int = 4
@@ -57,6 +58,23 @@ fn halve(s: Node) {
   halve(above)
 }
 
+# A match may arrive as one singleton switch per alternative. Put
+# each in the same form as a scalar comparison before simplifying so
+# consecutive tests can share a jump table.
+fn single(s: Node, otherwise: Node) {
+  let other = first u in users(s): u is CASE
+  let v = s.in(1)
+  let test = ir.if!(mut graph, s.in(0), ir.eq!(mut graph, v, ir.make-const!(mut graph, v.type, other.payload)))
+  let yes = ir.true!(mut graph, test)
+  let no = ir.false!(mut graph, test)
+  grow-nodes()
+  loops.follow(other, yes)
+  loops.follow(otherwise, no)
+  drop(other)
+  drop(otherwise)
+  drop(s)
+}
+
 # A switch whose default only stops the program names every value it can be
 # given: the last case needs no test, and is what the default now is. With
 # one case left besides, the switch is a test of whether the value is that
@@ -75,32 +93,150 @@ fn certain(s: Node) {
     }
   }
   if last == none { return }
+  # Keep all entries of a dense table that starts at zero. Selection
+  # uses the unreachable default to omit its range test altogether.
+  if cfg.on?(42) and isa.TABLES == 1 and cfg.on?(15) and not keep-local-rel32 and cases >= 5 and last.payload <= word(4000) and int(last.payload) < 3 * cases and (any u in users(s): u is CASE and u.payload == word(0)) { return }
   drop(stop)
   loops.follow(last, otherwise)
   drop(last)
   settled = settled + 1
-  if cases == 2 {
-    let other = first u in users(s): u is CASE
-    let v = s.in(1)
-    let test = ir.if!(mut graph, s.in(0), ir.eq!(mut graph, v, ir.make-const!(mut graph, v.type, other.payload)))
-    let yes = ir.true!(mut graph, test)
-    let no = ir.false!(mut graph, test)
-    grow-nodes()
-    loops.follow(other, yes)
-    loops.follow(otherwise, no)
-    drop(other)
-    drop(otherwise)
-    drop(s)
-  }
+  if cases == 2 { single(s, otherwise) }
 }
 
 # Run early, so that what follows sees the tests and not the switches.
 fn settle() {
   if not cfg.on?(16) { return }
-  for n in Node { if not n.dead and n is SWITCH { certain(n) } }
+  for n in Node {
+    if not n.dead and n is SWITCH {
+      if n.uses == 2 and cfg.on?(63) {
+        let other = first u in users(n): u is CASE
+        let rest = first u in users(n): u is DEFAULT
+        if other != none and rest != none and other.payload <= word(4000) and n.in(1).bits >= 16 {
+          single(n, rest)
+        } else { certain(n) }
+      } else { certain(n) }
+    }
+  }
+}
+
+# Extensions preserve zero, including a signed extension of a field.
+fn zero-source(v: Node) -> Node =
+  if v is ZEXT or v is SEXT then v.in(0) else v
+
+# A single-bit mask can yield only zero and the mask itself. When both
+# are named, keep the default on a dead edge so the normal control
+# simplifier can remove its whole subgraph. The caller checked case zero.
+fn masked(s: Node) -> Bool {
+  let x = s.in(1)
+  if s.uses != 3 or not (x is AND) or not (x.in(1) is CONST) { return false }
+  let mask = x.in(1).payload
+  if mask == word(0) or (mask & (mask - word(1))) != word(0) { return false }
+  let hit = first u in users(s): u is CASE and u.payload == mask
+  let other = first u in users(s): u is DEFAULT
+  if hit == none or other == none { return false }
+  let never = ir.if!(mut graph, s.in(0), ir.make-const!(mut graph, ir.T-BOOL, word(0)))
+  loops.follow(other, ir.true!(mut graph, never))
+  set-input(s, 0, ir.false!(mut graph, never))
+  loops.follow(hit, other)
+  drop(hit)
+  single(s, other)
+  true
+}
+
+# A test dominating a switch may already rule out its zero case.
+# Check the exact SSA value, so intervening writes that changed what
+# reaches the switch prevent the transformation.
+fn guarded() {
+  if not cfg.on?(16) { return }
+  for b in Block {
+    let s = b.last
+    if s is SWITCH and s.uses > 2 {
+      let zero = first u in users(s): u is CASE and u.payload == word(0)
+      if zero != none and not masked(s) {
+        let x = zero-source(s.in(1))
+        var at = b
+        var left = 32
+        while at != none and at != cfg.entry() and left > 0 {
+          let h = at.head
+          if h is TRUE or h is FALSE {
+            let test = h.in(0).in(1)
+            if ((h is TRUE and test is NE) or (h is FALSE and test is EQ)) and
+               test.in(1) is CONST and test.in(1).payload == word(0) and zero-source(test.in(0)) == x {
+              let never = ir.if!(mut graph, s.in(0), ir.make-const!(mut graph, ir.T-BOOL, word(0)))
+              loops.follow(zero, ir.true!(mut graph, never))
+              set-input(s, 0, ir.false!(mut graph, never))
+              drop(zero)
+              break
+            }
+          }
+          at = at.idom
+          left = left - 1
+        }
+      }
+    }
+  }
+}
+
+# A front end can express a match as a ladder of equality tests. Only
+# join adjacent branches on exactly the same value, with a private
+# fallthrough edge and no intervening control or memory effects.
+fn tested(n: Node) -> Node {
+  if n == none or not (n is IF) { return none }
+  let test = n.in(1)
+  if not (test is EQ or test is NE) or not (test.in(1) is CONST) { return none }
+  if test.in(1).payload > word(4000) { return none }
+  test.in(0)
+}
+
+fn ladder(first-test: Node) {
+  let v = tested(first-test)
+  if v == none { return }
+  let before = first-test.in(0)
+  if (before is TRUE or before is FALSE) and tested(before.in(0)) == v { return }
+  var tests: [Node] = []
+  var matches: [Node] = []
+  var nexts: [Node] = []
+  var low = 4095
+  var high = 0
+  var cur = first-test
+  while tests.len < 128 and tested(cur) == v {
+    let test = cur.in(1)
+    let k = test.in(1).payload
+    if any t in tests: t.in(1).in(1).payload == k { return }
+    let yes = first u in users(cur): u is TRUE
+    let no = first u in users(cur): u is FALSE
+    if yes == none or no == none or cur.uses != 2 { return }
+    let more = if test is EQ then no else yes
+    matches.push(if test is EQ then yes else no)
+    nexts.push(more)
+    tests.push(cur)
+    low = min(low, int(k))
+    high = max(high, int(k))
+    if more.uses != 1 { break }
+    cur = cfg.follower(more)
+  }
+  if tests.len < 7 or high - low >= 3 * tests.len { return }
+  let s = ir.switch!(mut graph, before, v)
+  let otherwise = ir.default!(mut graph, s)
+  var cases: [Node] = []
+  for t in tests { cases.push(ir.case!(mut graph, t.in(1).in(1).payload, s)) }
+  grow-nodes()
+  loops.follow(nexts[tests.len - 1], otherwise)
+  var i = tests.len
+  while i > 0 {
+    i = i - 1
+    loops.follow(matches[i], cases[i])
+    drop(matches[i])
+    drop(nexts[i])
+    drop(tests[i])
+  }
+  joined = joined + 1
 }
 
 fn run() {
+  if isa.TABLES == 1 and cfg.on?(15) and cfg.on?(63) {
+    for n in Node { if not n.dead and n is IF { ladder(n) } }
+  }
   if not cfg.on?(5) { return }
   for n in Node { if not n.dead and n is SWITCH { halve(n) } }
 }

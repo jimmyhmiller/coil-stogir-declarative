@@ -18,3 +18,47 @@ after `python3 scripts/dev.py build candidate` (they use
 - `disasm.py [a64|x64]` — disassemble the `code:` line a fuzzer seed prints.
 - The sweep against LLVM over the corpus, demos, stdlib suites and examples is
   `scripts/tests/stogir-x86-sweep.py`.
+
+## Comparing code generation and self-hosted runtime on x86-64 Linux
+
+Use a separate, compatible Coil checkout with the current backend in
+`src/native-backend` and a bootstrap compiler with LLVM support. The
+example uses Coil d77d62, dynamic LLVM 21 and a fixed CPU. Run from the
+Coil source root. Adjust the CPU and paths for your system.
+
+```sh
+export COIL_STDLIB="$PWD/src/stdlib"
+export LLVM_CONFIG=/usr/lib/llvm-21/bin/llvm-config
+export COIL_LLVM_LINK=dynamic
+mkdir -p build/bin
+coil build src/compiler/dsls/entry.coil --meta-opt=2 --backend llvm --release -o "$PWD/build/bin/host"
+taskset -c 3 python3 /path/to/coil-stogir-declarative/tools/compare_coil.py \
+    . build/bin/host --perf --repeat 4 --json build/comparison.json
+```
+
+Both object builds use the same compiler, source tree, `-O2`,
+`--no-debug`, a single code generation thread, and the same system
+linker. The program records the compiler's `backend.codegen` span and
+total emit-obj wall and CPU time separately. Increase `--builds` to
+repeat compilation. One pair can take several minutes. The native
+executable must reproduce the host's native object byte for byte.
+Each executable then checks the same compiler source. The first pair
+warms the cache, subsequent pairs alternate order. The reported ratios
+are native divided by LLVM, so smaller is faster. Raw samples go in
+the JSON file. Omit `--perf` where user-mode counters are unavailable.
+
+Add `--keep build/measured` to retain the objects and the exact linked
+executables in a new directory. The raw object size includes relocations
+and symbol tables. Inspect the linked code separately when investigating
+instruction cache behavior. From the same checkout and shell, run
+
+```sh
+size -A build/measured/native build/measured/llvm
+export COIL_STDLIB="$PWD/src/stdlib" COIL_LLVM_LINK=dynamic DECLARATIVE_THREADS=1
+for mode in native llvm
+do
+    taskset -c 3 perf record -e cycles:u -o "build/$mode.perf" -- \
+        "build/measured/$mode" check src/compiler/dsls/entry.coil --meta-opt=2
+    perf report -i "build/$mode.perf" --stdio --no-children
+done
+```

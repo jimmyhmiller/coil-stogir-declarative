@@ -1,6 +1,22 @@
 # Blocks, from control nodes: who follows whom, dominators, loop depths.
 pass in unit
 
+fn queries?() -> Bool = any n in Node: not n.dead and n is ISCONST
+
+# Leave the query in place while simplifying its operands. In particular
+# the fact that a narrowed value is nonnegative can take several rounds
+# to expose a constant comparison through a cast.
+fn resolve-queries() {
+  for n in Node {
+    if not n.dead and n is ISCONST {
+      let zero = ir.make-const!(mut graph, n.type, word(0))
+      grow-nodes()
+      replace-uses(n, zero)
+      drop(n)
+    }
+  }
+}
+
 entity Block
 column head: Block -> Node            # the control node a block starts at
 column last: Block -> Node            # the control node it ends at
@@ -57,6 +73,23 @@ setting trial: Bool
 #   30 a constant read all over a large function made in each part that reads it
 #   31 phis that are one value made that value
 #   32 values copied to others never live where they are made the same
+#   33 cheap expressions shared between arms of large switches placed near their uses
+#   34 the second scratch register used between its fixed ranges
+#   35 ordinary loads used as memory operands of arithmetic
+#   36 disjoint field accesses   37 paired loads, stores and double arithmetic
+#   38 delayed stores at register exits   39 waits across arms
+#   40 redundant moves after register allocation   41 short local branches
+#   42 bounded switch indices   43 signed loads    44 final flag reuse
+#   45 prefer caller-saved temporaries   46 protect loop values from eviction
+#   47 copy dispatch on incoming jumps   48 remove write-only frame objects
+#   49 disjoint local definitions   50 redundant stores of known values
+#   51 remove empty branches   52 carry across independent accesses
+#   53 preserve memory across pure choices   54 reuse loop entry tests and loads
+#   55 narrow ordinary loads to the field used   56 build records in result storage
+#   57 give short intervals a chance before splitting   58 merge identical phis
+#   59 favor induction variables in large dispatch loops
+#   60 bypass a redundant test at a join   61 prefer compare-exchange success
+#   62 put the shared interpreter step before dispatch
 setting off: Int
 # The program is to be looked at as it runs: frame objects stay in memory,
 # where what looks can find them.
@@ -79,10 +112,16 @@ fn update?(n: Node) -> Bool =
   n is SWAP or n is CAS or n is FETCH-ADD or n is FETCH-SUB or n is FETCH-AND or n is FETCH-NAND or n is FETCH-OR or
   n is FETCH-XOR or n is FETCH-SMAX or n is FETCH-SMIN or n is FETCH-UMAX or n is FETCH-UMIN
 
+# Besides explicit stores and calls, operations that may change what a
+# load observes. Even a compiler-only barrier orders the loads before
+# it against the ones after it, including across a loop's back edge.
+fn clobbers-memory?(n: Node) -> Bool =
+  n is FSLOAD or n is GSLOAD or n is ATOMIC-LOAD or n is ATOMIC-STORE or n is FENCE or n is ORDER or n is RESERVE or n is RELEASE or n is X87 or
+  n is COPY or n is FILL or update?(n)
+
 # In the control chain inside a block: it happens where it stands.
 fn chain?(n: Node) -> Bool =
-  n is CALL or n is LOAD or n is STORE or n is ATOMIC-LOAD or n is ATOMIC-STORE or n is FENCE or n is RESERVE or n is RELEASE or n is X87 or
-  n is COPY or n is FILL or update?(n)
+  n is CALL or n is LOAD or n is STORE or n is OBSERVE or n is XDIV or n is PREFETCH or clobbers-memory?(n)
 
 fn control?(n: Node) -> Bool = head?(n) or end?(n) or chain?(n)
 
@@ -149,6 +188,42 @@ fn intersect(a: Block, b: Block) -> Block {
     while y.rpo > x.rpo { y = y.idom }
   }
   x
+}
+
+# Divide is total in the graph and can move out of a branch. Prove the
+# divisor safe in the block actually emitting the instruction. A comparison
+# on an edge leading to a join does not establish a fact at the join.
+fn safe-divisor(y: Node, start: Block, signed: Bool) -> Bool {
+  var b = start
+  var budget = 12
+  while b != none and b != entry() and budget > 0 {
+    let h = b.head
+    if h is TRUE or h is FALSE {
+      let c = h.in(0).in(1)
+      if c is LT or c is LE or c is ULT or c is ULE or c is EQ or c is NE {
+        let left = c.in(0) == y
+        let k = if left then c.in(1) else c.in(0)
+        if (left or c.in(1) == y) and k is CONST {
+          let yes = h is TRUE
+          if k.payload == 0 {
+            if (not left and yes and c is LT) or (left and not yes and c is LE) { return true }
+            if not signed {
+              if (c is NE and yes) or (c is EQ and not yes) { return true }
+              if (not left and yes and c is ULT) or (left and not yes and c is ULE) { return true }
+              if (left and yes and c is LT) or (not left and not yes and c is LE) { return true }
+            }
+          }
+          if k.payload == 1 {
+            if (not left and yes and c is LE) or (left and not yes and c is LT) { return true }
+            if not signed and ((not left and yes and c is ULE) or (left and not yes and c is ULT)) { return true }
+          }
+        }
+      }
+    }
+    b = b.idom
+    budget = budget - 1
+  }
+  return false
 }
 
 # `b`'s nearest dominator is `p`, whose own are known.
@@ -381,10 +456,65 @@ fn likely(b: Block) -> Block {
     if x.cold != y.cold { return if x.cold then y else x }
     if x.last is TRAP and not (y.last is TRAP) { return y }
     if y.last is TRAP and not (x.last is TRAP) { return x }
+    # A compare-exchange usually succeeds on the first try. Keep the
+    # success path contiguous, even when it exits a retry loop.
+    let test = b.last.in(1)
+    if (test is EQ or test is NE) and on?(61) {
+      let a = test.in(0)
+      let d = test.in(1)
+      if (a is CAS and a.in(2) == d) or (d is CAS and d.in(2) == a) {
+        return if (x.head is TRUE) == (test is EQ) then x else y
+      }
+    }
     if x.loop-depth < b.loop-depth and y.loop-depth >= b.loop-depth { return y }
     if y.loop-depth < b.loop-depth and x.loop-depth >= b.loop-depth { return x }
+    # Enter a guarded loop by falling through its preheader. Otherwise
+    # the empty bypass can take the join, leaving a jump out of the loop
+    # to the reloads on the exit edge and another back to the join.
+    if on?(62) {
+      for k in 0..2 {
+        let enter = b.succs[k]
+        let skip = b.succs[1 - k]
+        if enter.succs.len == 1 and enter.succs[0].head is LOOP and enter.succs[0].loop-depth > b.loop-depth and
+           skip.succs.len == 1 and follower(skip.head) == none and skip.succs[0].preds.len > 1 {
+          return enter
+        }
+      }
+    }
+    # Several checks that branch to the same failure block usually
+    # continue to the next check. Keep the tests contiguous.
+    if on?(62) {
+      for k in 0..2 {
+        let side = b.succs[k]
+        let more = b.succs[1 - k]
+        if more.last is IF and more.loop-depth == b.loop-depth and side.succs.len == 1 and
+           follower(side.head) == none and side.succs[0].preds.len >= 3 and side.succs[0].rpo > b.rpo and
+           (any s in more.succs: s.succs.len == 1 and s.succs[0] == side.succs[0] and follower(s.head) == none) {
+          return more
+        }
+      }
+    }
     let through = if on?(25) then detour(b) else none
     if through != none { return through }
+    # A short path to a join can bypass a slow call or a retry loop.
+    # Placing it next also lets its store fall through to the join.
+    for k in 0..2 {
+      let fast = b.succs[k]
+      let slow = b.succs[1 - k]
+      if fast.succs.len == 1 and fast.preds.len == 1 and fast.loop-depth == b.loop-depth {
+        let j = fast.succs[0]
+        if j.preds.len > 1 and j.idom == b and j.rpo > b.rpo and not j.laid and
+           short?(fast) and not short?(slow) {
+          # An empty arm that skips a call in a loop can take live
+          # registers straight to the join. Following the call instead
+          # forces the bypass to spill and the join to reload them.
+          if follower(fast.head) != none or
+             (b.loop-depth > 0 and slow.succs.len == 1 and slow.succs[0] == j and follower(slow.head) is CALL) {
+            return fast
+          }
+        }
+      }
+    }
     let c = b.last.in(1)
     if c is EQ or c is NE {
       let yes = if x.head is TRUE then x else y
@@ -441,4 +571,14 @@ fn build() {
   number-loops()
   chill()
   layout()
+}
+
+# Both arms go straight to the same join. A phi may choose a different
+# value on each arm, but memory can only be as it was at the test.
+fn pure-choice?(r: Node) -> Bool {
+  if not (r is REGION) or r.arity != 2 { return false }
+  let a = r.in(0)
+  let b = r.in(1)
+  ((a is TRUE and b is FALSE) or (a is FALSE and b is TRUE)) and
+    a.in(0) == b.in(0) and a.in(0) is IF and on?(53)
 }

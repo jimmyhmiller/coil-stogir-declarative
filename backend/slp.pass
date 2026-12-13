@@ -1,0 +1,119 @@
+# Straight-line SIMD for pairs of adjacent eight-byte stores.
+# Follow two expression trees in lockstep. Preserve each lane's evaluation
+# order, including division, and stop at shared values and control merges.
+pass in unit
+import target as isa
+use cfg as cfg
+use forward as forward
+
+tally pairs: Int
+
+fn adjacent?(p: Node, q: Node) -> Bool =
+  (q is ADD and q.in(0) == p and q.in(1) is CONST and q.in(1).payload == 8) or
+  (forward.base(p) == forward.base(q) and word(forward.offset(q)) - word(forward.offset(p)) == 8)
+
+fn plain?(n: Node) -> Bool = n is LOAD and n.payload == 0
+
+# Read both lanes at the first load. A store between them is permitted
+# only if it is the store about to move, already proven disjoint from
+# every intervening load. Stop at a block boundary or ordering constraint.
+fn loads?(a: Node, b: Node, moving: Node) -> Bool {
+  if not plain?(a) or not plain?(b) or a.uses != 2 or b.uses != 2 or not adjacent?(a.in(1), b.in(1)) { return false }
+  var c = b.in(0)
+  for i in 0..16 {
+    if c == a { return true }
+    if c != moving and not plain?(c) { return false }
+    c = c.in(0)
+  }
+  false
+}
+
+fn parallel?(a: Node, b: Node) -> Bool =
+  a.uses == 1 and b.uses == 1 and
+  ((a is FADD and b is FADD) or (a is FSUB and b is FSUB) or
+   (a is FMUL and b is FMUL) or (a is FDIV and b is FDIV))
+
+# A packed load or arithmetic operation saves one instruction. Building
+# a vector from two scalar values (or a broadcast) costs one. Depth and
+# memory searches are bounded independently of the size of the function.
+fn saved(a: Node, b: Node, moving: Node, depth: Int) -> Int {
+  if a == b { return -1 }
+  if loads?(a, b, moving) { return 1 }
+  if depth == 0 or not parallel?(a, b) { return -1 }
+  1 + saved(a.in(0), b.in(0), moving, depth - 1) + saved(a.in(1), b.in(1), moving, depth - 1)
+}
+
+fn pack(a: Node, b: Node, moving: Node, depth: Int) -> Node {
+  if a == b { return ir.vsplat64!(mut graph, a) }
+  if loads?(a, b, moving) {
+    let v = ir.load-node!(mut graph, ir.T-V128, word(0), a.in(0), a.in(1))
+    grow-nodes()
+    set-input(a, 0, v)
+    return v
+  }
+  if depth == 0 or not parallel?(a, b) { return ir.vpack64!(mut graph, a, b) }
+  let x = pack(a.in(0), b.in(0), moving, depth - 1)
+  let y = pack(a.in(1), b.in(1), moving, depth - 1)
+  if a is FADD { return ir.vfadd64!(mut graph, x, y) }
+  if a is FSUB { return ir.vfsub64!(mut graph, x, y) }
+  if a is FMUL { return ir.vfmul64!(mut graph, x, y) }
+  ir.vfdiv64!(mut graph, x, y)
+}
+
+# Detach dead arithmetic so forward.prune can remove the old loads.
+fn trim(n: Node) {
+  if n.uses == 0 and (n is FADD or n is FSUB or n is FMUL or n is FDIV) {
+    let a = n.in(0)
+    let b = n.in(1)
+    drop(n)
+    trim(a)
+    trim(b)
+  }
+}
+
+# Two plain word copies need no packing instructions. Combining them
+# after forwarding and promotion leaves scalar uses of individual fields
+# alone. In particular, never merge a pair of volatile accesses.
+fn zero-word?(n: Node) -> Bool = n is CONST and n.bits == 64 and n.payload == 0
+
+fn pairable?(n: Node) -> Bool =
+  n is STORE and n.payload == 0 and (n.in(2).type == ir.T-F64 or zero-word?(n.in(2)) or
+    (n.in(2).bits == 64 and plain?(n.in(2)) and n.in(2).uses == 2))
+
+fn combine(second: Node) {
+  var first = second.in(0)
+  while plain?(first) { first = first.in(0) }
+  if not pairable?(first) or not adjacent?(first.in(1), second.in(1)) { return }
+  # Sink the first store. In particular, a read through an unrelated
+  # pointer may alias it, even if the store destinations are adjacent.
+  var c = second.in(0)
+  while c != first {
+    if not forward.apart?(first.in(1), 8, c.in(1), c) { return }
+    c = c.in(0)
+  }
+  let a = first.in(2)
+  let b = second.in(2)
+  # A repeated zero has one vector materialization even when the
+  # original stores used different integer or floating-point types.
+  let clear = zero-word?(a) and zero-word?(b)
+  if not clear {
+    if a.type == ir.T-F64 and b.type == ir.T-F64 {
+      if saved(a, b, first, 5) <= 0 { return }
+    } else if not loads?(a, b, first) { return }
+  }
+  let v = if clear then ir.make-const!(mut graph, ir.T-V128, word(0)) else pack(a, b, first, 5)
+  grow-nodes()
+  set-input(second, 1, first.in(1))
+  set-input(second, 2, v)
+  forward.unwrite(first)
+  trim(a)
+  trim(b)
+  pairs = pairs + 1
+}
+
+fn run() {
+  if isa.PACKED-DOUBLES == 0 or not cfg.on?(37) or debugging { return }
+  for n in Node {
+    if not n.dead and pairable?(n) { combine(n) }
+  }
+}

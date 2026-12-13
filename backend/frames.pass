@@ -13,8 +13,32 @@ import target as isa
 import abi as abi
 use lower as lower
 
-state frame: Int                      # bytes of frame, a multiple of 16
+# Physical registers dedicated to the translation unit, e.g. for GNU
+# global register variables. These must be preserved by the platform
+# calling convention. Leave at least one available for a dynamic frame.
+setting fixed-registers: Int
+setting return-signing: Int
+
+fn anchor() -> Int {
+  if not has-bit(word(fixed-registers), abi.BASE) { return abi.BASE }
+  let free = isa.CALLEE-SAVED & isa.ALLOCATABLE & (word(-1) ^ word(fixed-registers))
+  if free == word(0) { panic("no register available for a dynamic frame") }
+  highest-bit(free)
+}
+
+state frame: Int                      # bytes below the caller return address
+state borrow-frame: Bool              # frame register available as an ordinary saved register
+state before-saves: Int              # bytes of frame objects and padding above the packed saves
 state saved: Word                     # the registers the caller expects back unchanged
+
+fn preserved() -> Word = if borrow-frame then set-bit(isa.CALLEE-SAVED, abi.FRAME) else isa.CALLEE-SAVED
+
+fn align-outgoing() {
+  # A dynamic allocation starts immediately above the outgoing arguments.
+  # The stack pointer stays 16-byte aligned, so an odd number of argument
+  # slots must have padding here as well. All calls are known now.
+  if dynamic { out-slots = (out-slots + 1) / 2 * 2 }
+}
 
 fn marker(r: Int) -> Int = 0 - r - 1
 
@@ -22,7 +46,7 @@ fn floating?(r: Int) -> Bool = isa.reg-class(r) == 1
 
 # The register the frame is found from: the stack pointer, unless the
 # function moves that as it runs.
-fn base() -> Int = marker(if dynamic then abi.BASE else abi.STACK)
+fn base() -> Int = marker(if dynamic then anchor() else abi.STACK)
 
 # Register `r` to and from frame slot `at` above `from`, by the kind of
 # register it is.
@@ -52,28 +76,52 @@ fn copy(to: Int, from: Int) {
 # expects back are `used` and how many slots values waiting in the frame take;
 # with `record`, a frame record whether or not anything else asks for one.
 fn settle(used: Word, slots: Int, record: Bool) {
-  saved = (used | pinned-writes) & isa.CALLEE-SAVED
-  if dynamic { saved = set-bit(saved, abi.BASE) }
-  if record or calls or object-bytes > 0 or dynamic {
+  before-saves = 0
+  saved = (used | pinned-writes) & preserved()
+  if dynamic { saved = set-bit(saved, anchor()) }
+  if record or ((calls or object-bytes > 0) and not borrow-frame) or dynamic {
     saved = set-bit(saved, abi.FRAME)
     if abi.LINK >= 0 { saved = set-bit(saved, abi.LINK) }
+  }
+  if borrow-frame and object-bytes > 0 {
+    # Push the preserved registers just below the return address. Align
+    # the top of the object area to 16, as the record would have been.
+    let top = ((out-slots + slots) * 8 + object-bytes + 15) / 16 * 16
+    frame = top + (bit-count(saved) * 8 + 8 + 15) / 16 * 16 - 8
+    return
+  }
+  # A leaf that only pushes preserved registers needs no call-site
+  # alignment padding. In particular, a register-only leaf can leave
+  # the stack pointer completely untouched.
+  if not calls and packed-saves?() and not keeps-record?() and slots == 0 and out-slots == 0 {
+    frame = bit-count(saved) * 8
+    return
   }
   # With the return address a call left there, the stack is a multiple of 16,
   # and so is the frame record's place, below which frame objects are aligned.
   frame = ((out-slots + slots + bit-count(saved) + abi.RETURN-SLOTS) * 8 + object-bytes + 15) / 16 * 16 - abi.RETURN-SLOTS * 8
+  # With an explicit frame pointer, allocate objects at their original
+  # offsets from the record, then push the other preserved registers.
+  # Keep alignment padding with the objects so an otherwise empty spill
+  # area needs no additional stack adjustments.
+  if abi.RETURN-SLOTS == 1 and object-bytes > 0 and keeps-record?() {
+    before-saves = frame - (out-slots + slots + bit-count(saved)) * 8
+  }
 }
 
-fn keeps-record?() -> Bool = has-bit(saved, abi.FRAME)
+fn keeps-record?() -> Bool = not borrow-frame and has-bit(saved, abi.FRAME)
 
 fn record-slots() -> Int = if not keeps-record?() then 0 else if abi.LINK >= 0 then 2 else 1
 
-fn record-slot() -> Int = frame / 8 - record-slots()
+fn record-slot() -> Int =
+  if borrow-frame then (frame / 8 - bit-count(saved)) / 2 * 2 else frame / 8 - record-slots()
 
 # The saved registers that are not part of the frame record, and where they start.
 fn others-saved() -> Word =
-  if abi.LINK >= 0 then clear-bit(clear-bit(saved, abi.FRAME), abi.LINK) else clear-bit(saved, abi.FRAME)
+  if borrow-frame then saved else if abi.LINK >= 0 then clear-bit(clear-bit(saved, abi.FRAME), abi.LINK) else clear-bit(saved, abi.FRAME)
 
-fn others-slot() -> Int = record-slot() - object-bytes / 8 - bit-count(others-saved())
+fn others-slot() -> Int =
+  if borrow-frame then frame / 8 - bit-count(saved) else record-slot() - max(object-bytes, before-saves) / 8 - bit-count(others-saved())
 
 # The other saved registers to their slots (`keeping`) or back from them, two
 # of a kind at a time where the machine can.
@@ -109,14 +157,49 @@ fn probe-interval() -> Int = 4096
 
 fn probe(bytes: Int) {
   if bytes > probe-interval() {
-    var down = 0
-    while bytes - down > probe-interval() {
-      lower.grow-stack(probe-interval())
-      lower.probe-stack()
-      down = down + probe-interval()
+    let pages = (bytes - 1) / probe-interval()
+    # Keep small prologues straight-line. For a large frame, generate a
+    # counted loop, so compilation and code size are independent of how
+    # many pages the function touches.
+    if pages > 3 {
+      lower.probe-pages(pages)
+    } else {
+      for n in 0..pages {
+        lower.grow-stack(probe-interval())
+        lower.probe-stack()
+      }
     }
-    lower.shrink-stack(down)
+    lower.shrink-stack(pages * probe-interval())
   }
+}
+
+# The integer-only callee-save set of x86-64 SysV can use push/pop.
+# The lowest numbered register still lives in the first save slot.
+fn packed-saves?() -> Bool = abi.RETURN-SLOTS == 1 and (object-bytes == 0 or borrow-frame or before-saves > 0)
+
+fn push-saved(rest: Word) {
+  if rest != word(0) {
+    let r = lowest-bit(rest)
+    push-saved(clear-bit(rest, r))
+    lower.push-register(marker(r))
+  }
+}
+
+fn pop-saved() {
+  var rest = others-saved()
+  while rest != word(0) {
+    let r = lowest-bit(rest)
+    lower.pop-register(marker(r))
+    rest = clear-bit(rest, r)
+  }
+}
+
+# An over-aligned SysV memory argument needs an aligned call-time stack
+# even if our caller provided only 16 bytes of alignment. Keep the frame
+# at its original base, and lower just the outgoing area, including after
+# dynamic stack allocations. Its size is a multiple of the same alignment.
+fn align-arguments() {
+  if room-unit > 0 and abi.RETURN-SLOTS == 1 { lower.align-arguments(room-unit * 8) }
 }
 
 fn enter() {
@@ -124,20 +207,45 @@ fn enter() {
   # It comes from no place in the source: what the instruction before it in
   # the code came from is no reason for a debugger to stop here.
   emitting-from = 0
-  probe(frame)
-  if keeps-record?() { lower.open-record(record-slot() * 8) } else { lower.grow-stack(frame) }
-  others(true)
-  if dynamic { lower.base-from-stack(marker(abi.BASE)) }
+  # The same caller SP must be used for signing and authentication.
+  # Keep the pair with the frame, including when only one path opens it.
+  if return-signing != 0 and keeps-record?() { lower.sign-link(return-signing & 3) }
+  let bytes = frame + max(0, room-unit * 8 - 16)
+  # Establish rbp before moving rsp through a large frame. This makes
+  # the frame chain usable throughout the probe loop, and lets a debugger
+  # recognize the prologue. Pushing rbp already touches the first slot.
+  if packed-saves?() and keeps-record?() {
+    lower.open-record(0)
+    probe(bytes - 8)
+    if before-saves > 0 { lower.grow-stack(before-saves) }
+  } else { probe(bytes) }
+  if packed-saves?() {
+    push-saved(others-saved())
+    if others-slot() > 0 { lower.grow-stack(others-slot() * 8) }
+  } else {
+    if keeps-record?() { lower.open-record(record-slot() * 8) } else { lower.grow-stack(frame) }
+    others(true)
+  }
+  if dynamic { lower.base-from-stack(marker(anchor())) }
+  align-arguments()
 }
 
 fn leave() {
   let sp = marker(abi.STACK)
   # The stack pointer back to where the frame is, before anything is read from it.
-  if dynamic { lower.stack-from-base(marker(abi.BASE)) }
+  if dynamic { lower.stack-from-base(marker(anchor())) }
+  if packed-saves?() {
+    if others-slot() > 0 { lower.shrink-stack(others-slot() * 8) }
+    pop-saved()
+    if before-saves > 0 { lower.shrink-stack(before-saves) }
+    if keeps-record?() { lower.pop-register(marker(abi.FRAME)) }
+    return
+  }
   others(false)
   if keeps-record?() {
     if abi.LINK >= 0 { lower.from-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, record-slot()) }
     else { lower.from-frame(marker(abi.FRAME), sp, record-slot()) }
   }
   lower.shrink-stack(frame)
+  if return-signing != 0 and keeps-record?() { lower.auth-link(return-signing & 3) }
 }

@@ -20,7 +20,7 @@ fn extra(v: Node, deep: Int) -> Int {
   cost
 }
 
-fn choose(r: Node) {
+fn choose(r: Node, empty-only: Bool) {
   if r.arity != 2 { return }
   let a = r.in(0)
   let b = r.in(1)
@@ -32,12 +32,12 @@ fn choose(r: Node) {
   var cost = 0
   for u in users(r) {
     if u is PHI and u.in(0) == r {
-      if u.bits > 64 { return }
+      if empty-only or u.bits > 64 { return }
       phis.push(u)
       cost = cost + extra(u.in(1), 2) + extra(u.in(2), 2)
     }
   }
-  if phis.len == 0 or phis.len > 2 or cost > 2 { return }
+  if (phis.len == 0 and not cfg.on?(51)) or phis.len > 2 or cost > 2 { return }
   let yes = if a is TRUE then 1 else 2
   for p in phis {
     let pick = ir.cond!(mut graph, p.type, test.in(1), p.in(yes), p.in(3 - yes))
@@ -53,9 +53,249 @@ fn choose(r: Node) {
   chosen = chosen + 1
 }
 
+# Keep the cheap exit from a loop cheap. A return that only joins
+# two paths to perform a single operation can do it on the paths
+# themselves. A constant arriving on one path then folds, and the
+# other path can keep a loop-carried result in a saved register.
+fn split-return(ret: Node) {
+  if ret.arity != 2 { return }
+  let r = ret.in(0)
+  if not (r is REGION) or r.arity != 2 { return }
+  let v = ret.in(1)
+  if v.uses != 1 or not (v is ADD or v is SUB or v is AND or v is OR or v is XOR or v is MUL) { return }
+  var phis: [Node] = []
+  var constant = false
+  for p in users(r) {
+    if p != ret {
+      if not (p is PHI) or p.uses != 1 or (p != v.in(0) and p != v.in(1)) { return }
+      if p.in(1) is CONST or p.in(2) is CONST { constant = true }
+      phis.push(p)
+    }
+  }
+  if not constant { return }
+  for way in 0..2 {
+    let value = copy(v)
+    let out = copy(ret)
+    grow-nodes()
+    for j in 0..2 {
+      let x = v.in(j)
+      if x is PHI and x.in(0) == r { set-input(value, j, x.in(way + 1)) }
+    }
+    set-input(out, 0, r.in(way))
+    set-input(out, 1, value)
+  }
+  drop(ret)
+  drop(v)
+  for p in phis { drop(p) }
+  drop(r)
+  chosen = chosen + 1
+}
+
+# If the last value chosen by an if has gone away, the two empty
+# paths now share all their work. Remove the branch before analyzing
+# loop headers, but leave real choices for the normal selection pass.
+fn prune() -> Int {
+  if not cfg.on?(51) { return 0 }
+  let was = chosen
+  for n in Node { if not n.dead and n is REGION { choose(n, true) } }
+  chosen - was
+}
+
+# The three possible integer orderings, in bits 0, 1 and 2. A
+# comparison with its operands swapped exchanges less and greater.
+fn outcomes(c: Node, reversed: Bool) -> Int {
+  if c is EQ { return 2 }
+  if c is NE { return 5 }
+  if c is LT or c is ULT { return if reversed then 4 else 1 }
+  if c is LE or c is ULE { return if reversed then 6 else 3 }
+  0
+}
+
+fn compare-on(v: Node, test: Node, truth: Int) -> Int {
+  let before = outcomes(test, false)
+  if before == 0 or outcomes(v, false) == 0 { return -1 }
+  let reversed = v.in(0) == test.in(1) and v.in(1) == test.in(0)
+  if not reversed and (v.in(0) != test.in(0) or v.in(1) != test.in(1)) { return -1 }
+  let after = outcomes(v, reversed)
+  # Changing signedness can reverse an ordering but preserves equality.
+  # If either test is equality only, its answer still applies.
+  if before != 2 and before != 5 and after != 2 and after != 5 and
+     (v is ULT or v is ULE) != (test is ULT or test is ULE) { return -1 }
+  let possible = if truth == 1 then before else 7 - before
+  if (possible & after) == 0 { return 0 }
+  if (possible & after) == possible { return 1 }
+  -1
+}
+
+# Is v nonzero on this incoming edge? An earlier comparison may
+# already have decided the answer. Look through boolean conversions
+# emitted for short-circuit operators. -1 means it is unknown.
+fn truth-on(v: Node, edge: Node, depth: Int) -> Int {
+  if v is CONST { return if v.payload == word(0) then 0 else 1 }
+  if depth <= 0 { return -1 }
+  if v is ZEXT or v is SEXT { return truth-on(v.in(0), edge, depth - 1) }
+  if v is XOR and v.in(1) is CONST and v.in(1).payload == word(1) and
+      v.in(0) is ZEXT and v.in(0).in(0).type == ir.T-BOOL {
+    let bit = truth-on(v.in(0), edge, depth - 1)
+    return if bit < 0 then -1 else 1 - bit
+  }
+  if not (edge is TRUE or edge is FALSE) or not (edge.in(0) is IF) { return -1 }
+  let test = edge.in(0).in(1)
+  let truth = if edge is TRUE then 1 else 0
+  if v == test { return truth }
+  if (test is EQ or test is NE) and v == test.in(0) and test.in(1) is CONST and test.in(1).payload == word(0) {
+    return if test is EQ then 1 - truth else truth
+  }
+  compare-on(v, test, truth)
+}
+
+# A second branch may be completely decided by the edge leading
+# to it. Only change this use, leaving other uses of the predicate alone.
+fn decided(test: Node) {
+  let edge = test.in(0)
+  if not (edge is TRUE or edge is FALSE) or test.in(1) is CONST { return }
+  let result = truth-on(test.in(1), edge, 4)
+  if result < 0 { return }
+  let c = ir.make-const!(mut graph, ir.T-BOOL, word(result))
+  grow-nodes()
+  set-input(test, 1, c)
+  chosen = chosen + 1
+}
+
+# One value reaches a join which does nothing except test that value.
+# Send an incoming edge that already knows the result straight to its
+# destination. Only the other edge needs the test, with its own input.
+# Every operation leading up to either edge still runs where it did.
+fn bypass-test(test: Node) {
+  let r = test.in(0)
+  if not (r is REGION) or r.arity != 2 or r.uses != 2 or test.uses != 2 { return }
+  let c = test.in(1)
+  var phi = c
+  if (c is NE or c is EQ) and c.in(1) is CONST and c.in(1).payload == word(0) and c.uses == 1 {
+    phi = c.in(0)
+  }
+  if not (phi is PHI) or phi.in(0) != r or phi.uses != 1 or phi.float { return }
+  for k in 0..2 {
+    let edge = r.in(k)
+    let result = truth-on(phi.in(k + 1), edge, 4)
+    if result >= 0 {
+      let taken = (result == 1) != (c is EQ)
+      let side = first u in users(test): (taken and u is TRUE) or (not taken and u is FALSE)
+      if side == none { return }
+      let join = ir.region!(mut graph, 2)
+      grow-nodes()
+      loops.follow(side, join)
+      set-input(join, 0, edge)
+      set-input(join, 1, side)
+      set-input(test, 0, r.in(1 - k))
+      replace-uses(phi, phi.in(2 - k))
+      drop(phi)
+      drop(r)
+      chosen = chosen + 1
+      return
+    }
+  }
+}
+
+# When only the low bits of a result survive, the corresponding high
+# bits of its operands are irrelevant for these operations. For SHL
+# this also holds for the count: shifts use it modulo the word size,
+# and we always retain at least eight bits. Divide the search budget
+# among users to bound the work on diamonds, cycles and long chains.
+fn low-only(v: Node, bits: Int, budget: Int) -> Bool {
+  if v.uses == 0 or v.uses > budget { return false }
+  for u in users(v) {
+    let cuts = (u is TRUNC and u.bits <= bits) or
+               (u is AND and u.in(1) is CONST and (u.in(1).payload >> word(bits)) == word(0))
+    if not cuts {
+      if not (u is ADD or u is SUB or u is MUL or u is NEG or u is AND or u is OR or
+              u is XOR or u is SHL or u is PHI or u is COND or u is TRUNC) { return false }
+      if not low-only(u, bits, (budget - 1) / v.uses) { return false }
+    }
+  }
+  true
+}
+
+# CIR maintains narrow integers as extended words. A later narrowing
+# can make an earlier extension redundant, even across arithmetic.
+fn prune-high(v: Node) {
+  var value: Node = none
+  var width = 32
+  if (v is SEXT or v is ZEXT) and v.in(0) is TRUNC {
+    value = v.in(0).in(0)
+    width = v.in(0).bits
+  } else if v is AND and v.in(1) is CONST {
+    let k = v.in(1).payload
+    if k == word(255) { width = 8 }
+    else if k == word(65535) { width = 16 }
+    else if k != word(4294967295) { return }
+    value = v.in(0)
+  } else { return }
+  if width < 8 or value.type != v.type or not low-only(v, width, 8) { return }
+  replace-uses(v, value)
+  drop(v)
+  chosen = chosen + 1
+}
+
 fn run() -> Int {
   if not cfg.on?(13) { return 0 }
   let was = chosen
-  for n in Node { if not n.dead and n is REGION { choose(n) } }
+  if cfg.on?(60) {
+    for n in Node {
+      if not n.dead and n is IF {
+        if cfg.on?(62) { decided(n) }
+        bypass-test(n)
+      }
+    }
+  }
+  for n in Node {
+    if not n.dead {
+      if n is REGION { choose(n, false) }
+      else if n is SEXT or n is ZEXT or n is AND { prune-high(n) }
+    }
+  }
+  for n in Node { if not n.dead and n is RETURN { split-return(n) } }
   chosen - was
+}
+
+# A null check often forwards null on the empty arm and loads a
+# field on the other. Keep the tested value in the register that
+# already contains the constant on the equal arm. The empty edge
+# can then be a direct branch to the join.
+fn known-input(p: Node, k: Int) {
+  let side = p.in(0).in(k - 1)
+  if not (side is TRUE or side is FALSE) or not (side.in(0) is IF) { return }
+  let test = side.in(0).in(1)
+  if not ((side is TRUE and test is EQ) or (side is FALSE and test is NE)) { return }
+  let x = test.in(0)
+  if not x.float and x.type == p.type and test.in(1) == p.in(k) and not (x is CONST) and
+     not (x is LOAD and x.uses == 2) { set-input(p, k, x) }
+}
+
+# Promotion creates a phi per local. In particular a computed goto can
+# carry both the opcode and the table index through all the same edges.
+# Intern equal inputs once before scheduling. A collision can only miss
+# a merge, and even a large dispatch takes linear time in its input edges.
+column candidate: Node -> Node
+tally merged: Int
+
+fn merge-phis() {
+  if debugging or not cfg.on?(58) { return }
+  for p in Node {
+    if not p.dead and p is PHI and p.arity > 1 {
+      var hash = int(p.in(0))
+      for k in 1..p.arity {
+        if p.in(k) is CONST and p.in(0) is REGION and cfg.on?(62) { known-input(p, k) }
+        hash = (hash * 31 + int(p.in(k))) & 2147483647
+      }
+      let slot: Node = id(1 + hash % Node.count)
+      let q = slot.candidate
+      if q != none and p.type == q.type and p.arity == q.arity and
+          (all k in 0..p.arity: p.in(k) == q.in(k)) {
+        replace-uses(p, q)
+        drop(p)
+        merged = merged + 1
+      } else { slot.candidate = p }
+    }
+  }
 }

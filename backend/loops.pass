@@ -8,6 +8,7 @@
 pass in unit
 use cfg as cfg
 use blocks as blocks
+use forward as forward
 
 column member: Block -> Int            # == `serial`: in the loop in hand
 column touched: Block -> Bool          # changed by a turn since blocks were last found
@@ -241,11 +242,36 @@ fn reads-counter?(n: Node, next: Bool, deep: Int) -> Bool {
   any i in inputs(n): i != none and reads-counter?(i, next, deep - 1)
 }
 
+# For a test that reads memory, keep the read at the test. The first
+# read is on entry and later ones follow the whole body, including any
+# writes or calls. The read and its comparison have no other users.
+fn turn-test(test: Node, edge: Node, k: Int) -> Node {
+  let c = test.in(1)
+  let read = test.in(0)
+  if not (read is LOAD) { return ir.if!(mut graph, edge, with(c, k)) }
+  let addr = with(read.in(1), k)
+  let value = ir.load-node!(mut graph, read.type, word(0), edge, addr)
+  let cmp = copy(c)
+  grow-nodes()
+  for i in 0..2 {
+    set-input(cmp, i, if c.in(i) == read then value else with(c.in(i), k))
+  }
+  ir.if!(mut graph, value, cmp)
+}
+
 fn turn(h: Block) {
   let l = h.head
   if l.arity != 2 or h.touched or not one-way-in?(h) { return }
-  let test = cfg.follower(l)
+  let top = cfg.follower(l)
+  if top == none { return }
+  let test = if top is LOAD then cfg.follower(top) else top
   if test == none or not (test is IF) { return }
+  if top is LOAD {
+    let c = test.in(1)
+    if top.payload != 0 or top.uses != 2 or c.uses != 1 or top.float or debugging or
+       not (c is EQ or c is NE or c is LT or c is LE or c is ULT or c is ULE) or
+       (c.in(0) != top and c.in(1) != top) { return }
+  }
   let yes = first u in users(test): u is TRUE
   let no = first u in users(test): u is FALSE
   if yes == none or no == none { return }
@@ -265,6 +291,7 @@ fn turn(h: Block) {
   # where the loop would then begin with a load that need not be made again.
   let ends = (back is TRUE or back is FALSE) and (any u in users(back.in(0)): (u is TRUE or u is FALSE) and u != back and u.block-of != none and u.block-of.member != loop-serial)
   if ends {
+    if top is LOAD { return }
     let last = back.in(0)
     if not reads-phi?(test.in(1), 6) { return }
     if last == test { if reads-next?(last.in(1), 6) { return } }
@@ -281,16 +308,16 @@ fn turn(h: Block) {
     if of-loop?(u) and not spread(u) { return }
   }
   # Each test, and each value read outside, is computed over again: only a little may be.
-  if weight(test.in(1), 6) > 8 { return }
+  if weight(test.in(1), 6) > 8 or (top is LOAD and weight(top.in(1), 6) > 4) { return }
   way-walk = way-walk + 1
   for i in 0..use-of.len {
     if not clear-way?(use-at[i]) or weight(use-of[i].in(use-slot[i]), 6) > 12 { return }
   }
   # The two tests, and where they leave to.
-  let first-test = ir.if!(mut graph, l.in(0), with(test.in(1), 1))
-  let last-test = ir.if!(mut graph, back, with(test.in(1), 2))
-  let enter = if stay-true then ir.true!(mut graph, first-test) else ir.false!(mut graph, first-test)
-  let skip = if stay-true then ir.false!(mut graph, first-test) else ir.true!(mut graph, first-test)
+  let top-test = turn-test(test, l.in(0), 1)
+  let last-test = turn-test(test, back, 2)
+  let enter = if stay-true then ir.true!(mut graph, top-test) else ir.false!(mut graph, top-test)
+  let skip = if stay-true then ir.false!(mut graph, top-test) else ir.true!(mut graph, top-test)
   let again = if stay-true then ir.true!(mut graph, last-test) else ir.false!(mut graph, last-test)
   let done = if stay-true then ir.false!(mut graph, last-test) else ir.true!(mut graph, last-test)
   loop-after = ir.region!(mut graph, 2)
@@ -317,6 +344,7 @@ fn turn(h: Block) {
   # The old test's condition goes with it if nothing else reads it: else it
   # would stay a use of the loop's values that nothing needs.
   if old-cond.uses == 0 and not pinned?(old-cond) { drop(old-cond) }
+  if top is LOAD { drop(top) }
   for b in h.loop-blocks { b.touched = true }
   loop-exit.touched = true
   for p in h.preds { p.touched = true }
@@ -511,6 +539,85 @@ fn part(h: Block) {
 
 # ---------------------------------------------------------------- what a branch taken says
 
+# A folded comparison must be true everywhere it is consumed. Follow
+# free value nodes up to their control uses, including the incoming edge
+# of each phi. Give up on large or shared expression trees.
+state use-budget: Int
+fn common-use(n: Node) -> Block {
+  var meet: Block = none
+  for e in edges(n) {
+    if use-budget <= 0 { return none }
+    use-budget = use-budget - 1
+    let u = edge-user(e)
+    let at = if pinned?(u) then use-block(u, edge-slot(e)) else common-use(u)
+    if at == none { return none }
+    meet = cfg.join(meet, at)
+  }
+  meet
+}
+
+# A signed integer carried in a wider register is nonnegative when
+# its unsigned representation is below the original sign bit. Check
+# every input of a phi, including every back edge.
+fn signed-word?(n: Node, bits: Int) -> Bool {
+  if n is SEXT { return n.in(0).bits <= bits }
+  if not (n is CONST) { return false }
+  let top = 1 << (bits - 1)
+  int(n.payload) >= 0 - top and int(n.payload) < top
+}
+
+fn positive-range?(x: Node, bound: Node) -> Bool {
+  if not (bound is ULT) or not (bound.in(1) is CONST) { return false }
+  let limit = int(bound.in(1).payload)
+  if limit <= 0 { return false }
+  let a = bound.in(0)
+  if a == x { return x.bits == 64 or limit <= 1 << (x.bits - 1) }
+  if not (a is AND) or a.in(0) != x or not (a.in(1) is CONST) { return false }
+  let mask = int(a.in(1).payload)
+  var bits = 0
+  if mask == 255 { bits = 8 } else if mask == 65535 { bits = 16 } else if mask == 4294967295 { bits = 32 }
+  if bits == 0 or x.bits <= bits or limit > 1 << (bits - 1) { return false }
+  if not (x is PHI) { return signed-word?(x, bits) }
+  for i in 1..x.arity { if not signed-word?(x.in(i), bits) { return false } }
+  true
+}
+
+# A strict bound guarding the body also proves its inclusive form.
+# An assertion can ask whether x <= y is known, then test y < x on
+# the failure path. Prove both forms using their own control uses.
+fn guarded-bounds() {
+  for c in Node {
+    if not c.dead and (c is LE or c is LT or c is ULE or c is ULT) {
+      let inclusive = c is LE or c is ULE
+      let signed = c is LE or c is LT
+      let x = if inclusive then c.in(0) else c.in(1)
+      let y = if inclusive then c.in(1) else c.in(0)
+      use-budget = 48
+      var b = common-use(c)
+      var steps = 64
+      while b != none and b != cfg.entry() and steps > 0 {
+        let h = b.head
+        if h is TRUE or h is FALSE {
+          let g = h.in(0).in(1)
+          let strict = if signed then g is LT else g is ULT
+          let weak = if signed then g is LE else g is ULE
+          if (h is TRUE and signed and x is CONST and x.payload == word(0) and positive-range?(y, g)) or
+              ((strict or weak) and ((h is TRUE and x == g.in(0) and y == g.in(1)) or
+                                     (h is FALSE and x == g.in(1) and y == g.in(0)))) {
+            let k = ir.make-const!(mut graph, c.type, if inclusive then word(1) else word(0))
+            grow-nodes()
+            replace-uses(c, k)
+            drop(c)
+            break
+          }
+        }
+        b = b.idom
+        steps = steps - 1
+      }
+    }
+  }
+}
+
 # The uses of `x` that stay where they are, in the order of the blocks they are
 # in: those in a block and the blocks it dominates are then together. (A value
 # tested for one constant after another is asked about as many times, each time
@@ -557,6 +664,40 @@ fn known-in(b: Block, x: Node, k: Node) {
   learned = learned + matches.len
 }
 
+# A switch often operates on a widened value, and a check in a case
+# may view the original bits with a different signedness. Rebuild only
+# the chain of casts used by the local check, preserving other uses.
+fn cast-at(n: Node, x: Node, k: Node) -> Node {
+  if n == x { return k }
+  if (x is ZEXT or x is SEXT) and n == x.in(0) and n.bits < x.bits {
+    return ir.trunc!(mut graph, n.type, k)
+  }
+  if not (n is SEXT or n is ZEXT or n is TRUNC or n is BITCAST) { return none }
+  let a = cast-at(n.in(0), x, k)
+  if a == none { return none }
+  let r = copy(n)
+  grow-nodes()
+  set-input(r, 0, a)
+  r
+}
+
+fn check-in(b: Block, x: Node, k: Node) {
+  if not (b.last is IF) { return }
+  let c = b.last.in(1)
+  if not (c is EQ or c is NE or c is ULT or c is LT or c is ULE or c is LE) { return }
+  for i in 0..2 {
+    let v = cast-at(c.in(i), x, k)
+    if v != none {
+      let local = copy(c)
+      grow-nodes()
+      set-input(local, i, v)
+      set-input(b.last, 1, local)
+      learned = learned + 1
+      return
+    }
+  }
+}
+
 # The side of a test of whether a value is some constant on which it is, and
 # the case of a switch, say what the value is from there on.
 fn learn(b: Block) {
@@ -569,7 +710,9 @@ fn learn(b: Block) {
     }
   } else if h is CASE {
     let x = h.in(0).in(1)
-    known-in(b, x, ir.make-const!(mut graph, x.type, h.payload))
+    let k = ir.make-const!(mut graph, x.type, h.payload)
+    known-in(b, x, k)
+    check-in(b, x, k)
   }
 }
 
@@ -606,14 +749,66 @@ fn offset(a: Node) -> Int =
 fn apart?(s: Node, l: Node) -> Bool {
   let x = base(s.in(1))
   let y = base(l.in(1))
-  if x == y {
-    return offset(s.in(1)) + type-bytes(s.in(2).type) <= offset(l.in(1)) or offset(l.in(1)) + type-bytes(l.type) <= offset(s.in(1))
-  }
-  x is SLOT and y is SLOT
+  let m = type-bytes(s.in(2).type)
+  let n = type-bytes(l.type)
+  if x == y { return forward.disjoint?(offset(s.in(1)), m, offset(l.in(1)), n) }
+  (x is SLOT and y is SLOT) or forward.distinct?(x, offset(s.in(1)), m, y, offset(l.in(1)), n) or
+    forward.fields-apart?(x, offset(s.in(1)), m, y, offset(l.in(1)), n)
 }
 
 # A call of a routine known only to read memory.
 fn quiet?(n: Node) -> Bool = n is CALL and n.in(1) is SYMBOL and reads-only(n.in(1).payload)
+
+# Look up a load on the single path entering a loop, including the
+# test that guards its first iteration. Stop at joins and memory effects.
+fn on-entry(at: Node, load: Node) -> Node {
+  var p = at
+  var left = 16
+  while left > 0 {
+    if p is LOAD and p.payload == 0 {
+      if p.in(1) == load.in(1) and p.type == load.type { return p }
+      p = p.in(0)
+    } else if p is TRUE or p is FALSE or p is CASE or p is DEFAULT {
+      p = p.in(0).in(0)
+    } else { return none }
+    left = left - 1
+  }
+  none
+}
+
+# A bounds check immediately inside a rotated loop can duplicate the
+# entry test and the continuation test. Prove it on *each* edge, with
+# that edge's incoming value for every phi, including the first one.
+fn matches-input?(l: Node, x: Node, i: Int, v: Node) -> Bool {
+  if x is PHI and x.in(0) == l { return x.in(i + 1) == v }
+  x == v and steady?(x)
+}
+
+tally folded-guards: Int
+fn folded-guard?() -> Bool = folded-guards > 0
+
+fn check-entry(l: Node, test: Node) {
+  if test == none or not (test is IF) or l.arity != 2 { return }
+  let c = test.in(1)
+  if not (c is LT or c is ULT or c is LE or c is ULE) { return }
+  var yes = false
+  for i in 0..2 {
+    var edge = l.in(i)
+    while edge is LOAD { edge = edge.in(0) }
+    if not (edge is TRUE or edge is FALSE) { return }
+    if i == 0 { yes = edge is TRUE }
+    if (edge is TRUE) != yes { return }
+    let guard = edge.in(0).in(1)
+    if not ((c is LT and guard is LT) or (c is ULT and guard is ULT) or
+            (c is LE and guard is LE) or (c is ULE and guard is ULE)) { return }
+    if not matches-input?(l, c.in(0), i, guard.in(0)) or
+       not matches-input?(l, c.in(1), i, guard.in(1)) { return }
+  }
+  let k = ir.make-const!(mut graph, c.type, if yes then word(1) else word(0))
+  grow-nodes()
+  set-input(test, 1, k)
+  folded-guards = folded-guards + 1
+}
 
 fn hoist(h: Block) {
   let l = h.head
@@ -629,25 +824,31 @@ fn hoist(h: Block) {
     while c != none {
       if c is STORE { stores.push(c) }
       else if c is CALL and not quiet?(c) { unknown = true }
-      else if c is COPY or c is FILL or c is ATOMIC-STORE or c is RESERVE or c is RELEASE or c is X87 or c is TAILCALL or cfg.update?(c) { unknown = true }
+      else if c is TAILCALL or cfg.clobbers-memory?(c) { unknown = true }
       c = if cfg.chain?(c) then cfg.follower(c) else none
     }
   }
   if unknown { return }
   # The loads at the head of the loop are made every time the loop is entered.
   var c = cfg.follower(l)
-  while c != none and c is LOAD {
+  while c != none and (c is LOAD or (cfg.on?(49) and c is STORE and c.payload == 0)) {
     let next = cfg.follower(c)
-    if c.payload == 0 and steady?(c.in(1)) and (all s in stores: apart?(s, c)) {
-      follow(c, c.in(0))
-      set-input(c, 0, l.in(0))
-      set-input(l, 0, c)
-      c.block-of = before
-      c.steady = loop-serial
+    if c is LOAD and c.payload == 0 and steady?(c.in(1)) and (all s in stores: apart?(s, c)) {
+      let prior = if cfg.on?(54) then on-entry(l.in(0), c) else none
+      if prior != none {
+        forward.replace(c, prior)
+      } else {
+        follow(c, c.in(0))
+        set-input(c, 0, l.in(0))
+        set-input(l, 0, c)
+        c.block-of = before
+        c.steady = loop-serial
+      }
       hoisted = hoisted + 1
     }
     c = next
   }
+  if cfg.on?(54) { check-entry(l, c) }
 }
 
 # ---------------------------------------------------------------- loads made of what was written the round before
@@ -663,12 +864,19 @@ fn held(c: Node, l: Node) -> Node {
   while x != l and steps < 64 {
     steps = steps + 1
     if x is TRUE or x is FALSE or x is CASE or x is DEFAULT { x = x.in(0).in(0) }
+    else if cfg.pure-choice?(x) { x = x.in(0).in(0).in(0) }
     else if x is STORE and x.payload == 0 {
       if x.in(1) == c.in(1) and x.in(2).type == c.type { return x.in(2) }
       if not apart?(x, c) { return none }
       x = x.in(0)
     } else if x is LOAD and x.payload == 0 {
       if x.in(1) == c.in(1) and x.type == c.type { return x }
+      x = x.in(0)
+    } else if x is LOAD and cfg.on?(52) and
+        forward.distinct?(base(x.in(1)), offset(x.in(1)), type-bytes(x.type),
+                          base(c.in(1)), offset(c.in(1)), type-bytes(c.type)) {
+      # This volatile read remains on every iteration. It cannot change
+      # the ordinary memory of a different local object.
       x = x.in(0)
     } else if quiet?(x) { x = x.in(0) }
     else { return none }
@@ -696,10 +904,15 @@ fn carry(h: Block) {
   if before.member == loop-serial { return }
   var room = 12
   for u in users(l) { if u is PHI { room = room - 1 } }
+  stores.clear()
   var c = cfg.follower(l)
-  while c != none and c is LOAD {
+  while c != none and (c is LOAD or (cfg.on?(52) and c is STORE and c.payload == 0 and stores.len < 16)) {
     let next = cfg.follower(c)
-    let v = if room > 0 and c.payload == 0 and steady?(c.in(1)) then held(c, l) else none
+    if c is STORE { stores.push(c) }
+    # A first load moved ahead of a prefix of stores must see the same
+    # bytes. The backedge value is subject to the same condition.
+    let v = if c is LOAD and room > 0 and c.payload == 0 and steady?(c.in(1)) and
+      (all s in stores: apart?(s, c)) then held(c, l) else none
     if v != none {
       let first = ir.load-node!(mut graph, c.type, word(0), l.in(0), c.in(1))
       let p = ir.phi!(mut graph, c.type, l, 2)
@@ -886,6 +1099,46 @@ fn round() -> Int {
   turned + hoisted + carried + parted + reduced - was
 }
 
+# A cast back to the machine word is redundant when every value of
+# (counter << scale) + delta already fits. Check the exact control edge
+# that supplies the phi's next value. A test elsewhere in the loop need
+# not dominate that edge.
+fn widen-index(n: Node) {
+  let t = n.in(0)
+  if n.bits != 64 or not (t is TRUNC) or t.bits > 32 or t.in(0).type != n.type { return }
+  var p = t.in(0)
+  var delta = 0
+  var scale = 0
+  if p is ADD and p.in(1) is CONST {
+    delta = int(p.in(1).payload)
+    if delta < -2147483648 or delta > 2147483647 { return }
+    p = p.in(0)
+  }
+  if p is SHL and p.in(1) is CONST {
+    scale = int(p.in(1).payload)
+    if scale < 0 or scale > 30 { return }
+    p = p.in(0)
+  }
+  if not (p is PHI) or p.arity != 3 or not (p.in(0) is LOOP) or not (p.in(1) is CONST) { return }
+  let next = p.in(2)
+  if not (next is ADD) or next.in(0) != p or not (next.in(1) is CONST) { return }
+  let back = p.in(0).in(1)
+  if not (back is TRUE) or not (back.in(0) is IF) { return }
+  let c = back.in(0).in(1)
+  if not (c is LT or c is ULT) or c.in(0) != next or not (c.in(1) is CONST) { return }
+  let start = int(p.in(1).payload)
+  let stop = int(c.in(1).payload)
+  let step = int(next.in(1).payload)
+  # Nonnegative 31-bit operands ensure the 64-bit step cannot wrap;
+  # the same bounds keep the proof's own arithmetic in range.
+  if start < 0 or stop <= start or stop > 2147483647 or step <= 0 or step > 2147483647 { return }
+  let limit = if n is SEXT then 1 << (t.bits - 1) else 1 << t.bits
+  let low = if n is SEXT then 0 - limit else 0
+  if (start << scale) + delta >= low and ((stop - 1) << scale) + delta < limit {
+    replace-uses(n, t.in(0))
+  }
+}
+
 fn any-loop?() -> Bool = any n in Node: not n.dead and (n is LOOP or n is REGION)
 
 # Round after round, finding the blocks again each time, until a round changes
@@ -899,6 +1152,9 @@ fn run() {
     cfg.build()
     changed = round()
     rounds = rounds + 1
+  }
+  if cfg.on?(18) {
+    for n in Node { if not n.dead and (n is SEXT or n is ZEXT) { widen-index(n) } }
   }
   start-over()
 }

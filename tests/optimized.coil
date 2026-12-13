@@ -68,10 +68,13 @@
 (defstruct Loaded [(at u64) (words (ArrayList u32))])
 
 (defn compiled [(f (mut cir/Func))] (-> Loaded)
+  (compiled-in (mut f) (primitive/cast (ptr machine/Module) 0)))
+
+(defn compiled-in [(f (mut cir/Func)) (m (ptr machine/Module))] (-> Loaded)
   (let [(mut out) (machine/compiled-none)
         fp (primitive/cast (ptr cir/Func) f)]
     (cir/finish! fp)
-    (machine/compile-to! (primitive/cast (ptr machine/Module) 0) (machine/settings-read) fp
+    (machine/compile-to! m (machine/settings-read) fp
                          (primitive/cast (ptr asm/Asm) 0) 0 (: 2 i32) -1 false (mut out))
     (when (!= (len (.reloc-at out)) 0) (panic "optimized: the code refers to symbols"))
     (let [(mut words) (ArrayList::new [u32] (malloc-allocator))
@@ -455,7 +458,9 @@
 (defn in-loops [(c Loaded) (loads bool)] (-> i64)
   (let [words (.words c)
         (mut n) 0]
-    (for i (range 0 (len words))
+    ; Arguments to shaped are evaluated on every target. Unrelated
+    ; x86 bytes can look like an out-of-range AArch64 branch.
+    (for i (range 0 (if (aarch64?) (len words) 0))
       (let [w (get words i)
             jump (= (& w (: 0xFC000000 u32)) (: 0x14000000 u32))
             branch (= (& w (: 0xFF000010 u32)) (: 0x54000000 u32))
@@ -1146,7 +1151,11 @@
         (if (or long (= first 233))
             (let [raw (+ (+ (byte-at c at) (<< (byte-at c (+ at 1)) 8)) (+ (<< (byte-at c (+ at 2)) 16) (<< (byte-at c (+ at 3)) 24)))]
               (+ (+ at 4) (if (>= raw 2147483648) (- raw 4294967296) raw)))
-            -1))))
+            ; Short conditional (70..7f) and unconditional (eb) jumps.
+            (if (or (= first 235) (= (& first 240) 112))
+                (let [raw (byte-at c at)]
+                  (+ (+ i 2) (if (>= raw 128) (- raw 256) raw)))
+                -1)))))
 
 ;;; Whether at byte I of C two doubles are compared into the flags (fcmp; ucomisd).
 (defn compares? [(c Loaded) (i i64)] (-> bool)
@@ -1229,7 +1238,310 @@
 (defn cold-code [] (-> i64)
   (+ (float-loops) (+ (+ (cold-ways) (slow-way)) (+ (rejoined false) (rejoined true)))))
 
+;;; Returning either of two stack records. An intervening read can see
+;;; the original destination, even through another parameter.
+(defn record-result [(observe bool) (mode i64)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        start (cir/new-block! fp)
+        left (cir/new-block! fp)
+        right (cir/new-block! fp)
+        done (cir/new-block! fp)
+        r (cir/new-var! fp cop/T-I64)]
+    (cir/set-block! fp start)
+    (let [dst (cir/arg! fp cop/T-I64 false)
+          value (cir/arg! fp cop/T-I64 false)
+          alias (cir/arg! fp cop/T-I64 false)
+          zero (cir/iconst! fp 0)]
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 value zero cir/P-NE 0) left right)
+      (cir/set-block! fp left)
+      (let [slot (cir/alloca! fp 16 8)]
+        (cir/store-mem! fp slot value 0 8)
+        (cir/store-mem! fp slot (if observe (cir/load-mem! fp cop/T-I64 alias 0 8 false) (cir/iconst! fp 93)) 8 8)
+        (cir/def-var! fp r slot)
+        (cir/br! fp done))
+      (cir/set-block! fp right)
+      (let [slot (cir/alloca! fp 16 8)]
+        (cir/store-mem! fp slot zero 0 8)
+        (cir/store-mem! fp slot zero 8 8)
+        (cir/def-var! fp r slot)
+        (cir/br! fp done))
+      (cir/set-block! fp done)
+      (let [p (cir/use-var! fp r)]
+        (if (= mode 0)
+            (do (cir/op2! fp cop/OP-MEMCPY cop/T-VOID dst p 16 0)
+                (cir/ret1! fp dst))
+            (do
+              ; Read the fields through the joined pointer. A write after
+              ; the join must prevent using the original second value.
+              (when (= mode 2) (cir/store-mem! fp p dst 8 8))
+              (cir/ret1! fp (cir/op2! fp cop/OP-ADD cop/T-I64
+                               (cir/load-mem! fp cop/T-I64 p 0 8 false)
+                               (cir/load-mem! fp cop/T-I64 p 8 8 false) 0 0))))))
+    (compiled (mut f))))
+
+(defn record-results [] (-> i64)
+  (let [at (primitive/cast i64 (primitive/alloc-static (array i64 4)))
+        bad (primitive/alloc-static i64)]
+    (store! bad 0)
+    (for observe [false true]
+      (let [c (record-result observe 0)]
+        (object! at 37 38 39)
+        (set! bad (+ (load bad) (failed "record destination" (call3 c at 62 at) at)))
+        (set! bad (+ (load bad) (failed "record first field" (cell at 0) 62)))
+        (set! bad (+ (load bad) (failed "record second field" (cell at 1) (if observe 37 93))))
+        (call3 c at 0 at)
+        (set! bad (+ (load bad) (failed "zero record" (| (cell at 0) (cell at 1)) 0)))
+        (set! bad (+ (load bad) (failed "record boundary" (cell at 2) 39))))
+      (object! at 37 38 39)
+      (let [read (record-result observe 1) change (record-result observe 2)]
+        (set! bad (+ (load bad) (failed "joined fields" (call3 read 11 62 at) (if observe 99 155))))
+        (set! bad (+ (load bad) (failed "joined zeros" (call3 read 11 0 at) 0)))
+        (set! bad (+ (load bad) (failed "modified field" (call3 change 11 62 at) 73)))
+        (set! bad (+ (load bad) (failed "modified zero" (call3 change 11 0 at) 11)))))
+    (load bad)))
+
+;;; A dominator can rule out zero and -1. In the unguarded case the
+;;; operation is total even for the most negative dividend.
+(defn division-path [(positive bool)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        start (cir/new-block! fp)
+        skip (cir/new-block! fp)
+        divide (cir/new-block! fp)]
+    (cir/set-block! fp start)
+    (let [x (cir/arg! fp cop/T-I64 false)
+          y (cir/arg! fp cop/T-I64 false)
+          zero (cir/iconst! fp 0)]
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 y zero (if positive cir/P-SLE cir/P-EQ) 0) skip divide)
+      (cir/set-block! fp skip)
+      (cir/ret1! fp (cir/iconst! fp 45))
+      (cir/set-block! fp divide)
+      (cir/ret1! fp (cir/op2! fp cop/OP-SDIV cop/T-I64 x y 0 0)))
+    (compiled (mut f))))
+
+(defn division-paths [] (-> i64)
+  (let [p (division-path true)
+        n (division-path false)
+        least (<< 1 63)]
+    (+ (+ (failed "positive divisor" (call2 p 16 3) 5)
+          (failed "zero divisor" (call2 p 16 0) 45))
+       (+ (failed "negative divisor" (call2 p least -1) 45)
+          (failed "nonzero can still overflow" (call2 n least -1) least)))))
+
+;;; A quotient used to test a product against the signed or unsigned
+;;; limit. A check of x alone cannot establish positivity of y.
+(defn product-branch [(signed bool) (inverse bool) (both bool) (reuse bool)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        start (cir/new-block! fp)
+        second (cir/new-block! fp)
+        divide (cir/new-block! fp)
+        skip (cir/new-block! fp)
+        over (cir/new-block! fp)
+        fits (cir/new-block! fp)]
+    (cir/set-block! fp start)
+    (let [x (cir/arg! fp cop/T-I64 false)
+          y (cir/arg! fp cop/T-I64 false)
+          zero (cir/iconst! fp 0)]
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 x zero (if signed cir/P-SLE cir/P-EQ) 0) skip second)
+      (cir/set-block! fp second)
+      (if both
+          (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 y zero cir/P-SLE 0) skip divide)
+          (cir/br! fp divide))
+      (cir/set-block! fp skip)
+      (cir/ret1! fp (cir/iconst! fp -1))
+      (cir/set-block! fp divide)
+      (let [limit (cir/iconst! fp (if signed 9223372036854775807 -1))
+            q (if reuse
+                  (cir/op2! fp cop/OP-XDIV cop/T-I64 limit x (if signed 0 1) 0)
+                  (cir/op2! fp (if signed cop/OP-SDIV cop/OP-UDIV) cop/T-I64 limit x 0 0))]
+        (if inverse
+            (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 y q (if signed cir/P-SLE cir/P-ULE) 0) fits over)
+            (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 q y (if signed cir/P-SLT cir/P-ULT) 0) over fits)))
+      (cir/set-block! fp over)
+      (cir/ret1! fp (cir/iconst! fp 1))
+      (cir/set-block! fp fits)
+      (cir/ret1! fp (if reuse (cir/op2! fp cop/OP-MUL cop/T-I64 y x 0 0) zero)))
+    (compiled (mut f))))
+
+(defn product-branches [] (-> i64)
+  (let [bad (primitive/alloc-static i64)]
+    (store! bad 0)
+    (for inverse [false true]
+      (let [s (product-branch true inverse true false)
+            u (product-branch false inverse false false)
+            one (product-branch true inverse false false)
+            p (product-branch true inverse true true)
+            q (product-branch false inverse false true)
+            partial (product-branch true inverse false true)]
+        (set! bad (+ (load bad) (failed "guarded product" (call2 p 7 1317624576693539401) 9223372036854775807)))
+        (set! bad (+ (load bad) (failed "guarded overflow" (call2 p 7 1317624576693539402) 1)))
+        (set! bad (+ (load bad) (failed "unsigned product" (call2 q 3 6148914691236517205) -1)))
+        (set! bad (+ (load bad) (failed "unsigned overflow" (call2 q 3 6148914691236517206) 1)))
+        (set! bad (+ (load bad) (failed "zero divisor bypass" (call2 q 0 90) -1)))
+        (set! bad (+ (load bad) (failed "unchecked negative operand" (call2 partial 2 (<< 1 63)) 0)))
+        (set! bad (+ (load bad) (failed "signed at limit" (call2 s 7 1317624576693539401) 0)))
+        (set! bad (+ (load bad) (failed "signed over limit" (call2 s 7 1317624576693539402) 1)))
+        (set! bad (+ (load bad) (failed "signed skipped" (call2 s 7 -1) -1)))
+        (set! bad (+ (load bad) (failed "signed second unchecked" (call2 one 7 (<< 1 63)) 0)))
+        (set! bad (+ (load bad) (failed "unsigned at limit" (call2 u -1 1) 0)))
+        (set! bad (+ (load bad) (failed "unsigned over limit" (call2 u -1 2) 1)))
+        (set! bad (+ (load bad) (failed "unsigned skipped" (call2 u 0 -1) -1)))))
+    (load bad)))
+
+;;; The wrapper's tail call returns to code in its caller. The leaf and
+;;; wrapper have no addresses in the JIT image. Any call left is a
+;;; relocation, which compiled-in rejects before execution.
+(defn one-call! [(fp (ptr cir/Func)) (symbol u32) (x u32) (tail bool)] (-> u32)
+  (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut flags) (ArrayList::new [u32] (malloc-allocator))
+        (mut types) (ArrayList::new [u8] (malloc-allocator))]
+    (push! (mut args) x)
+    (push! (mut flags) 0)
+    (push! (mut types) (cast u8 cop/T-I64))
+    (cir/call! fp symbol (cir/none) (primitive/cast (ptr (ArrayList u32)) (mut args))
+               (primitive/cast (ptr (ArrayList u32)) (mut flags))
+               (primitive/cast (ptr (ArrayList u8)) (mut types)) tail)))
+
+(defn small-wrapper [] (-> i64)
+  (let [(mut m) (machine/module-create)
+        mp (primitive/cast (ptr machine/Module) (mut m))
+        (mut leaf) (cir/Func::new)
+        lp (primitive/cast (ptr cir/Func) (mut leaf))
+        (mut wrapper) (cir/Func::new)
+        wp (primitive/cast (ptr cir/Func) (mut wrapper))
+        (mut caller) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut caller))]
+    (cir/set-block! lp (cir/new-block! lp))
+    (let [x (cir/arg! lp cop/T-I64 false)]
+      (cir/ret1! lp (cir/op2! lp cop/OP-ADD cop/T-I64 x (cir/iconst! lp 7) 0 0)))
+    (cir/finish! lp)
+    (machine/module-add! mp lp (: 1 u32) false true true)
+    (cir/set-block! wp (cir/new-block! wp))
+    (one-call! wp (: 1 u32) (cir/arg! wp cop/T-I64 false) true)
+    (cir/finish! wp)
+    (machine/module-add! mp wp (: 2 u32) false true true)
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [y (one-call! fp (: 2 u32) (cir/arg! fp cop/T-I64 false) false)]
+      (cir/ret1! fp (cir/op2! fp cop/OP-MUL cop/T-I64 y (cir/iconst! fp 3) 0 0)))
+    (let [c (compiled-in (mut caller) mp)]
+      (machine/module-free! mp)
+      (failed "tail call in a wrapper" (call1 c 5) 36))))
+
+;;; A null pointer bypasses the load. When the pointer is valid the
+;;; loaded word, including any high bits, controls the exit. Inverting
+;;; the final comparison must send both paths to the opposite exit.
+(defn guarded-load [(inverse bool)] (-> i64)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        start (cir/new-block! fp)
+        read (cir/new-block! fp)
+        join (cir/new-block! fp)
+        yes (cir/new-block! fp)
+        no (cir/new-block! fp)]
+    (cir/set-block! fp start)
+    (let [p (cir/arg! fp cop/T-I64 false)
+          v (cir/new-var! fp cop/T-I64)
+          zero (cir/iconst! fp 0)]
+      (cir/def-var! fp v p)
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 p zero cir/P-NE 0) read join)
+      (cir/set-block! fp read)
+      (cir/def-var! fp v (cir/load-mem! fp cop/T-I64 p 0 8 false))
+      (cir/br! fp join)
+      (cir/set-block! fp join)
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 (cir/use-var! fp v) zero
+                                (if inverse cir/P-EQ cir/P-NE) 0) yes no)
+      (cir/set-block! fp yes)
+      (cir/ret1! fp (cir/iconst! fp 5))
+      (cir/set-block! fp no)
+      (cir/ret1! fp (cir/iconst! fp 7)))
+    (let [c (compiled (mut f))
+          cell (primitive/alloc-static i64)
+          at (primitive/cast i64 cell)
+          off (if inverse 5 7)]
+      (store! cell 0)
+      (let [bad (+ (failed "no load" (call1 c 0) off) (failed "zero word" (call1 c at) off))]
+        (store! cell 4294967296)
+        (+ bad (failed "high word" (call1 c at) (- 12 off)))))))
+
+;;; Compare signed dwords, then zero the negative differences. The
+;;; INT_MIN lane would survive an unsigned comparison. Use both halves
+;;; of the result so that a scalar operation or a cross-lane borrow fails.
+(defn packed-differences [] (-> i64)
+  (if (aarch64?) 0
+    (let [(mut f) (cir/Func::new)
+          fp (primitive/cast (ptr cir/Func) (mut f))]
+      (cir/set-block! fp (cir/new-block! fp))
+      (let [p (cir/arg! fp cop/T-I64 false)
+            a (cir/load-mem! fp cop/T-V128 p 0 16 false)
+            b (cir/load-mem! fp cop/T-V128 p 16 16 false)
+            positive (cir/op2! fp cop/OP-VCGT32 cop/T-V128 a b 0 0)
+            diff (cir/op2! fp cop/OP-VSUB32 cop/T-V128 a b 0 0)
+            kept (cir/op2! fp cop/OP-VAND cop/T-V128 positive diff 0 0)
+            lo (cir/op1! fp cop/OP-VLOW64 cop/T-I64 kept 0 0)
+            hi (cir/op1! fp cop/OP-VHIGH64 cop/T-I64 kept 0 0)]
+        (cir/ret1! fp (cir/op2! fp cop/OP-ADD cop/T-I64 lo hi 0 0)))
+      (let [c (compiled (mut f))
+            at (primitive/cast i64 (primitive/alloc-static (array i64 4)))]
+        (cell! at 0 0x000100027fff0000)
+        (cell! at 1 0x0020000080000000)
+        (cell! at 2 0x000100017fff0001)
+        (cell! at 3 0x001000007fffffff)
+        (failed "packed differences" (call1 c at) 0x0010000100000000)))))
+
+;;; A module supplies the definitions which can be addressed directly.
+;;; When compiling an individual function, even a strong definition in
+;;; the same assembler may be interposed unless marked local.
+(defn module-addresses [] (-> void)
+  (unless (aarch64?)
+    (let [(mut m) (machine/module-create)
+          mp (primitive/cast (ptr machine/Module) (mut m))
+          none (primitive/cast (ptr machine/Module) 0)
+          (mut ta) (asm/Asm::new)
+          ap (primitive/cast (ptr asm/Asm) (mut ta))
+          def (asm/sym-add-def! ap "def" asm/SEC-TEXT 0 0 (: 1 u8))
+          weak (asm/sym-add-def! ap "weak" asm/SEC-TEXT 0 0 (: 2 u8))
+          ext (asm/sym-add-undef! ap "ext" (: 1 u8))]
+      (when (machine/through-table? ap def mp) (panic "module definition through GOT"))
+      (unless (machine/through-table? ap weak mp) (panic "direct weak definition"))
+      (unless (machine/through-table? ap ext mp) (panic "direct external reference"))
+      (unless (machine/through-table? ap def none) (panic "direct interposable reference"))
+      (set! (.local-address (asm/sym-at ap def)) true)
+      (when (machine/through-table? ap def none) (panic "hidden definition through GOT"))
+      (machine/module-free! mp)
+      (asm/asm-free! ap))))
+
+;;; Truncating the product permits ignoring the high bits of both
+;;; operands. An additional consumer of the same product needs them.
+(defn byte-product [(high bool)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        entry (cir/new-block! fp)]
+    (cir/set-block! fp entry)
+    (let [x (cir/arg! fp cop/T-I64 false)
+          y (cir/arg! fp cop/T-I64 false)
+          a (cir/op1! fp cop/OP-SEXT cop/T-I64 x 8 0)
+          b (cir/op1! fp cop/OP-ZEXT cop/T-I64 y 8 0)
+          product (cir/op2! fp cop/OP-MUL cop/T-I64 a b 0 0)
+          low (cir/op1! fp cop/OP-ZEXT cop/T-I64 product 8 0)]
+      (cir/ret1! fp (if high
+                        (let [hi (cir/op2! fp cop/OP-ASHR cop/T-I64 product (cir/iconst! fp 8) 0 0)]
+                          (cir/op2! fp cop/OP-ADD cop/T-I64 hi low 0 0))
+                        low)))
+    (compiled (mut f))))
+
+(defn products [] (-> i64)
+  (let [low (byte-product false)
+        both (byte-product true)]
+    (+ (+ (failed "low byte" (call2 low 0x12ff 0x20003) 253)
+          (failed "low and high bytes" (call2 both 0x12ff 0x20003) 252))
+       (+ (failed "signed byte times 255" (call2 low 0x180 -1) 128)
+          (failed "signed product high bits" (call2 both 0x180 -1) 0)))))
+
 (defn main [] (-> i64)
-  (let [bad (+ (+ (+ (constants) (cold-code)) (+ (iterations) (+ (rounds) (+ (given-back) (+ (extended-precision) (grouped-passing)))))) (+ (+ (+ (divisions) (negated-compare)) (+ (unordered-compare) (checked-product))) (+ (+ (entered-twice) (+ (counted-twice) (entered-past-only))) (+ (guarded-division) (+ (shifted-compares) (checked-sums))))))]
-    (println "optimized: {} failures" bad)
-    (if (= bad 0) 0 1)))
+  (module-addresses)
+  (let [bad (+ (+ (+ (+ (packed-differences) (+ (guarded-load false) (guarded-load true))) (+ (small-wrapper) (+ (constants) (cold-code)))) (+ (iterations) (+ (rounds) (+ (+ (given-back) (+ (record-results) (+ (division-paths) (product-branches)))) (+ (extended-precision) (grouped-passing)))))) (+ (+ (+ (divisions) (negated-compare)) (+ (unordered-compare) (checked-product))) (+ (+ (entered-twice) (+ (counted-twice) (entered-past-only))) (+ (guarded-division) (+ (shifted-compares) (checked-sums))))))]
+    (let [total (+ bad (products))]
+      (println "optimized: {} failures" total)
+      (if (= total 0) 0 1))))
