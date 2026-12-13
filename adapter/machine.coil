@@ -69,12 +69,11 @@
 ;;;   DECLARATIVE_ONCE=N       the most instructions a private function called from
 ;;;                            one place may have and be put there for that alone
 ;;;   DECLARATIVE_THREADS=N    how many threads compile a module's functions
-;;;   DECLARATIVE_TIMES        below -O2, how long building graphs and each step
-;;;                            of the plan took, printed when the compile ends
+;;;   DECLARATIVE_TIMES        time each step of the plan, reported at the end
 (defstruct Settings
   [(check bool) (show (ptr i8)) (only i64) (trial i64) (off i64) (off-at i64) (off-for String)
    (small i64) (growth i64) (threads i64) (once i64)
-   (times bool) (near i64) (literals (ptr graph/Literals))])
+   (times bool) (totals (slice i64)) (near i64) (literals (ptr graph/Literals))])
 
 (extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
 
@@ -134,8 +133,32 @@
             :threads (tuned c"DECLARATIVE_THREADS" 0)
             :once (tuned c"DECLARATIVE_ONCE" ONCE-SIZE)
             :times (!= (primitive/cast u64 (getenv c"DECLARATIVE_TIMES")) 0)
+            :totals (zeroed (slice i64))
             :near (tuned c"DECLARATIVE_NEAR" 0)
             :literals (primitive/cast (ptr graph/Literals) 0)))
+
+;;; Only a Work or Module owns totals. Plain settings (for a cache key,
+;;; for example) never allocate them. Each worker times into its own arena
+;;; and publishes the counts after the plan, outside the measured intervals.
+(defn work-settings [] (-> Settings)
+  (let [(mut s) (settings-read)]
+    (when (.times s)
+      (match (alloc/alloc [i64] (malloc-allocator) (+ 2 (len plans/DEFAULT-STEPS)))
+        (Some [totals]
+          (for i (range 0 (len totals)) (set! totals i 0))
+          (set! (.totals s) totals))
+        (None [] (panic "cannot allocate backend timing counters"))))
+    s))
+
+(defn finish-times! [(totals (slice i64))] (-> void)
+  (when (> (len totals) 0)
+    (when (> (get totals 0) 0)
+      (eprintln "native backend optimized: {} functions, summed wall nanoseconds" (get totals 0))
+      (eprintln "  optimized graph {}" (get totals 1))
+      (for i (range 0 (len plans/DEFAULT-STEPS))
+        (eprintln "  optimized {}.{} {}" i (get plans/DEFAULT-STEPS i) (get totals (+ 2 i)))))
+    (alloc/free [i64] (malloc-allocator) totals)
+    (do)))
 
 ;;; The settings that change the code, as text: for whoever keeps code under a
 ;;; key (Coil's units). How much is put in place, and what is left out or only
@@ -223,10 +246,11 @@
             :calls (ArrayList::new [i32] a) :outgoing (ArrayList::new [i32] a)
             :taken (ArrayList::new [bool] a) :compiled (ArrayList::new [Compiled] a)
             :order (ArrayList::new [u32] a) :position (ArrayList::new [i64] a)
-            :wave (ArrayList::new [u32] a) :settings (settings-read)
+            :wave (ArrayList::new [u32] a) :settings (work-settings)
             :ta (primitive/cast (ptr asm/Asm) 0) :level 0 :next 0)))
 
 (defn module-free! [(m (ptr Module))] (-> void)
+  (finish-times! (.totals (.settings m)))
   (for i (range 0 (len (.compiled m))) (compiled-free! (elem (mut (.compiled m)) i)))
   (free! (mut (.functions m)))
   (free! (mut (.never m)))
@@ -1717,7 +1741,14 @@
     (set! (.self-symbol cx) (+ (.self s) 1))
     (set! (.copy-routine cx) (+ (cast i64 (routine "memcpy")) 1))
     (set! (.fill-routine cx) (+ (cast i64 (routine "memset")) 1))
-    (plans/default (mut cx))
+    (if (= (len (.totals settings)) 0)
+        (plans/default (mut cx))
+        (let [totals (.totals settings)
+              (mut steps) (ArrayList::new [i64] (.a s))]
+          (for _ (range 0 (len plans/DEFAULT-STEPS)) (push! (mut steps) 0))
+          (plans/default-timed (mut cx) (mut steps))
+          (for i (range 0 (len steps))
+            (atomic/add (primitive/index (data totals) (+ 2 i)) (get steps i)))))
     ;; The plan can append nodes and grow the graph's backing arrays.
     ;; Dump the final graph, including newly introduced phis.
     (when (showing? (mut s))
@@ -2264,7 +2295,9 @@
 ;;; level asked for: below 2, selection and allocation alone.
 (defn compile-to! [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
                    (level i32) (index i64) (debug bool) (out (ptr Compiled))] (-> void)
-  (let [work (primitive/alloc-stack scratch/ScratchArena)]
+  (let [totals (.totals settings)
+        started (if (> (len totals) 0) (clock/now) 0)
+        work (primitive/alloc-stack scratch/ScratchArena)]
     (scratch/ScratchArena::init-with-capacity work (malloc-allocator) 65536)
     (let [a (allocator work)
           (mut budget) (Budget :grown 0 :extra 0 :once 0 :active (ArrayList::new [u32] a) :escaped false :tails false)
@@ -2286,6 +2319,9 @@
             again (self-calls (mut s))]
         (params! (mut s))
         (body! (mut s) (if (> again 0) (again-loop! (mut s) start again) start)))
+      (when (> (len totals) 0)
+        (atomic/add (primitive/index (data totals) 1) (- (clock/now) started))
+        (atomic/add (data totals) 1))
       (emit! (mut s) level index out))
     (close! work)))
 
@@ -2327,7 +2363,7 @@
       (set! (.s w) (adapter-empty g heap)))
     (set! (.dx w) (dst/create heap))
     (set! (.out w) (compiled-none))
-    (set! (.settings w) (settings-read))
+    (set! (.settings w) (work-settings))
     (set! (.literals w) (graph/Literals :sizes (ArrayList::new [i64] heap) :index (ArrayList::new [i64] heap) :bytes (ArrayList::new [u8] heap)))
     (set! (.direct-times w) (ArrayList::new [i64] heap))
     (set! (.track w) (ArrayList::new [u32] heap))
@@ -2353,7 +2389,8 @@
     (field l bytes)))
 
 (defn work-free! [(w (ptr Work))] (-> void)
-  (when (.times (.settings w))
+  (finish-times! (.totals (.settings w)))
+  (when (and (.times (.settings w)) (> (.direct w) 0))
     (eprintln "native backend quick compile: {} functions ({} CIR instructions) straight from CIR"
               (.direct w) (.direct-insts w))
     (let [t (.direct-times w)]

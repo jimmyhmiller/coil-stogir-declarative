@@ -165,8 +165,14 @@ def main() -> int:
         return result.stdout
 
     for name in SINGLES:
-        out = run([build(name)], name)
+        exe = build(name)
+        out = run([exe], name)
         print(f"ok   {name}: {out.strip().splitlines()[-1] if out.strip() else ''}")
+        if name == "optimized":
+            report = run([exe], "optimized timing", {"DECLARATIVE_TIMES": "1", "DECLARATIVE_THREADS": "2"})
+            for step in ("optimized: 2 functions", ".simplify.run ", ".alloc.run ", ".emit.run "):
+                if step not in report:
+                    fail(f"missing {step} from the optimized timing report")
         if name == "toy":
             out = run([build(name, backend="native", level=0)], "toy, native O0")
             print(f"ok   toy/native-O0: {out.strip().splitlines()[-1] if out.strip() else ''}")

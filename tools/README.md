@@ -40,6 +40,28 @@ with index `-1`. It applies when the backend optimizes that function.
 Code already inlined into a different function follows its caller's
 settings. Check that the selected body changed before timing a variant.
 
+## Timing the optimizer
+
+Run the same compile a second time with `DECLARATIVE_TIMES=1`. For example,
+
+```sh
+stogir-cc -O2 -c sqlite3.c -o base.o
+DECLARATIVE_TIMES=1 stogir-cc -O2 -c sqlite3.c -o timed.o 2>steps.log
+cmp base.o timed.o
+```
+
+An optimized compile reports the number of functions, graph construction
+and the steps of the [default plan](../backend/plans.pipeline) on stderr.
+Each `optimized` row ends with the **sum of wall nanoseconds** over functions
+and loop iterations. A step's number identifies its position in the expanded
+plan. Sum rows with the same name to compare whole passes. Steps skipped by
+a guard have zero cost. The graph row includes per-function setup.
+
+Each worker times its own steps. Totals can exceed elapsed time with several
+workers. They exclude guard predicates, code placement, the frontend and
+linking. Use separate runs without timers for end-to-end measurements. The
+direct pipeline below `-O2` retains its millisecond report.
+
 ## Comparing code generation and self-hosted runtime on x86-64 Linux
 
 Use a separate, compatible Coil checkout with the current backend in
