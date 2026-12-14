@@ -999,27 +999,20 @@
         (when back (graph/set-input! (mut (.g s)) r 1 (.sret s)))
         (for i (range 0 (len values)) (graph/set-input! (mut (.g s)) r (+ i 1) (get values i))))))
 
-;;; A call that ends the function with the called function's results. It goes
-;;; straight there, this function's frame given back first, when every
-;;; argument is in a register and none is an address into this frame; if not,
-;;; it is a call and a return of what it returned.
-(defn tail-call! [(s (mut Adapter)) (v u32)] (-> void)
+;;; A call that ends the function, possibly discarding a return value.
+;;; If this frame must stay live, emit a call followed by the original return.
+(defn tail-call! [(s (mut Adapter)) (v u32) (discard bool)] (-> void)
   (let [f (.f s)
         x (cir/val f v)
         (mut values) (ArrayList::new [i32] (.a s))
         (mut how) (ArrayList::new [u64] (.a s))
         variadic (arguments! (mut s) v (mut values) (mut how))
-        (mut ints) 0
-        (mut floats) 0
-        ; In place of a call, the frame given back would be the caller's. A
-        ; call that returns twice comes back into this frame: it stays.
-        (mut direct) (and (not variadic) (= (.depth s) 0) (not (.returns-twice f)))]
-    (for i (range 0 (len values))
-      (let [h (get how i)
-            float (ir/type-float? (graph/ty (.g s) (get values i)))]
-        (when (!= (& h (| graph/PASS-INDIRECT graph/PASS-COPIED)) 0) (set! direct false))
-        (if float (set! floats (+ floats 1)) (set! ints (+ ints 1)))
-        (when (and (or (.frame-escapes f) (.escaped (.budget s))) (not float)) (set! direct false))))
+        ; Even a callee with no arguments can reach an escaped address
+        ; through a global. Keep the frame live through the entire call.
+        (mut direct) (and (not variadic) (= (.depth s) 0) (not (.returns-twice f))
+                          (not (.frame-escapes f)) (not (.escaped (.budget s))))]
+    (for h how
+      (when (!= (& h (| graph/PASS-INDIRECT graph/PASS-COPIED)) 0) (set! direct false)))
     (when direct (set! (.tails (.budget s)) true))
     (if direct
         (let [call (ir/tailcall! (mut (.g s)) (if (> (cast i64 (.aux x)) 0) (type-of (mut s) (cast i64 (.ty x))) W)
@@ -1029,8 +1022,9 @@
               (mut back) (ArrayList::new [i32] (.a s))]
           (for i (range 0 (len values)) (graph/set-input! (mut (.g s)) call (+ i 2) (get values i)))
           (set! (.c s) call)
-          (results! (mut s) v call)
-          (for i (range 0 (cast i64 (.aux x))) (return-values! (mut s) (mut back) (+ v (cast u32 i))))
+          (unless discard
+            (results! (mut s) v call)
+            (for i (range 0 (cast i64 (.aux x))) (return-values! (mut s) (mut back) (+ v (cast u32 i)))))
           (return! (mut s) back)))))
 
 ;; ---------------------------------------------------------------- integers
@@ -1657,7 +1651,7 @@
         ; wrapper's continuation. The outer function still owns its frame.
         ; Apply the ordinary call's recursion, ABI and growth checks here too.
         (if (= (.depth s) 0)
-            (tail-call! (mut s) v)
+            (tail-call! (mut s) v false)
             (let [(mut back) (ArrayList::new [i32] (.a s))]
               (call-out! (mut s) v)
               (for i (range 0 (cast i64 (.aux x)))
@@ -2043,13 +2037,16 @@
               ; Put in place, the called function's results are returned as ever.
               (and (not (calls-itself? (mut s) last)) (in-place! (mut s) last)) (terminator! (mut s) b (.term bb))
               :else
-                (let [through (= (cast i64 (.op (cir/val f (.term bb)))) cop/OP-BR)
+                (let [end (cir/val f (.term bb))
+                      through (= (cast i64 (.op end)) cop/OP-BR)
                       ; Where the block went on to the return, it still does, by
                       ; a way never taken that simplifying then takes out.
                       never (if through (ir/if! (mut (.g s)) (.c s) (ir/const! (mut (.g s)) ir/T-BOOL 0)) 0)]
                   (when through (set! (.c s) (ir/false! (mut (.g s)) never)))
                   (let [first (graph/size (.g s))]
-                    (if (calls-itself? (mut s) last) (again! (mut s) last) (tail-call! (mut s) last))
+                    (if (calls-itself? (mut s) last)
+                        (again! (mut s) last)
+                        (tail-call! (mut s) last (and (not through) (= (i64-of (.nops end)) 0))))
                     (when (.debug s) (graph/originate! (mut (.g s)) first (+ last 1))))
                   (when through
                     (for i (range 0 (cast i64 (.aux (cir/val f last))))
@@ -2068,19 +2065,28 @@
 
 (defn none-value [] (-> u32) (: 0xFFFFFFFF u32))
 
-;;; If block `b` of the function being compiled (not one put in place) ends by
-;;; calling a function and returning exactly what it returned, the call; else
-;;; `none-value`. Between the call and the return are only the call's further
-;;; results; and the return may be in the next block, one that does nothing
-;;; but return its phis, which for this block are the call's results.
+(defn no-sibling-calls? [(ta (ptr asm/Asm))] (-> bool)
+  (and (!= (primitive/cast u64 ta) 0) (.no-sibling-calls ta)))
+
+;;; An assembler may keep local branches to substitute inline instructions
+;;; for calls to still undefined local symbols. Its placeholders need the
+;;; original call site, including the caller's live frame.
+(defn local-placeholder? [(ta (ptr asm/Asm)) (symbol i64)] (-> bool)
+  (and (keep-branches? ta) (>= symbol 0) (< symbol (cast i64 (asm/sym-count ta)))
+       (let [entry (asm/sym-at ta (cast u32 symbol))]
+         (and (= (.binding entry) (: 0 u8)) (< (.sect entry) 0)))))
+
+;;; The last call in block `b` if the function returns its results directly,
+;;; or discards a scalar at a void return. A chain of blocks passing on the
+;;; results as phis may intervene. Otherwise return `none-value`.
 (defn ends-in-call [(s (mut Adapter)) (b u32)] (-> u32)
   (let [f (.f s)
         bb (cir/blk f b)
         t (cir/val f (.term bb))
         op (cast i64 (.op t))]
     (block :no
-      ; At every level: how deep a program can go must not depend on the level.
-      (when (> (.depth s) 0) (return-from :no (none-value)))
+      (when (or (> (.depth s) 0) (no-sibling-calls? (.ta s)))
+        (return-from :no (none-value)))
       (let [(mut at) (- (i64-of (.iend bb)) 2)]
         (while (and (>= at (i64-of (.ibegin bb)))
                     (= (cast i64 (.op (cir/val f (get (.insts f) at)))) cop/OP-CALLRES))
@@ -2089,10 +2095,17 @@
         (let [v (get (.insts f) at)
               x (cir/val f v)
               results (cast i64 (.aux x))]
-          (when (!= (cast i64 (.op x)) cop/OP-CALL) (return-from :no (none-value)))
+          (when (or (!= (cast i64 (.op x)) cop/OP-CALL)
+                    (local-placeholder? (.ta s) (.imm x)))
+            (return-from :no (none-value)))
           (cond
             (= op cop/OP-RET)
-              (do (when (!= (i64-of (.nops t)) results) (return-from :no (none-value)))
+              (do ; A void caller may discard a scalar returned in a register.
+                  ; A hidden result pointer can itself be a required result.
+                  (when (and (= (i64-of (.nops t)) 0) (= results 1) (= (.sret s) 0)
+                             (not (calls-itself? (mut s) v)))
+                    (return-from :no v))
+                  (when (!= (i64-of (.nops t)) results) (return-from :no (none-value)))
                   (for i (range 0 results)
                     (when (!= (cir/operand f t (cast u32 i)) (+ v (cast u32 i))) (return-from :no (none-value)))))
             (= op cop/OP-BR)
@@ -2343,7 +2356,9 @@
       (push! (mut (.active budget)) symbol)
       ; Each call of a function whose call returns twice keeps a frame of its
       ; own, for that return to come back to: none goes round a loop instead.
-      (set! (.self s) (if (or (.returns-twice f) (weak-definition? ta symbol)) -1 (i64-of symbol)))
+      ; The graph can also turn recursion into a loop after simplification.
+      (set! (.self s) (if (or (.returns-twice f) (weak-definition? ta symbol)
+                              (no-sibling-calls? ta)) -1 (i64-of symbol)))
       (set! (.debug s) debug)
       (set! (.level s) level)
       (walk! (mut s))

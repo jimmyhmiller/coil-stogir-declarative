@@ -30,6 +30,12 @@ Development happens in the [Coil repository](https://github.com/jimmyhmiller/coi
 - **`-O2` and `-O3` use an optimizing graph pipeline.** The backend translates CIR into a graph, simplifies it with rewrites and inferred facts, and runs passes such as memory forwarding and loop transforms. It then schedules the graph, selects instructions, allocates registers, and lays out stack frames.
 - **Both targets support object emission and in-memory execution.** The backend handles C calling conventions, including variadic calls and aggregate arguments and results. In Coil, the native backend also provides code generation for metaprograms, JIT sessions, and the REPL, and can emit DWARF debug information.
 
+The optimizing adapter can turn a call in return position into a jump,
+including when a void wrapper discards a scalar result. It keeps the
+frame live if an address into it escaped, even for a call without arguments.
+Set `Asm.no-sibling-calls` to keep ordinary calls and disable conversion
+of tail recursion to loops. Explicit CIR tail calls retain their semantics.
+
 ## The DSLs
 
 | File | What you describe |
