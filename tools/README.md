@@ -24,7 +24,9 @@ after `python3 scripts/dev.py build candidate` (they use
 At `-O2` and above, `DECLARATIVE_OFF` takes a decimal bit mask. The bit
 numbers are listed in [cfg.pass](../backend/cfg.pass). Use
 `DECLARATIVE_SHOW='?'` to list the CIR function names and module indices
-seen by the compiler. For instance, bit 15 controls jump tables.
+seen by the compiler. For instance, bit 15 controls jump tables. The
+mask is a signed 64-bit integer. To disable bit 63 (combining equality
+ladders) on its own, pass `DECLARATIVE_OFF=-9223372036854775808`.
 
 ```sh
 DECLARATIVE_SHOW='?' stogir-cc -O2 -c sqlite3.c -o base.o
