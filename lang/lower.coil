@@ -41,7 +41,9 @@
 
 ;;; A name a pattern binds, and the Coil expression for it: a node, or a
 ;;; payload as a signed 64-bit value.
-(defstruct Binding [(name String) (code String) (is-node bool) (used bool)])
+;;; used: the rule reads the node from its register. zeroed: it names the node
+;;; as `rz(x)`, which a constant zero needs no register for.
+(defstruct Binding [(name String) (code String) (is-node bool) (used bool) (zeroed bool)])
 
 (defstruct L
   [(c t/Cur)
@@ -81,14 +83,36 @@
         (Pat :node "" :var name :payload "" :kids kids :once false :tok tok))))
 
 ;;; The tests a pattern makes of the node `at`, and the names it binds.
-(defn match-text! [(l (mut L)) (p Pat) (at String) (tests (mut t/Out)) (swap bool) (root bool)] (-> void)
+;;; Whether `p` is a commutative node with a node the pattern names on one side
+;;; and a variable on the other, which the graph may hold either way round. (A
+;;; constant on the right is where the graph always puts it.)
+(defn swappable? [(l (mut L)) (p Pat)] (-> bool)
+  (and (!= (.node p) "")
+       (= (len (.kids p)) 2)
+       (.commutative (get (.nodes (.nodes l)) (- (ir/node-number (.nodes l) (.node p)) 1)))
+       (let [left (.node (get (.kids p) 0))
+             right (.node (get (.kids p) 1))]
+         (or (and (!= left "") (= right ""))
+             (and (= left "") (!= right "") (!= right "CONST"))))))
+
+;;; How many of `p`'s nodes are swappable, counting at most two.
+(defn swappables [(l (mut L)) (p Pat)] (-> i64)
+  (let [(mut n) (if (swappable? (mut l) p) 1 0)]
+    (for kid (.kids p) (set! n (+ n (swappables (mut l) kid))))
+    (if (> n 2) 2 n)))
+
+;;; Matching code for pattern `p` at node `at`. `ways` says, a bit for each
+;;; swappable node in the order the pattern is written starting at bit `bit`,
+;;; which are matched the other way round; the next bit is returned.
+(defn match-text! [(l (mut L)) (p Pat) (at String) (tests (mut t/Out)) (ways i64) (bit i64) (root bool)] (-> i64)
   (if (= (.node p) "")
-      (unless (= (.var p) "_")
-        (push! (mut (.bindings l)) (Binding :name (.var p) :code at :is-node true :used false)))
+      (do (unless (= (.var p) "_")
+            (push! (mut (.bindings l)) (Binding :name (.var p) :code at :is-node true :used false :zeroed false)))
+          bit)
       (do (unless root
             (t/emit! (mut tests) (t/cat4 " (= (graph/op (.g cx) " at ") ir/" (t/cat2 (.node p) ")"))))
           (when (!= (.var p) "")
-            (push! (mut (.bindings l)) (Binding :name (.var p) :code at :is-node true :used false)))
+            (push! (mut (.bindings l)) (Binding :name (.var p) :code at :is-node true :used false :zeroed false)))
           ; `once`: only where the pass that stores machine code says this node
           ; may be computed as part of the rule's root.
           (when (.once p) (t/emit! (mut tests) (t/cat3 " (mach/fusable (mut cx) " at " n)")))
@@ -97,12 +121,16 @@
                    (Binding
                      :name (.payload p)
                      :code (t/cat3 "(payload-value (mut cx) " at ")")
-                     :is-node false :used false)))
-          (for i (range 0 (len (.kids p)))
-            (let [slot (if (and swap (= (len (.kids p)) 2)) (- 1 i) i)]
-              (match-text! (mut l) (get (.kids p) i)
-                           (t/cat4 "(graph/input (.g cx) " at " " (t/cat2 (t/int-text slot) ")"))
-                           (mut tests) false false))))))
+                     :is-node false :used false :zeroed false)))
+          (let [mine (and (swappable? (mut l) p) (< bit 2))
+                swap (and mine (= (& (>> ways bit) 1) 1))
+                (mut next) (if mine (+ bit 1) bit)]
+            (for i (range 0 (len (.kids p)))
+              (let [slot (if (and swap (= (len (.kids p)) 2)) (- 1 i) i)]
+                (set! next (match-text! (mut l) (get (.kids p) i)
+                                        (t/cat4 "(graph/input (.g cx) " at " " (t/cat2 (t/int-text slot) ")"))
+                                        (mut tests) ways (load next) false))))
+            (load next)))))
 
 (defn binding-of [(l (mut L)) (name String)] (-> i64)
   (let [(mut found) -1]
@@ -113,7 +141,19 @@
 (defn register-use! [(l (mut L)) (index i64)] (-> void)
   (let [b (get (.bindings l) index)]
     (set! (mut (.bindings l)) index
-          (Binding :name (.name b) :code (.code b) :is-node true :used true))))
+          (Binding :name (.name b) :code (.code b) :is-node true :used true :zeroed (.zeroed b)))))
+
+(defn zero-use! [(l (mut L)) (index i64)] (-> void)
+  (let [b (get (.bindings l) index)]
+    (set! (mut (.bindings l)) index
+          (Binding :name (.name b) :code (.code b) :is-node true :used (.used b) :zeroed true))))
+
+;;; Coil for whether node `code` is the integer constant zero.
+(defn zero-text [(code String)] (-> String)
+  (t/cat4 (t/cat3 "(and (= (graph/op (.g cx) " code ") ir/CONST)")
+          (t/cat3 " (not (ir/type-float? (graph/ty (.g cx) " code ")))")
+          (t/cat3 " (= (payload-value (mut cx) " code ") 0))")
+          ""))
 
 ;; ---------------------------------------------------------------- expressions
 
@@ -194,6 +234,22 @@
               (register-use! (mut l) index)
               (t/cat4 "(extended (mut cx) " (.code (get (.bindings l) index)) " "
                       (cond (= name "sx") "1)" (= name "zx") "0)" :else "2)"))))
+      ; `rz(x)`: x in a register, or the target's register `zr`, which reads
+      ; as zero, when x is the integer constant zero.
+      (and call operand (= name "rz"))
+        (do (t/advance! (mut (.c l)))
+            (let [at (t/peek (mut (.c l)))
+                  var (t/name! (mut (.c l)) "a node the pattern names")
+                  index (binding-of (mut l) var)
+                  zr (isa/reg-number (.target l) "zr")]
+              (when (or (< index 0) (not (.is-node (get (.bindings l) index))))
+                (t/die (mut (.c l)) at "rz takes a node the pattern names"))
+              (when (< zr 0) (t/die (mut (.c l)) at "rz needs a register named zr"))
+              (t/expect! (mut (.c l)) ")")
+              (zero-use! (mut l) index)
+              (let [code (.code (get (.bindings l) index))]
+                (t/cat4 "(if " (zero-text code) (t/cat3 " " (t/int-text (- 0 (+ zr 1))) " ")
+                        (t/cat3 "(operand (mut cx) " code "))")))))
       ; A class of immediates the target lists: in a condition, whether the
       ; value is one; as an operand, the bits that encode it.
       (and call (>= (t/index-of (.immediates (.target l)) name) 0))
@@ -235,6 +291,24 @@
               (t/expect! (mut (.c l)) ")")
               (t/cat3 "(mach/safe-divisor (mut cx) (primitive/cast i32 " x
                 (if (= name "positive") ") n true)" ") n false)"))))
+      ; `stepped(p, k)`: p is what a loop carries, and p + k its next value.
+      ; `pieces(k, bits, v)`: how many of k's pieces of `bits` bits are v.
+      (and call (= name "pieces"))
+        (do (t/advance! (mut (.c l)))
+            (let [x (value-expr (mut l) 0 false)]
+              (t/expect! (mut (.c l)) ",")
+              (let [b (value-expr (mut l) 0 false)]
+                (t/expect! (mut (.c l)) ",")
+                (let [v (value-expr (mut l) 0 false)]
+                  (t/expect! (mut (.c l)) ")")
+                  (t/cat4 "(bv/pieces " x " " (t/cat4 b " " v ")"))))))
+      (and call (= name "stepped"))
+        (do (t/advance! (mut (.c l)))
+            (let [x (value-expr (mut l) 0 false)]
+              (t/expect! (mut (.c l)) ",")
+              (let [k (value-expr (mut l) 0 false)]
+                (t/expect! (mut (.c l)) ")")
+                (t/cat4 "(mach/stepped (mut cx) (primitive/cast i32 " x ") " (t/cat2 k ")")))))
       ; `loaded(x)`: whether node x is what a load read, which has zeros above it.
       (and call (= name "loaded"))
         (do (t/advance! (mut (.c l)))
@@ -252,6 +326,13 @@
               (t/expect! (mut (.c l)) ")")
               (t/cat3 "(ir/type-float? (graph/ty (.g cx) (primitive/cast i32 " x ")))")))
       (= name "float") "(ir/type-float? (graph/ty (.g cx) n))"
+      ; `signed`, `signed(x)`: the type is a signed integer's.
+      (and call (= name "signed") (< (t/index-of (.params l) name) 0))
+        (do (t/advance! (mut (.c l)))
+            (let [x (value-expr (mut l) 0 false)]
+              (t/expect! (mut (.c l)) ")")
+              (t/cat3 "(ir/type-signed? (graph/ty (.g cx) (primitive/cast i32 " x ")))")))
+      (and (= name "signed") (< (t/index-of (.params l) name) 0)) "(ir/type-signed? (graph/ty (.g cx) n))"
       (= name "out") "out"
       (= name "width") "(ir/type-bits (graph/ty (.g cx) n))"
       ; `payload`: the root node's payload, for a node whose payload says what it does.
@@ -485,16 +566,11 @@
                 (t/advance! (mut (.c l))))
             (t/tok-is? tok "rule")
               (let [pattern (parse-pattern (mut l))
-                    commutative (and (!= (.node pattern) "")
-                                     (= (len (.kids pattern)) 2)
-                                     (.commutative (get (.nodes (.nodes l))
-                                                        (- (ir/node-number (.nodes l) (.node pattern)) 1)))
-                                     (!= (.node (get (.kids pattern) 0)) "")
-                                     (= (.node (get (.kids pattern) 1)) ""))]
+                    alternatives (<< 1 (swappables (mut l) pattern))]
                 (when (= (.node pattern) "")
                   (t/die (mut (.c l)) tok "a rule's pattern starts at a node"))
-                ; A commutative node whose pattern names a node on the left and a
-                ; variable on the right is tried both ways round.
+                ; Up to two commutative nodes with a node the pattern names on one
+                ; side and a variable on the other are tried both ways round.
                 (let [start (.pos (.c l))
                       (mut group) (t/index-of groups (.node pattern))]
                   ; The root operation is mandatory. Dispatch to its rules
@@ -504,14 +580,14 @@
                     (set! group (len groups))
                     (push! (mut groups) (.node pattern))
                     (push! (mut selects) (t/out-new)))
-                  (for way (range 0 (if commutative 2 1))
+                  (for way (range 0 alternatives)
                     (set! (.pos (.c l)) start)
                     (set! rule (+ rule 1))
                     (clear! (mut (.params l)))
                     (clear! (mut (.bindings l)))
                     (clear! (mut (.temps l)))
                     (let [(mut tests) (t/out-new)]
-                      (match-text! (mut l) pattern "n" (mut tests) (= way 1) true)
+                      (match-text! (mut l) pattern "n" (mut tests) way 0 true)
                       (when (t/accept! (mut (.c l)) "when")
                         (t/emit! (mut tests) (t/cat2 " " (value-expr (mut l) 0 false))))
                       (t/expect! (mut (.c l)) "=>")
@@ -537,8 +613,12 @@
                       ; offset needs no register or separate instruction.
                       (t/emit! (mut marks) (t/cat3 "    (" (t/int-text rule) " (do"))
                       (for b (.bindings l)
-                        (when (.used b)
-                          (t/emit! (mut marks) (t/cat3 " (mach/need (mut cx) " (.code b) ")"))))
+                        (cond (.used b)
+                                (t/emit! (mut marks) (t/cat3 " (mach/need (mut cx) " (.code b) ")"))
+                              (.zeroed b)
+                                (t/emit! (mut marks) (t/cat4 " (unless " (zero-text (.code b)) " (mach/need (mut cx) "
+                                                              (t/cat2 (.code b) "))")))
+                              :else 0))
                       (t/line! (mut marks) " (do)))"))))))
             :else (t/die (mut (.c l)) tok (t/cat2 "expected rule or template, found " (.text tok))))))
       ; A template is its cases, the first whose condition holds.
@@ -594,7 +674,17 @@
         (t/line! (mut o) "(defn extended [(cx (mut st/State)) (n i32) (how i64)] (-> i64)")
         (t/line! (mut o) "  (let [bits (ir/type-bits (graph/ty (.g cx) n))")
         (t/line! (mut o) "        r (operand (mut cx) n)]")
-        (t/line! (mut o) "    (if (>= bits 32)")
+        ; Where the target's narrow loads leave zeros above what they read
+        ; (`narrow-loads-zero`), what a load read needs no zeros put above it.
+        ; Where its narrow loads of a signed integer instead carry its sign up
+        ; (`narrow-loads-sign`), what such a load read needs no sign put above it.
+        (let [zero (> (isa/const-number (.target l) "narrow-loads-zero") 0)
+              sign (> (isa/const-number (.target l) "narrow-loads-sign") 0)
+              unsigned-load "(and (>= bits 8) (= (graph/op (.g cx) n) ir/LOAD) (not (ir/type-signed? (graph/ty (.g cx) n))) (!= how 1))"
+              signed-load "(and (>= bits 8) (= (graph/op (.g cx) n) ir/LOAD) (ir/type-signed? (graph/ty (.g cx) n)) (!= how 0))"]
+          (t/line! (mut o) (t/cat4 "    (if (or (>= bits 32) "
+                                   (if zero unsigned-load "false") " "
+                                   (t/cat2 (if sign signed-load "false") ")"))))
         (t/line! (mut o) "        r")
         (t/line! (mut o) "        (let [t (mach/fresh (mut cx))]")
         (t/line! (mut o) "          (if (or (= how 1) (and (= how 2) (ir/type-signed? (graph/ty (.g cx) n))))")

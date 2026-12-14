@@ -299,3 +299,220 @@ fn merge-phis() {
     }
   }
 }
+
+# A way into a join may already decide the test the join ends with: it goes
+# straight on to the side the test would take, past the join (jump
+# threading). The join's phis no longer have that way in. What reads one of
+# them past the side that way goes to reads a phi of the two (the way's value
+# and the join's) where the way and the side meet; what reads one past the
+# other side reads the join's, which that way no longer reaches. Whatever
+# reads one where neither side alone leads, or where it cannot be told, keeps
+# the join as it is. Blocks and dominators are those cfg.build found; a node
+# changed this round is not looked at again until the next.
+column rethreaded: Node -> Bool
+tally tests-bypassed: Int
+
+# Where the two sides meet again, for what is read past both: the first join
+# above it every way into which comes from one side or the other. Found for
+# one test at a time; `meet-above` is the join that test ends.
+state meet: Block
+state meet-above: Block
+
+# 1 when block `b` is only reached by way of `s`, 2 when only by way of `o`, 3
+# when only by way of where the sides meet again, 0 when none of these (or it
+# is not reached at all).
+fn side-of-block(b: Block, s: Block, o: Block) -> Int {
+  if b == none or not b.seen { return 0 }
+  if cfg.dominates(s, b) { return 1 }
+  if cfg.dominates(o, b) { return 2 }
+  if meet != none { return if cfg.dominates(meet, b) then 3 else 0 }
+  if not cfg.dominates(meet-above, b) { return 0 }
+  var x = b
+  while x != meet-above and x.idom != x {
+    if x.head is REGION and x.preds.len >= 2 and
+       (all p in x.preds: p.seen and (cfg.dominates(s, p) or cfg.dominates(o, p))) {
+      meet = x
+      return 3
+    }
+    x = x.idom
+  }
+  0
+}
+
+# Which side (as side-of-block) `u` reads `q` on, or 0. A phi reads it at the
+# end of the way in it comes by; a control node where it stands; any other
+# node where everything that reads that node does.
+fn read-side(u: Node, q: Node, s: Block, o: Block, deep: Int) -> Int {
+  if u.rethreaded { return 0 }
+  var side = 0 - 1
+  if u is PHI {
+    let m = u.in(0)
+    if m.block-of == none or m.rethreaded { return 0 }
+    for i in 1..u.arity {
+      if u.in(i) == q {
+        let w = side-of-block(m.block-of.preds[i - 1], s, o)
+        if w == 0 or (side >= 0 and side != w) { return 0 }
+        side = w
+      }
+    }
+    return if side < 0 then 0 else side
+  }
+  if cfg.control?(u) { return side-of-block(u.block-of, s, o) }
+  if deep == 0 or u.uses == 0 or pinned?(u) { return 0 }
+  for v in users(u) {
+    let w = read-side(v, u, s, o, deep - 1)
+    if w == 0 or (side >= 0 and side != w) { return 0 }
+    side = w
+  }
+  if side < 0 then 0 else side
+}
+
+fn pinned?(n: Node) -> Bool = cfg.control?(n) or n is PHI or n is PARAM or n is RESULT
+
+# Way k into r, which ends with test n, goes on to `side` and not `other`.
+fn bypass(n: Node, r: Node, k: Int, side: Node, other: Node, phis: [Node]) -> Bool {
+  let s = side.block-of
+  let o = other.block-of
+  if s == none or o == none or not s.seen or not o.seen { return false }
+  meet = none
+  meet-above = r.block-of
+  var readers: [Node] = []
+  var read-of: [Int] = []
+  var later: [Node] = []
+  var later-of: [Int] = []
+  for p in 0..phis.len {
+    let q = phis[p]
+    for u in users(q) {
+      if u != n and u != n.in(1) {
+        let w = read-side(u, q, s, o, 3)
+        if w == 0 { return false }
+        if w == 1 {
+          readers.push(u)
+          read-of.push(p)
+        } else if w == 3 {
+          later.push(u)
+          later-of.push(p)
+        }
+      }
+    }
+  }
+  let join = ir.region!(mut graph, 2)
+  grow-nodes()
+  loops.follow(side, join)
+  set-input(join, 0, r.in(k))
+  set-input(join, 1, side)
+  join.rethreaded = true
+  var joined: [Node] = []
+  for q in phis {
+    let qj = ir.phi!(mut graph, q.type, join, 2)
+    grow-nodes()
+    set-input(qj, 1, q.in(k + 1))
+    set-input(qj, 2, q)
+    qj.rethreaded = true
+    joined.push(qj)
+  }
+  for i in 0..readers.len {
+    let u = readers[i]
+    let q = phis[read-of[i]]
+    for j in 0..u.arity { if u.in(j) == q { set-input(u, j, joined[read-of[i]]) } }
+    u.rethreaded = true
+  }
+  # Where the sides meet again, a phi of what each way in has: the one at the
+  # bypass from the known side, the join's from the other.
+  if later.len > 0 {
+    var met: [Node] = []
+    for p in 0..phis.len { met.push(none) }
+    for i in 0..later.len {
+      let p = later-of[i]
+      let q = phis[p]
+      if met[p] == none {
+        let m = meet.head
+        let qm = ir.phi!(mut graph, q.type, m, m.arity)
+        grow-nodes()
+        for j in 0..m.arity {
+          set-input(qm, j + 1, if cfg.dominates(s, meet.preds[j]) then joined[p] else q)
+        }
+        qm.rethreaded = true
+        met[p] = qm
+      }
+      let u = later[i]
+      for j in 0..u.arity { if u.in(j) == q { set-input(u, j, met[p]) } }
+      u.rethreaded = true
+    }
+  }
+  if r.arity == 2 {
+    for q in phis {
+      replace-uses(q, q.in(2 - k))
+      drop(q)
+    }
+    set-input(n, 0, r.in(1 - k))
+    drop(r)
+  } else {
+    let fewer = ir.region!(mut graph, r.arity - 1)
+    grow-nodes()
+    var at = 0
+    for i in 0..r.arity {
+      if i != k {
+        set-input(fewer, at, r.in(i))
+        at = at + 1
+      }
+    }
+    fewer.rethreaded = true
+    for q in phis {
+      let qf = ir.phi!(mut graph, q.type, fewer, r.arity - 1)
+      grow-nodes()
+      var slot = 1
+      for i in 0..r.arity {
+        if i != k {
+          set-input(qf, slot, q.in(i + 1))
+          slot = slot + 1
+        }
+      }
+      qf.rethreaded = true
+      replace-uses(q, qf)
+      drop(q)
+    }
+    replace-uses(r, fewer)
+    drop(r)
+  }
+  n.rethreaded = true
+  side.rethreaded = true
+  other.rethreaded = true
+  tests-bypassed = tests-bypassed + 1
+  true
+}
+
+fn thread-test(n: Node) {
+  let r = n.in(0)
+  if not (r is REGION) or r.rethreaded or n.rethreaded or r.block-of == none { return }
+  let c = n.in(1)
+  var phi = c
+  if (c is NE or c is EQ) and c.in(1) is CONST and c.in(1).payload == word(0) and c.uses == 1 { phi = c.in(0) }
+  if not (phi is PHI) or phi.in(0) != r or phi.float or phi.rethreaded { return }
+  let t = first u in users(n): u is TRUE
+  let f = first u in users(n): u is FALSE
+  if t == none or f == none or t.rethreaded or f.rethreaded { return }
+  var phis: [Node] = []
+  for u in users(r) {
+    if u is PHI and u.in(0) == r {
+      if u.rethreaded { return }
+      phis.push(u)
+    } else if u != n { return }
+  }
+  for k in 0..r.arity {
+    let result = truth-on(phi.in(k + 1), r.in(k), 4)
+    if result >= 0 {
+      let taken = (result == 1) != (c is EQ)
+      if bypass(n, r, k, if taken then t else f, if taken then f else t, phis) { return }
+    }
+  }
+}
+
+fn thread() -> Int {
+  if debugging or not cfg.on?(13) or not cfg.on?(60) { return 0 }
+  let was = tests-bypassed
+  for n in Node {
+    if not n.dead and n is IF { thread-test(n) }
+  }
+  tests-bypassed - was
+}

@@ -73,7 +73,7 @@
   [(check bool) (show (ptr i8)) (only i64) (trial i64) (off i64) (off-at i64) (small i64) (growth i64) (threads i64) (once i64)
    (times bool) (near i64) (literals (ptr graph/Literals))])
 
-(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
 
 ;;; A number from the environment; `otherwise` if unset.
 (defn tuned [(name (ptr i8)) (otherwise i64)] (-> i64)
@@ -185,6 +185,12 @@
    (calls (ArrayList i32))
    (outgoing (ArrayList i32))
    (taken (ArrayList bool))
+   ; Which arguments each keeps once it returns (see `find-keeps!`), and
+   ; whether that was found.
+   (keeps (ArrayList u64))
+   (keeps-found bool)
+   ; What memory each may write that its caller can see (see `find-keeps!`).
+   (writes (ArrayList u64))
    (compiled (ArrayList Compiled))          ; by symbol
    (order (ArrayList u32))                  ; the functions' symbols, in the order they were added
    (position (ArrayList i64))               ; by symbol: where it is in `order`
@@ -200,7 +206,9 @@
     (Module :functions (ArrayList::new [(ptr cir/Func)] a) :never (ArrayList::new [bool] a)
             :always (ArrayList::new [bool] a) :private (ArrayList::new [bool] a)
             :calls (ArrayList::new [i32] a) :outgoing (ArrayList::new [i32] a)
-            :taken (ArrayList::new [bool] a) :compiled (ArrayList::new [Compiled] a)
+            :taken (ArrayList::new [bool] a) :keeps (ArrayList::new [u64] a) :keeps-found false
+            :writes (ArrayList::new [u64] a)
+            :compiled (ArrayList::new [Compiled] a)
             :order (ArrayList::new [u32] a) :position (ArrayList::new [i64] a)
             :wave (ArrayList::new [u32] a) :settings (settings-read)
             :ta (primitive/cast (ptr asm/Asm) 0) :level 0 :next 0)))
@@ -214,6 +222,8 @@
   (free! (mut (.calls m)))
   (free! (mut (.outgoing m)))
   (free! (mut (.taken m)))
+  (free! (mut (.keeps m)))
+  (free! (mut (.writes m)))
   (free! (mut (.compiled m)))
   (free! (mut (.position m)))
   (free! (mut (.wave m)))
@@ -231,6 +241,8 @@
     (push! (mut (.calls m)) 0)
     (push! (mut (.outgoing m)) 0)
     (push! (mut (.taken m)) false)
+    (push! (mut (.keeps m)) KEEPS-ALL)
+    (push! (mut (.writes m)) WRITES-ALL)
     (push! (mut (.position m)) -1)
     (push! (mut (.compiled m)) (compiled-none)))
   (set! (mut (.functions m)) (cast i64 symbol) f)
@@ -756,7 +768,9 @@
 ;;; a 128-bit integer as two words that go in registers together, an integer
 ;;; the C function takes as a narrower one as that. Returns whether the
 ;;; function called takes any number of arguments.
-(defn arguments! [(s (mut Adapter)) (v u32) (values (mut (ArrayList i32))) (how (mut (ArrayList u64)))] (-> bool)
+;;; The values call `v` passes, how each is passed, and the operand each is for.
+(defn arguments! [(s (mut Adapter)) (v u32) (values (mut (ArrayList i32))) (how (mut (ArrayList u64)))
+                  (whose (mut (ArrayList i64)))] (-> bool)
   (let [f (.f s)
         x (cir/val f v)
         first (if (= (.imm x) -1) 1 0)
@@ -768,6 +782,8 @@
             size (cast i64 (& (>> flags (: 24 u32)) (: 7 u32)))
             unnamed (!= (& flags (cast u32 cir/AF-VARIADIC)) (: 0 u32))]
         (when unnamed (set! variadic true))
+        (push! (mut whose) i)
+        (when (= ty cop/T-I128) (push! (mut whose) i))
         (cond
           (!= (& flags (cast u32 cir/AF-SHOWN)) (: 0 u32))
             (do (when (and (!= ty cop/T-I64) (!= ty cop/T-F64)) (fail f "a value shown in the frame is not of 64 bits"))
@@ -853,6 +869,364 @@
                   (return-from :done false))))))
         true))))
 
+;;; ---------------------------------------------------------------- what a function keeps
+
+;;; Which of a function's arguments it may keep once it returns: bit k for
+;;; argument k, bit 63 for every argument from 63 on. It keeps one when what it
+;;; makes of it (a sum, a choice, what a phi brings, what it reads back from a
+;;; frame object that it only ever reads and writes itself) is written to
+;;; memory something else may read, returned, or given to a function that may
+;;; keep it, or is used in any way not known to be none of those. A function of
+;;; another module, or one something outside the module may stand in for, keeps
+;;; everything (KEEPS-ALL).
+(const KEEPS-ALL (: 0xFFFFFFFFFFFFFFFF u64))
+
+(defn keep-bit [(k i64)] (-> u64) (<< (: 1 u64) (cast u64 (if (> k 63) 63 k))))
+
+(defn keeps-of [(m (ptr Module)) (symbol i64)] (-> u64)
+  (if (and (>= symbol 0) (< symbol (len (.keeps m)))) (get (.keeps m) symbol) KEEPS-ALL))
+
+;;; Whether a call of `symbol` keeps none of its arguments: a C library routine
+;;; the backend knows, which reads or writes what they point to and no more.
+(defn routine-keeps-none? [(ta (ptr asm/Asm)) (symbol i64)] (-> bool)
+  (and (>= symbol 0)
+       (let [kind (known-routine (.name (asm/sym-at ta (cast u32 symbol))))]
+         (or (= kind graph/COPIES) (= kind graph/MOVES) (= kind graph/FILLS)
+             (= kind graph/COMPARES) (= kind graph/READS)))))
+
+;;; What a call's operand `i` (of value `x`, of `f`) is kept by the function
+;;; called: 0 if it is not, else `from`, the arguments of the caller it holds.
+(defn call-keeps [(m (ptr Module)) (f (ptr cir/Func)) (x (ptr cir/Value)) (i i64) (from u64)] (-> u64)
+  (let [op (cast i64 (.op x))
+        symbol (.imm x)
+        first (if (= symbol -1) 1 0)
+        flags (get (.argflags f) (+ (i64-of (.opb x)) i))]
+    (cond
+      (= from (: 0 u64)) (: 0 u64)
+      ; A call that follows no convention, or of an address, may do anything.
+      (or (= op cop/OP-SHIMCALL) (= symbol -1)) from
+      ; The bytes the convention copies are read, and their address not given.
+      (cir/af-byval? flags) (: 0 u64)
+      (!= (& flags (cast u32 cir/AF-VARIADIC)) (: 0 u32)) from
+      (routine-keeps-none? (.ta m) symbol) (: 0 u64)
+      (let [callee-f (if (< symbol (len (.functions m))) (get (.functions m) symbol) (primitive/cast (ptr cir/Func) 0))]
+        (or (= (primitive/cast u64 callee-f) 0) (>= (- i first) (len (.args callee-f)))))
+        from
+      (!= (& (keeps-of m symbol) (keep-bit (- i first))) (: 0 u64)) from
+      :else (: 0 u64))))
+
+;;; For each value of `f`, the frame object (ALLOCA) it is an address into, or
+;;; -1 (`into`); and for each frame object whether it is open: whether an
+;;; address into it is anything but the address of a load or a store, or the
+;;; base of another such address. What is read from one that is not open is
+;;; what was written in it.
+(defn frame-objects! [(f (ptr cir/Func)) (into (mut (ArrayList i64))) (open (mut (ArrayList bool)))] (-> void)
+  (let [n (i64-of (cir/value-count f))]
+    (for v (range 0 n)
+      (push! (mut into) (if (= (cast i64 (.op (cir/val f (cast u32 v)))) cop/OP-ALLOCA) v -1))
+      (push! (mut open) false))
+    ; An offset from an address into a frame object is one too.
+    (let [(mut changed) true]
+      (while changed
+        (set! changed false)
+        (for v (range 0 n)
+          (let [x (cir/val f (cast u32 v))
+                op (cast i64 (.op x))]
+            (when (and (< (get into v) 0) (or (= op cop/OP-ADDI) (= op cop/OP-PTRADD)))
+              (let [o (get into (cast i64 (cir/operand f x (: 0 u32))))]
+                (when (>= o 0)
+                  (set! (mut into) v o)
+                  (set! changed true))))))))
+    (for v (range 0 n)
+      (let [x (cir/val f (cast u32 v))
+            op (cast i64 (.op x))]
+        (for i (range 0 (i64-of (.nops x)))
+          (let [o (get into (cast i64 (cir/operand f x (cast u32 i))))]
+            (when (and (>= o 0)
+                       (not (and (= i 0) (or (= op cop/OP-LOAD) (= op cop/OP-STORE)
+                                             (= op cop/OP-ADDI) (= op cop/OP-PTRADD)))))
+              (set! (mut open) o true))))))))
+
+;;; Which arguments `f` keeps, taking the module's functions to keep what
+;;; `(.keeps m)` says they do.
+(defn function-keeps [(m (ptr Module)) (f (ptr cir/Func))] (-> u64)
+  (let [a (malloc-allocator)
+        n (i64-of (cir/value-count f))
+        ; For each value, the frame object it is an address into, or -1.
+        (mut into) (ArrayList::new [i64] a)
+        ; For each frame object: whether its address goes anywhere but to the
+        ; loads and stores of it, and the arguments what is written in it holds.
+        (mut open) (ArrayList::new [bool] a)
+        (mut holds) (ArrayList::new [u64] a)
+        ; For each value, the arguments it may hold.
+        (mut from) (ArrayList::new [u64] a)
+        (mut kept) (: 0 u64)]
+    (frame-objects! f (mut into) (mut open))
+    (for v (range 0 n)
+      (push! (mut holds) (: 0 u64))
+      (let [x (cir/val f (cast u32 v))]
+        (push! (mut from) (if (= (cast i64 (.op x)) cop/OP-ARG) (keep-bit (.imm x)) (: 0 u64)))))
+    (let [(mut changed) true]
+      (while changed
+        (set! changed false)
+        (for v (range 0 n)
+          (let [x (cir/val f (cast u32 v))
+                op (cast i64 (.op x))
+                nops (i64-of (.nops x))
+                (mut any) (: 0 u64)]
+            (for i (range 0 nops) (set! any (| any (get from (cast i64 (cir/operand f x (cast u32 i)))))))
+            (let [(mut more) (: 0 u64)   ; what this value holds besides what it held
+                  (mut keeps) (: 0 u64)] ; and what is kept here
+              (cond
+                (or (= op cop/OP-CONST) (= op cop/OP-SYM) (= op cop/OP-ARG) (= op cop/OP-ALLOCA)
+                    (= op cop/OP-CALLRES) (= op cop/OP-ICMP) (= op cop/OP-FCMP) (= op cop/OP-ISCONST)
+                    (= op cop/OP-CONDBR) (= op cop/OP-SWITCH) (= op cop/OP-BR) (= op cop/OP-UNREACHABLE)
+                    (= op cop/OP-FENCE) (= op cop/OP-ORDER) (= op cop/OP-PREFETCH) (= op cop/OP-STACKRESTORE)
+                    (= op cop/OP-MEMCPY) (= op cop/OP-MEMZERO) (= op cop/OP-MEMCPYV) (= op cop/OP-MEMMOVEV)
+                    (= op cop/OP-DYNALLOCA) (= op cop/OP-STACKSAVE) (= op cop/OP-FRAMEADDR)
+                    (= op cop/OP-GUARDADDR) (= op cop/OP-TLSADDR) (= op cop/OP-ATOMIC-LOAD)
+                    (= op cop/OP-FSLOAD) (= op cop/OP-GSLOAD) (= op cop/OP-VLOAD-LANE) (= op cop/OP-X87))
+                  (set! more (: 0 u64))
+                (= op cop/OP-LOAD)
+                  (let [o (get into (cast i64 (cir/operand f x (: 0 u32))))]
+                    (when (and (>= o 0) (not (get open o))) (set! more (get holds o))))
+                (= op cop/OP-STORE)
+                  (let [o (get into (cast i64 (cir/operand f x (: 0 u32))))
+                        written (get from (cast i64 (cir/operand f x (: 1 u32))))]
+                    (cond
+                      (or (< o 0) (get open o)) (set! keeps written)
+                      (!= (| (get holds o) written) (get holds o))
+                        (do (set! (mut holds) o (| (get holds o) written))
+                            (set! changed true))
+                      :else (set! keeps (: 0 u64))))
+                (or (= op cop/OP-ATOMIC-RMW) (= op cop/OP-ATOMIC-STORE) (= op cop/OP-MEMSETV))
+                  (set! keeps (get from (cast i64 (cir/operand f x (: 1 u32)))))
+                (= op cop/OP-CMPXCHG)
+                  (set! keeps (| (get from (cast i64 (cir/operand f x (: 1 u32)))) (get from (cast i64 (cir/operand f x (: 2 u32))))))
+                (or (= op cop/OP-CALL) (= op cop/OP-TAILCALL) (= op cop/OP-SHIMCALL))
+                  (for i (range 0 nops)
+                    (set! keeps (| keeps (call-keeps m f x i (get from (cast i64 (cir/operand f x (cast u32 i))))))))
+                ; Returned, seen, or put to anything this does not know of.
+                (or (= op cop/OP-RET) (= op cop/OP-OBSERVE) (= op cop/OP-MACHINE)) (set! keeps any)
+                ; Every other operation's value is made of its operands.
+                :else (set! more any))
+              (set! kept (| kept keeps))
+              (when (!= (| more (get from v)) (get from v))
+                (set! (mut from) v (| (get from v) more))
+                (set! changed true)))))))
+    (free! (mut into))
+    (free! (mut open))
+    (free! (mut holds))
+    (free! (mut from))
+    kept))
+
+;;; ---------------------------------------------------------------- what a function writes
+
+;;; What memory a function may write that its caller can see: bit k (k < 63)
+;;; for what an address made from argument k reaches, bit 63 for any other
+;;; memory. What it writes in its own frame objects is none of it. Whatever an
+;;; address is made from by a sum with something else, it reaches only what
+;;; that something reaches (C's rule for pointer arithmetic: 6.5.6p8).
+(const WRITES-ALL (: 0xFFFFFFFFFFFFFFFF u64))
+(const WRITES-OTHER (: 0x8000000000000000 u64))
+
+;;; Where an address may come from, as a mask: argument k in bit k (k < 62),
+;;; a frame object of the function's own in bit 62, anything else in bit 63.
+(const FROM-OWN (: 0x4000000000000000 u64))
+(const FROM-ARGS (: 0x3FFFFFFFFFFFFFFF u64))
+
+(defn from-arg [(k i64)] (-> u64) (if (< k 62) (<< (: 1 u64) (cast u64 k)) WRITES-OTHER))
+
+;;; Whether a value of this provenance may be an address (other than none).
+(defn addressy? [(p u64)] (-> bool) (!= (& p (| FROM-ARGS FROM-OWN)) (: 0 u64)))
+
+;;; What a write through an address that comes from `p` may write: an address
+;;; made of nothing known (a constant) may be anything.
+(defn written-by [(p u64)] (-> u64)
+  (if (= p (: 0 u64)) WRITES-OTHER (& p (| FROM-ARGS WRITES-OTHER))))
+
+(defn writes-of [(m (ptr Module)) (symbol i64)] (-> u64)
+  (if (and (>= symbol 0) (< symbol (len (.writes m)))) (get (.writes m) symbol) WRITES-ALL))
+
+;;; What the function call `x` (of `f`) calls may write: in the bits of what
+;;; it writes, operand i - first as argument k. A C library routine the backend
+;;; knows writes what its first argument reaches (memcpy, memmove, memset) or
+;;; nothing (the others).
+(defn callee-writes [(m (ptr Module)) (f (ptr cir/Func)) (x (ptr cir/Value))] (-> u64)
+  (let [op (cast i64 (.op x))
+        symbol (.imm x)]
+    (if (or (= op cop/OP-SHIMCALL) (= symbol -1))
+        WRITES-ALL
+        (let [kind (known-routine (.name (asm/sym-at (.ta m) (cast u32 symbol))))]
+          (cond
+            (or (= kind graph/COPIES) (= kind graph/MOVES) (= kind graph/FILLS)) (: 1 u64)
+            (or (= kind graph/READS) (= kind graph/COMPARES)) (: 0 u64)
+            (let [callee-f (if (< symbol (len (.functions m))) (get (.functions m) symbol) (primitive/cast (ptr cir/Func) 0))]
+              (or (= (primitive/cast u64 callee-f) 0) (.returns-twice callee-f)))
+              WRITES-ALL
+            :else (writes-of m symbol))))))
+
+;;; Whether the call `x` may write what its operand `i` reaches. Bytes the
+;;; convention copies are the callee's own; an argument past those the callee
+;;; names is read with what it reads its others with, as memory that is not an
+;;; argument's.
+(defn call-writes-operand? [(m (ptr Module)) (f (ptr cir/Func)) (x (ptr cir/Value)) (i i64) (w u64)] (-> bool)
+  (let [first (if (= (.imm x) -1) 1 0)
+        k (- i first)
+        flags (get (.argflags f) (+ (i64-of (.opb x)) i))]
+    (cond
+      (!= (& w WRITES-OTHER) (: 0 u64)) true
+      (< k 0) false
+      (cir/af-byval? flags) false
+      (>= k 63) true
+      :else (!= (& w (<< (: 1 u64) (cast u64 k))) (: 0 u64)))))
+
+;;; What `f` may write that its caller can see, taking the module's functions
+;;; to write what `(.writes m)` says they do.
+(defn function-writes [(m (ptr Module)) (f (ptr cir/Func))] (-> u64)
+  (if (.returns-twice f)
+      WRITES-ALL
+      (let [a (malloc-allocator)
+            n (i64-of (cir/value-count f))
+            (mut into) (ArrayList::new [i64] a)
+            (mut open) (ArrayList::new [bool] a)
+            ; For each frame object not open, where what is written in it may come from.
+            (mut holds) (ArrayList::new [u64] a)
+            ; For each value, where it may come from as an address.
+            (mut from) (ArrayList::new [u64] a)
+            (mut written) (: 0 u64)]
+        (frame-objects! f (mut into) (mut open))
+        (for v (range 0 n) (push! (mut holds) (: 0 u64)))
+        (for v (range 0 n)
+          (let [x (cir/val f (cast u32 v))
+                op (cast i64 (.op x))]
+            (push! (mut from)
+                   (cond (= op cop/OP-ARG) (from-arg (.imm x))
+                         (or (= op cop/OP-ALLOCA) (= op cop/OP-DYNALLOCA)) FROM-OWN
+                         ; A load of a closed frame object is what was written in it.
+                         (and (= op cop/OP-LOAD) (let [o (get into (cast i64 (cir/operand f x (: 0 u32))))] (and (>= o 0) (not (get open o)))))
+                           (: 0 u64)
+                         ; What is read, answered by a call or named is anything.
+                         (or (= (cops/role op) cops/ROLE-LOAD) (= (cops/role op) cops/ROLE-RESULT)
+                             (= (cops/role op) cops/ROLE-EFFECT) (= (cops/role op) cops/ROLE-CALL)
+                             (= op cop/OP-SYM) (= op cop/OP-TLSADDR) (= op cop/OP-FRAMEADDR) (= op cop/OP-GUARDADDR))
+                           WRITES-OTHER
+                         ; What is made of other values is found from them.
+                         :else (: 0 u64)))))
+        (let [(mut changed) true]
+          (while changed
+            (set! changed false)
+            (for v (range 0 n)
+              (let [x (cir/val f (cast u32 v))
+                    op (cast i64 (.op x))
+                    nops (i64-of (.nops x))
+                    (mut any) (: 0 u64)]
+                (for i (range 0 nops) (set! any (| any (get from (cast i64 (cir/operand f x (cast u32 i)))))))
+                (let [o (if (> nops 0) (get into (cast i64 (cir/operand f x (: 0 u32)))) -1)
+                      closed (and (>= o 0) (not (get open o)))
+                      more (cond
+                             (and (= op cop/OP-LOAD) closed) (get holds o)
+                             (and (= op cop/OP-STORE) closed)
+                               (let [held (get from (cast i64 (cir/operand f x (: 1 u32))))]
+                                 (when (!= (| (get holds o) held) (get holds o))
+                                   (set! (mut holds) o (| (get holds o) held))
+                                   (set! changed true))
+                                 (get from v))
+                             (or (= op cop/OP-ARG) (= op cop/OP-ALLOCA) (= op cop/OP-DYNALLOCA) (= op cop/OP-CONST)
+                                 (= (cops/role op) cops/ROLE-LOAD) (= (cops/role op) cops/ROLE-RESULT)
+                                 (= (cops/role op) cops/ROLE-EFFECT) (= (cops/role op) cops/ROLE-CALL)
+                                 (= op cop/OP-SYM) (= op cop/OP-TLSADDR) (= op cop/OP-FRAMEADDR) (= op cop/OP-GUARDADDR))
+                               (get from v)
+                             ; An offset from an address reaches what it does.
+                             (or (= op cop/OP-ADDI) (= op cop/OP-PTRADD) (= op cop/OP-SUB))
+                               (get from (cast i64 (cir/operand f x (: 0 u32))))
+                             ; A sum of an address and what is no address is that address.
+                             (= op cop/OP-ADD)
+                               (let [p (get from (cast i64 (cir/operand f x (: 0 u32))))
+                                     q (get from (cast i64 (cir/operand f x (: 1 u32))))]
+                                 (cond (and (addressy? p) (not (addressy? q))) p
+                                       (and (addressy? q) (not (addressy? p))) q
+                                       :else (| p q)))
+                             :else any)]
+                  (when (!= (| more (get from v)) (get from v))
+                    (set! (mut from) v (| (get from v) more))
+                    (set! changed true)))))))
+        (for v (range 0 n)
+          (let [x (cir/val f (cast u32 v))
+                op (cast i64 (.op x))
+                role (cops/role op)
+                nops (i64-of (.nops x))
+                to (if (> nops 0) (get from (cast i64 (cir/operand f x (: 0 u32)))) (: 0 u64))]
+            (set! written
+                  (| written
+                     (cond
+                       (or (= op cop/OP-STORE) (= op cop/OP-MEMCPY) (= op cop/OP-MEMZERO) (= op cop/OP-MEMCPYV)
+                           (= op cop/OP-MEMMOVEV) (= op cop/OP-MEMSETV) (= op cop/OP-X87))
+                         (written-by to)
+                       (= role cops/ROLE-LOAD)
+                         (if (cir/volatile? f (cast u32 v)) WRITES-OTHER (: 0 u64))
+                       (or (= op cop/OP-CALL) (= op cop/OP-TAILCALL))
+                         (let [w (callee-writes m f x)
+                               (mut here) (: 0 u64)]
+                           (for i (range 0 nops)
+                             (when (call-writes-operand? m f x i w)
+                               (set! here (| here (written-by (get from (cast i64 (cir/operand f x (cast u32 i)))))))))
+                           (if (!= (& w WRITES-OTHER) (: 0 u64)) WRITES-OTHER here))
+                       ; What reads or makes no memory of anyone's.
+                       (or (= op cop/OP-DYNALLOCA) (= op cop/OP-STACKSAVE) (= op cop/OP-STACKRESTORE)
+                           (= op cop/OP-XDIV) (= op cop/OP-PREFETCH) (= op cop/OP-VLOAD-LANE)
+                           (= op cop/OP-FSLOAD) (= op cop/OP-GSLOAD))
+                         (: 0 u64)
+                       ; Atomics, fences, machine code, shims, what is seen outside.
+                       (or (= role cops/ROLE-EFFECT) (= role cops/ROLE-CALL) (= role cops/ROLE-TAILCALL) (< role 0))
+                         WRITES-OTHER
+                       :else (: 0 u64))))))
+        (free! (mut into))
+        (free! (mut open))
+        (free! (mut holds))
+        (free! (mut from))
+        written)))
+
+;;; Whether the module's function `symbol` was found to write no memory its
+;;; caller can see.
+(defn writes-nothing? [(m (ptr Module)) (symbol i64)] (-> bool)
+  (and (!= (primitive/cast u64 m) 0) (.keeps-found m) (= (writes-of m symbol) (: 0 u64))))
+
+;;; Finds what each of the module's functions keeps (`.keeps`): each private
+;;; one first taken to keep nothing, then each found again with what the others
+;;; were found to keep, until none keeps more. If that takes too long, every
+;;; function keeps everything.
+(defn find-keeps! [(m (ptr Module))] (-> void)
+  (for symbol (range 0 (len (.functions m)))
+    (let [f (get (.functions m) symbol)
+          known (and (!= (primitive/cast u64 f) 0) (get (.private m) symbol))]
+      (set! (mut (.keeps m)) symbol (if known (: 0 u64) KEEPS-ALL))
+      (set! (mut (.writes m)) symbol (if known (: 0 u64) WRITES-ALL))))
+  (let [(mut changed) true
+        (mut rounds) 0]
+    (while (and changed (< rounds 32))
+      (set! changed false)
+      (set! rounds (+ rounds 1))
+      (for symbol (.order m)
+        (let [s (cast i64 symbol)
+              f (get (.functions m) s)]
+          (when (and (!= (primitive/cast u64 f) 0) (get (.private m) s))
+            (when (!= (get (.keeps m) s) KEEPS-ALL)
+              (let [k (| (get (.keeps m) s) (function-keeps m f))]
+                (when (!= k (get (.keeps m) s))
+                  (set! (mut (.keeps m)) s k)
+                  (set! changed true))))
+            (when (!= (get (.writes m) s) WRITES-ALL)
+              (let [w (| (get (.writes m) s) (function-writes m f))]
+                (when (!= w (get (.writes m) s))
+                  (set! (mut (.writes m)) s w)
+                  (set! changed true))))))))
+    (when changed
+      (for symbol (range 0 (len (.keeps m)))
+        (set! (mut (.keeps m)) symbol KEEPS-ALL)
+        (set! (mut (.writes m)) symbol WRITES-ALL))))
+  (set! (.keeps-found m) true))
+
 (defn callee [(s (mut Adapter)) (v u32)] (-> i32)
   (let [x (cir/val (.f s) v)]
     (if (= (.imm x) -1)
@@ -860,7 +1234,7 @@
         (let [kind (known-routine (.name (asm/sym-at (.ta s) (cast u32 (.imm x)))))]
           (if (!= kind 0)
               (graph/routine-is! (mut (.g s)) (cast u64 (.imm x)) kind)
-              (when (reads-only-body? (mut s) (.imm x))
+              (when (or (reads-only-body? (mut s) (.imm x)) (writes-nothing? (.module s) (.imm x)))
                 (graph/routine-is! (mut (.g s)) (cast u64 (.imm x)) graph/READS)))
           (ir/symbol! (mut (.g s)) (cast u64 (.imm x)))))))
 
@@ -916,16 +1290,38 @@
     (set! (.c s) call)
     (when (>= result 0) (define! (mut s) v (ir/result! (mut (.g s)) W 0 call)))))
 
+;;; Says of call node `call`, made for call `v`, which of its inputs the
+;;; function called keeps nowhere; `whose` is the operand of `v` each is for.
+(defn unkept-inputs! [(s (mut Adapter)) (v u32) (call i32) (whose (ArrayList i64))] (-> void)
+  (let [m (.module s)]
+    (when (and (!= (primitive/cast u64 m) 0) (.keeps-found m))
+      (let [x (cir/val (.f s) v)
+            (mut inputs) (: 0 u64)]
+        (for j (range 0 (if (< (len whose) 64) (len whose) 64))
+          (when (= (call-keeps m (.f s) x (get whose j) (: 1 u64)) (: 0 u64))
+            (set! inputs (| inputs (<< (: 1 u64) (cast u64 j))))))
+        (when (!= inputs (: 0 u64)) (graph/unkept! (mut (.g s)) call inputs))
+        ; And what memory it cannot write.
+        (when (= (cast i64 (.op x)) cop/OP-CALL)
+          (let [w (callee-writes m (.f s) x)
+                (mut spared) (if (= (& w WRITES-OTHER) (: 0 u64)) WRITES-OTHER (: 0 u64))]
+            (for j (range 0 (if (< (len whose) 63) (len whose) 63))
+              (unless (call-writes-operand? m (.f s) x (get whose j) w)
+                (set! spared (| spared (<< (: 1 u64) (cast u64 j))))))
+            (when (!= spared (: 0 u64)) (graph/spares! (mut (.g s)) call spared))))))))
+
 (defn call-out! [(s (mut Adapter)) (v u32)] (-> void)
   (unless (in-place! (mut s) v) (call-there! (mut s) v)))
 
 (defn call-there! [(s (mut Adapter)) (v u32)] (-> void)
   (let [(mut values) (ArrayList::new [i32] (.a s))
         (mut how) (ArrayList::new [u64] (.a s))
-        variadic (arguments! (mut s) v (mut values) (mut how))
+        (mut whose) (ArrayList::new [i64] (.a s))
+        variadic (arguments! (mut s) v (mut values) (mut how) (mut whose))
         shape (shape-of (mut s) how variadic)
         call (ir/call-node! (mut (.g s)) shape (.c s) (callee (mut s) v) (len values))]
     (for i (range 0 (len values)) (graph/set-input! (mut (.g s)) call (+ i 2) (get values i)))
+    (unkept-inputs! (mut s) v call whose)
     (set! (.c s) call)
     (results! (mut s) v call)))
 
@@ -956,7 +1352,8 @@
         x (cir/val f v)
         (mut values) (ArrayList::new [i32] (.a s))
         (mut how) (ArrayList::new [u64] (.a s))
-        variadic (arguments! (mut s) v (mut values) (mut how))
+        (mut whose) (ArrayList::new [i64] (.a s))
+        variadic (arguments! (mut s) v (mut values) (mut how) (mut whose))
         (mut ints) 0
         (mut floats) 0
         ; In place of a call, the frame given back would be the caller's. A
@@ -2550,6 +2947,8 @@
     (set! (.ta m) ta)
     (set! (.level m) level)
     (set! (.next m) 0)
+    ; What each function keeps is found once, from all of them, before any is compiled.
+    (when (and (>= level 2) (not (.keeps-found m))) (find-keeps! m))
     ; A thread's handle must not move once the thread is started into it.
     (for _ (range 1 count) (push! (mut others) (zeroed Thread)))
     (for i (range 0 (len others))

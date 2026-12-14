@@ -2,15 +2,18 @@
 # it leads to, an address that was read or written is known to hold what was
 # read or written there, until something that might write memory comes by. A
 # load of an address whose value is known is that value, and the load goes.
+# Where ways meet, what every way in knows, the same value at one address, is
+# known.
 pass in unit
 use cfg as cfg
 
-column privacy: Node -> Int          # 0 unknown, 1 frame-only, -1 escaped
+column privacy: Node -> Int          # 0 unknown, 1 frame-only, 2 kept nowhere, -1 escaped
 column known-at: Block -> [Node]      # at a block's end: the addresses whose value is known,
 column known-as: Block -> [Node]      # and for each the value
 state at: [Node]                      # the same for the block being walked
 state as: [Node]
 state open: [Node]                    # the stores of the block being walked that nothing has read since
+state outside-seen: [Node]            # the phis from-outside? is looking through
 tally forwarded: Int
 tally overwritten: Int
 
@@ -25,27 +28,93 @@ fn base(a: Node) -> Node =
 fn offset(a: Node) -> Int =
   if a is ADD and a.in(1) is CONST then int(a.in(1).payload) else if a is ADD and a.in(0) is CONST then int(a.in(0).payload) else 0
 
-# A frame address used only in direct loads and stores cannot be
-# reached by an unrelated pointer or by a callee. Cover exactly the
-# single constant offset that base() and offset() can decompose.
-fn directly-used?(a: Node) -> Bool {
+# Whether addresses `a` and `b` are one: the same node, or the same offset from
+# one base. A load this pass replaced leaves a sum of what replaced it that is
+# a node of its own.
+fn same?(a: Node, b: Node) -> Bool = a == b or (base(a) == base(b) and offset(a) == offset(b))
+
+# The frame object address `a` is into, through sums of it and anything else;
+# none if it is into none.
+fn object-of(a: Node) -> Node = object-within(a, 0)
+
+fn object-within(a: Node, depth: Int) -> Node {
+  if a is SLOT { return a }
+  if not (a is ADD) or depth > 6 { return none }
+  let left = object-within(a.in(0), depth + 1)
+  let right = object-within(a.in(1), depth + 1)
+  if right == none { left } else if left == none { right } else { none }
+}
+
+# How input `k` of `u` uses an address into a frame object: 1 as the address
+# of a load or a store; 2 given to a call of a function that keeps it nowhere,
+# or copied or filled, which reads or writes it and keeps it nowhere either;
+# -1 otherwise.
+fn use-of(u: Node, k: Int) -> Int =
+  if (u is LOAD or u is STORE) and k == 1 then 1
+  else if u is CALL and unkept(u, k) then 2
+  else if (u is COPY and (k == 1 or k == 2)) or (u is FILL and k == 1) then 2
+  else 0 - 1
+
+# A frame object whose addresses are used only by direct loads and stores (1)
+# cannot be reached by an unrelated pointer or by a callee. One whose
+# addresses are also given to calls that keep them nowhere, or copied or
+# filled (2), cannot be reached by an unrelated pointer, nor by a call or a
+# copy it is not given to. Its addresses are sums of it and anything else.
+fn reach(s: Node, a: Node, depth: Int) -> Int {
+  var level = 1
   for e in edges(a) {
     let u = edge-user(e)
-    if (u is LOAD or u is STORE) and edge-slot(e) == 1 { }
-    else if u is ADD and (u.in(0) is CONST or u.in(1) is CONST) {
-      for e2 in edges(u) {
-        let v = edge-user(e2)
-        if not ((v is LOAD or v is STORE) and edge-slot(e2) == 1) { return false }
-      }
-    } else { return false }
+    let l = if u is ADD then (if depth < 6 and object-of(u) == s then reach(s, u, depth + 1) else 0 - 1)
+            else use-of(u, edge-slot(e))
+    if l < 0 { return 0 - 1 }
+    if l > level { level = l }
+  }
+  level
+}
+
+fn privacy-of(a: Node) -> Int {
+  if not (a is SLOT) { return 0 - 1 }
+  if a.privacy == 0 { a.privacy = reach(a, a, 0) }
+  a.privacy
+}
+
+fn private?(a: Node) -> Bool = a != none and privacy-of(a) == 1
+
+# No address but one made from `a` itself (a sum of it) reaches it.
+fn unreachable?(a: Node) -> Bool = a != none and privacy-of(a) >= 1
+
+# Whether `c` (a call, a copy or a fill) is given an address into `a`.
+fn given?(a: Node, c: Node) -> Bool {
+  for k in 1..c.arity {
+    if object-of(c.in(k)) == a { return true }
+  }
+  false
+}
+
+# Whether addresses `v` and `at` are into different objects for certain. What
+# an address is made from reaches only its own object, so what is written
+# through `v` and what it reaches leaves `at` as it was.
+fn objects-apart?(v: Node, at: Node) -> Bool {
+  let s = object-of(v)
+  let t = object-of(at)
+  s != t and ((s != none and (t != none or unreachable?(s))) or (t != none and unreachable?(t)))
+}
+
+# Whether call `c` leaves memory at `at` as it was: the function it calls
+# writes only what some of its inputs reach, and `at` is apart from each.
+fn spares?(c: Node, at: Node) -> Bool {
+  if not (c is CALL) or not spares-other(c) { return false }
+  for k in 2..c.arity {
+    if not spares-input(c, k) and not objects-apart?(c.in(k), at) { return false }
   }
   true
 }
 
-fn private?(a: Node) -> Bool {
-  if not (a is SLOT) { return false }
-  if a.privacy == 0 { a.privacy = if directly-used?(a) then 1 else -1 }
-  a.privacy == 1
+# What is known of memory at address `at` stays known across `c`.
+fn survives?(at: Node, c: Node) -> Bool {
+  let a = object-of(at)
+  private?(a) or (unreachable?(a) and not ((c is CALL or c is COPY or c is FILL) and given?(a, c)) and not (c is TAILCALL)) or
+    spares?(c, at)
 }
 
 # Every value reaching this index fits in [-2^31, 2^32). This
@@ -118,14 +187,46 @@ fn distinct?(x: Node, a: Int, m: Int, y: Node, b: Int, n: Int) -> Bool =
   cfg.on?(49) and (x is SLOT or x is SYMBOL or x is EXTERN) and (y is SLOT or y is SYMBOL or y is EXTERN) and
     (x is SLOT or y is SLOT or x.payload != y.payload) and x != y and within-object?(x, a, m) and within-object?(y, b, n)
 
+# Whether address `a` is computed, reading no memory, from what the function
+# was given or from where things outside it are: so from before its frame
+# objects were, and into none of them.
+# A phi is, if each of its values is or is the phi itself, round a loop.
+fn from-outside?(a: Node, depth: Int) -> Bool {
+  outside-seen.clear()
+  outside(a, depth)
+}
+
+fn outside(a: Node, depth: Int) -> Bool {
+  if a is PARAM or a is SYMBOL or a is EXTERN or a is CONST { return true }
+  if depth > 6 { return false }
+  if a is PHI {
+    for p in outside-seen { if p == a { return true } }
+    outside-seen.push(a)
+    return all i in 1..a.arity: outside(a.in(i), depth + 1)
+  }
+  # An index scaled by a constant is no address, whatever it was read from:
+  # what is added to it is the address.
+  if (a is ADD or a is SUB) and scaled-index?(a.in(1)) { return outside(a.in(0), depth + 1) }
+  if a is ADD and scaled-index?(a.in(0)) { return outside(a.in(1), depth + 1) }
+  if not (a is ADD or a is SUB or a is SHL or a is MUL or a is AND or a is ZEXT or a is SEXT or a is TRUNC) { return false }
+  all i in 0..a.arity: outside(a.in(i), depth + 1)
+}
+
+fn scaled-index?(n: Node) -> Bool =
+  (n is MUL and n.in(1) is CONST and n.in(1).payload != word(1) and n.in(1).payload != word(0)) or
+  (n is SHL and n.in(1) is CONST and n.in(1).payload != word(0))
+
 # Whether `bytes` bytes at address `a` and what is known at address `b` are
 # surely different memory: offsets from one base that do not overlap, or two
-# different frame objects.
+# different frame objects, or a frame object and an address from outside.
 fn apart?(a: Node, bytes: Int, b: Node, value: Node) -> Bool {
   let x = base(a)
   let y = base(b)
   if x == y { return disjoint?(offset(a), bytes, offset(b), type-bytes(value.type)) }
-  (x is SLOT and y is SLOT) or private?(x) or private?(y) or
+  let ox = object-of(a)
+  let oy = object-of(b)
+  (x is SLOT and y is SLOT) or (ox != oy and (unreachable?(ox) or unreachable?(oy))) or
+    (ox != none and oy == none and from-outside?(b, 0)) or (oy != none and ox == none and from-outside?(a, 0)) or
     distinct?(x, offset(a), bytes, y, offset(b), type-bytes(value.type)) or
     fields-apart?(x, offset(a), bytes, y, offset(b), type-bytes(value.type))
 }
@@ -195,7 +296,7 @@ fn reads(l: Node) {
 fn unchanged?(s: Node) -> Bool {
   let value = s.in(2)
   for i in 0..at.len {
-    if at[i] == s.in(1) {
+    if same?(at[i], s.in(1)) {
       if as[i] == value { return true }
       # Signed and unsigned views of an integer can differ by a cast.
       # On little-endian machines a narrower write also preserves
@@ -231,6 +332,29 @@ fn simplify-divisor(n: Node, b: Block) {
   replace(n, value)
 }
 
+# Memory at `address` holds `value`. What is known is kept to the 24 latest:
+# the earliest is let go to make room.
+fn know(address: Node, value: Node) {
+  if at.len >= 24 {
+    for i in 1..at.len {
+      at[i - 1] = at[i]
+      as[i - 1] = as[i]
+    }
+    at.pop()
+    as.pop()
+  }
+  at.push(address)
+  as.push(value)
+}
+
+# Whether at its end block `q` knows that `address` holds `value`.
+fn holds?(q: Block, address: Node, value: Node) -> Bool {
+  for i in 0..q.known-at.len {
+    if q.known-as[i] == value and same?(q.known-at[i], address) { return true }
+  }
+  false
+}
+
 fn walk(b: Block) {
   at.clear()
   as.clear()
@@ -241,6 +365,17 @@ fn walk(b: Block) {
     for i in 0..p.known-at.len {
       at.push(p.known-at[i])
       as.push(p.known-as[i])
+    }
+  } else if p == none and b.preds.len > 1 and cfg.on?(62) {
+    # A way in not yet walked, round a loop, knows nothing yet.
+    let first = b.preds[0]
+    for i in 0..first.known-at.len {
+      var k = 1
+      while k < b.preds.len and holds?(b.preds[k], first.known-at[i], first.known-as[i]) { k = k + 1 }
+      if k == b.preds.len {
+        at.push(first.known-at[i])
+        as.push(first.known-as[i])
+      }
     }
   }
   var c = cfg.follower(b.head)
@@ -257,8 +392,8 @@ fn walk(b: Block) {
         if pos >= 0 { found = ir.make-const!(mut graph, c.type, literal-bits(pos, size)) }
       }
       for i in 0..at.len {
-        if at[i] == c.in(1) and as[i].type == c.type { found = as[i] }
-        else if at[i] == c.in(1) and as[i].bits == c.bits and not as[i].float and not c.float {
+        if same?(at[i], c.in(1)) and as[i].type == c.type { found = as[i] }
+        else if same?(at[i], c.in(1)) and as[i].bits == c.bits and not as[i].float and not c.float {
           found = ir.bitcast!(mut graph, c.type, as[i])
           grow-nodes()
         }
@@ -278,10 +413,7 @@ fn walk(b: Block) {
       if found != none { replace(c, found) }
       else {
         reads(c)
-        if at.len < 24 {
-          at.push(c.in(1))
-          as.push(c)
-        }
+        know(c.in(1), c)
       }
     } else if c is XDIV {
       simplify-divisor(c, b)
@@ -293,7 +425,7 @@ fn walk(b: Block) {
         var kept = 0
         for i in 0..open.len {
           let s = open[i]
-          if s.in(1) == c.in(1) and type-bytes(s.in(2).type) == type-bytes(c.in(2).type) { unwrite(s) } else {
+          if same?(s.in(1), c.in(1)) and type-bytes(s.in(2).type) == type-bytes(c.in(2).type) { unwrite(s) } else {
             open[kept] = s
             kept = kept + 1
           }
@@ -301,19 +433,41 @@ fn walk(b: Block) {
         while open.len > kept { open.pop() }
         if open.len < 24 { open.push(c) }
       } else { open.clear() }
+      # A narrower store into bytes known to hold an integer constant leaves
+      # them known: the constant with the stored bytes in place (a union
+      # cleared and then given a narrower member is read whole).
+      var merged-at: [Node] = []
+      var merged-as: [Node] = []
+      if c.payload == 0 and not c.in(2).float {
+        let size = type-bytes(c.in(2).type)
+        for i in 0..at.len {
+          let k = as[i]
+          if k is CONST and not k.float and base(at[i]) == base(c.in(1)) {
+            let skip = offset(c.in(1)) - offset(at[i])
+            let width = type-bytes(k.type)
+            if skip >= 0 and size > 0 and size < width and skip + size <= width and width <= 8 {
+              let wide = ir.zext!(mut graph, k.type, c.in(2))
+              let placed = if skip == 0 then wide else ir.shl!(mut graph, k.type, wide, ir.make-const!(mut graph, k.type, word(8 * skip)))
+              let mask = ((word(1) << word(8 * size)) - word(1)) << word(8 * skip)
+              let keep = k.payload & (word(-1) ^ mask)
+              merged-at.push(at[i])
+              merged-as.push(if keep == word(0) then placed else ir.or!(mut graph, k.type, placed, ir.make-const!(mut graph, k.type, keep)))
+              grow-nodes()
+            }
+          }
+        }
+      }
       # What the store may have written is known no longer; what it wrote is known.
       written(c.in(1), type-bytes(c.in(2).type))
-      if c.payload == 0 and at.len < 24 {
-        at.push(c.in(1))
-        as.push(c.in(2))
-      }
+      if c.payload == 0 { know(c.in(1), c.in(2)) }
+      for j in 0..merged-at.len { know(merged-at[j], merged-as[j]) }
     } else {
       # Anything else may read whatever was stored.
       open.clear()
       if clobbers?(c) or c is LOAD {
         var kept = 0
         for i in 0..at.len {
-          if private?(base(at[i])) or
+          if survives?(at[i], c) or
               (cfg.on?(52) and c is LOAD and distinct?(base(at[i]), offset(at[i]), type-bytes(as[i].type),
                                                         base(c.in(1)), offset(c.in(1)), type-bytes(c.type))) {
             at[kept] = at[i]
@@ -337,6 +491,10 @@ fn walk(b: Block) {
 
 fn run() {
   if not cfg.on?(10) { return }
+  for b in order {
+    b.known-at.clear()
+    b.known-as.clear()
+  }
   for b in order { walk(b) }
 }
 
