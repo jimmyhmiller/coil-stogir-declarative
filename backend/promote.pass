@@ -1,11 +1,11 @@
-# Frame objects written whole and read in bounds become values: each
+# Frame objects read and written in bounds become values: each
 # read is the value last written on the way to it, with a phi where ways meet.
 # The object, its loads and its stores then go.
 pass in unit
 use cfg as cfg
 
 column chain-pos: Node -> Int          # nodes of each block are numbered consecutively
-column reaching: Node -> Node          # for a load: the value that reaches it
+column reaching: Node -> Node          # preceding store in this block, then the value of a load
 column out-store: Block -> Node        # for the object in hand: the block's last store
 column store-mark: Block -> Int
 column entry-value: Block -> Node      # and the object's value on entry to the block
@@ -38,40 +38,41 @@ fn access-type(u: Node, s: Node) -> Int =
 fn readable?(want: Int, have: Int) -> Bool =
   type-bytes(id(want)) == type-bytes(id(have)) or (not float-type?(id(want)) and not float-type?(id(have)) and type-bytes(id(want)) < type-bytes(id(have)))
 
-# An integer written in one piece may be read through a narrower view
-# at a fixed offset. No address may escape and every byte must be covered
-# by the same store. Both supported targets are little-endian.
+# A smaller integer can read or update a field at a fixed offset.
+# Require a full-width store and reject escaping addresses. Both supported targets are little-endian.
 fn byte-offset(a: Node) -> Int =
   if a is ADD and a.in(1) is CONST then int(a.in(1).payload)
   else if a is ADD and a.in(0) is CONST then int(a.in(0).payload)
   else -1
 
-fn reads-part?(a: Node, t: Int) -> Bool {
+fn uses-part?(a: Node, t: Int) -> Bool {
   let skip = byte-offset(a)
   if skip <= 0 or t == 0 or float-type?(id(t)) or type-bytes(id(t)) > 8 { return false }
   for u in users(a) {
-    if not (u is LOAD) or u.in(1) != a or u.payload != 0 or u.float or skip > type-bytes(id(t)) - type-bytes(u.type) { return false }
+    let k = access-type(u, a)
+    if k == 0 or float-type?(id(k)) or skip > type-bytes(id(t)) - type-bytes(id(k)) { return false }
   }
   true
 }
 
-# The type an object is as a value: what it is first written as, every other
-# store writing as many bytes and every load reading those or, of an integer,
-# the low ones; or 0 if it cannot be a value. An object nothing writes is what
-# it is read as, if that is one type.
+# Use the widest store at the base as the type of the object. Require
+# every narrower store to update only bytes of that integer. If
+# nothing writes the object, its reads must agree on one type.
 fn object-type(s: Node) -> Int {
   var t = 0
   for u in users(s) {
     let a = access-type(u, s)
     if a == 0 and not (u is ADD) { return 0 }
     if u is STORE {
-      if t != 0 and type-bytes(id(a)) != type-bytes(id(t)) { return 0 }
-      if t == 0 { t = a }
+      if t == 0 or type-bytes(id(a)) > type-bytes(id(t)) { t = a }
     }
   }
   var read = 0
   for u in users(s) {
-    if u is ADD and not reads-part?(u, t) { return 0 }
+    if u is ADD and not uses-part?(u, t) { return 0 }
+    if u is STORE and type-bytes(u.in(2).type) != type-bytes(id(t)) {
+      if u.in(2).float or float-type?(id(t)) or type-bytes(id(t)) > 8 { return 0 }
+    }
     if u is LOAD {
       let a = int(u.type)
       if t != 0 and not readable?(a, t) { return 0 }
@@ -119,8 +120,48 @@ fn entering(b: Block, t: Int) -> Node {
   b.entry-value
 }
 
+# Overwrite one integer field of a private value, preserving all other
+# bytes. Build the mask with its real input. Equal expressions can share
+# a node, even for different writes to the same field.
+fn update(w: Node, old: Node, t: Int) -> Node {
+  let v = w.in(2)
+  let skip = max(0, byte-offset(w.in(1))) * 8
+  let mask = ((word(1) << word(8 * type-bytes(v.type))) - word(1)) << word(skip)
+  let clear = ir.make-const!(mut graph, id(t), word(-1) - mask)
+  let kept = ir.and!(mut graph, id(t), old, clear)
+  let x = ir.zext!(mut graph, id(t), v)
+  let put = if skip == 0 then x else ir.shl!(mut graph, id(t), x, ir.make-const!(mut graph, id(t), word(skip)))
+  let full = ir.or!(mut graph, id(t), kept, put)
+  grow-nodes()
+  set-input(w, 2, full)
+  full
+}
+
+# A load can need a predecessor's last store before its own block is
+# visited. Walk back to a whole value, then cache each update on the
+# store that made it. Long runs of byte stores need no recursion.
+fn stored(w: Node, t: Int) -> Node {
+  let size = type-bytes(id(t))
+  if type-bytes(w.in(2).type) == size { return as-type(w.in(2), t) }
+  var pending: [Node] = []
+  var p = w
+  while p != none and type-bytes(p.in(2).type) < size {
+    pending.push(p)
+    p = p.reaching
+  }
+  var v = if p != none then as-type(p.in(2), t) else entering(w.block-of, t)
+  var i = pending.len
+  while i > 0 {
+    i = i - 1
+    let u = pending[i]
+    # Resolving the entry phi can have followed a back edge here.
+    v = if type-bytes(u.in(2).type) == size then u.in(2) else update(u, v, t)
+  }
+  v
+}
+
 fn leaving(b: Block, t: Int) -> Node =
-  if b.store-mark == serial then as-type(b.out-store.in(2), t) else entering(b, t)
+  if b.store-mark == serial then stored(b.out-store, t) else entering(b, t)
 
 # A value that is itself a load of the object stands for what reached that load.
 fn settled(v: Node, s: Node) -> Node {
@@ -155,6 +196,8 @@ fn promote(s: Node) {
       addresses.push(u)
       for l in users(u) { accesses.push(l) }
     } else { accesses.push(u) }
+  }
+  for u in accesses {
     if u is STORE {
       let b = u.block-of
       if b.store-mark != serial or u.chain-pos > b.out-store.chain-pos {
@@ -171,14 +214,14 @@ fn promote(s: Node) {
   var before: Node = none
   for pos in ordered {
     let l = accesses[pos & 4294967295]
+    l.reaching = if before != none and before.block-of == l.block-of then before else none
     if l is STORE { before = l }
-    else { l.reaching = if before != none and before.block-of == l.block-of then before else none }
   }
   # Build phis and casts in the original use order, independent of chain order.
   for l in accesses {
     if l is LOAD {
       let w = l.reaching
-      l.reaching = if w != none then as-type(w.in(2), t) else entering(l.block-of, t)
+      l.reaching = if w != none then stored(w, t) else entering(l.block-of, t)
     }
   }
   # Whatever followed an access in control follows what it followed; whatever
