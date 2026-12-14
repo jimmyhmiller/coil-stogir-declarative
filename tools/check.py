@@ -24,8 +24,8 @@ COIL and run:
   - memory: ordering across barriers and temporary records selected by a branch;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
-  - scale: functions of thousands of ways into one block, compiled with 1000
-    and with 4000 of them: the instructions that took grow as the ways do;
+  - scale: quadruple the number of incoming branches or copies of one local
+    and check how many more instructions compilation takes;
   - far: a function longer than its branches reach, from both compiles, and a
     call further than a call reaches;
   - loaded: images put in memory: sharing pages, beside code that runs, given
