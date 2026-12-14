@@ -1690,7 +1690,7 @@
 
 ;;; Compiles the graph into `out`. `index` is which of its module's functions
 ;;; this is, or -1 for a function on its own.
-(defn emit! [(s (mut Adapter)) (level i32) (index i64) (out (ptr Compiled))] (-> void)
+(defn emit! [(s (mut Adapter)) (level i32) (index i64) (out (ptr Compiled)) (saved (ptr st/State))] (-> void)
   (let [f (.f s)
         settings (.settings s)
         problem (if (.check settings) (ir/verify (.g s)) "")]
@@ -1709,7 +1709,7 @@
     (when (< (cast i64 level) 2) (fail f "a graph was built to be compiled below -O2"))
     (if (and (>= (.only settings) 0) (>= index (.only settings)))
         (emit-direct! (mut s) out)
-        (emit-optimized! (mut s) index out))))
+        (emit-optimized! (mut s) index out saved))))
 
 ;;; Functions a DECLARATIVE_ONLY setting leaves unoptimized at -O2: compiled
 ;;; straight from CIR, as -O0 and -O1 are, the graph built for them unused.
@@ -1724,10 +1724,12 @@
     (unless (= (.refusal cx) 0) (refused f cx))
     (direct-output! (mut s) cx out (.debug s))))
 
-(defn emit-optimized! [(s (mut Adapter)) (index i64) (out (ptr Compiled))] (-> void)
+(defn emit-optimized! [(s (mut Adapter)) (index i64) (out (ptr Compiled)) (saved (ptr st/State))] (-> void)
   (let [settings (.settings s)
-        (mut cx) (st/create (.g s) (.a s))]
-    (st/begin! (mut cx))
+        cx (if (= (primitive/cast u64 saved) 0)
+               (box! (.a s) st/State (st/create (zeroed graph/Graph) (.a s)))
+               saved)]
+    (st/begin-graph! cx (.g s) (.a s))
     (set! (.trial cx) (or (< (.trial settings) 0) (< index (.trial settings))))
     (when (!= (.off settings) 0)
       (set! (.off cx) (disabled-bits (.off settings) (.off-at settings) (.off-for settings) index (.name (.f s)))))
@@ -1757,11 +1759,11 @@
     (set! (.copy-routine cx) (+ (cast i64 (routine "memcpy")) 1))
     (set! (.fill-routine cx) (+ (cast i64 (routine "memset")) 1))
     (if (= (len (.totals settings)) 0)
-        (plans/default (mut cx))
+        (plans/default cx)
         (let [totals (.totals settings)
               (mut steps) (ArrayList::new [i64] (.a s))]
           (for _ (range 0 (len plans/DEFAULT-STEPS)) (push! (mut steps) 0))
-          (plans/default-timed (mut cx) (mut steps))
+          (plans/default-timed cx (mut steps))
           (for i (range 0 (len steps))
             (atomic/add (primitive/index (data totals) (+ 2 i)) (get steps i)))))
     ;; The plan can append nodes and grow the graph's backing arrays.
@@ -1770,9 +1772,11 @@
       (println "; {} as compiled" (.name (.f s)))
       (ir/dump (.g cx)))
     (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx))
-    (clear! (mut (.shown out)))
     (for x (.told cx) (push! (mut (.shown out)) x))
-    (graph-objects! (mut s) (.g cx) out (.object-at cx))))
+    (graph-objects! (mut s) (.g cx) out (.object-at cx))
+    ;; The graph is in this function's arena, while saved can outlive it.
+    (set! (.g cx) (zeroed graph/Graph))
+    (st/use-tmp! cx (.alc cx))))
 
 ;;; What a compiled function is, from whichever unit compiled it: its code,
 ;;; the words that depend on a symbol's address, and for a debugger where
@@ -1801,6 +1805,8 @@
     (clear! (mut (.rows out)))
     (clear! (mut (.marks out)))
     (clear! (mut (.objects out)))
+    (clear! (mut (.shown out)))
+    (clear! (mut (.locs out)))
     (when (.debug s)
       ; A row where the place in the source changes; a mark where a value's code first starts.
       (let [(mut seen) (ArrayList::new [bool] (.a s))
@@ -2312,10 +2318,19 @@
 ;;; level asked for: below 2, selection and allocation alone.
 (defn compile-to! [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
                    (level i32) (index i64) (debug bool) (out (ptr Compiled))] (-> void)
+  (let [arena (primitive/alloc-stack scratch/ScratchArena)]
+    (scratch/ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
+    (compile-using! module settings f ta symbol level index debug out (primitive/cast (ptr st/State) 0) arena)
+    (close! arena)))
+
+;;; The caller owns the scratch arena and, when supplied, the pass columns.
+;;; Each worker has its own pair. The completed code outlives both.
+(defn compile-using! [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
+                      (level i32) (index i64) (debug bool) (out (ptr Compiled))
+                      (saved (ptr st/State)) (work (ptr scratch/ScratchArena))] (-> void)
   (let [totals (.totals settings)
-        started (if (> (len totals) 0) (clock/now) 0)
-        work (primitive/alloc-stack scratch/ScratchArena)]
-    (scratch/ScratchArena::init-with-capacity work (malloc-allocator) 65536)
+        started (if (> (len totals) 0) (clock/now) 0)]
+    (scratch/ScratchArena::recycle! work)
     (let [a (allocator work)
           (mut budget) (Budget :grown 0 :extra 0 :once 0 :active (ArrayList::new [u32] a) :escaped false :tails false)
           ; Past the functions a trial is on for, the limits tried are not used either.
@@ -2339,8 +2354,7 @@
       (when (> (len totals) 0)
         (atomic/add (primitive/index (data totals) 1) (- (clock/now) started))
         (atomic/add (data totals) 1))
-      (emit! (mut s) level index out))
-    (close! work)))
+      (emit! (mut s) level index out saved))))
 
 ;;; The graph a function is built into. A quick compile computes each node in
 ;;; the block it was built in, so no node made for one block may be shared
@@ -2350,16 +2364,16 @@
     (when (< (cast i64 level) 2) (set! (.sharing g) graph/SHARE-LEAVES))
     g))
 
-;;; What a thread compiling one function after another keeps from one to the
-;;; next at -O0 and -O1, so that none of it is made again: the adapter's lists,
-;;; the graph, the base unit's state and the compiled code, all on the heap;
-;;; and an arena for what each function makes for itself, emptied between
-;;; functions. The settings are read once.
+;;; A thread compiling individual functions keeps its output buffers and a
+;;; scratch arena emptied between functions. The direct path also keeps the
+;;; adapter, graph and base unit. The optimized path allocates its pass columns
+;;; on first use and builds each graph in the scratch arena.
 (defstruct Work
   [(arena scratch/ScratchArena)
    (s Adapter)
    (out Compiled)
    (dx dst/State)
+   (optimized (ptr st/State))
    (literals graph/Literals)
    ; How many functions were compiled, and their CIR instructions.
    (direct i64)
@@ -2370,6 +2384,19 @@
    ; With DECLARATIVE_TIMES: nanoseconds in each step of the plan, then the
    ; whole of it, the look at what it takes included, then what is around it.
    (direct-times (ArrayList i64))])
+
+(defn columns [] (-> (ptr st/State))
+  (let [heap (malloc-allocator)]
+    (box! heap st/State (st/create (zeroed graph/Graph) heap))))
+
+(defn release-columns! [(saved (ptr st/State))] (-> void)
+  (st/release! saved)
+  (alloc/destroy [st/State] (malloc-allocator) saved))
+
+(defn optimized! [(w (ptr Work))] (-> (ptr st/State))
+  (when (= (primitive/cast u64 (.optimized w)) 0)
+    (set! (.optimized w) (columns)))
+  (.optimized w))
 
 (defn work-create [] (-> (ptr Work))
   (let [heap (malloc-allocator)
@@ -2424,6 +2451,8 @@
   (free! (mut (.direct-times w)))
   (free! (mut (.track w)))
   (compiled-free! (field w out))
+  (when (!= (primitive/cast u64 (.optimized w)) 0)
+    (release-columns! (.optimized w)))
   (dst/release! (field w dx))
   (adapter-release! (field w s))
   (close! (field w arena))
@@ -2487,7 +2516,6 @@
   (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx))
   ; Each frame object is so far below the frame register; one nothing
   ; reads is nowhere.
-  (clear! (mut (.locs out)))
   (when debug
     (clear! (mut (.objects out)))
     (for v (.allocas (.f s))
@@ -2547,17 +2575,18 @@
         (clock/add! (mut times) (len dplans/QUICK-STEPS) started)
         (set! (.direct-times w) times))))))
 
-;;; One function on its own, compiled into the assembler as `symbol`. Below
-;;; -O2, with what `work` keeps from the functions before.
-(defn compile! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (work (ptr Work))] (-> void)
+;;; One function on its own, compiled into the assembler as `symbol`.
+;;; Both routes keep the output buffers until the caller releases the work.
+(defn compile-one! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (debug bool) (work (ptr Work))] (-> void)
   (if (< (cast i64 level) 2)
-      (do (clear! (mut (.track work)))
-          (compile-quick! work f ta false)
-          (place-code! ta symbol (field work out)))
-      (let [(mut out) (compiled-none)]
-        (compile-to! (primitive/cast (ptr Module) 0) (.settings work) f ta symbol level -1 false (mut out))
-        (place-code! ta symbol (mut out))
-        (compiled-free! (mut out)))))
+      (compile-quick! work f ta debug)
+      (compile-using! (primitive/cast (ptr Module) 0) (.settings work) f ta symbol level -1 debug
+                      (field work out) (optimized! work) (field work arena)))
+  (place-code! ta symbol (field work out)))
+
+(defn compile! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (work (ptr Work))] (-> void)
+  (clear! (mut (.track work)))
+  (compile-one! f ta symbol level false work))
 
 ;;; The same, to be looked at as it runs: its frame objects stay in memory,
 ;;; and what a debugger needs is added to the lists given: `rows`, pairs of a
@@ -2576,39 +2605,39 @@
   (-> void)
   (clear! (mut (.track work)))
   (for v track (push! (mut (.track work)) v))
-  (let [(mut fresh) (compiled-none)
-        out (if (< (cast i64 level) 2)
-                (do (compile-quick! work f ta true) (field work out))
-                (do (compile-to! (primitive/cast (ptr Module) 0) (.settings work) f ta symbol level -1 true (mut fresh))
-                    (primitive/cast (ptr Compiled) (mut fresh))))]
-    (place-code! ta symbol out)
-    (let [base (cast u64 (.off (asm/sym-at ta symbol)))]
-      (for i (range 0 (/ (len (.rows out)) 2))
-        (push! (mut rows) (+ base (get (.rows out) (* i 2))))
-        (push! (mut rows) (get (.rows out) (+ (* i 2) 1))))
-      (for i (range 0 (/ (len (.marks out)) 2))
-        (push! (mut marks) (get (.marks out) (* i 2)))
-        (push! (mut marks) (+ base (get (.marks out) (+ (* i 2) 1)))))
-      (for o (.objects out) (push! (mut objects) o))
-      (for i (range 0 (/ (len (.locs out)) 3))
-        (push! (mut locs) (get (.locs out) (* i 3)))
-        (push! (mut locs) (+ base (get (.locs out) (+ (* i 3) 1))))
-        (push! (mut locs) (get (.locs out) (+ (* i 3) 2)))))
-    (compiled-free! (mut fresh))))
+  (compile-one! f ta symbol level true work)
+  (let [out (field work out)
+        base (cast u64 (.off (asm/sym-at ta symbol)))]
+    (for i (range 0 (/ (len (.rows out)) 2))
+      (push! (mut rows) (+ base (get (.rows out) (* i 2))))
+      (push! (mut rows) (get (.rows out) (+ (* i 2) 1))))
+    (for i (range 0 (/ (len (.marks out)) 2))
+      (push! (mut marks) (get (.marks out) (* i 2)))
+      (push! (mut marks) (+ base (get (.marks out) (+ (* i 2) 1)))))
+    (for o (.objects out) (push! (mut objects) o))
+    (for i (range 0 (/ (len (.locs out)) 3))
+      (push! (mut locs) (get (.locs out) (* i 3)))
+      (push! (mut locs) (+ base (get (.locs out) (+ (* i 3) 1))))
+      (push! (mut locs) (get (.locs out) (+ (* i 3) 2))))))
 
 ;;; What each thread compiling a module does: takes the next function of the
 ;;; wave nobody has taken, until there is none. A function is numbered by its
 ;;; place in the module, whatever wave it is compiled in.
 (defn work [(argument (ptr i8))] (-> (ptr i8))
   (let [m (primitive/cast (ptr Module) argument)
-        count (len (.wave m))]
+        count (len (.wave m))
+        saved (columns)
+        arena (primitive/alloc-stack scratch/ScratchArena)]
+    (scratch/ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
     (loop
       (let [at (atomic/add (field m next) 1)]
         (when (>= at count) (break))
         (let [symbol (get (.wave m) at)]
-          (compile-to! m (.settings m) (get (.functions m) (cast i64 symbol)) (.ta m) symbol (.level m)
-                       (get (.position m) (cast i64 symbol)) false
-                       (elem (mut (.compiled m)) (cast i64 symbol))))))
+          (compile-using! m (.settings m) (get (.functions m) (cast i64 symbol)) (.ta m) symbol (.level m)
+                          (get (.position m) (cast i64 symbol)) false
+                          (elem (mut (.compiled m)) (cast i64 symbol)) saved arena))))
+    (close! arena)
+    (release-columns! saved)
     argument))
 
 ;;; A thread's stack: a pass may go as deep as a function's graph is.

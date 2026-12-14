@@ -59,6 +59,15 @@ The calculator defines those nodes in its own `.ir` file and uses a `.flow` file
 
 The suite checks rewrite rules and facts against node semantics, links objects in memory and through the system linker, and exercises calling conventions. It also compares randomly generated programs with reference evaluators for both the direct CIR and optimizing graph paths.
 
+The optimizing compiler reuses pass storage within each worker. A pipeline
+restart preserves settings and tallies for the current graph. Starting a new
+function clears them, including the tallies that decide whether to run
+simplification again. The CIR fuzzer compiles each function both ways, first
+with the worker's previous storage and then with fresh storage. It compares
+code, relocations and location information before running the result. To
+exercise a split switch followed by a function sensitive to an extra pass,
+run `cir-fuzz 4 121` from a test build.
+
 Run the suite on AArch64 macOS or x86-64 Linux with a Coil compiler as recent as the sources (Coil f4bddde8f or later):
 
 ```sh
