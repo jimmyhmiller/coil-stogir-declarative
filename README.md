@@ -39,11 +39,12 @@ of tail recursion to loops. Explicit CIR tail calls retain their semantics.
 ## Using Stogir with rustc
 
 The [experimental rustc backend](rustc/README.md) runs on Apple silicon.
-It imports rustc's optimized LLVM IR directly in memory and emits Mach-O
-objects with Stogir. It includes a local Cargo launcher, release examples,
-cross-crate unwind tests, and benchmarks that separate object emission
-from the rest of the build. Unsupported units can use LLVM or fail in
-strict mode.
+It imports rustc's in-memory IR before LLVM optimization. Stogir generates
+Mach-O objects for Cargo debug and release builds, including Rust unwind
+tables and source-level debug information for the direct backend. Use
+`SG_ONLY=1` to reject LLVM fallback. The [build and runtime measurements](rustc/bench/BROTLI.md)
+separate frontend work, optimization and emission, linking and the speed of
+the resulting Rust programs.
 
 ## The DSLs
 
