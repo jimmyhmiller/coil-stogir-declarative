@@ -1,0 +1,256 @@
+# Guard invariant stores by the ranges read throughout a loop nest.
+# When they intersect, retain the original order of all accesses.
+pass in unit
+use cfg as cfg
+use loops as loops
+
+state range-guard: Node
+state checked-reads: [Node]
+state range-bounds: [Node]
+column measured: Node -> Int
+column maximum: Node -> Node
+tally versioned: Int
+
+fn constant(n: Int) -> Node = ir.make-const!(mut graph, ir.T-PTR, word(n))
+
+fn require(c: Node) {
+  range-guard = if range-guard == none then c else ir.and!(mut graph, ir.T-BOOL, range-guard, c)
+}
+
+fn fixed?(x: Node, h: Block) -> Bool = loops.steady?(x) and loops.ahead?(x, h)
+
+# Only the tested value itself reaches the back edge. With a zero
+# initial value and a nonzero limit, this bounds every trip even if
+# the update wraps. A signed test additionally needs a nonnegative
+# update, guaranteed by a unit step from zero and a word-sized limit.
+fn limit(p: Node, h: Block) -> Node {
+  if p.arity != 3 or not (p.in(0) is LOOP) or not (p.in(1) is CONST) or p.in(1).payload != 0 { return none }
+  let back = p.in(0).in(1)
+  if not (back is TRUE) or not (back.in(0) is IF) { return none }
+  let test = back.in(0).in(1)
+  if not (test is ULT or test is LT) or test.in(0) != p.in(2) or not fixed?(test.in(1), h) { return none }
+  if test is LT and not loops.unit-index?(p, none) { return none }
+  test.in(1)
+}
+
+# Prove the bound constructible before creating anything. Leaves are
+# loop-invariant words or bounded counters. Bound the work on DAGs.
+fn measurable?(x: Node, h: Block, depth: Int) -> Bool {
+  if depth == 0 or x.type != ir.T-PTR { return false }
+  if fixed?(x, h) { return true }
+  if x is PHI { return limit(x, h) != none }
+  if x is AND and x.in(1) is CONST and x.in(1).payload == word(4294967295) {
+    return measurable?(x.in(0), h, depth - 1)
+  }
+  (x is ADD or x is MUL) and measurable?(x.in(0), h, depth - 1) and measurable?(x.in(1), h, depth - 1)
+}
+
+# Different counters can share a limit, and different subscripts
+# can have the same maximum. Emit each overflow test just once.
+fn same-bound?(x: Node, y: Node, depth: Int) -> Bool {
+  if x == y { return true }
+  if x.type != y.type { return false }
+  if x is CONST and y is CONST { return x.payload == y.payload }
+  depth > 0 and ((x is ADD and y is ADD) or (x is MUL and y is MUL) or (x is SUB and y is SUB)) and
+    same-bound?(x.in(0), y.in(0), depth - 1) and same-bound?(x.in(1), y.in(1), depth - 1)
+}
+
+# Every operand of a sum or product is checked to fit a word. This
+# makes the bound exact at pointer width, including the check on the
+# result. Reject a wrapped subscript instead of shortening its span.
+fn upper(x: Node, h: Block) -> Node {
+  if x.measured == loop-serial { return x.maximum }
+  var v = x
+  if not fixed?(x, h) {
+    if x is PHI { v = ir.sub!(mut graph, ir.T-PTR, limit(x, h), constant(1)) }
+    else if x is AND { v = upper(x.in(0), h) }
+    else {
+      let a = upper(x.in(0), h)
+      let b = upper(x.in(1), h)
+      v = if x is ADD then ir.add!(mut graph, ir.T-PTR, a, b) else ir.mul!(mut graph, ir.T-PTR, a, b)
+    }
+  }
+  if not (v is ZEXT and v.in(0).bits <= 32) and not (any y in range-bounds: same-bound?(v, y, 6)) {
+    range-bounds.push(v)
+    require(ir.ule!(mut graph, v, constant(4294967295)))
+  }
+  grow-nodes()
+  x.measured = loop-serial
+  x.maximum = v
+  v
+}
+
+# An access is a byte interval starting at a fixed address, possibly
+# advanced by a scaled, unsigned subscript. Keep the full access width.
+fn origin(a: Node, h: Block) -> Node {
+  if fixed?(a, h) { return a }
+  if not (a is ADD) { return none }
+  for i in 0..2 {
+    if fixed?(a.in(i), h) {
+      let off = a.in(1 - i)
+      let x = if off is SHL and off.in(1) is CONST and off.in(1).payload <= word(4) then off.in(0) else off
+      if measurable?(x, h, 6) { return a.in(i) }
+    }
+  }
+  none
+}
+
+fn span(a: Node, start: Node, bytes: Int, h: Block) -> Node {
+  if start == a { return constant(bytes) }
+  let off = if a.in(0) == start then a.in(1) else a.in(0)
+  let last = if off is SHL then ir.shl!(mut graph, ir.T-PTR, upper(off.in(0), h), off.in(1)) else upper(off, h)
+  ir.add!(mut graph, ir.T-PTR, last, constant(bytes))
+}
+
+# Check both unsigned distances. This also works for ranges straddling
+# address zero. Neither byte span can approach a full address space.
+fn disjoint(a: Node, m: Node, b: Node, n: Node) {
+  require(ir.ule!(mut graph, m, ir.sub!(mut graph, ir.T-PTR, b, a)))
+  require(ir.ule!(mut graph, n, ir.sub!(mut graph, ir.T-PTR, a, b)))
+}
+
+fn guard(s: Node, h: Block) -> Node {
+  range-guard = none
+  range-bounds.clear()
+  let a = origin(s.in(1), h)
+  let m = span(s.in(1), a, type-bytes(s.in(2).type), h)
+  for c in checked-reads {
+    let b = origin(c.in(1), h)
+    disjoint(a, m, b, span(c.in(1), b, type-bytes(c.type), h))
+  }
+  grow-nodes()
+  range-guard
+}
+
+# Copy the part of the graph controlled by the chosen loop. Keep all
+# outside values shared. Mark the pinned nodes first to break cycles.
+column selected-at: Node -> Int
+column duplicate: Node -> Node
+state selected: [Node]
+
+fn include(n: Node) {
+  n.selected-at = loop-serial
+  selected.push(n)
+}
+
+fn collect(n: Node, h: Block, depth: Int) -> Bool {
+  if n.selected-at == loop-serial or fixed?(n, h) { return true }
+  if loops.pinned?(n) or depth == 0 or selected.len >= 80 { return false }
+  include(n)
+  all i in inputs(n): i == none or collect(i, h, depth - 1)
+}
+
+fn body?(h: Block, out: Node) -> Bool {
+  selected.clear()
+  for b in h.loop-blocks {
+    include(b.head)
+    for p in users(b.head) { if p is PHI { include(p) } }
+    var c = cfg.follower(b.head)
+    while c != none {
+      include(c)
+      c = if cfg.chain?(c) then cfg.follower(c) else none
+    }
+    if selected.len > 64 { return false }
+  }
+  include(out)
+  let count = selected.len
+  for k in 0..count {
+    let x = selected[k]
+    for i in inputs(x) { if i != none and not collect(i, h, 20) { return false } }
+  }
+  # Only memory and control flow out. Live scalar results would need
+  # phis at the join between the two copies.
+  for x in selected {
+    if x != out and (any u in users(x): u.selected-at != loop-serial) { return false }
+  }
+  true
+}
+
+# A store immediately before the entry test need only run when the
+# loop is skipped. In the other arm, all reads miss its bytes and the
+# final store replaces it in full. Keep the original in the fallback.
+fn initial-store(s: Node) {
+  let entry = s.block-of.head.in(0)
+  if not (entry is TRUE or entry is FALSE) or not (entry.in(0) is IF) { return }
+  let init = entry.in(0).in(0)
+  if not (init is STORE) or init.selected-at != loop-serial or init.in(1) != s.in(1) or
+      type-bytes(init.in(2).type) != type-bytes(s.in(2).type) { return }
+  let skip = first u in users(entry.in(0)): u != entry and (u is TRUE or u is FALSE)
+  if skip != none { loops.move-store(init, skip) }
+}
+
+fn version(h: Block, out: Node, s: Node, done: Node) {
+  let ok = guard(s, h)
+  for x in selected { x.duplicate = copy(x) }
+  grow-nodes()
+  for x in selected {
+    for i in 0..x.arity {
+      let v = x.in(i)
+      if v != none and v.selected-at == loop-serial { set-input(x.duplicate, i, v.duplicate) }
+    }
+  }
+  let test = ir.if!(mut graph, h.head.in(0), ok)
+  set-input(h.head, 0, ir.true!(mut graph, test))
+  set-input(h.head.duplicate, 0, ir.false!(mut graph, test))
+  let join = ir.region!(mut graph, 2)
+  grow-nodes()
+  loops.follow(out, join)
+  set-input(join, 0, out)
+  set-input(join, 1, out.duplicate)
+  initial-store(s)
+  loops.move-store(s, done)
+  for b in h.loop-blocks { b.touched = true }
+  out.block-of.touched = true
+  versioned = versioned + 1
+}
+
+# Try to pay for the guard just once for a whole nest. Failure to
+# measure an outer index can still leave a bounded inner stream.
+fn try-loop(h: Block) {
+  if h.touched or h.head.arity != 2 or h.loop-blocks.len != 2 or
+     not (h.head.in(1) is TRUE) or not (h.head.in(1).in(0) is IF) or h.head.in(1).in(0).block-of != h { return }
+  let done = loops.ordinary-exit(h)
+  if done == none { return }
+  var s: Node = none
+  for c in loop-accesses {
+    if c is STORE {
+      if s != none or not fixed?(c.in(1), h) { return }
+      s = c
+    }
+  }
+  if s == none { return }
+  checked-reads.clear()
+  for c in loop-accesses {
+    if c != s and not loops.separate?(s, c) { checked-reads.push(c) }
+  }
+  if checked-reads.len == 0 or checked-reads.len > 4 { return }
+  var nest: [Block] = []
+  var current = h
+  while current != none and nest.len < 3 {
+    nest.push(current)
+    current = current.loop-parent
+  }
+  while nest.len > 0 {
+    let loop = nest.pop()
+    if loop.loop-blocks.len <= 20 {
+      let out = loops.ordinary-exit(loop)
+      if out != none and origin(s.in(1), loop) != none and
+          (all r in checked-reads: origin(r.in(1), loop) != none) and body?(loop, out) {
+        version(loop, out, s, done)
+        return
+      }
+    }
+  }
+}
+
+fn run() {
+  if not aggressive or debugging or not loops-settled or not cfg.on?(20) { return }
+  for h in order {
+    if h.head is LOOP and versioned < 3 { try-loop(h) }
+  }
+  if versioned > 0 {
+    start-over()
+    cfg.build()
+    loops-settled = true
+  }
+}
