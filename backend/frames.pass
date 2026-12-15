@@ -12,12 +12,41 @@ pass in unit
 import target as isa
 import abi as abi
 use lower as lower
+use mach as mach
 
 # Physical registers dedicated to the translation unit, e.g. for GNU
 # global register variables. These must be preserved by the platform
 # calling convention. Leave at least one available for a dynamic frame.
 setting fixed-registers: Int
 setting return-signing: Int
+
+# An optional stream of (code offset, register, distance) triples for
+# AArch64 unwind tables. A negative distance locates a saved register
+# relative to the caller's SP (the CFA). A positive distance or SP + 0
+# defines the CFA. Zero for any other register restores its original rule.
+# Registers -1 and -2 delimit an epilogue: remember and restore the body
+# rules for any following block in the code, even when it is unreachable
+# from the return. The two emitters resolve the offsets at final layout.
+setting unwind-tables: Bool
+
+# A Rust personality installs the exception in x0 and a null selector in x1.
+# A normal return sets x1 to one. The landing pad starts *after* that write,
+# so the existing value and edge machinery can handle both paths. When the
+# normal result uses x0 and x1, save its second word in the caller-saved x2.
+# Both emitters write these instructions after scheduling and allocation.
+fn call-result(index: Int, action: Int) -> Int =
+  if action >= 4 and index == 2 then abi.int-arg(2) else abi.int-result(index)
+
+fn after-invoke(action: Int) {
+  if not unwind-tables or abi.LINK != 30 { panic("invoke requires AArch64 unwind tables") }
+  # Record the return address and the landing pad separately. Their final
+  # positions are resolved by the same layout pass as the other CFI events.
+  mach.unwind-row(-3, action)
+  if action >= 4 { lower.move(marker(abi.int-arg(2)), marker(abi.int-result(1))) }
+  lower.constant(marker(abi.int-result(1)), 1)
+  mach.unwind-row(-4, action)
+}
+state unwind: [Int]
 
 fn anchor() -> Int {
   if not has-bit(word(fixed-registers), abi.BASE) { return abi.BASE }
@@ -79,7 +108,8 @@ fn settle(used: Word, slots: Int, record: Bool) {
   before-saves = 0
   saved = (used | pinned-writes) & preserved()
   if dynamic { saved = set-bit(saved, anchor()) }
-  if record or ((calls or object-bytes > 0) and not borrow-frame) or dynamic {
+  if record or ((calls or object-bytes > 0) and not borrow-frame) or dynamic or
+     (unwind-tables and (saved != word(0) or slots > 0 or out-slots > 0)) {
     saved = set-bit(saved, abi.FRAME)
     if abi.LINK >= 0 { saved = set-bit(saved, abi.LINK) }
   }
@@ -139,10 +169,15 @@ fn others(keeping: Bool) {
       } else {
         if keeping { lower.to-frame-pair(marker(r), marker(r2), sp, at) } else { lower.from-frame-pair(marker(r), marker(r2), sp, at) }
       }
+      if unwind-tables {
+        mach.unwind-row(r, if keeping then at * 8 - frame else 0)
+        mach.unwind-row(r2, if keeping then (at + 1) * 8 - frame else 0)
+      }
       rest = clear-bit(rest, r2)
       at = at + 2
     } else {
       if keeping { keep-at(r, sp, at) } else { fetch-at(r, sp, at) }
+      if unwind-tables { mach.unwind-row(r, if keeping then at * 8 - frame else 0) }
       at = at + 1
     }
   }
@@ -202,6 +237,41 @@ fn align-arguments() {
   if room-unit > 0 and abi.RETURN-SLOTS == 1 { lower.align-arguments(room-unit * 8) }
 }
 
+# Establish the record before probing a large frame. SP may then move
+# through a loop or a dynamic allocation while the CFA stays at FP + 16.
+# The short path reserves the whole frame with a single subtraction.
+fn enter-with-unwind(bytes: Int) {
+  let sp = marker(abi.STACK)
+  let opening = if bytes > probe-interval() then 16 else frame
+  let at = opening / 8 - 2
+  lower.grow-stack(opening)
+  mach.unwind-row(abi.STACK, opening)
+  lower.to-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, at)
+  mach.unwind-row(abi.FRAME, -16)
+  mach.unwind-row(abi.LINK, -8)
+  lower.frame-record(sp, at * 8)
+  mach.unwind-row(abi.FRAME, 16)
+  if opening < frame {
+    probe(bytes - opening)
+    lower.grow-stack(frame - opening)
+  }
+}
+
+fn leave-with-unwind() {
+  let sp = marker(abi.STACK)
+  let closing = if frame > probe-interval() then 16 else frame
+  if closing < frame { lower.stack-from-base(marker(abi.FRAME)) }
+  # FP must stop being the CFA base before restoring the caller's FP.
+  mach.unwind-row(abi.STACK, closing)
+  lower.from-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, closing / 8 - 2)
+  mach.unwind-row(abi.FRAME, 0)
+  mach.unwind-row(abi.LINK, 0)
+  lower.shrink-stack(closing)
+  mach.unwind-row(abi.STACK, 0)
+}
+
+fn after-return() { mach.unwind-row(-2, 0) }
+
 fn enter() {
   # The frame, with its record if it keeps one, as the machine opens frames.
   # It comes from no place in the source: what the instruction before it in
@@ -211,6 +281,13 @@ fn enter() {
   # Keep the pair with the frame, including when only one path opens it.
   if return-signing != 0 and keeps-record?() { lower.sign-link(return-signing & 3) }
   let bytes = frame + max(0, room-unit * 8 - 16)
+  if unwind-tables {
+    if abi.LINK < 0 or not keeps-record?() or return-signing != 0 { panic("unsupported frame for AArch64 unwind tables") }
+    enter-with-unwind(bytes)
+    others(true)
+    if dynamic { lower.base-from-stack(marker(anchor())) }
+    return
+  }
   # A debugger can follow the frame chain even in the middle of the
   # probe loop if we save the record first. That store touches the
   # top of the frame. Probe the remaining bytes from the new SP.
@@ -235,6 +312,7 @@ fn enter() {
 
 fn leave() {
   let sp = marker(abi.STACK)
+  if unwind-tables { mach.unwind-row(-1, 0) }
   # The stack pointer back to where the frame is, before anything is read from it.
   if dynamic { lower.stack-from-base(marker(anchor())) }
   if packed-saves?() {
@@ -245,6 +323,10 @@ fn leave() {
     return
   }
   others(false)
+  if unwind-tables {
+    leave-with-unwind()
+    return
+  }
   if keeps-record?() {
     if abi.LINK >= 0 { lower.from-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, record-slot()) }
     else { lower.from-frame(marker(abi.FRAME), sp, record-slot()) }
