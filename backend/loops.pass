@@ -9,6 +9,7 @@ pass in unit
 use cfg as cfg
 use blocks as blocks
 use forward as forward
+import target as isa
 
 column member: Block -> Int            # == `serial`: in the loop in hand
 column touched: Block -> Bool          # changed by a turn since blocks were last found
@@ -1286,8 +1287,46 @@ fn last-trip(there: Node) {
   skipped = skipped + 1
 }
 
+# The scalar part after a vector loop often begins with either
+# zero or a rounded-down signed count. It must fit, with room to
+# increment once, even when no vector iteration was taken.
+fn room-for-one?(v: Node, depth: Int) -> Bool {
+  if v is CONST { return signed-word?(v, 32) and int(v.payload) < 2147483647 }
+  if v is AND and v.in(1) is CONST {
+    let m = v.in(1).payload
+    if m < word(2147483647) { return true }
+    # Preserve the entire sign extension and clear the low bit.
+    let high = word(0 - 2147483648)
+    return (m & (high | word(1))) == high and signed-word?(v.in(0), 32)
+  }
+  if depth <= 0 or not (v is PHI) or not (v.in(0) is REGION) or v.arity > 5 { return false }
+  all k in 1..v.arity: room-for-one?(v.in(k), depth - 1)
+}
+
+# Each later value must have passed the signed comparison below a
+# 32-bit limit, so the increment on the next trip still fits. Keep
+# the wide addition available directly for the next subscript.
+fn increment(p: Node) {
+  if p.arity != 3 or p.type != ir.T-PTR or not (p.in(0) is LOOP) { return }
+  let ext = p.in(2)
+  if not (ext is SEXT) or ext.in(0).bits != 32 or not (ext.in(0) is TRUNC) { return }
+  let t = ext.in(0)
+  let next = t.in(0)
+  if not (next is ADD) or next.in(0) != p or not (next.in(1) is CONST) or next.in(1).payload != word(1) { return }
+  let edge = p.in(0).in(1)
+  if not (edge is TRUE or edge is FALSE) or not (edge.in(0) is IF) { return }
+  let test = edge.in(0).in(1)
+  if not ((edge is TRUE and test is LT and test.in(0) == t) or
+          (edge is FALSE and test is LE and test.in(1) == t)) or not room-for-one?(p.in(1), 3) { return }
+  replace-uses(ext, next)
+  drop(ext)
+}
+
 fn finish() {
   for there in address-tests { last-trip(there) }
+  if aggressive and cfg.on?(18) and not debugging {
+    for p in Node { if p is PHI { increment(p) } }
+  }
 }
 
 fn skipped?() -> Bool = skipped > 0
@@ -1528,6 +1567,80 @@ fn parallel-stride(p: Node, step: Node) {
   from(none)
 }
 
+# A vector loop addresses successive groups of adjacent vectors at
+# base + (i << scale). AArch64 paired memory operations have no index
+# register but can update their base for free after the final pair.
+# Use an address phi per stream, positioned at its last pair, and a
+# count of elements left. The counter arithmetic still wraps at the
+# original width, including on a nonzero start.
+fn vector-memory?(m: Node, addr: Node, h: Block) -> Bool =
+  ((m is LOAD and m.bits == 128) or (m is STORE and m.in(2).bits == 128)) and
+  m.in(1) == addr and m.block-of == h and m.payload == 0
+
+fn vector-streams(p: Node) {
+  if isa.SIMD-PAIRS == 0 or p.arity != 3 or p.uses != 2 or p.type != ir.T-PTR or not (p.in(0) is LOOP) { return }
+  let next = p.in(2)
+  if not (next is ADD) or next.in(0) != p or next.uses != 2 or not (next.in(1) is CONST) or next.in(1).payload > word(64) { return }
+  let scaled = first u in users(p): u is SHL and u.in(0) == p and u.in(1) is CONST
+  if scaled == none or scaled.in(1).payload > word(3) or scaled.uses == 0 or scaled.uses > 3 { return }
+  let step = int(next.in(1).payload) << int(scaled.in(1).payload)
+  if step != 32 and step != 64 { return }
+  let back = p.in(0).in(1)
+  if not (back is TRUE or back is FALSE) or not (back.in(0) is IF) { return }
+  let test = back.in(0).in(1)
+  if test.uses != 1 or not ((test is NE and back is TRUE) or (test is EQ and back is FALSE)) { return }
+  let k = if test.in(0) == next then 1 else 0
+  if test.in(1 - k) != next { return }
+  let bound = test.in(k)
+  let h = p.in(0).block-of
+  if h == none or back.in(0).block-of != h or not one-way-in?(h) { return }
+  loop-serial = loop-serial + 1
+  if not ahead?(bound, h) { return }
+  var streams: [Node] = []
+  for addr in users(scaled) {
+    if not (addr is ADD) or addr.uses != step / 16 { return }
+    let base = if addr.in(0) == scaled then addr.in(1) else addr.in(0)
+    if not ahead?(base, h) { return }
+    var seen = 0
+    for u in users(addr) {
+      var off = 0
+      if u is ADD and u.in(0) == addr and u.in(1) is CONST and u.uses == 1 and
+         (any m in users(u): vector-memory?(m, u, h)) {
+        if u.in(1).payload >= word(step) { return }
+        off = int(u.in(1).payload)
+      } else if not vector-memory?(u, addr, h) { return }
+      if off % 16 != 0 or (seen & (1 << (off / 16))) != 0 { return }
+      seen = seen | (1 << (off / 16))
+    }
+    streams.push(addr)
+  }
+  let start = p.in(1)
+  let initial = ir.shl!(mut graph, p.type, start, scaled.in(1))
+  let plus = ir.make-const!(mut graph, p.type, word(step))
+  let bias = ir.make-const!(mut graph, p.type, word(step - 32))
+  let unbias = ir.make-const!(mut graph, p.type, word(32 - step))
+  for addr in streams {
+    let base = if addr.in(0) == scaled then addr.in(1) else addr.in(0)
+    let first = ir.add!(mut graph, p.type, ir.add!(mut graph, p.type, base, initial), bias)
+    let moving = ir.phi!(mut graph, p.type, p.in(0), 2)
+    let after = ir.add!(mut graph, p.type, moving, plus)
+    let at = ir.add!(mut graph, p.type, moving, unbias)
+    grow-nodes()
+    set-input(moving, 1, first)
+    set-input(moving, 2, after)
+    replace-uses(addr, at)
+    drop(addr)
+  }
+  let left = ir.sub!(mut graph, p.type, bound, start)
+  let zero = ir.make-const!(mut graph, p.type, word(0))
+  let dec = ir.make-const!(mut graph, p.type, word(0) - next.in(1).payload)
+  grow-nodes()
+  drop(scaled)
+  set-input(p, 1, left)
+  set-input(next, 1, dec)
+  set-input(test, k, zero)
+}
+
 fn stride(p: Node) {
   if p.arity != 3 or p.uses != 2 or p.type != ir.T-PTR or not (p.in(0) is LOOP) { return }
   let update = p.in(2)
@@ -1554,7 +1667,7 @@ fn run() {
     for n in Node {
       if n is SEXT or n is ZEXT { widen-index(n) }
       else if n is PHI and not debugging {
-        if aggressive and changed == 0 { stride(n) }
+        if aggressive and changed == 0 { stride(n)  vector-streams(n) }
         regroup(n)
       }
     }
