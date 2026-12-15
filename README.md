@@ -36,6 +36,15 @@ frame live if an address into it escaped, even for a call without arguments.
 Set `Asm.no-sibling-calls` to keep ordinary calls and disable conversion
 of tail recursion to loops. Explicit CIR tail calls retain their semantics.
 
+## Using Stogir with rustc
+
+The [experimental rustc backend](rustc/README.md) runs on Apple silicon.
+It imports rustc's optimized LLVM IR directly in memory and emits Mach-O
+objects with Stogir. It includes a local Cargo launcher, release examples,
+cross-crate unwind tests, and benchmarks that separate object emission
+from the rest of the build. Unsupported units can use LLVM or fail in
+strict mode.
+
 ## The DSLs
 
 | File | What you describe |
