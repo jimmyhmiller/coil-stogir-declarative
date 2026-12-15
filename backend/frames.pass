@@ -68,6 +68,7 @@ fn anchor() -> Int {
 state frame: Int                      # bytes below the caller return address
 state borrow-frame: Bool              # frame register available as an ordinary saved register
 state before-saves: Int              # bytes of frame objects and padding above the packed saves
+state lower-slots: Int                # what is below the saved registers: arguments for calls and waiting values
 state saved: Word                     # the registers the caller expects back unchanged
 
 fn preserved() -> Word = if borrow-frame then set-bit(isa.CALLEE-SAVED, abi.FRAME) else isa.CALLEE-SAVED
@@ -116,6 +117,7 @@ fn copy(to: Int, from: Int) {
 # with `record`, a frame record whether or not anything else asks for one.
 fn settle(used: Word, slots: Int, record: Bool) {
   before-saves = 0
+  lower-slots = out-slots + slots
   saved = (used | pinned-writes) & preserved()
   if dynamic { saved = set-bit(saved, anchor()) }
   if record or ((calls or object-bytes > 0) and not borrow-frame) or dynamic or
@@ -161,35 +163,66 @@ fn others-saved() -> Word =
   if borrow-frame then saved else if abi.LINK >= 0 then clear-bit(clear-bit(saved, abi.FRAME), abi.LINK) else clear-bit(saved, abi.FRAME)
 
 fn others-slot() -> Int =
-  if borrow-frame then frame / 8 - bit-count(saved) else record-slot() - max(object-bytes, before-saves) / 8 - bit-count(others-saved())
+  if borrow-frame then frame / 8 - bit-count(saved)
+  # With nothing below them, at the very bottom: what keeps the frame a multiple of 16 is above.
+  else if isa.MOVING-SAVES != 0 and object-bytes == 0 and before-saves == 0 and lower-slots == 0 then 0
+  else record-slot() - max(object-bytes, before-saves) / 8 - bit-count(others-saved())
+
+# Whether the frame is opened by the store that saves what is lowest in it, the
+# stack pointer moving down as it does, and closed by the load that takes that
+# back: nothing but saved registers and room above them is in such a frame.
+fn opens-saving?() -> Bool =
+  isa.MOVING-SAVES != 0 and keeps-record?() and frame <= 240 and room-unit == 0 and
+    (if others-saved() == word(0) then record-slot() == 0 else others-slot() == 0)
+
+# Register `r`, and `r2` if it is one, to slot `at` and the next (`keeping`) or back.
+fn other(r: Int, r2: Int, at: Int, keeping: Bool) {
+  let sp = marker(abi.STACK)
+  if r2 < 0 {
+    if keeping { keep-at(r, sp, at) } else { fetch-at(r, sp, at) }
+  } else if floating?(r) {
+    if keeping { lower.to-frame-float-pair(marker(r), marker(r2), sp, at) } else { lower.from-frame-float-pair(marker(r), marker(r2), sp, at) }
+  } else {
+    if keeping { lower.to-frame-pair(marker(r), marker(r2), sp, at) } else { lower.from-frame-pair(marker(r), marker(r2), sp, at) }
+  }
+}
+
+# The same for the lowest of them, moving the stack pointer by the whole frame.
+fn lowest(r: Int, r2: Int, keeping: Bool) {
+  if r2 < 0 {
+    if floating?(r) {
+      if keeping { lower.open-saving-float(marker(r), frame) } else { lower.close-taking-float(marker(r), frame) }
+    } else {
+      if keeping { lower.open-saving(marker(r), frame) } else { lower.close-taking(marker(r), frame) }
+    }
+  } else if floating?(r) {
+    if keeping { lower.open-saving-float-pair(marker(r), marker(r2), frame) } else { lower.close-taking-float-pair(marker(r), marker(r2), frame) }
+  } else {
+    if keeping { lower.open-saving-pair(marker(r), marker(r2), frame) } else { lower.close-taking-pair(marker(r), marker(r2), frame) }
+  }
+  if unwind-tables { mach.unwind-row(abi.STACK, if keeping then frame else 0) }
+}
 
 # The other saved registers to their slots (`keeping`) or back from them, two
-# of a kind at a time where the machine can.
-fn others(keeping: Bool) {
-  let sp = marker(abi.STACK)
+# of a kind at a time where the machine can: those whose store opens the frame
+# (`moving`), or the rest.
+fn others(keeping: Bool, moving: Bool) {
   var rest = others-saved()
   var at = others-slot()
   while rest != word(0) {
     let r = lowest-bit(rest)
     rest = clear-bit(rest, r)
-    let r2 = if rest != word(0) then lowest-bit(rest) else -1
-    if r2 >= 0 and floating?(r) == floating?(r2) {
-      if floating?(r) {
-        if keeping { lower.to-frame-float-pair(marker(r), marker(r2), sp, at) } else { lower.from-frame-float-pair(marker(r), marker(r2), sp, at) }
-      } else {
-        if keeping { lower.to-frame-pair(marker(r), marker(r2), sp, at) } else { lower.from-frame-pair(marker(r), marker(r2), sp, at) }
-      }
+    let next = if rest != word(0) then lowest-bit(rest) else -1
+    let r2 = if next >= 0 and floating?(r) == floating?(next) then next else -1
+    if r2 >= 0 { rest = clear-bit(rest, r2) }
+    if moving == (at == 0 and opens-saving?()) {
+      if moving { lowest(r, r2, keeping) } else { other(r, r2, at, keeping) }
       if unwind-tables {
         mach.unwind-row(r, if keeping then at * 8 - frame else 0)
-        mach.unwind-row(r2, if keeping then (at + 1) * 8 - frame else 0)
+        if r2 >= 0 { mach.unwind-row(r2, if keeping then (at + 1) * 8 - frame else 0) }
       }
-      rest = clear-bit(rest, r2)
-      at = at + 2
-    } else {
-      if keeping { keep-at(r, sp, at) } else { fetch-at(r, sp, at) }
-      if unwind-tables { mach.unwind-row(r, if keeping then at * 8 - frame else 0) }
-      at = at + 1
     }
+    at = at + (if r2 >= 0 then 2 else 1)
   }
 }
 
@@ -254,9 +287,13 @@ fn enter-with-unwind(bytes: Int) {
   let sp = marker(abi.STACK)
   let opening = if bytes > probe-interval() then 16 else frame
   let at = opening / 8 - 2
-  lower.grow-stack(opening)
-  mach.unwind-row(abi.STACK, opening)
-  lower.to-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, at)
+  if opens-saving?() {
+    if at == 0 { lowest(abi.FRAME, abi.LINK, true) } else { others(true, true) }
+  } else {
+    lower.grow-stack(opening)
+    mach.unwind-row(abi.STACK, opening)
+  }
+  if at > 0 or not opens-saving?() { lower.to-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, at) }
   mach.unwind-row(abi.FRAME, -16)
   mach.unwind-row(abi.LINK, -8)
   lower.frame-record(sp, at * 8)
@@ -273,11 +310,14 @@ fn leave-with-unwind() {
   if closing < frame { lower.stack-from-base(marker(abi.FRAME)) }
   # FP must stop being the CFA base before restoring the caller's FP.
   mach.unwind-row(abi.STACK, closing)
-  lower.from-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, closing / 8 - 2)
+  if opens-saving?() and closing == 16 { lowest(abi.FRAME, abi.LINK, false) }
+  else { lower.from-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, closing / 8 - 2) }
   mach.unwind-row(abi.FRAME, 0)
   mach.unwind-row(abi.LINK, 0)
-  lower.shrink-stack(closing)
-  mach.unwind-row(abi.STACK, 0)
+  if not opens-saving?() {
+    lower.shrink-stack(closing)
+    mach.unwind-row(abi.STACK, 0)
+  } else if closing > 16 { others(false, true) }
 }
 
 fn after-return() { mach.unwind-row(-2, 0) }
@@ -294,7 +334,7 @@ fn enter() {
   if unwind-tables {
     if abi.LINK < 0 or not keeps-record?() or return-signing != 0 { panic("unsupported frame for AArch64 unwind tables") }
     enter-with-unwind(bytes)
-    others(true)
+    others(true, false)
     if dynamic { lower.base-from-stack(marker(anchor())) }
     return
   }
@@ -312,9 +352,17 @@ fn enter() {
     if others-slot() > 0 { lower.grow-stack(others-slot() * 8) }
   } else {
     if early { lower.grow-stack(record-slot() * 8) }
+    else if opens-saving?() {
+      if record-slot() == 0 { lowest(abi.FRAME, abi.LINK, true) }
+      else {
+        others(true, true)
+        lower.to-frame-pair(marker(abi.FRAME), marker(abi.LINK), marker(abi.STACK), record-slot())
+      }
+      lower.frame-record(marker(abi.STACK), record-slot() * 8)
+    }
     else if keeps-record?() { lower.open-record(record-slot() * 8) }
     else { lower.grow-stack(frame) }
-    others(true)
+    others(true, false)
   }
   if dynamic { lower.base-from-stack(marker(anchor())) }
   align-arguments()
@@ -356,9 +404,18 @@ fn leave(returning: Bool) {
     if keeps-record?() { lower.pop-register(marker(abi.FRAME)) }
     return
   }
-  others(false)
+  others(false, false)
   if unwind-tables {
     leave-with-unwind()
+    return
+  }
+  if opens-saving?() {
+    if record-slot() == 0 { lowest(abi.FRAME, abi.LINK, false) }
+    else {
+      lower.from-frame-pair(marker(abi.FRAME), marker(abi.LINK), sp, record-slot())
+      others(false, true)
+    }
+    if return-signing != 0 { lower.auth-link(return-signing & 3) }
     return
   }
   if keeps-record?() {
