@@ -1,0 +1,138 @@
+# Bits taken out of a value that was put together from others are taken out of
+# the one they came from: a byte of `a | b << 8` is `a` or `b`. Small records
+# held in one integer (backend/promote.pass, and what calls pass in registers)
+# are read back field by field this way, without being built.
+pass in unit
+use cfg as cfg
+
+state bits-from: Node                 # what the bits in hand are bits of,
+state bits-up: Int                    # and how far up it they start
+tally untangled: Int
+
+fn low(n: Int) -> Word = if n >= 64 then word(-1) else (word(1) << word(n)) - word(1)
+
+fn shift-count(n: Node) -> Int =
+  if n.in(1) is CONST and n.in(1).payload < word(n.bits) then int(n.in(1).payload) else -1
+
+fn whole?(n: Node) -> Bool = not n.float and n.bits > 1 and n.bits <= 64
+
+# Bits of `v` that are surely 0; those past its width are.
+fn zeros(v: Node, depth: Int) -> Word {
+  let past = low(v.bits) ^ word(-1)
+  if v is CONST { return past | (v.payload ^ word(-1)) }
+  if depth > 4 { return past }
+  if v is ZEXT { return past | zeros(v.in(0), depth + 1) }
+  if v is TRUNC and whole?(v.in(0)) { return past | zeros(v.in(0), depth + 1) }
+  if v is AND { return zeros(v.in(0), depth + 1) | zeros(v.in(1), depth + 1) }
+  if v is OR or v is XOR { return zeros(v.in(0), depth + 1) & zeros(v.in(1), depth + 1) }
+  if v is SHL or v is SHR {
+    let k = shift-count(v)
+    if k < 0 { return past }
+    let z = zeros(v.in(0), depth + 1)
+    if v is SHL { return past | (z << word(k)) | low(k) }
+    return past | (z >> word(k)) | (low(k) << word(v.bits - k))
+  }
+  past
+}
+
+# Follow the bits `want` (as they are once shifted down by bits-up) to where
+# they come from. True if that is somewhere else than where they were.
+fn follow() -> Bool {
+  var moved = false
+  for _ in 0..24 {
+    let v = bits-from
+    let k = bits-up
+    let asked = bits-want << word(k)
+    if v is ZEXT or v is TRUNC {
+      let x = v.in(0)
+      if not whole?(x) or (asked & (low(min(x.bits, v.bits)) ^ word(-1))) != word(0) { return moved }
+      bits-from = x
+    } else if v is SHL and shift-count(v) >= 0 {
+      let n = shift-count(v)
+      if n > k or (asked & low(n)) != word(0) { return moved }
+      bits-from = v.in(0)
+      bits-up = k - n
+    } else if v is SHR and shift-count(v) >= 0 {
+      let n = shift-count(v)
+      # What would come from past the top is 0, and not asked for.
+      if k + n >= 64 or (asked & (low(v.bits - n) ^ word(-1))) != word(0) { return moved }
+      bits-from = v.in(0)
+      bits-up = k + n
+    } else if v is AND and v.in(1) is CONST and (asked & (v.in(1).payload ^ word(-1))) == word(0) {
+      bits-from = v.in(0)
+    } else if v is OR or v is XOR {
+      if (asked & (zeros(v.in(1), 0) ^ word(-1))) == word(0) { bits-from = v.in(0) }
+      else if (asked & (zeros(v.in(0), 0) ^ word(-1))) == word(0) { bits-from = v.in(1) }
+      else { return moved }
+    } else { return moved }
+    moved = true
+  }
+  moved
+}
+
+state bits-want: Word
+
+# The bits in hand as a value of `n`'s type, with 0 above them if what they
+# are of has it there.
+fn taken(n: Node) -> Node {
+  let t = n.type
+  var v = bits-from
+  if bits-up != 0 { v = ir.shr!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, word(bits-up))) }
+  if v.bits > n.bits { v = ir.trunc!(mut graph, t, v) }
+  else if v.bits < n.bits { v = ir.zext!(mut graph, t, v) }
+  else if v.type != t { v = ir.bitcast!(mut graph, t, v) }
+  v
+}
+
+fn settle(n: Node, v: Node) {
+  grow-nodes()
+  if v != n {
+    replace-uses(n, v)
+    untangled = untangled + 1
+  }
+}
+
+# `n` takes the bits `want` of `v` from `up` on, all others being 0, or not
+# there to ask for.
+fn reduce(n: Node, v: Node, up: Int, want: Word) {
+  bits-from = v
+  bits-up = up
+  bits-want = want
+  let known = zeros(v, 0)
+  if (want & ((known >> word(up)) ^ word(-1))) == word(0) {
+    settle(n, ir.make-const!(mut graph, n.type, word(0)))
+    return
+  }
+  # A mask of what is 0 anyhow.
+  if n is AND and (low(n.bits) & (want ^ word(-1)) & (known ^ word(-1))) == word(0) {
+    settle(n, v)
+    return
+  }
+  if not follow() { return }
+  let full = low(n.bits)
+  # Bits of the result that are not among those followed must come out 0.
+  let above = (zeros(bits-from, 0) >> word(bits-up)) | (if bits-up == 0 then word(0) else low(bits-up) << word(64 - bits-up))
+  let stray = full & (want ^ word(-1)) & (above ^ word(-1))
+  # Extending is as good as masking.
+  if n is ZEXT and stray != word(0) { return }
+  from(n)
+  let x = taken(n)
+  let y = if stray == word(0) then x else ir.and!(mut graph, n.type, x, ir.make-const!(mut graph, n.type, want))
+  from(none)
+  settle(n, y)
+}
+
+# Returns how many values were found elsewhere.
+fn run() -> Int {
+  if not cfg.on?(11) or debugging { return 0 }
+  let before = untangled
+  for n in Node {
+    if n.uses > 0 and whole?(n) {
+      if n is TRUNC and whole?(n.in(0)) { reduce(n, n.in(0), 0, low(n.bits)) }
+      else if n is AND and n.in(1) is CONST { reduce(n, n.in(0), 0, n.in(1).payload & low(n.bits)) }
+      else if n is ZEXT and whole?(n.in(0)) { reduce(n, n.in(0), 0, low(n.in(0).bits)) }
+      else if n is SHR and shift-count(n) > 0 { reduce(n, n.in(0), shift-count(n), low(n.bits - shift-count(n))) }
+    }
+  }
+  untangled - before
+}
