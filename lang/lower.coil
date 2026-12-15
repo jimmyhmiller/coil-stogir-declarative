@@ -63,6 +63,7 @@
 (defstruct Part
   [(name String) (params (ArrayList String)) (cases i64)
    (ops (ArrayList String)) (selects (ArrayList t/Out))
+   (uses (ArrayList (ArrayList String)))      ; by operation: the parts its cases have in them
    (marks t/Out) (emits t/Out) (codes t/Out)])
 
 ;;; A temporary has its own spill width. A rule can mix scalars and
@@ -306,6 +307,14 @@
               (t/expect! (mut (.c l)) ")")
               (t/cat3 "(mach/safe-divisor (mut cx) (primitive/cast i32 " x
                 (if (= name "positive") ") n true)" ") n false)"))))
+      ; `fits(x, 8)`: whether node x is known to be zero above that many bits.
+      (and call (= name "fits"))
+        (do (t/advance! (mut (.c l)))
+            (let [x (value-expr (mut l) 0 false)]
+              (t/expect! (mut (.c l)) ",")
+              (let [width (value-expr (mut l) 0 false)]
+                (t/expect! (mut (.c l)) ")")
+                (t/cat4 "(mach/fits? (mut cx) (primitive/cast i32 " x ") " (t/cat2 width ")")))))
       ; `clean(x)`: whether node x's register has zeros above x's bits as it is.
       (and call (= name "clean"))
         (do (t/advance! (mut (.c l)))
@@ -484,8 +493,44 @@
               (push! (mut out)
                      (Part :name name :params params :cases 0
                            :ops (ArrayList::new [String] (expansion-allocator)) :selects (ArrayList::new [t/Out] (expansion-allocator))
+                           :uses (ArrayList::new [(ArrayList String)] (expansion-allocator))
                            :marks (t/out-new) :emits (t/out-new) :codes (t/out-new))))))))
     out))
+
+;;; The parts in a pattern, after those already in `found`.
+(defn parts-in [(p Pat) (found (mut (ArrayList String)))] (-> void)
+  (do (when (!= (.part p) "") (push! (mut found) (.part p)))
+      (for kid (.kids p) (parts-in kid (mut found)))))
+
+;;; Whether part `index` has itself within it, at any depth: those are numbered
+;;; in order, by how many come before them, and the rest are -1.
+(defn within? [(l (mut L)) (index i64) (wanted i64) (seen (mut (ArrayList bool)))] (-> bool)
+  (let [(mut found) false]
+    (for i (range 0 (len (.parts l)))
+      (when (and (not found) (has-part? (mut l) index (.name (elem (mut (.parts l)) i))))
+        (cond (= i wanted) (set! found true)
+              (get seen i) (do)
+              :else (do (set! (mut seen) i true)
+                        (when (within? (mut l) i wanted (mut seen)) (set! found true))))))
+    found))
+
+(defn has-part? [(l (mut L)) (index i64) (name String)] (-> bool)
+  (let [(mut found) false]
+    (for uses (.uses (elem (mut (.parts l)) index)) (when (>= (t/index-of uses name) 0) (set! found true)))
+    found))
+
+(defn recursive? [(l (mut L)) (index i64)] (-> bool)
+  (let [(mut seen) (ArrayList::new [bool] (expansion-allocator))]
+    (for i (range 0 (len (.parts l))) (push! (mut seen) false))
+    (within? (mut l) index index (mut seen))))
+
+(defn recursive-number [(l (mut L)) (index i64)] (-> i64)
+  (if (not (recursive? (mut l) index)) -1
+      (let [(mut before) 0]
+        (for i (range 0 index) (when (recursive? (mut l) i) (set! before (+ before 1))))
+        (when (or (>= before 8) (>= (.cases (elem (mut (.parts l)) index)) 255))
+          (t/fail-at (.path (.c l)) 1 1 "more than eight parts that have themselves within them, or one with more than 254 cases"))
+        before)))
 
 ;;; One case of a part, after the word `part`.
 (defn part-case! [(l (mut L))] (-> void)
@@ -506,7 +551,10 @@
       (for root roots
         (when (< (t/index-of (.ops (elem (mut (.parts l)) index)) root) 0)
           (push! (mut (.ops (elem (mut (.parts l)) index))) root)
-          (push! (mut (.selects (elem (mut (.parts l)) index))) (t/out-new))))
+          (push! (mut (.selects (elem (mut (.parts l)) index))) (t/out-new))
+          (push! (mut (.uses (elem (mut (.parts l)) index))) (ArrayList::new [String] (expansion-allocator))))
+        (parts-in pattern (mut (elem (mut (.uses (elem (mut (.parts l)) index)))
+                                     (t/index-of (.ops (elem (mut (.parts l)) index)) root)))))
       (unless (= (len params) (len (.params (elem (mut (.parts l)) index))))
         (t/die (mut (.c l)) tok "every case of a part has the same parameters"))
       (set! (.at l) "at")
@@ -543,6 +591,7 @@
 (defn part-text! [(l (mut L)) (index i64) (o (mut t/Out))] (-> void)
   (let [part (elem (mut (.parts l)) index)
         name (.name part)
+        number (recursive-number (mut l) index)
         which (t/cat3 "  (match (match-" name " (mut cx) at n)")
         none (t/cat3 "    (_ (panic \"no case of part " name " matches\"))))")]
     (for i (range 0 (len (.ops part)))
@@ -552,8 +601,15 @@
     (t/line! (mut o) (t/cat3 "(defn match-" name " [(cx (mut st/State)) (at i32) (n i32)] (-> i64)"))
     (t/line! (mut o) "  (match (graph/op (.g cx) at)")
     (for i (range 0 (len (.ops part)))
-      (t/line! (mut o) (t/cat4 "    (" (t/int-text (ir/node-number (.nodes l) (get (.ops part) i))) (t/cat3 " (match-" name "-")
-                               (t/cat2 (t/int-text i) " (mut cx) at n))"))))
+      (let [(mut deep) false
+            call (t/cat4 "(match-" name "-" (t/cat2 (t/int-text i) " (mut cx) at n)"))]
+        (for j (range 0 (len (.parts l)))
+          (when (and (>= (t/index-of (get (.uses part) i) (.name (elem (mut (.parts l)) j))) 0) (recursive? (mut l) j)) (set! deep true)))
+        (t/line! (mut o) (t/cat4 "    (" (t/int-text (ir/node-number (.nodes l) (get (.ops part) i))) " "
+                                 (if (and (>= number 0) deep)
+                                     (t/cat4 (t/cat3 "(let [known (mach/matched (mut cx) " (t/int-text number) " at n)] (if (>= known 0) known ")
+                                             (t/cat3 "(mach/note-match (mut cx) " (t/int-text number) " at n ") call ")))) ")
+                                     (t/cat2 call ")"))))))
     (t/line! (mut o) "    (_ 0)))")
     (t/line! (mut o) (t/cat3 "(defn mark-" name " [(cx (mut st/State)) (at i32) (n i32)] (-> void)"))
     (t/line! (mut o) which)
@@ -638,7 +694,8 @@
           (mut template-cases) (ArrayList::new [String] (expansion-allocator))
           (mut rule) 0
           names (templates (t/source-of context) path)
-          (mut extends) false]
+          (mut extends) false
+          (mut matching) false]      ; some part has itself within it
       (block :done
       (for one names (when (= (get one 0) "sign-extend") (set! extends true)))
       (t/line! (mut o) (t/cat4 "(depends-on \"" nodes-file "\" \"" (t/cat2 target-file "\")")))
@@ -768,7 +825,7 @@
         (t/emit! (mut o) (get template-cases i))
         (t/line! (mut o) (t/cat3 "    :else (panic \"no case of template " (get template-order i) " applies\")))")))
       (when only (return-from :done (t/text-of (mut o))))
-      (for i (range 0 (len (.parts l))) (part-text! (mut l) i (mut o)))
+      (for i (range 0 (len (.parts l))) (when (recursive? (mut l) i) (set! matching true)) (part-text! (mut l) i (mut o)))
       ; The complete selector can have thousands of calls to graph
       ; accessors. Split by opcode so each group gets its own inline
       ; budget, preserving rule order within the group.
@@ -778,6 +835,7 @@
         (t/line! (mut o) "      :else 0))"))
       (t/line! (mut o) ";;; The rule that computes `n`, or 0 if none matches.")
       (t/line! (mut o) "(defn select [(cx (mut st/State)) (n i32)] (-> i64)")
+      (when matching (t/line! (mut o) "  (mach/begin-matching (mut cx))"))
       (t/line! (mut o) "  (match (graph/op (.g cx) n)")
       (for i (range 0 (len groups))
         (t/line! (mut o) (t/cat4 "    (" (t/int-text (ir/node-number (.nodes l) (get groups i)))
@@ -785,7 +843,8 @@
       (t/line! (mut o) "    (_ 0)))")
       (t/line! (mut o) ";;; The nodes rule `rule` needs in registers to compute `n`.")
       (t/line! (mut o) "(defn mark [(cx (mut st/State)) (n i32) (rule i64)] (-> void)")
-            (t/line! (mut o) "  (match rule")
+      (when matching (t/line! (mut o) "  (mach/begin-matching (mut cx))"))
+      (t/line! (mut o) "  (match rule")
       (t/emit! (mut o) (t/text-of (mut marks)))
       (t/line! (mut o) "    (_ (do))))")
       (t/line! (mut o) ";;; Whether `n` is computed again in each block that needs it.")
@@ -835,7 +894,8 @@
         (t/line! (mut o) "          t)))))"))
       (t/line! (mut o) ";;; The instructions of rule `rule` for `n`, leaving its value in `out`.")
       (t/line! (mut o) "(defn emit [(cx (mut st/State)) (n i32) (rule i64) (out i64)] (-> void)")
-            (t/line! (mut o) "  (match rule")
+      (when matching (t/line! (mut o) "  (mach/begin-matching (mut cx))"))
+      (t/line! (mut o) "  (match rule")
       (t/emit! (mut o) (t/text-of (mut emits)))
       (t/line! (mut o) "    (_ (do))))")
       (t/text-of (mut o)))))))
