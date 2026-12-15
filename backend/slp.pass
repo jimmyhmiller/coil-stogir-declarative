@@ -302,6 +302,153 @@ fn stream(h: Node) {
   sums-packed = sums-packed + 1
 }
 
+# In a single block whose only effects are the load and store, any
+# other load and any phi outside the header are invariant. Follow
+# simple conversions, but never broadcast an evolving address or count.
+fn uniform?(n: Node, h: Node, read: Node, depth: Int) -> Bool {
+  if n is CONST or n is PARAM { return true }
+  if n is LOAD { return n != read }
+  if n is PHI { return n.in(0) != h }
+  if depth == 0 or not (n is ZEXT or n is SEXT or n is TRUNC or n is AND) { return false }
+  all v in inputs(n): uniform?(v, h, read, depth - 1)
+}
+
+# x >= amount ? x - amount : 0, also allowing a reversed comparison,
+# equality in either arm and a narrowing conversion on either side of
+# the select. The compare must use the same full-width operands.
+fn saturation(read: Node, value: Node) -> Node {
+  if value.bits != read.bits { return none }
+  let v = if value is TRUNC then value.in(0) else value
+  if not (v is COND) { return none }
+  let test = v.in(0)
+  if not (test is ULE or test is ULT) { return none }
+  let reversed = v.in(1) is CONST and v.in(1).payload == 0
+  if not reversed and not (v.in(2) is CONST and v.in(2).payload == 0) { return none }
+  let arm = v.in(if reversed then 2 else 1)
+  let diff = if arm is TRUNC then arm.in(0) else arm
+  if not (diff is SUB) or diff.bits < 32 { return none }
+  let x = diff.in(0)
+  let amount = diff.in(1)
+  if not (x is ZEXT and x.in(0) == read) or test.in(if reversed then 0 else 1) != x or
+     test.in(if reversed then 1 else 0) != amount { return none }
+  amount
+}
+
+fn saturating(h: Node) {
+  if h.arity != 2 or h.uses != 3 { return }
+  let back = h.in(1)
+  if not (back is TRUE or back is FALSE) or not (back.in(0) is IF) { return }
+  let test = back.in(0).in(1)
+  if not ((back is TRUE and test is NE) or (back is FALSE and test is EQ)) or
+     not (test.in(1) is CONST and test.in(1).payload == 0) { return }
+  let write = back.in(0).in(0)
+  if not (write is STORE and write.payload == 0) { return }
+  let read = write.in(0)
+  if not plain?(read) or read.in(0) != h or write.in(1) != read.in(1) or
+     not (read.type == ir.T-U8 or read.type == ir.T-U16) { return }
+  let amount = saturation(read, write.in(2))
+  if amount == none or not uniform?(amount, h, read, 4) { return }
+  let bytes = type-bytes(read.type)
+  let addr = read.in(1)
+  let base = if addr is ADD then addr.in(0) else addr
+  let up = step?(base, h, bytes)
+  if not up and not step?(base, h, 0 - bytes) { return }
+  if addr != base and addr != base.in(2) { return }
+  let end = test.in(0)
+  let masked = end is AND and end.in(1) is CONST and end.in(1).payload == word(4294967295)
+  let dec = if masked then end.in(0) else end
+  if not (dec is ADD and dec.in(1) is CONST and dec.in(1).payload == word(0 - 1)) { return }
+  let index = dec.in(0)
+  if not (index is PHI and index.in(0) == h and index.arity == 3 and index.type == ir.T-PTR and
+          index != base and index.in(2) == end) { return }
+  let length = index.in(1)
+  let lanes = 64 / bytes
+  if length is CONST and length.payload <= word(lanes) { return }
+
+  # Leave the last one to 'lanes' iterations to the original loop.
+  # Its last read, pointer, count and exit are all still available.
+  from(read)
+  let one = ir.make-const!(mut graph, ir.T-PTR, word(1))
+  let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
+  let mask = if masked then word(4294967295) else word(0 - 1)
+  let groups = ir.make-const!(mut graph, ir.T-PTR, mask & word(0 - lanes))
+  let count = ir.and!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, length, one), groups)
+  let distance = if bytes == 1 then count else ir.shl!(mut graph, ir.T-PTR, count, one)
+  let start = base.in(1)
+  let resume = if up then ir.add!(mut graph, ir.T-PTR, start, distance) else ir.sub!(mut graph, ir.T-PTR, start, distance)
+  let guard = ir.if!(mut graph, h.in(0), ir.ne!(mut graph, count, zero))
+  let head = ir.loop!(mut graph, 2)
+  let ptr = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  # A masked count fits a pointer even after scaling by two. For
+  # a full-width count retain the trip counter to avoid relying on
+  # the byte distance not wrapping.
+  let left = if masked then none else ir.phi!(mut graph, ir.T-PTR, head, 2)
+  # Clamp before narrowing. An amount above the lane maximum clears
+  # every element, including when its low bits happen to be zero.
+  let cap = ir.make-const!(mut graph, amount.type, word(if bytes == 1 then 255 else 65535))
+  let clamp = ir.umin!(mut graph, amount.type, amount, cap)
+  let low = ir.trunc!(mut graph, ir.T-U32, clamp)
+  let repeat = ir.make-const!(mut graph, ir.T-U32, word(if bytes == 1 then 16843009 else 65537))
+  let bits = ir.mul!(mut graph, ir.T-U32, low, repeat)
+  let splat = ir.vsplat32!(mut graph, ir.bitcast!(mut graph, ir.T-F32, bits))
+  # Each iteration only touches its own element. Read and write a
+  # contiguous group in increasing address order for both directions.
+  let origin = if up then start else resume
+  let limit = if up then resume else start
+  let adjust = up != (addr == base)
+  let size = ir.make-const!(mut graph, ir.T-PTR, word(bytes))
+  let lo = if adjust then ir.add!(mut graph, ir.T-PTR, origin, size) else origin
+  let hi = if adjust then ir.add!(mut graph, ir.T-PTR, limit, size) else limit
+  var control = head
+  var values: [Node] = []
+  for i in 0..4 {
+    let off = 16 * i
+    let p = if off == 0 then ptr else ir.add!(mut graph, ir.T-PTR, ptr, ir.make-const!(mut graph, ir.T-PTR, word(off)))
+    control = ir.load-node!(mut graph, ir.T-V128, word(0), control, p)
+    values.push(control)
+  }
+  # Finish with the base pair for targets with post-index stores.
+  for i in 0..4 {
+    let x = values[(i + 2) % 4]
+    let y = if bytes == 1 then ir.vqsub8!(mut graph, x, splat) else ir.vqsub16!(mut graph, x, splat)
+    control = ir.store-node!(mut graph, word(0), control, x.in(1), y)
+  }
+  let next = ir.add!(mut graph, ir.T-PTR, ptr, ir.make-const!(mut graph, ir.T-PTR, word(64)))
+  let rest = if masked then next else ir.sub!(mut graph, ir.T-PTR, left, ir.make-const!(mut graph, ir.T-PTR, word(lanes)))
+  let branch = ir.if!(mut graph, control, ir.ne!(mut graph, rest, if masked then hi else zero))
+  let enter = ir.true!(mut graph, guard)
+  let skip = ir.false!(mut graph, guard)
+  let again = ir.true!(mut graph, branch)
+  let done = ir.false!(mut graph, branch)
+  let tail = ir.region!(mut graph, 2)
+  let remaining = ir.sub!(mut graph, ir.T-PTR, length, count)
+  # If high bits can be live, the skip edge must keep all of them.
+  # Only nonzero vector work guarantees a masked decrement occurred.
+  let wide = masked and not ((length is ZEXT and length.in(0).bits <= 32) or
+                              (length is CONST and length.payload <= mask))
+  let normalized = if wide then ir.and!(mut graph, ir.T-PTR, remaining, ir.make-const!(mut graph, ir.T-PTR, mask)) else remaining
+  let residual = if wide then ir.phi!(mut graph, ir.T-PTR, tail, 2) else normalized
+  grow-nodes()
+  set-input(head, 0, enter)
+  set-input(head, 1, again)
+  set-input(ptr, 1, lo)
+  set-input(ptr, 2, next)
+  if not masked {
+    set-input(left, 1, count)
+    set-input(left, 2, rest)
+  }
+  set-input(tail, 0, skip)
+  set-input(tail, 1, done)
+  if wide {
+    set-input(residual, 1, length)
+    set-input(residual, 2, normalized)
+  }
+  set-input(h, 0, tail)
+  set-input(base, 1, resume)
+  set-input(index, 1, residual)
+  from(none)
+}
+
 # Pack two independent double accumulators in a single-block loop. Both
 # must have the same chain of adds/subtracts of products, with no outside
 # users of intermediate sums. Only the final two lanes need unpacking.
@@ -504,7 +651,10 @@ fn sums() {
       # Pairing independent updates uses the same iteration in each lane.
       # Widening a stream works across iterations and has its own control.
       if not no-slp and contract-vectors and isa.SIMD-PAIRS != 0 { accumulators(h) }
-      if not no-loop-simd and not h.dead { stream(h) }
+      if not no-loop-simd and not h.dead {
+        if aggressive { saturating(h) }
+        stream(h)
+      }
     }
   }
   if paired-sums > 0 {
