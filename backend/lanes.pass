@@ -1,0 +1,282 @@
+# Vectorize a loop of independent reductions across its outputs.
+# The range pass has proved that all inputs miss the output, no
+# subscript wraps, and no scalar result leaves the pair of loops.
+pass in unit
+use loops as loops
+
+state across: Node                    # the outer counter, lanes side by side
+state along: Node                     # the inner counter, shared by all lanes
+state lane-sum: Node                  # the scalar recurrence
+state lane-reads: [Node]
+column consecutive: Node -> Bool
+column lower-half: Node -> Node
+column upper-half: Node -> Node
+state lane-budget: Int
+tally packed-loops: Int
+
+fn invariant?(x: Node, row: Block) -> Bool = loops.steady?(x) and loops.ahead?(x, row)
+
+# Both counters start at zero. The bound must fit below the point
+# where their increment would wrap.
+fn counter(l: Node, row: Block) -> Node {
+  if l.arity != 2 or not (l.in(1) is TRUE) or not (l.in(1).in(0) is IF) { return none }
+  let test = l.in(1).in(0).in(1)
+  if not (test is ULT or test is LT) or test.in(0).type != ir.T-PTR { return none }
+  let n = test.in(1)
+  if not invariant?(n, row) or not ((n is ZEXT and n.in(0).bits <= 32) or
+      (n is CONST and n.payload > word(0) and n.payload <= word(4294967295))) { return none }
+  let step = test.in(0)
+  let mask = if step is AND then step.in(1) else none
+  if mask != none and not (mask is CONST and mask.payload == word(4294967295)) { return none }
+  let add = if mask != none then step.in(0) else step
+  if not (add is ADD) { return none }
+  let p = add.in(0)
+  if not loops.unit-index?(p, mask) or p.in(0) != l or p.in(2) != step { return none }
+  p
+}
+
+# Which counters occur in a subscript? Bit 0 for one copy of the
+# outer counter, bit 1 for any dependence on the inner one. Require
+# unit stride across outputs. A fixed inner stride may be variable.
+fn axes(x: Node, row: Block, depth: Int) -> Int {
+  if x == across { return 1 }
+  if x == along { return 2 }
+  if invariant?(x, row) { return 0 }
+  if depth == 0 { return -1 }
+  if x is AND and x.in(1) is CONST and x.in(1).payload == word(4294967295) { return axes(x.in(0), row, depth - 1) }
+  if not (x is ADD or x is MUL) { return -1 }
+  let a = axes(x.in(0), row, depth - 1)
+  let b = axes(x.in(1), row, depth - 1)
+  if a < 0 or b < 0 or (a & b & 1) != 0 or (x is MUL and ((a | b) & 1) != 0) { return -1 }
+  a | b
+}
+
+fn stream(addr: Node, row: Block, scale: Int) -> Int {
+  if invariant?(addr, row) { return 0 }
+  if not (addr is ADD) { return -1 }
+  for k in 0..2 {
+    let shift = addr.in(k)
+    if shift is SHL and shift.in(1) is CONST and shift.in(1).payload == word(scale) and invariant?(addr.in(1 - k), row) {
+      return axes(shift.in(0), row, 6)
+    }
+  }
+  -1
+}
+
+# Follow only the low word. In particular the store and the phi
+# may see different extensions of the same value.
+fn word-value(n: Node) -> Node {
+  var x = n
+  while x.bits >= 32 and not x.float and
+        ((x is AND and x.in(1) is CONST and x.in(1).payload == word(4294967295)) or
+         ((x is TRUNC or x is ZEXT or x is SEXT or x is BITCAST) and x.in(0).bits >= 32 and not x.in(0).float)) {
+    x = x.in(0)
+  }
+  x
+}
+
+# For a wider shift, bits from above the word may enter it. They must
+# all be discarded by an immediate mask before using a word shift.
+fn masked-shift?(n: Node) -> Bool {
+  if not (n is AND and n.in(1) is CONST) { return false }
+  let x = n.in(0)
+  (x is SAR or x is SHR) and x.in(1) is CONST and x.in(1).payload < word(32) and
+    n.in(1).payload <= (word(4294967295) >> x.in(1).payload)
+}
+
+fn expression?(n: Node) -> Bool {
+  lane-budget = lane-budget - 1
+  if lane-budget < 0 { return false }
+  let x = word-value(n)
+  if x.float or x.bits < 32 { return false }
+  if x == lane-sum or x is CONST { return true }
+  if x is LOAD { return x.bits == 32 and (any r in lane-reads: r == x) }
+  if x is SEXT or x is ZEXT { return x.in(0).bits == 16 and (any r in lane-reads: r == x.in(0)) }
+  if masked-shift?(x) { return expression?(x.in(0).in(0)) }
+  if x is SHL or ((x is SHR or x is SAR) and x.bits == 32) {
+    return x.in(1) is CONST and x.in(1).payload < word(32) and expression?(x.in(0))
+  }
+  (x is ADD or x is SUB or x is MUL or x is AND or x is OR or x is XOR) and expression?(x.in(0)) and expression?(x.in(1))
+}
+
+# Match the whole control shape, including the edge that bypasses the
+# inner loop. A lane starts from a constant, never an old output.
+fn matches?(row: Block, h: Block, s: Node, done: Node) -> Bool {
+  let l = h.head
+  let start = l.in(0)
+  if not (start is TRUE and start.in(0) is IF) or not invariant?(start.in(0).in(1), row) or
+     s.in(2).bits != 32 or s.in(2).float or l.in(1).in(0).in(0) != s { return false }
+  let init = start.in(0).in(0)
+  if not (init is STORE) or init.in(0) != row.head or init.in(1) != s.in(1) or init.in(2).bits != 32 { return false }
+  across = counter(row.head, row)
+  along = counter(l, row)
+  if across == none or along == none or stream(s.in(1), row, 2) != 1 { return false }
+  let join = row.head.in(1).in(0).in(0)
+  if not (join is REGION) or join.arity != 2 or not (any x in inputs(join): x == done) or
+      not (any x in inputs(join): x is FALSE and x.in(0) == start.in(0)) { return false }
+  lane-sum = none
+  for p in users(l) {
+    if p is PHI and p != along {
+      if lane-sum != none or p.arity != 3 or not (word-value(p.in(1)) is CONST) or p.float or p.bits < 32 or
+          word-value(p.in(2)) != word-value(s.in(2)) { return false }
+      lane-sum = p
+    }
+  }
+  if lane-sum == none { return false }
+  lane-reads.clear()
+  var next = s.in(0)
+  var directions = 0
+  while next != l {
+    if not (next is LOAD) or next.float or (next.bits != 16 and next.bits != 32) { return false }
+    let dir = stream(next.in(1), row, if next.bits == 16 then 1 else 2)
+    if dir < 0 { return false }
+    directions = directions | dir
+    next.consecutive = (dir & 1) != 0
+    lane-reads.push(next)
+    next = next.in(0)
+  }
+  lane-budget = 40
+  directions == 3 and expression?(lane-sum.in(2))
+}
+
+# Use the scalar address expression with the two new counters. All
+# varying masks here were checked by the range test, so the result
+# cannot cross a word boundary.
+fn at(x: Node, row: Block, j: Node, k: Node) -> Node {
+  if x == across { return j }
+  if x == along { return k }
+  if invariant?(x, row) { return x }
+  if x is AND { return at(x.in(0), row, j, k) }
+  let c = copy(x)
+  grow-nodes()
+  for i in 0..x.arity { set-input(c, i, at(x.in(i), row, j, k)) }
+  c
+}
+
+fn splat(bits: Word) -> Node {
+  if (bits & word(4294967295)) == word(0) { return ir.make-const!(mut graph, ir.T-V128, word(0)) }
+  ir.vsplat32!(mut graph, ir.make-const!(mut graph, ir.T-F32, bits & word(4294967295)))
+}
+
+fn read(c: Node, r: Node, addr: Node) -> Node {
+  if r.consecutive {
+    let lo = ir.load-node!(mut graph, ir.T-V128, word(0), c, addr)
+    r.lower-half = lo
+    r.upper-half = lo
+    if r.bits == 32 {
+      let more = ir.add!(mut graph, ir.T-PTR, addr, ir.make-const!(mut graph, ir.T-PTR, word(16)))
+      r.upper-half = ir.load-node!(mut graph, ir.T-V128, word(0), lo, more)
+    }
+    return r.upper-half
+  }
+  let one = ir.load-node!(mut graph, if r.bits == 16 then ir.T-U16 else ir.T-F32, word(0), c, addr)
+  let all = if r.bits == 16 then ir.vsplat16!(mut graph, one) else ir.vsplat32!(mut graph, one)
+  r.lower-half = all
+  r.upper-half = all
+  one
+}
+
+# Preserve the order of the recurrence separately in each lane.
+# Cache both halves so multiple uses of a product stay shared.
+column packed-at: Node -> Int
+
+fn vector(x: Node, high: Bool) -> Node {
+  let n = word-value(x)
+  if n == lane-sum or n is LOAD { return if high then n.upper-half else n.lower-half }
+  if n is CONST { return splat(n.payload) }
+  if n.packed-at == loop-serial {
+    let previous = if high then n.upper-half else n.lower-half
+    if previous != none { return previous }
+  } else {
+    n.packed-at = loop-serial
+    n.lower-half = none
+    n.upper-half = none
+  }
+  let v = operation(n, high)
+  if high { n.upper-half = v } else { n.lower-half = v }
+  v
+}
+
+fn operation(n: Node, high: Bool) -> Node {
+  if n is SEXT or n is ZEXT {
+    let read = n.in(0).lower-half
+    if n is SEXT { return if high then ir.vsxhi16!(mut graph, read) else ir.vsxlo16!(mut graph, read) }
+    return if high then ir.vzxhi16!(mut graph, read) else ir.vzxlo16!(mut graph, read)
+  }
+  if masked-shift?(n) {
+    let shift = n.in(0)
+    let bits = ir.vlshr32!(mut graph, shift.in(1).payload, vector(shift.in(0), high))
+    return ir.vand!(mut graph, bits, splat(n.in(1).payload))
+  }
+  let x = vector(n.in(0), high)
+  if n is SHL { return ir.vshl32!(mut graph, n.in(1).payload, x) }
+  if n is SHR { return ir.vlshr32!(mut graph, n.in(1).payload, x) }
+  if n is SAR { return ir.vasr32!(mut graph, n.in(1).payload, x) }
+  let y = vector(n.in(1), high)
+  if n is ADD { return ir.vadd32!(mut graph, x, y) }
+  if n is SUB { return ir.vsub32!(mut graph, x, y) }
+  if n is AND { return ir.vand!(mut graph, x, y) }
+  if n is OR { return ir.vor!(mut graph, x, y) }
+  if n is XOR { return ir.vxor!(mut graph, x, y) }
+  ir.vmul32!(mut graph, x, y)
+}
+
+# The final group ends exactly at the row boundary. It can overlap
+# its predecessor: all lanes start afresh and the only stores replace
+# complete outputs, so a repeated lane computes the identical value.
+fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node) {
+  let width = row.head.in(1).in(0).in(1).in(1)
+  let depth = h.head.in(1).in(0).in(1).in(1)
+  let enter = h.head.in(0).in(0).in(1)
+  let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
+  let one = ir.make-const!(mut graph, ir.T-PTR, word(1))
+  let lanes = ir.make-const!(mut graph, ir.T-PTR, word(8))
+  let enough = ir.ule!(mut graph, lanes, width)
+  let active = ir.and!(mut graph, ir.T-BOOL, enter, ir.ne!(mut graph, depth, zero))
+  let ok = ir.and!(mut graph, ir.T-BOOL, safe, ir.and!(mut graph, ir.T-BOOL, enough, active))
+  let branch = ir.if!(mut graph, row.head.in(0), ok)
+  let group = ir.loop!(mut graph, 2)
+  let j = ir.phi!(mut graph, ir.T-PTR, group, 2)
+  let inner = ir.loop!(mut graph, 2)
+  let k = ir.phi!(mut graph, ir.T-PTR, inner, 2)
+  let lo = ir.phi!(mut graph, ir.T-V128, inner, 2)
+  let hi = ir.phi!(mut graph, ir.T-V128, inner, 2)
+  lane-sum.lower-half = lo
+  lane-sum.upper-half = hi
+  let seed = splat(word-value(lane-sum.in(1)).payload)
+  grow-nodes()
+  var c = inner
+  for r in lane-reads { c = read(c, r, at(r.in(1), row, j, k)) }
+  let a = vector(lane-sum.in(2), false)
+  let b = vector(lane-sum.in(2), true)
+  let next = ir.add!(mut graph, ir.T-PTR, k, one)
+  let more = ir.if!(mut graph, c, ir.ult!(mut graph, next, depth))
+  let dst = at(s.in(1), row, j, k)
+  let high = ir.add!(mut graph, ir.T-PTR, dst, ir.make-const!(mut graph, ir.T-PTR, word(16)))
+  let first = ir.store-node!(mut graph, word(0), ir.false!(mut graph, more), dst, a)
+  let second = ir.store-node!(mut graph, word(0), first, high, b)
+  let last = ir.sub!(mut graph, ir.T-PTR, width, lanes)
+  let step = ir.add!(mut graph, ir.T-PTR, j, lanes)
+  let index = ir.cond!(mut graph, ir.T-PTR, ir.ult!(mut graph, step, last), step, last)
+  let again = ir.if!(mut graph, second, ir.ne!(mut graph, j, last))
+  let join = ir.region!(mut graph, 2)
+  grow-nodes()
+  loops.follow(out, join)
+  set-input(join, 0, out)
+  set-input(join, 1, ir.false!(mut graph, again))
+  set-input(row.head, 0, ir.false!(mut graph, branch))
+  set-input(group, 0, ir.true!(mut graph, branch))
+  set-input(group, 1, ir.true!(mut graph, again))
+  set-input(j, 1, zero)
+  set-input(j, 2, index)
+  set-input(inner, 0, group)
+  set-input(inner, 1, ir.true!(mut graph, more))
+  set-input(k, 1, zero)
+  set-input(k, 2, next)
+  set-input(lo, 1, seed)
+  set-input(lo, 2, a)
+  set-input(hi, 1, seed)
+  set-input(hi, 2, b)
+  grow-nodes()
+  packed-loops = packed-loops + 1
+}
