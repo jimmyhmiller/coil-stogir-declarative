@@ -1,11 +1,11 @@
-# Vectorize a loop of independent reductions across its outputs.
+# Vectorize independent outputs or the terms of one modular sum.
 # The range pass has proved that all inputs miss the output, no
 # subscript wraps, and no scalar result leaves the pair of loops.
 pass in unit
 use loops as loops
 
-state across: Node                    # the outer counter, lanes side by side
-state along: Node                     # the inner counter, shared by all lanes
+state across: Node                    # the counter that varies across lanes
+state along: Node                     # shared inner counter, if there is one
 state lane-sum: Node                  # the scalar recurrence
 state lane-reads: [Node]
 column consecutive: Node -> Bool
@@ -98,7 +98,9 @@ fn expression?(n: Node) -> Bool {
     return (x is FADD or x is FSUB or x is FMUL) and expression?(x.in(0)) and expression?(x.in(1))
   }
   if x.float or x.bits < 32 { return false }
-  if x == lane-sum or x is CONST { return true }
+  # For a horizontal reduction only the outer add may use the sum.
+  if x == lane-sum { return along != none }
+  if x is CONST { return true }
   if x is LOAD { return x.bits == 32 and (any r in lane-reads: r == x) }
   if x is SEXT or x is ZEXT { return x.in(0).bits == 16 and (any r in lane-reads: r == x.in(0)) }
   if masked-shift?(x) { return expression?(x.in(0).in(0)) }
@@ -106,6 +108,26 @@ fn expression?(n: Node) -> Bool {
     return x.in(1) is CONST and x.in(1).payload < word(32) and expression?(x.in(0))
   }
   (x is ADD or x is SUB or x is MUL or x is AND or x is OR or x is XOR) and expression?(x.in(0)) and expression?(x.in(1))
+}
+
+fn sources(first: Node, l: Node, result: Node, row: Block) -> Int {
+  lane-reads.clear()
+  var next = first
+  var directions = 0
+  while next != l {
+    if not (next is LOAD) or next.float != result.float { return -1 }
+    if result.float {
+      if next.type != result.type { return -1 }
+    } else if next.bits != 16 and next.bits != 32 { return -1 }
+    let dir = stream(next.in(1), row, if next.bits == 16 then 1 else if next.bits == 32 then 2 else 3)
+    if dir < 0 { return -1 }
+    directions = directions | dir
+    next.consecutive = (dir & 1) != 0
+    lane-reads.push(next)
+    next = next.in(0)
+  }
+  lane-budget = 40
+  directions
 }
 
 # Match the whole control shape, including the edge that bypasses the
@@ -148,23 +170,35 @@ fn matches?(row: Block, h: Block, s: Node, done: Node) -> Bool {
     }
   }
   if lane-sum == none { return false }
-  lane-reads.clear()
-  var next = if final then l.in(1).in(0).in(0) else s.in(0)
-  var directions = 0
-  while next != l {
-    if not (next is LOAD) or next.float != result.float { return false }
-    if result.float {
-      if next.type != result.type { return false }
-    } else if next.bits != 16 and next.bits != 32 { return false }
-    let dir = stream(next.in(1), row, if next.bits == 16 then 1 else if next.bits == 32 then 2 else 3)
-    if dir < 0 { return false }
-    directions = directions | dir
-    next.consecutive = (dir & 1) != 0
-    lane-reads.push(next)
-    next = next.in(0)
+  let first = if final then l.in(1).in(0).in(0) else s.in(0)
+  sources(first, l, result, row) == 3 and expression?(lane-sum.in(2))
+}
+
+# One output, with a single use of its previous low word as an
+# addend. This admits reassociation modulo 2^32. No floating-point
+# operation or second use of the recurrence can enter the term.
+fn summand(h: Block, s: Node) -> Node {
+  let l = h.head
+  let result = s.in(2)
+  if result.float or result.bits != 32 or l.in(1).in(0).in(0) != s { return none }
+  let add = word-value(result)
+  if not (add is ADD) { return none }
+  across = counter(l, h)
+  along = none
+  if across == none { return none }
+  lane-sum = none
+  for p in users(l) {
+    if p is PHI and p != across {
+      if lane-sum != none or p.arity != 3 or p.float or p.bits < 32 or
+          word-value(p.in(2)) != add or not invariant?(p.in(1), h) { return none }
+      lane-sum = p
+    }
   }
-  lane-budget = 40
-  directions == 3 and expression?(lane-sum.in(2))
+  if lane-sum == none or sources(s.in(0), l, result, h) != 1 { return none }
+  for i in 0..2 {
+    if word-value(add.in(i)) == lane-sum and expression?(add.in(1 - i)) { return add.in(1 - i) }
+  }
+  none
 }
 
 # Use the scalar address expression with the two new counters. All
@@ -298,6 +332,64 @@ fn operation(n: Node, high: Bool) -> Node {
     return ir.vmul16!(mut graph, x, y)
   }
   ir.vmul32!(mut graph, x, y)
+}
+
+# Process complete groups, then return to the original loop for a
+# nonempty suffix. A failed guard takes the same loop from zero with
+# the original seed, preserving every intermediate store on overlap.
+fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
+  let l = h.head
+  let n = l.in(1).in(0).in(1).in(1)
+  let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
+  let step = ir.make-const!(mut graph, ir.T-PTR, word(8))
+  let gap = ir.make-const!(mut graph, ir.T-PTR, word(16))
+  let stop = ir.and!(mut graph, ir.T-PTR, n, ir.make-const!(mut graph, ir.T-PTR, word(0 - 8)))
+  let test = ir.if!(mut graph, l.in(0), ir.and!(mut graph, ir.T-BOOL, safe, ir.ule!(mut graph, step, n)))
+  let head = ir.loop!(mut graph, 2)
+  let index = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  let lo = ir.phi!(mut graph, ir.T-V128, head, 2)
+  let hi = ir.phi!(mut graph, ir.T-V128, head, 2)
+  let clear = ir.make-const!(mut graph, ir.T-V128, word(0))
+  grow-nodes()
+  var c = head
+  for r in lane-reads { c = read(c, r, at(r.in(1), h, index, none), gap) }
+  let a = ir.vadd32!(mut graph, lo, vector(term, false))
+  let b = ir.vadd32!(mut graph, hi, vector(term, true))
+  let next = ir.add!(mut graph, ir.T-PTR, index, step)
+  let more = ir.if!(mut graph, c, ir.ne!(mut graph, next, stop))
+  let pairs = ir.vpairsum32!(mut graph, ir.vadd32!(mut graph, a, b))
+  let sum = ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, pairs), ir.vhigh64!(mut graph, pairs))
+  let total = ir.add!(mut graph, lane-sum.type, lane-sum.in(1), ir.trunc!(mut graph, lane-sum.type, sum))
+  let tail = ir.if!(mut graph, ir.false!(mut graph, more), ir.ne!(mut graph, stop, n))
+  let value = ir.trunc!(mut graph, s.in(2).type, total)
+  let flush = ir.store-node!(mut graph, word(0), ir.false!(mut graph, tail), s.in(1), value)
+  let join = ir.region!(mut graph, 2)
+  let resume = ir.region!(mut graph, 2)
+  let from = ir.phi!(mut graph, ir.T-PTR, resume, 2)
+  let seed = ir.phi!(mut graph, lane-sum.type, resume, 2)
+  grow-nodes()
+  loops.follow(done, join)
+  set-input(join, 0, done)
+  set-input(join, 1, flush)
+  set-input(head, 0, ir.true!(mut graph, test))
+  set-input(head, 1, ir.true!(mut graph, more))
+  set-input(index, 1, zero)
+  set-input(index, 2, next)
+  set-input(lo, 1, clear)
+  set-input(lo, 2, a)
+  set-input(hi, 1, clear)
+  set-input(hi, 2, b)
+  set-input(resume, 0, ir.false!(mut graph, test))
+  set-input(resume, 1, ir.true!(mut graph, tail))
+  set-input(from, 1, zero)
+  set-input(from, 2, stop)
+  set-input(seed, 1, lane-sum.in(1))
+  set-input(seed, 2, total)
+  set-input(l, 0, resume)
+  set-input(across, 1, from)
+  set-input(lane-sum, 1, seed)
+  grow-nodes()
+  packed-loops = packed-loops + 1
 }
 
 # When lanes start afresh the last group can overlap its predecessor
