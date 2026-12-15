@@ -40,6 +40,7 @@
 (import "native-backend.view" :as view)
 (import "native-backend.cir.ops" :as cops)
 (import "native-backend.dump" :as dump)
+(import "native-backend.inline" :as in)
 
 (defn fail [(f (ptr cir/Func)) (what String)] (-> never)
   (panic "native backend: {}: {}" (.name f) what))
@@ -86,24 +87,20 @@
           (Some [n] n)
           (None [] (panic "native backend: {} is not a number" (str/from-cstr name)))))))
 
-;;; The most instructions a function may have and still be put in place
-;;; call without having asked, how deep that may go, and how many instructions
-;;; may be put into one function in all.
+;;; The most instructions the simplified copy of a function may come to and be
+;;; put in place of a call without having asked: of any call, and of one that
+;;; is seldom reached.
 (const SMALL 40)
-(const DEEPEST 5)
-(const GROWTH 1200)
-;;; Preserve room for accessors and explicit inline requests even in a
-;;; large function. Bound that growth separately from ordinary calls.
-(const EXTRA-GROWTH 12000)
-;;; Copying a small wrapper with many outgoing calls can duplicate whole
-;;; call trees. Count these once per callee in the module scan.
-(const MANY-CALLS 10)
+(const SELDOM 6)
+;;; A function that has grown to this many nodes is given no more, but for
+;;; what is about as small as the call and what asks for it.
+(const GROWTH 20000)
 ;;; And for a private function called from one place only: the most
-;;; instructions it may have, and how many such may go into one function.
-;;; (Measured on the Coil compiler: at 300 the text is 8% smaller and the
-;;; program runs in as many cycles; at 3000 the text is larger again.)
-(const ONCE-SIZE 300)
-(const ONCE-GROWTH 12000)
+;;; instructions it may have.
+(const ONCE-SIZE 2000)
+;;; How often a function is looked over again for calls whose targets
+;;; simplifying has made known.
+(const AGAIN 3)
 
 (defn off-names [] (-> String)
   (let [names (getenv c"DECLARATIVE_OFF_FOR")]
@@ -143,7 +140,7 @@
 (defn work-settings [] (-> Settings)
   (let [(mut s) (settings-read)]
     (when (.times s)
-      (match (alloc/alloc [i64] (malloc-allocator) (+ 2 (len plans/DEFAULT-STEPS)))
+      (match (alloc/alloc [i64] (malloc-allocator) (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) (len plans/LATE-STEPS))))
         (Some [totals]
           (for i (range 0 (len totals)) (set! totals i 0))
           (set! (.totals s) totals))
@@ -154,9 +151,14 @@
   (when (> (len totals) 0)
     (when (> (get totals 0) 0)
       (eprintln "native backend optimized: {} functions, summed wall nanoseconds" (get totals 0))
-      (eprintln "  optimized graph {}" (get totals 1))
-      (for i (range 0 (len plans/DEFAULT-STEPS))
-        (eprintln "  optimized {}.{} {}" i (get plans/DEFAULT-STEPS i) (get totals (+ 2 i)))))
+      (eprintln "  optimized graph {}" (get totals TOTAL-BUILT))
+      (eprintln "  optimized inline {}" (get totals TOTAL-INLINED))
+      (eprintln "  optimized keep {}" (get totals TOTAL-KEPT))
+      (for i (range 0 (len plans/EARLY-STEPS))
+        (eprintln "  optimized early{}.{} {}" i (get plans/EARLY-STEPS i) (get totals (+ TOTAL-STEPS i))))
+      (for i (range 0 (len plans/LATE-STEPS))
+        (eprintln "  optimized late{}.{} {}" i (get plans/LATE-STEPS i)
+                  (get totals (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) i))))))
     (alloc/free [i64] (malloc-allocator) totals)
     (do)))
 
@@ -187,6 +189,7 @@
    ; CIR's order, how far from the frame register it is.
    (rows (ArrayList u64))
    (marks (ArrayList u64))
+   (inlined (ArrayList u64))
    (objects (ArrayList i64))
    ; and where each value it was asked to follow is, as it changes: triples of
    ; which (its place in that list), where in the code, and where it is (as
@@ -202,7 +205,8 @@
   (let [a (malloc-allocator)]
     (Compiled :code (ArrayList::new [u8] a) :reloc-at (ArrayList::new [i64] a)
               :reloc-symbol (ArrayList::new [i64] a) :reloc-kind (ArrayList::new [i64] a)
-              :rows (ArrayList::new [u64] a) :marks (ArrayList::new [u64] a) :objects (ArrayList::new [i64] a)
+              :rows (ArrayList::new [u64] a) :marks (ArrayList::new [u64] a)
+              :inlined (ArrayList::new [u64] a) :objects (ArrayList::new [i64] a)
               :unwind (ArrayList::new [i64] a)
               :locs (ArrayList::new [u64] a) :shown (ArrayList::new [i64] a) :done false)))
 
@@ -214,6 +218,7 @@
   (free! (mut (.unwind c)))
   (free! (mut (.rows c)))
   (free! (mut (.marks c)))
+  (free! (mut (.inlined c)))
   (free! (mut (.objects c)))
   (free! (mut (.locs c)))
   (free! (mut (.shown c)))
@@ -234,6 +239,16 @@
    (outgoing (ArrayList i32))
    (taken (ArrayList bool))
    (compiled (ArrayList Compiled))          ; by symbol
+   ; By symbol: its graph once its calls were seen to and it was simplified;
+   ; and one more than the greatest rank of what it calls, but for calls that
+   ; come round to it again. Only what is of a lesser rank is put in place in
+   ; it, so that the result is the same however many threads there are.
+   (kept (ArrayList in/Kept))
+   (rank (ArrayList i32))
+   (counted bool)
+   (prepared bool)
+   (preparing bool)                         ; what is done now is that, not the compiling,
+   (finishing bool)                         ; though what is needed anyhow is compiled with it
    (order (ArrayList u32))                  ; the functions' symbols, in the order they were added
    (position (ArrayList i64))               ; by symbol: where it is in `order`
    (wave (ArrayList u32))                   ; the functions being compiled now
@@ -242,7 +257,10 @@
    (ta (ptr asm/Asm))
    (level i32)
    (debug-lines bool)
-   (next i64)])
+   (next i64)
+   ; What the thread that asks works with, from one wave to the next.
+   (columns (ptr st/State))
+   (arena (ptr scratch/ScratchArena))])
 
 (defn module-create [] (-> Module)
   (let [a (malloc-allocator)]
@@ -250,13 +268,24 @@
             :always (ArrayList::new [bool] a) :private (ArrayList::new [bool] a)
             :calls (ArrayList::new [i32] a) :outgoing (ArrayList::new [i32] a)
             :taken (ArrayList::new [bool] a) :compiled (ArrayList::new [Compiled] a)
+            :kept (ArrayList::new [in/Kept] a) :rank (ArrayList::new [i32] a)
+            :counted false :prepared false :preparing false :finishing false
             :order (ArrayList::new [u32] a) :position (ArrayList::new [i64] a)
             :wave (ArrayList::new [u32] a) :settings (work-settings)
-            :ta (primitive/cast (ptr asm/Asm) 0) :level 0 :debug-lines false :next 0)))
+            :ta (primitive/cast (ptr asm/Asm) 0) :level 0 :debug-lines false :next 0
+            :columns (primitive/cast (ptr st/State) 0) :arena (primitive/cast (ptr scratch/ScratchArena) 0))))
 
 (defn module-free! [(m (ptr Module))] (-> void)
   (finish-times! (.totals (.settings m)))
-  (for i (range 0 (len (.compiled m))) (compiled-free! (elem (mut (.compiled m)) i)))
+  (for i (range 0 (len (.compiled m)))
+    (compiled-free! (elem (mut (.compiled m)) i))
+    (in/kept-free! (elem (mut (.kept m)) i)))
+  (when (!= (primitive/cast u64 (.columns m)) 0)
+    (release-columns! (.columns m))
+    (close! (.arena m))
+    (alloc/destroy [scratch/ScratchArena] (malloc-allocator) (.arena m)))
+  (free! (mut (.kept m)))
+  (free! (mut (.rank m)))
   (free! (mut (.functions m)))
   (free! (mut (.never m)))
   (free! (mut (.always m)))
@@ -282,7 +311,12 @@
     (push! (mut (.outgoing m)) 0)
     (push! (mut (.taken m)) false)
     (push! (mut (.position m)) -1)
-    (push! (mut (.compiled m)) (compiled-none)))
+    (push! (mut (.compiled m)) (compiled-none))
+    (push! (mut (.kept m)) (in/kept-none))
+    (push! (mut (.rank m)) 0))
+  ; What was worked out for the functions there were is worked out again.
+  (set! (.counted m) false)
+  (set! (.prepared m) false)
   (set! (mut (.functions m)) (cast i64 symbol) f)
   (set! (mut (.never m)) (cast i64 symbol) never)
   (set! (mut (.always m)) (cast i64 symbol) always)
@@ -292,8 +326,12 @@
 
 ;;; Count direct calls and address uses after all definitions have been added.
 ;;; A private function with one call and no address uses can use the larger
-;;; single-use budget in in-place!. A wave build can then omit its definition.
+;;; single-use limit of `worth?`. A wave build can then omit its definition.
 (defn module-count! [(m (ptr Module))] (-> void)
+  (set! (.counted m) true)
+  (for symbol (.order m)
+    (set! (mut (.calls m)) (cast i64 symbol) 0)
+    (set! (mut (.taken m)) (cast i64 symbol) false))
   (for symbol (.order m)
     (let [f (get (.functions m) (cast i64 symbol))
           (mut outgoing) (: 0 i32)]
@@ -308,14 +346,6 @@
                   (= op cop/OP-SYM) (do (set! (mut (.taken m)) to true) 0)
                   :else 0))))
       (set! (mut (.outgoing m)) (cast i64 symbol) outgoing))))
-
-;;; What one function being compiled has had put in place of its calls: how
-;;; many instructions, and the functions being put in place, outermost first.
-;;; And two things that must not both be true of it: that a function whose
-;;; frame's addresses get out was put in place in it (`escaped`), and that it
-;;; ends some way by going straight to another function, or round to its own
-;;; start, with its frame given back or used again (`tails`).
-(defstruct Budget [(grown i64) (extra i64) (once i64) (active (ArrayList u32)) (escaped bool) (tails bool)])
 
 ;;; The library routines compiled code calls. While a function is compiled a
 ;;; routine is the symbol RUNTIME + its place here; it becomes the assembler's
@@ -345,7 +375,7 @@
     (panic "native backend: {} is not a library routine it knows" name)))
 
 (defstruct Adapter
-  [(rare bool) (f (ptr cir/Func))
+  [(f (ptr cir/Func))
    (ta (ptr asm/Asm))
    (g graph/Graph)
    (a (dyn Allocator))
@@ -385,29 +415,22 @@
    (params i64)
    (ints i64)
    (floats i64)
-   ; The module, or null. For a function being put in place of a call: how
-   ; deep, and each place it returns from: the control there and the values,
-   ; `exit-width` of them for each.
-   (module (ptr Module))
+   (module (ptr Module))     ; or null
    (settings Settings)
-   (budget (ptr Budget))
    ; For a function that calls itself as the last thing it does: its own
    ; symbol (-1 if it does not), the loop its body is in, the phi each
    ; parameter's node is there, and how many of those calls are done.
    (self i64)
+   (symbol i64)              ; the function's own, whatever it does
    (debug bool)              ; compiled to be looked at as it runs
    (sret i32)                ; the parameter that says where the result is written, if there is one
    (level i32)
    (again i32)
    (again-phis (ArrayList i32))
    (again-done i64)
-   (depth i64)
-   ; This body's returns leave the enclosing function, including a
-   ; wrapper inlined at a matching return with no frame to preserve.
-   (final-return bool)
-   (exits (ArrayList i32))
-   (exit-values (ArrayList i32))
-   (exit-width i64)])
+   ; Places in the source that nodes come from (graph/origin), from 1: each
+   ; CIR value's, and then those of what was put in place of calls.
+   (places (ArrayList in/Place))])
 
 (defn i64-of [(x u32)] (-> i64) (cast i64 x))
 
@@ -885,6 +908,11 @@
        (< (i64-of symbol) (cast i64 (asm/sym-count ta)))
        (= (.binding (asm/sym-at ta symbol)) (: 2 u8))))
 
+;;; What is known of the library routine `symbol` names; 0 if it names none, or
+;;; there is no assembler to say what it names.
+(defn routine-of [(ta (ptr asm/Asm)) (symbol i64)] (-> i64)
+  (if (= (primitive/cast u64 ta) 0) 0 (known-routine (.name (asm/sym-at ta (cast u32 symbol))))))
+
 ;;; A non-interposable definition that only reads memory need not clobber
 ;;; a caller's available loads. Inspect a bounded body at calls left after
 ;;; inlining. Stop at any opaque effect, including a volatile load, or at
@@ -908,7 +936,7 @@
               (return-from :done false))
             (when (or (= role cops/ROLE-CALL) (= role cops/ROLE-TAILCALL))
               (when (< (.imm x) 0) (return-from :done false))
-              (let [kind (known-routine (.name (asm/sym-at (.ta s) (cast u32 (.imm x)))))]
+              (let [kind (routine-of (.ta s) (.imm x))]
                 (unless (or (= kind graph/READS) (= kind graph/COMPARES))
                   (return-from :done false))))))
         true))))
@@ -917,7 +945,7 @@
   (let [x (cir/val (.f s) v)]
     (if (= (.imm x) -1)
         (value (mut s) (cir/operand (.f s) x 0))
-        (let [kind (known-routine (.name (asm/sym-at (.ta s) (cast u32 (.imm x)))))]
+        (let [kind (routine-of (.ta s) (.imm x))]
           (if (!= kind 0)
               (graph/routine-is! (mut (.g s)) (cast u64 (.imm x)) kind)
               (when (reads-only-body? (mut s) (.imm x))
@@ -976,18 +1004,22 @@
     (set! (.c s) call)
     (when (>= result 0) (define! (mut s) v (ir/result! (mut (.g s)) W 0 call)))))
 
-(defn call-out! [(s (mut Adapter)) (v u32)] (-> void)
-  (unless (in-place! (mut s) v false) (call-there! (mut s) v)))
+;;; The shape of a call that passes its arguments as `how` says, marked as its
+;;; action says.
+(defn marked-shape [(s (mut Adapter)) (how (ArrayList u64)) (variadic bool) (action i64)] (-> u64)
+  (let [ordinary (shape-of (mut s) how variadic)]
+    (if (= action 0)
+        ordinary
+        (let [shape (if (= ordinary 0) (graph/shape! (mut (.g s)) false) ordinary)]
+          (graph/shape-mark! (mut (.g s)) shape action)
+          shape))))
 
 (defn call-there! [(s (mut Adapter)) (v u32)] (-> void)
   (let [(mut values) (ArrayList::new [i32] (.a s))
         (mut how) (ArrayList::new [u64] (.a s))
         variadic (arguments! (mut s) v (mut values) (mut how))
-        action (.imm2 (cir/val (.f s) v))
-        ordinary (shape-of (mut s) how variadic)
-        shape (if (and (!= action 0) (= ordinary 0)) (graph/shape! (mut (.g s)) false) ordinary)
+        shape (marked-shape (mut s) how variadic (.imm2 (cir/val (.f s) v)))
         call (ir/call-node! (mut (.g s)) shape (.c s) (callee (mut s) v) (len values))]
-    (when (!= action 0) (graph/shape-invoke! (mut (.g s)) shape action))
     (for i (range 0 (len values)) (graph/set-input! (mut (.g s)) call (+ i 2) (get values i)))
     (set! (.c s) call)
     (results! (mut s) v call)))
@@ -998,17 +1030,12 @@
   (when (wide? (mut s) v) (push! (mut values) (value-high (mut s) v))))
 
 (defn return! [(s (mut Adapter)) (values (ArrayList i32))] (-> void)
-  (if (not (.final-return s))
-      ; In place of a call, a return is a way out to what follows the call.
-      (do (push! (mut (.exits s)) (.c s))
-          (set! (.exit-width s) (len values))
-          (for v values (push! (mut (.exit-values s)) v)))
       ; Where the convention has the address a result was written to given
       ; back as well, it is what is returned.
       (let [back (and (target/machine-pick false true) (!= (.sret s) 0) (= (len values) 0))
             r (ir/return! (mut (.g s)) (.c s) (if back 1 (len values)))]
         (when back (graph/set-input! (mut (.g s)) r 1 (.sret s)))
-        (for i (range 0 (len values)) (graph/set-input! (mut (.g s)) r (+ i 1) (get values i))))))
+        (for i (range 0 (len values)) (graph/set-input! (mut (.g s)) r (+ i 1) (get values i)))))
 
 ;;; A call that ends the function, possibly discarding a return value.
 ;;; If this frame must stay live, emit a call followed by the original return.
@@ -1018,18 +1045,17 @@
         (mut values) (ArrayList::new [i32] (.a s))
         (mut how) (ArrayList::new [u64] (.a s))
         variadic (arguments! (mut s) v (mut values) (mut how))
+        shape (marked-shape (mut s) how variadic (.imm2 x))
         ; Even a callee with no arguments can reach an escaped address
         ; through a global. Keep the frame live through the entire call.
-        (mut direct) (and (not variadic) (.final-return s) (not (.returns-twice f))
-                          (not (.frame-escapes f)) (not (.escaped (.budget s))))]
+        (mut direct) (and (not variadic) (not (.returns-twice f)) (not (.frame-escapes f)))]
     (for h how
       (when (!= (& h (| graph/PASS-INDIRECT graph/PASS-COPIED)) 0) (set! direct false)))
-    (when direct (set! (.tails (.budget s)) true))
     (if direct
         (let [call (ir/tailcall! (mut (.g s)) (if (> (cast i64 (.aux x)) 0) (type-of (mut s) (cast i64 (.ty x))) W)
-                                 (shape-of (mut s) how false) (.c s) (callee (mut s) v) (len values))]
+                                 shape (.c s) (callee (mut s) v) (len values))]
           (for i (range 0 (len values)) (graph/set-input! (mut (.g s)) call (+ i 2) (get values i))))
-        (let [call (ir/call-node! (mut (.g s)) (shape-of (mut s) how variadic) (.c s) (callee (mut s) v) (len values))
+        (let [call (ir/call-node! (mut (.g s)) shape (.c s) (callee (mut s) v) (len values))
               (mut back) (ArrayList::new [i32] (.a s))]
           (for i (range 0 (len values)) (graph/set-input! (mut (.g s)) call (+ i 2) (get values i)))
           (set! (.c s) call)
@@ -1417,7 +1443,7 @@
         a (if (> (.nops x) (: 0 u32)) (cir/operand f x 0) (: 0 u32))
         b (if (> (.nops x) (: 1 u32)) (cir/operand f x 1) (: 0 u32))]
     (cond
-      (= op cop/OP-CALL) (call-out! (mut s) v)
+      (= op cop/OP-CALL) (call-there! (mut s) v)
       (= op cop/OP-STORE) (write! (mut s) v)
       (and (= ty cop/T-I128) (!= op cop/OP-PHI) (!= op cop/OP-CALLRES)) (wide! (mut s) v)
       (= op cop/OP-LOAD) (read! (mut s) v)
@@ -1582,6 +1608,9 @@
                          (or (= ty cop/T-F64) (= from cop/T-F64)) (ir/bitcast! (mut (.g s)) type (value (mut s) a))
                          :else (fail f "the bits of a value taken as a type the backend does not know"))))
       (= op cop/OP-COPY) (define! (mut s) v (value (mut s) a))
+      (= op cop/OP-CAUGHT)
+        (let [call (graph/input (.g s) (value (mut s) a) 0)]
+          (define! (mut s) v (ir/result! (mut (.g s)) W (cast u64 graph/EXCEPTION) call)))
       ; Addresses and memory.
       (= op cop/OP-PTRADD)
         (let [scaled (if (= (.imm x) 0)
@@ -1662,16 +1691,7 @@
           (return! (mut s) values))
       (= op cop/OP-UNREACHABLE) (do (ir/trap! (mut (.g s)) (.c s)) 0)
       (= op cop/OP-TAILCALL)
-        ; In a wrapper expanded at the call site, the callee returns to the
-        ; wrapper's continuation. The outer function still owns its frame.
-        ; Apply the ordinary call's recursion, ABI and growth checks here too.
-        (if (.final-return s)
-            (tail-call! (mut s) v false)
-            (let [(mut back) (ArrayList::new [i32] (.a s))]
-              (call-out! (mut s) v)
-              (for i (range 0 (cast i64 (.aux x)))
-                (return-values! (mut s) (mut back) (+ v (cast u32 i))))
-              (return! (mut s) back)))
+        (tail-call! (mut s) v false)
       :else (fail f "a block does not end in a branch, a switch, a return or a trap"))))
 
 ;; ---------------------------------------------------------------- out
@@ -1697,28 +1717,10 @@
   (let [want (.show (.settings s))]
     (and (!= (primitive/cast u64 want) 0) (= (str/from-cstr want) (.name (.f s))))))
 
-;;; Compiles the graph into `out`. `index` is which of its module's functions
-;;; this is, or -1 for a function on its own.
-(defn emit! [(s (mut Adapter)) (level i32) (index i64) (out (ptr Compiled)) (saved (ptr st/State))] (-> void)
-  (let [f (.f s)
-        settings (.settings s)
-        problem (if (.check settings) (ir/verify (.g s)) "")]
-    (when (!= problem "") (fail f problem))
-    (when (showing? (mut s))
-      (println "; {} as built" (.name f))
-      (ir/dump (.g s))
-      (when (> (graph/mark-count (.g s)) 0)
-        (print "; blocks start at nodes (first made, head):")
-        (for i (range 0 (graph/mark-count (.g s)))
-          (print " {}:{}" (graph/mark-first (.g s) i) (graph/mark-head (.g s) i)))
-        (println "")))
-    (when (and (!= (primitive/cast u64 (.show settings)) 0) (= (str/from-cstr (.show settings)) "?"))
-      (println "; {} {}" index (.name f)))
-    ; -O0 and -O1 compile straight from CIR (compile-quick!), never from a graph.
-    (when (< (cast i64 level) 2) (fail f "a graph was built to be compiled below -O2"))
-    (if (and (>= (.only settings) 0) (>= index (.only settings)))
-        (emit-direct! (mut s) out)
-        (emit-optimized! (mut s) index out saved))))
+(defn show-graph! [(s (mut Adapter)) (g graph/Graph) (when-it-is String)] (-> void)
+  (when (showing? (mut s))
+    (println "; {} {}" (.name (.f s)) when-it-is)
+    (ir/dump g)))
 
 ;;; Functions a DECLARATIVE_ONLY setting leaves unoptimized at -O2: compiled
 ;;; straight from CIR, as -O0 and -O1 are, the graph built for them unused.
@@ -1733,7 +1735,10 @@
     (unless (= (.refusal cx) 0) (refused f cx))
     (direct-output! (mut s) cx out (.debug s))))
 
-(defn emit-optimized! [(s (mut Adapter)) (index i64) (out (ptr Compiled)) (saved (ptr st/State))] (-> void)
+;;; The passes' columns over the graph `s` built or was given, told what the
+;;; function, the settings and the assembler ask of them. The graph is theirs
+;;; from here on.
+(defn begin-passes! [(s (mut Adapter)) (index i64) (saved (ptr st/State))] (-> (ptr st/State))
   (let [settings (.settings s)
         cx (if (= (primitive/cast u64 saved) 0)
                (box! (.a s) st/State (st/create (zeroed graph/Graph) (.a s)))
@@ -1770,25 +1775,74 @@
     (set! (.self-symbol cx) (+ (.self s) 1))
     (set! (.copy-routine cx) (+ (cast i64 (routine "memcpy")) 1))
     (set! (.fill-routine cx) (+ (cast i64 (routine "memset")) 1))
-    (if (= (len (.totals settings)) 0)
-        (plans/default cx)
-        (let [totals (.totals settings)
-              (mut steps) (ArrayList::new [i64] (.a s))]
-          (for _ (range 0 (len plans/DEFAULT-STEPS)) (push! (mut steps) 0))
-          (plans/default-timed cx (mut steps))
-          (for i (range 0 (len steps))
-            (atomic/add (primitive/index (data totals) (+ 2 i)) (get steps i)))))
-    ;; The plan can append nodes and grow the graph's backing arrays.
-    ;; Dump the final graph, including newly introduced phis.
-    (when (showing? (mut s))
-      (println "; {} as compiled" (.name (.f s)))
-      (ir/dump (.g cx)))
-    (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx) (.unwind cx))
-    (for x (.told cx) (push! (mut (.shown out)) x))
-    (graph-objects! (mut s) (.g cx) out (.object-at cx))
-    ;; The graph is in this function's arena, while saved can outlive it.
-    (set! (.g cx) (zeroed graph/Graph))
-    (st/use-tmp! cx (.alc cx))))
+    cx))
+
+;;; Where times are added up: how many functions were compiled; nanoseconds
+;;; building graphs, putting functions in place of calls, and keeping and
+;;; restoring what that takes; and in each step of the two plans.
+(const TOTAL-BUILT 1)
+(const TOTAL-INLINED 2)
+(const TOTAL-KEPT 3)
+(const TOTAL-STEPS 4)
+
+(defn timed? [(s (mut Adapter))] (-> bool) (> (len (.totals (.settings s))) 0))
+
+(defn spent! [(s (mut Adapter)) (which i64) (started i64)] (-> void)
+  (atomic/add (primitive/index (data (.totals (.settings s))) which) (- (clock/now) started)))
+
+;;; One of the two halves of the default plan: simplifying a function as it
+;;; will be put in place of calls, and what makes code of one.
+(defn run-plan! [(s (mut Adapter)) (cx (ptr st/State)) (early bool)] (-> void)
+  (if (not (timed? (mut s)))
+      (if early (plans/early cx) (plans/late cx))
+      (let [totals (.totals (.settings s))
+            count (if early (len plans/EARLY-STEPS) (len plans/LATE-STEPS))
+            base (if early TOTAL-STEPS (+ TOTAL-STEPS (len plans/EARLY-STEPS)))
+            (mut steps) (ArrayList::new [i64] (.a s))]
+        (for _ (range 0 count) (push! (mut steps) 0))
+        (if early (plans/early-timed cx (mut steps)) (plans/late-timed cx (mut steps)))
+        (for i (range 0 count)
+          (atomic/add (primitive/index (data totals) (+ base i)) (get steps i))))))
+
+;;; The function's graph with its calls seen to, simplified.
+(defn simplify! [(s (mut Adapter)) (index i64) (saved (ptr st/State))] (-> (ptr st/State))
+  (let [(mut seen) (ArrayList::new [bool] (.a s))
+        has-module (!= (primitive/cast u64 (.module s)) 0)]
+    (when has-module (calls-in-place! (mut s) (mut (.g s)) (mut seen)))
+    (let [cx (begin-passes! (mut s) index saved)
+          (mut rounds) (if has-module AGAIN 0)]
+      (run-plan! (mut s) cx true)
+      (while (> rounds 0)
+        (set! rounds (- rounds 1))
+        (if (= (calls-in-place! (mut s) (mut (.g cx)) (mut seen)) 0)
+            (set! rounds 0)
+            (do (st/begin! cx)
+                (run-plan! (mut s) cx true))))
+      cx)))
+
+;;; The code of a simplified function, into `out`. `objects` are the nodes of
+;;; its frame objects. The columns are done with the graph.
+(defn finish! [(s (mut Adapter)) (cx (ptr st/State)) (objects (ArrayList i32)) (out (ptr Compiled))] (-> void)
+  (run-plan! (mut s) cx false)
+  ;; The plan can append nodes and grow the graph's backing arrays.
+  ;; Dump the final graph, including newly introduced phis.
+  (show-graph! (mut s) (.g cx) "as compiled")
+  (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx) (.unwind cx))
+  (for x (.told cx) (push! (mut (.shown out)) x))
+  (graph-objects! (mut s) (.g cx) objects out (.object-at cx))
+  (when (timed? (mut s)) (atomic/add (data (.totals (.settings s))) 1))
+  (passes-done! cx))
+
+;;; The graph is in the function's arena, which the columns can outlive.
+(defn passes-done! [(cx (ptr st/State))] (-> void)
+  (set! (.g cx) (zeroed graph/Graph))
+  (st/use-tmp! cx (.alc cx)))
+
+;;; The nodes of the function's own frame objects, in CIR's order.
+(defn objects-of [(s (mut Adapter))] (-> (ArrayList i32))
+  (let [(mut objects) (ArrayList::new [i32] (.a s))]
+    (for v (.allocas (.f s)) (push! (mut objects) (get (.node s) (i64-of v))))
+    objects))
 
 ;;; What a compiled function is, from whichever unit compiled it: its code,
 ;;; the words that depend on a symbol's address, and for a debugger where
@@ -1818,19 +1872,21 @@
                                              :else (reloc-kind f op)))))
     (clear! (mut (.rows out)))
     (clear! (mut (.marks out)))
+    (clear! (mut (.inlined out)))
     (clear! (mut (.objects out)))
     (clear! (mut (.shown out)))
     (clear! (mut (.locs out)))
     (when (.debug s)
       ; A row where the place in the source changes; a mark where a value's code first starts.
       (let [(mut seen) (ArrayList::new [bool] (.a s))
+            values (i64-of (cir/value-count f))
             (mut last) (: 0 u64)]
-        (for _ (range 0 (i64-of (cir/value-count f))) (push! (mut seen) false))
+        (for _ (range 0 values) (push! (mut seen) false))
         (for i (range 0 (len row-at))
           (let [v (- (get row-from i) 1)
                 at (cast u64 (get row-at i))
-                place (get (.locs f) v)]
-            (unless (get seen v)
+                place (if (< v (len (.places s))) (place-of! (mut s) out (cast u32 (+ v 1))) (get (.locs f) v))]
+            (when (and (< v values) (not (get seen v)))
               (set! (mut seen) v true)
               (push! (mut (.marks out)) (cast u64 v))
               (push! (mut (.marks out)) at))
@@ -1840,13 +1896,36 @@
               (set! last place))))))
     (set! (.done out) true)))
 
+;;; Place `o` of `s` as the rows of `out` say it: the front end's own number;
+;;; or, in what was put in place of a call, INLINED and where in `inlined` the
+;;; number there and the place of the call are. A front end that did not ask
+;;; for those is told of the outermost call.
+(const INLINED (: 0x8000000000000000 u64))
+
+(defn place-of! [(s (mut Adapter)) (out (ptr Compiled)) (o u32)] (-> u64)
+  (let [p (get (.places s) (- (i64-of o) 1))]
+    (cond (= (.parent p) 0) (.token p)
+          (not (.debug-lines (.module s))) (place-of! (mut s) out (.parent p))
+          :else
+            (let [parent (place-of! (mut s) out (.parent p))
+                  (mut found) -1]
+              (for i (range 0 (/ (len (.inlined out)) 2))
+                (when (and (= (get (.inlined out) (* i 2)) (.token p)) (= (get (.inlined out) (+ (* i 2) 1)) parent))
+                  (set! found i)))
+              (when (< found 0)
+                (set! found (/ (len (.inlined out)) 2))
+                (push! (mut (.inlined out)) (.token p))
+                (push! (mut (.inlined out)) parent))
+              (| INLINED (cast u64 found))))))
+
 ;;; For a debugger, and for whoever asked what calls show, of a function
 ;;; compiled through the graph: each frame
 ;;; object is so far below the frame register; one nothing uses is nowhere.
-(defn graph-objects! [(s (mut Adapter)) (g graph/Graph) (out (ptr Compiled)) (object-at (ArrayList i64))] (-> void)
+(defn graph-objects! [(s (mut Adapter)) (g graph/Graph) (objects (ArrayList i32)) (out (ptr Compiled))
+                      (object-at (ArrayList i64))] (-> void)
   (when (or (.debug s) (> (len (.shown out)) 0))
-    (for v (.allocas (.f s))
-      (let [(mut n) (get (.node s) (i64-of v))]
+    (for object objects
+      (let [(mut n) object]
         (when (and (!= n 0) (not (graph/dead? g n)) (= (graph/op g n) ir/AND))
           (set! n (graph/input g (graph/input g n 0) 0)))
         (push! (mut (.objects out))
@@ -1906,16 +1985,16 @@
 
 ;;; An adapter for `f`, building into graph `g`.
 (defn adapter [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (g graph/Graph) (a (dyn Allocator)) (module (ptr Module))
-               (settings Settings) (budget (ptr Budget)) (depth i64)] (-> Adapter)
+               (settings Settings)] (-> Adapter)
   (let [(mut s) (adapter-empty g a)]
-    (adapter-ready! (mut s) f ta a module settings budget depth)
+    (adapter-ready! (mut s) f ta a module settings)
     s))
 
 ;;; An adapter with empty lists from `lists`, for `adapter-ready!`.
 (defn adapter-empty [(g graph/Graph) (lists (dyn Allocator))] (-> Adapter)
   (let [a lists]
     (Adapter
-      :rare false :f (primitive/cast (ptr cir/Func) 0) :ta (primitive/cast (ptr asm/Asm) 0) :g g :a a
+      :f (primitive/cast (ptr cir/Func) 0) :ta (primitive/cast (ptr asm/Asm) 0) :g g :a a
       :node (ArrayList::new [i32] a) :high (ArrayList::new [i32] a) :truth (ArrayList::new [i32] a)
       :seen (ArrayList::new [u8] a) :first-out (ArrayList::new [i32] a)
       :targets (ArrayList::new [u32] a) :backward (ArrayList::new [bool] a) :arrival (ArrayList::new [i32] a)
@@ -1926,9 +2005,8 @@
       :before (ArrayList::new [i32] a) :before-high (ArrayList::new [i32] a)
       :order (ArrayList::new [u32] a)
       :c 0 :params 0 :ints 0 :floats 0
-      :module (primitive/cast (ptr Module) 0) :settings (zeroed Settings) :budget (primitive/cast (ptr Budget) 0)
-      :self -1 :debug false :sret 0 :level 0 :again 0 :again-phis (ArrayList::new [i32] a) :again-done 0 :depth 0 :final-return true
-      :exits (ArrayList::new [i32] a) :exit-values (ArrayList::new [i32] a) :exit-width 0)))
+      :module (primitive/cast (ptr Module) 0) :settings (zeroed Settings)
+      :self -1 :symbol -1 :debug false :sret 0 :level 0 :again 0 :again-phis (ArrayList::new [i32] a) :again-done 0 :places (ArrayList::new [in/Place] a))))
 
 ;;; Give back what `adapter-empty` made: the adapter's lists and the graph it
 ;;; builds in. The adapter is not used again.
@@ -1944,20 +2022,17 @@
   (free! (mut (.before s))) (free! (mut (.before-high s)))
   (free! (mut (.order s)))
   (free! (mut (.again-phis s)))
-  (free! (mut (.exits s))) (free! (mut (.exit-values s))))
+  (free! (mut (.places s))))
 
 ;;; The adapter ready for `f`: its lists emptied and sized to `f`'s values and
 ;;; blocks, what it makes for itself from `a`.
 (defn adapter-ready! [(s (mut Adapter)) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (a (dyn Allocator)) (module (ptr Module))
-                      (settings Settings) (budget (ptr Budget)) (depth i64)] (-> void)
+                      (settings Settings)] (-> void)
   (set! (.f s) f)
   (set! (.ta s) ta)
   (set! (.a s) a)
   (set! (.module s) module)
   (set! (.settings s) settings)
-  (set! (.budget s) budget)
-  (set! (.depth s) depth)
-  (set! (.final-return s) (= depth 0))
   (set! (.c s) 0)
   (set! (.params s) 0)
   (set! (.ints s) 0)
@@ -1968,7 +2043,6 @@
   (set! (.level s) 0)
   (set! (.again s) 0)
   (set! (.again-done s) 0)
-  (set! (.exit-width s) 0)
   (let [values (i64-of (cir/value-count f))
         blocks (i64-of (cir/block-count f))]
     (clear! (mut (.node s)))
@@ -2001,8 +2075,7 @@
     (extend-zeroed! (mut (.heads s)) blocks)
     (clear! (mut (.first-out s)))
     (clear! (mut (.again-phis s)))
-    (clear! (mut (.exits s)))
-    (clear! (mut (.exit-values s)))
+    (clear! (mut (.places s)))
     (clear! (mut (.targets s)))
     (clear! (mut (.backward s)))
     (clear! (mut (.arrival s)))
@@ -2033,11 +2106,6 @@
           (when (= (.sharing (.g s)) graph/SHARE-LEAVES) (graph/mark-block! (mut (.g s)) head)))
         ; What a cold block starts at, if it starts a block of the graph, is cold;
         ; and, once the block is built, all that was made for it.
-        ; Do not spend the caller's budget on the reporting path of a
-        ; failed check. Fold direct accessors as usual.
-        (set! (.rare s) (or (.cold bb)
-                            (and (> (len (.order s)) 1)
-                                 (= (cast i64 (.op (cir/val f (.term bb)))) cop/OP-UNREACHABLE))))
         (when (.cold bb)
           (when (!= (get (.merge s) at) 0) (graph/cold! (mut (.g s)) (get (.merge s) at)))
           (when (head? (.g s) (.c s)) (graph/cold! (mut (.g s)) (.c s))))
@@ -2058,21 +2126,9 @@
               (instruction! (mut s) (get (.insts f) i))
               (when (.debug s) (graph/originate! (mut (.g s)) first (+ (get (.insts f) i) 1)))))
           (let [first (graph/size (.g s))
-                ; Only transfer the return when the call results are
-                ; returned unchanged. An intervening merge, discarded
-                ; result, hidden return address or escaped stack object
-                ; needs the ordinary continuation in the caller.
-                end (cir/val f (.term bb))
-                final (and (!= last (none-value)) (.final-return s)
-                           (= (cast i64 (.op end)) cop/OP-RET)
-                           (= (i64-of (.nops end)) (cast i64 (.aux (cir/val f last))))
-                           (= (.sret s) 0) (not (.frame-escapes f))
-                           (not (.returns-twice f)) (not (.escaped (.budget s))))]
-            (cond
-              (= last (none-value)) (terminator! (mut s) b (.term bb))
-              (and (not (calls-itself? (mut s) last)) (in-place! (mut s) last final))
-                (unless final (terminator! (mut s) b (.term bb)))
-              :else
+                end (cir/val f (.term bb))]
+            (if (= last (none-value))
+                (terminator! (mut s) b (.term bb))
                 (let [through (= (cast i64 (.op end)) cop/OP-BR)
                       ; Where the block went on to the return, it still does, by
                       ; a way never taken that simplifying then takes out.
@@ -2120,7 +2176,7 @@
         t (cir/val f (.term bb))
         op (cast i64 (.op t))]
     (block :no
-      (when (or (not (.final-return s)) (no-sibling-calls? (.ta s)))
+      (when (no-sibling-calls? (.ta s))
         (return-from :no (none-value)))
       (let [(mut at) (- (i64-of (.iend bb)) 2)]
         (while (and (>= at (i64-of (.ibegin bb)))
@@ -2190,7 +2246,7 @@
   (let [f (.f s)
         x (cir/val f v)]
     (block :no
-      (when (or (< (.self s) 0) (!= (.imm x) (.self s)) (> (.depth s) 0)
+      (when (or (< (.self s) 0) (!= (.imm x) (.self s))
                 (.frame-escapes f) (.has-dynamic-alloca f)
                 (!= (i64-of (.nops x)) (len (.args f))))
         (return-from :no false))
@@ -2228,7 +2284,6 @@
             (set! (mut (.high s)) v high)
             (push! (mut (.again-phis s)) high)))))
     (set! (.again s) loop)
-    (set! (.tails (.budget s)) true)
     loop))
 
 ;;; Call `v` of the function itself, returned from at once: round the loop,
@@ -2248,127 +2303,129 @@
     (graph/set-input! (mut (.g s)) (.again s) way (.c s))
     (set! (.again-done s) way)))
 
-;;; Whether any block the function can reach returns.
-(defn returns? [(s (mut Adapter))] (-> bool)
-  (let [f (.f s)
-        (mut found) false]
-    (for b (.order s)
-      (let [op (cast i64 (.op (cir/val f (.term (cir/blk f b)))))]
-        (when (or (= op cop/OP-RET) (= op cop/OP-TAILCALL)) (set! found true))))
-    found))
+;; ---------------------------------------------------------------- calls in place
 
-;;; Call `v` as the called function's own instructions, if the module has the
-;;; function and it is small or asks for this; false if the call must be made.
-(defn in-place! [(s (mut Adapter)) (v u32) (final bool)] (-> bool)
-  (let [f (.f s)
-        x (cir/val f v)
-        m (.module s)
-        budget (.budget s)
-        symbol (.imm x)]
-    (block :done
-      ; An invoke produces an exception and an edge discriminator in addition
-      ; to ordinary results. Keep its call site and landing pad together.
-      (when (or (!= (.imm2 x) 0) (= (primitive/cast u64 m) 0) (< symbol 0) (>= symbol (len (.functions m))))
-        (return-from :done false))
-      (let [callee (get (.functions m) symbol)]
-        (when (or (= (primitive/cast u64 callee) 0) (get (.never m) symbol)
-                  (weak-definition? (.ta s) (cast u32 symbol)))
-          (return-from :done false))
-        (let [size (len (.insts callee))
-              always (get (.always m) symbol)
-              ; Forwarders and accessors replace a call and often disappear
-              ; entirely. Let them survive a few more levels of wrappers.
-              ; Charge at least one unit so even a tree of tiny calls is bounded.
-              tiny (<= size 12)
-              cost (if tiny (+ 1 (/ size 4)) size)
-              growth (.growth (.settings s))
-              extra (> (+ (.grown budget) cost) growth)
-              ; Only into the function being compiled itself: one put in place
-              ; of several calls would take this with it to each.
-              once (and (= (.depth s) 0) (get (.private m) symbol)
-                        (= (get (.calls m) symbol) 1) (not (get (.taken m) symbol))
-                        (<= size (.once (.settings s))) (<= (+ (.once budget) size) ONCE-GROWTH))]
-          (when (or (.has-dynamic-alloca callee)
-                    ; Its frame is what a call that returns twice comes back to.
-                    (.returns-twice callee)
-                    (!= (len (.args callee)) (i64-of (.nops x)))
-                    (>= (.depth s) (if tiny 9 DEEPEST))
-                    ; Its frame would be this function's, which is given back early.
-                    (and (.frame-escapes callee) (.tails budget))
-                    (and (not always)
-                         (or (.rare s)
-                             (and (not once)
-                                  (or (> size (.small (.settings s)))
-                                      (and (not tiny) (>= (cast i64 (get (.outgoing m) symbol)) MANY-CALLS))))))
-                    ; A deliberately lowered growth limit still applies to every call.
-                    (and extra (not once)
-                         (or (< growth GROWTH) (not (or always tiny))
-                             (> (+ (.extra budget) cost) EXTRA-GROWTH))))
-            (return-from :done false))
-          (for active (.active budget) (when (= (i64-of active) symbol) (return-from :done false)))
-          ; Each argument must be what the parameter is, and all of them named.
-          (for i (range 0 (i64-of (.nops x)))
-            (when (or (!= (.ty (cir/val f (cir/operand f x (cast u32 i))))
-                          (.ty (cir/val callee (get (.args callee) i))))
-                      (!= (& (get (.argflags f) (+ (i64-of (.opb x)) i)) (cast u32 cir/AF-VARIADIC)) (: 0 u32))
-                      ; The called function owns a copy; in place it would have the original.
-                      (cir/af-byval? (get (.argflags f) (+ (i64-of (.opb x)) i))))
-              (return-from :done false)))
-          (let [(mut inner) (adapter callee (.ta s) (.g s) (.a s) m (.settings s) budget (+ (.depth s) 1))]
-            (set! (.final-return inner) final)
-            (walk! (mut inner))
-            (unless (returns? (mut inner)) (return-from :done false))
-            (for i (range 0 (i64-of (.nops x)))
-              (let [a (cir/operand f x (cast u32 i))
-                    p (i64-of (get (.args callee) i))]
-                (set! (mut (.node inner)) p (value (mut s) a))
-                (when (wide? (mut s) a) (set! (mut (.high inner)) p (value-high (mut s) a)))))
-            (when (.frame-escapes callee) (set! (.escaped budget) true))
-            (push! (mut (.active budget)) (cast u32 symbol))
-            (cond once (set! (.once budget) (+ (.once budget) size))
-                  extra (set! (.extra budget) (+ (.extra budget) cost))
-                  :else (set! (.grown budget) (+ (.grown budget) cost)))
-            (set! (.g inner) (.g s))
-            (body! (mut inner) (.c s))
-            (set! (.g s) (.g inner))
-            (pop! (mut (.active budget)))
-            (unless final (leave! (mut s) v (mut inner)))
-            true))))))
+;;; The function `symbol` names, if the module has it: what is kept of it.
+(defn kept-of [(m (ptr Module)) (symbol i64)] (-> (ptr in/Kept))
+  (if (or (< symbol 0) (>= symbol (len (.kept m))) (not (.ready (elem (mut (.kept m)) symbol))))
+      (primitive/cast (ptr in/Kept) 0)
+      (elem (mut (.kept m)) symbol)))
 
-;;; What follows a function put in place of call `v`: where it returns from, or
-;;; where its several returns meet, and its results as the call's.
-(defn leave! [(s (mut Adapter)) (v u32) (inner (mut Adapter))] (-> void)
-  (let [f (.f s)
-        x (cir/val f v)
-        count (len (.exits inner))
-        width (.exit-width inner)
-        (mut results) (ArrayList::new [i32] (.a s))]
-    (if (= count 1)
-        (do (set! (.c s) (get (.exits inner) 0))
-            (for k (range 0 width) (push! (mut results) (get (.exit-values inner) k))))
-        (let [region (ir/region! (mut (.g s)) count)]
-          (for e (range 0 count) (graph/set-input! (mut (.g s)) region e (get (.exits inner) e)))
-          (for k (range 0 width)
-            (let [phi (ir/phi! (mut (.g s)) (graph/ty (.g s) (get (.exit-values inner) k)) region count)]
-              (for e (range 0 count)
-                (graph/set-input! (mut (.g s)) phi (+ e 1) (get (.exit-values inner) (+ (* e width) k))))
-              (push! (mut results) phi)))
-          (set! (.c s) region)))
-    ; The call's results, in order, a 128-bit one taking two values.
-    (let [(mut at) 0]
-      (for i (range 0 (cast i64 (.aux x)))
-        (let [r (+ v (cast u32 i))]
-          (if (wide? (mut s) r)
-              (do (define-wide! (mut s) r (get results at) (get results (+ at 1)))
-                  (set! at (+ at 2)))
-              (do (define! (mut s) r (get results at))
-                  (set! at (+ at 1)))))))))
+;;; Whether `call` is worth replacing by what is kept of `symbol`.
+(defn worth? [(s (mut Adapter)) (g graph/Graph) (call i32) (symbol i64) (k (ptr in/Kept)) (cold bool)] (-> bool)
+  (let [m (.module s)
+        settings (.settings s)
+        once (and (get (.private m) symbol) (= (get (.calls m) symbol) 1) (not (get (.taken m) symbol)))
+        usual (if (and cold (> (.small settings) SELDOM)) SELDOM (.small settings))
+        enough (if (and once (not cold) (> (.once settings) usual)) (.once settings) usual)]
+    (cond
+      (or (not (.fits k)) (= (.returns k) 0) (get (.never m) symbol)) false
+      (not (in/agrees? g call k)) false
+      (get (.always m) symbol) true
+      (<= enough 0) false
+      :else
+        (let [price (in/price g call k enough (.a s))]
+          (or (<= price 0)
+              (and (<= price enough) (or once (< (graph/size g) (.growth settings)))))))))
 
-;;; One function compiled into `out`, with calls of its module's small
-;;; functions put in place if it has a module. `level` is the optimization
-;;; level asked for: below 2, selection and allocation alone.
+;;; Every call of `g` of a known function that was not looked at before: the
+;;; function in its place if that is worth it, and no handler if it never
+;;; throws. Returns how many calls changed. `seen` is the calls looked at.
+(defn calls-in-place! [(s (mut Adapter)) (g (mut graph/Graph)) (seen (mut (ArrayList bool)))] (-> i64)
+  (let [m (.module s)
+        started (if (timed? (mut s)) (clock/now) 0)
+        own (.symbol s)
+        listed (and (>= own 0) (< own (len (.functions m)))
+                    (= (primitive/cast u64 (get (.functions m) own)) (primitive/cast u64 (.f s))))
+        (mut calls) (ArrayList::new [i32] (.a s))
+        (mut changed) 0]
+    (extend-zeroed! (mut seen) (- (graph/size g) (len seen)))
+    (for x (range 1 (graph/size g))
+      (let [call (cast i32 x)
+            op (graph/op g call)]
+        (when (and (or (= op ir/CALL) (= op ir/TAILCALL)) (not (get seen x))
+                   (= (graph/op g (graph/input g call 1)) ir/SYMBOL))
+          (set! (mut seen) x true)
+          (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
+                k (kept-of m symbol)]
+            (when (and (!= (primitive/cast u64 k) 0) (not (weak-definition? (.ta s) (cast u32 symbol)))
+                       (or (not listed) (< (get (.rank m) symbol) (get (.rank m) own))))
+              (push! (mut calls) call))))))
+    (when (> (len calls) 0)
+      (let [cold (in/seldom g (.a s))]
+        (for call calls
+          (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
+                k (kept-of m symbol)]
+            (cond
+              (worth? (mut s) g call symbol k (get cold (cast i64 call)))
+                (let [first (graph/size g)]
+                  (in/splice! (mut g) (mut (.places s)) call k (.a s))
+                  ; What was a call of a known function in it was looked at there.
+                  (extend-zeroed! (mut seen) (- (graph/size g) (len seen)))
+                  (for x (range first (graph/size g))
+                    (let [n (cast i32 x)
+                          op (graph/op g n)]
+                      (when (and (or (= op ir/CALL) (= op ir/TAILCALL))
+                                 (= (graph/op g (graph/input g n 1)) ir/SYMBOL))
+                        (set! (mut seen) x true))))
+                  (set! changed (+ changed 1)))
+              (not (.throws k)) (when (in/quiet! (mut g) call) (set! changed (+ changed 1)))
+              :else 0)))))
+    (when (timed? (mut s)) (spent! (mut s) TOTAL-INLINED started))
+    changed))
+
+;; ---------------------------------------------------------------- one function
+
+;;; The graph of `f`, as it is written, in an adapter for it.
+(defn build! [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
+              (level i32) (index i64) (debug bool) (a (dyn Allocator))] (-> Adapter)
+  (let [(mut s) (adapter-for module settings f ta symbol level index debug a)
+        started (if (timed? (mut s)) (clock/now) 0)]
+    (walk! (mut s))
+    (let [start (ir/start! (mut (.g s)))
+          again (self-calls (mut s))]
+      (params! (mut s))
+      (body! (mut s) (if (> again 0) (again-loop! (mut s) start again) start)))
+    (when debug
+      (for v (range 0 (i64-of (cir/value-count f))) (push! (mut (.places s)) (in/Place :token (get (.locs f) v) :parent 0))))
+    (when (timed? (mut s)) (spent! (mut s) TOTAL-BUILT started))
+    (let [problem (if (.check settings) (ir/verify (.g s)) "")]
+      (when (!= problem "") (fail f problem)))
+    (show-graph! (mut s) (.g s) "as built")
+    (when (and (!= (primitive/cast u64 (.show settings)) 0) (= (str/from-cstr (.show settings)) "?"))
+      (println "; {} {}" index (.name f)))
+    s))
+
+;;; An adapter for `f` with an empty graph.
+(defn adapter-for [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
+                   (level i32) (index i64) (debug bool) (a (dyn Allocator))] (-> Adapter)
+  (let [; Past the functions a trial is on for, the limits tried are not used either.
+        (mut limits) settings
+        (mut s) (do (when (and (>= (.trial settings) 0) (>= index (.trial settings)))
+                      (set! (.small limits) SMALL)
+                      (set! (.growth limits) GROWTH))
+                    (adapter f ta (graph-for a level) a module limits))]
+    ; -O0 and -O1 compile straight from CIR (compile-quick!), never from a graph.
+    (when (< (cast i64 level) 2) (fail f "a graph was built to be compiled below -O2"))
+    (set! (.literals (.g s)) (.literals settings))
+    ; Each call of a function whose call returns twice keeps a frame of its
+    ; own, for that return to come back to: none goes round a loop instead.
+    ; The graph can also turn recursion into a loop after simplification.
+    (set! (.self s) (if (or (.returns-twice f) (weak-definition? ta symbol)
+                            (no-sibling-calls? ta)) -1 (i64-of symbol)))
+    (set! (.symbol s) (i64-of symbol))
+    (set! (.debug s) debug)
+    (set! (.level s) level)
+    s))
+
+(defn only-direct? [(settings Settings) (index i64)] (-> bool)
+  (and (>= (.only settings) 0) (>= index (.only settings))))
+
+;;; One function compiled into `out`, with functions of the module put in
+;;; place of its calls if it has one. `level` is the optimization level.
 (defn compile-to! [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
                    (level i32) (index i64) (debug bool) (out (ptr Compiled))] (-> void)
+  (when (!= (primitive/cast u64 module) 0) (prepare! module ta level 1 true false))
   (let [arena (primitive/alloc-stack scratch/ScratchArena)]
     (scratch/ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
     (compile-using! module settings f ta symbol level index debug out (primitive/cast (ptr st/State) 0) arena)
@@ -2379,35 +2436,50 @@
 (defn compile-using! [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
                       (level i32) (index i64) (debug bool) (out (ptr Compiled))
                       (saved (ptr st/State)) (work (ptr scratch/ScratchArena))] (-> void)
-  (let [totals (.totals settings)
-        started (if (> (len totals) 0) (clock/now) 0)]
-    (scratch/ScratchArena::recycle! work)
-    (let [a (allocator work)
-          (mut budget) (Budget :grown 0 :extra 0 :once 0 :active (ArrayList::new [u32] a) :escaped false :tails false)
-          ; Past the functions a trial is on for, the limits tried are not used either.
-          (mut limits) settings
-          (mut s) (do (when (and (>= (.trial settings) 0) (>= index (.trial settings)))
-                        (set! (.small limits) SMALL)
-                        (set! (.growth limits) GROWTH))
-                      (adapter f ta (graph-for a level) a module limits (primitive/cast (ptr Budget) (mut budget)) 0))]
-      (set! (.literals (.g s)) (.literals settings))
-      (push! (mut (.active budget)) symbol)
-      ; Each call of a function whose call returns twice keeps a frame of its
-      ; own, for that return to come back to: none goes round a loop instead.
-      ; The graph can also turn recursion into a loop after simplification.
-      (set! (.self s) (if (or (.returns-twice f) (weak-definition? ta symbol)
-                              (no-sibling-calls? ta)) -1 (i64-of symbol)))
-      (set! (.debug s) debug)
-      (set! (.level s) level)
-      (walk! (mut s))
-      (let [start (ir/start! (mut (.g s)))
-            again (self-calls (mut s))]
-        (params! (mut s))
-        (body! (mut s) (if (> again 0) (again-loop! (mut s) start again) start)))
-      (when (> (len totals) 0)
-        (atomic/add (primitive/index (data totals) 1) (- (clock/now) started))
-        (atomic/add (data totals) 1))
-      (emit! (mut s) level index out saved))))
+  (scratch/ScratchArena::recycle! work)
+  (let [(mut s) (build! module settings f ta symbol level index debug (allocator work))]
+    (if (only-direct? settings index)
+        (emit-direct! (mut s) out)
+        (let [objects (objects-of (mut s))
+              cx (simplify! (mut s) index saved)]
+          (finish! (mut s) cx objects out)))))
+
+;;; The first half of compiling a function of a module: simplified, and kept
+;;; if something may want it again. One that is needed whatever becomes of the
+;;; calls of it is compiled at once, if `finishing`.
+(defn prepare-one! [(m (ptr Module)) (symbol u32) (saved (ptr st/State)) (work (ptr scratch/ScratchArena))
+                    (finishing bool)] (-> void)
+  (scratch/ScratchArena::recycle! work)
+  (let [at (i64-of symbol)
+        a (allocator work)
+        f (get (.functions m) at)
+        index (get (.position m) at)
+        needed (and finishing (not (get (.private m) at)) (not (only-direct? (.settings m) index)))
+        (mut s) (build! m (.settings m) f (.ta m) symbol (.level m) index (.debug-lines m) a)
+        objects (objects-of (mut s))
+        cx (simplify! (mut s) index saved)]
+    (when (or (not needed) (> (get (.calls m) at) 0))
+      (let [started (if (timed? (mut s)) (clock/now) 0)]
+        (in/keep! (elem (mut (.kept m)) at) (.g cx) (.places s) objects
+                  (not (or (.has-dynamic-alloca f) (.returns-twice f))) a)
+        (when (timed? (mut s)) (spent! (mut s) TOTAL-KEPT started))))
+    (if needed
+        (finish! (mut s) cx objects (elem (mut (.compiled m)) at))
+        (passes-done! cx))))
+
+;;; The second half, from what was kept.
+(defn compile-kept! [(m (ptr Module)) (symbol u32) (saved (ptr st/State)) (work (ptr scratch/ScratchArena))] (-> void)
+  (scratch/ScratchArena::recycle! work)
+  (let [at (i64-of symbol)
+        a (allocator work)
+        f (get (.functions m) at)
+        index (get (.position m) at)
+        (mut s) (adapter-for m (.settings m) f (.ta m) symbol (.level m) index (.debug-lines m) a)
+        started (if (timed? (mut s)) (clock/now) 0)
+        (mut objects) (ArrayList::new [i32] a)]
+    (in/restore! (mut (.g s)) (mut (.places s)) (mut objects) (elem (mut (.kept m)) at) a)
+    (when (timed? (mut s)) (spent! (mut s) TOTAL-KEPT started))
+    (finish! (mut s) (begin-passes! (mut s) index saved) objects (elem (mut (.compiled m)) at))))
 
 ;;; The graph a function is built into. A quick compile computes each node in
 ;;; the block it was built in, so no node made for one block may be shared
@@ -2679,19 +2751,26 @@
 ;;; What each thread compiling a module does: takes the next function of the
 ;;; wave nobody has taken, until there is none. A function is numbered by its
 ;;; place in the module, whatever wave it is compiled in.
+(defn work-with! [(m (ptr Module)) (saved (ptr st/State)) (arena (ptr scratch/ScratchArena))] (-> void)
+  (loop
+    (let [next (atomic/add (field m next) 1)]
+      (when (>= next (len (.wave m))) (break))
+      (let [symbol (get (.wave m) next)
+            at (i64-of symbol)]
+        (cond
+          (.preparing m) (prepare-one! m symbol saved arena (.finishing m))
+          (.done (elem (mut (.compiled m)) at)) 0
+          (and (.ready (elem (mut (.kept m)) at)) (not (only-direct? (.settings m) (get (.position m) at))))
+            (compile-kept! m symbol saved arena)
+          :else
+            (compile-using! m (.settings m) (get (.functions m) at) (.ta m) symbol (.level m)
+                            (get (.position m) at) (.debug-lines m) (elem (mut (.compiled m)) at) saved arena))))))
+
 (defn work [(argument (ptr i8))] (-> (ptr i8))
-  (let [m (primitive/cast (ptr Module) argument)
-        count (len (.wave m))
-        saved (columns)
+  (let [saved (columns)
         arena (primitive/alloc-stack scratch/ScratchArena)]
     (scratch/ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
-    (loop
-      (let [at (atomic/add (field m next) 1)]
-        (when (>= at count) (break))
-        (let [symbol (get (.wave m) at)]
-          (compile-using! m (.settings m) (get (.functions m) (cast i64 symbol)) (.ta m) symbol (.level m)
-                          (get (.position m) (cast i64 symbol)) (.debug-lines m)
-                          (elem (mut (.compiled m)) (cast i64 symbol)) saved arena))))
+    (work-with! (primitive/cast (ptr Module) argument) saved arena)
     (close! arena)
     (release-columns! saved)
     argument))
@@ -2721,16 +2800,95 @@
                (: 0 i32))
         (set! started (+ started 1))))
     ; This thread compiles too, so a thread that could not be started is only fewer.
-    (work (primitive/cast (ptr i8) m))
+    (when (= (primitive/cast u64 (.columns m)) 0)
+      (let [heap (malloc-allocator)]
+        (set! (.columns m) (columns))
+        (set! (.arena m) (box! heap scratch/ScratchArena (zeroed scratch/ScratchArena)))
+        (scratch/ScratchArena::init-with-capacity (.arena m) heap 65536)))
+    (work-with! m (.columns m) (.arena m))
     (for i (range 0 started)
       (unless (= (Thread::join (elem (mut others) i)) (: 0 i32))
         (panic "native backend: a compiling thread could not be waited for")))
     (free! (mut others))))
 
+;;; The rank of each function: more than those of the functions it calls, as
+;;; far as the calls do not come round to it again.
+(defn rank! [(m (ptr Module))] (-> i64)
+  (let [heap (malloc-allocator)
+        (mut state) (ArrayList::new [u8] heap)     ; 1 while what it calls is looked at, then 2
+        (mut stack) (ArrayList::new [u32] heap)
+        (mut next) (ArrayList::new [i64] heap)
+        (mut greatest) 0]
+    (extend-zeroed! (mut state) (len (.functions m)))
+    (for start (.order m)
+      (when (= (get state (i64-of start)) 0)
+        (push! (mut stack) start)
+        (push! (mut next) 0)
+        (set! (mut state) (i64-of start) 1)
+        (set! (mut (.rank m)) (i64-of start) 1)
+        (while (> (len stack) 0)
+          (let [top (- (len stack) 1)
+                at (i64-of (get stack top))
+                f (get (.functions m) at)
+                (mut i) (get next top)
+                (mut down) -1]
+            (while (and (< down 0) (< i (len (.insts f))))
+              (let [x (cir/val f (get (.insts f) i))
+                    op (cast i64 (.op x))
+                    to (.imm x)]
+                (set! i (+ i 1))
+                (when (and (or (= op cop/OP-CALL) (= op cop/OP-TAILCALL)) (>= to 0) (< to (len (.functions m)))
+                           (!= (primitive/cast u64 (get (.functions m) to)) 0))
+                  (cond (= (get state to) 0) (set! down to)
+                        (and (= (get state to) 2) (<= (get (.rank m) at) (get (.rank m) to)))
+                          (set! (mut (.rank m)) at (+ (get (.rank m) to) 1))
+                        :else 0))))
+            (set! (mut next) top i)
+            (if (>= down 0)
+                (do (push! (mut stack) (cast u32 down))
+                    (push! (mut next) 0)
+                    (set! (mut state) down 1)
+                    (set! (mut (.rank m)) down 1))
+                (do (set! (mut state) at 2)
+                    (pop! (mut stack))
+                    (pop! (mut next))
+                    (when (> (cast i64 (get (.rank m) at)) greatest) (set! greatest (cast i64 (get (.rank m) at))))
+                    (when (> (len stack) 0)
+                      (let [caller (i64-of (get stack (- (len stack) 1)))]
+                        (when (<= (get (.rank m) caller) (get (.rank m) at))
+                          (set! (mut (.rank m)) caller (+ (get (.rank m) at) 1)))))))))))
+    (free! (mut state))
+    (free! (mut stack))
+    (free! (mut next))
+    greatest))
+
+;;; Every function simplified and kept, those it calls before it. A private
+;;; function that nothing calls is passed over, unless `everything` is wanted.
+;;; With `finishing`, what is needed anyhow is compiled as well.
+(defn prepare! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64) (everything bool) (finishing bool)] (-> void)
+  ; -O0 and -O1 compile each function straight from CIR, on its own.
+  (unless (or (.prepared m) (< (cast i64 level) 2))
+    (set! (.prepared m) true)
+    (for i (range 0 (len (.kept m))) (in/kept-free! (elem (mut (.kept m)) i)))
+    (unless (.counted m) (module-count! m))
+    (set! (.preparing m) true)
+    (set! (.finishing m) finishing)
+    (let [greatest (rank! m)]
+      (for rank (range 1 (+ greatest 1))
+        (clear! (mut (.wave m)))
+        (for symbol (.order m)
+          (let [at (i64-of symbol)]
+            (when (and (= (cast i64 (get (.rank m) at)) rank)
+                       (or everything (not (get (.private m) at)) (> (get (.calls m) at) 0) (get (.taken m) at)))
+              (push! (mut (.wave m)) symbol))))
+        (when (> (len (.wave m)) 0) (run-wave! m ta level threads))))
+    (set! (.preparing m) false)))
+
 ;;; Compiles every function of the module. Nothing is put in the assembler:
 ;;; `place!` does that for each, in whatever order the module's code is to be
 ;;; in, which is what makes the object the same however many threads there are.
 (defn compile-module! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64)] (-> void)
+  (prepare! m ta level threads true true)
   (clear! (mut (.wave m)))
   (for symbol (.order m) (push! (mut (.wave m)) symbol))
   (run-wave! m ta level threads))
@@ -2739,6 +2897,7 @@
 ;;; what is reached from what must be there, wave by wave, and leaves out
 ;;; functions nothing reaches once the calls of them were put in place.
 (defn compile-wave! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64) (symbols (slice u32))] (-> void)
+  (prepare! m ta level threads false true)
   (clear! (mut (.wave m)))
   (for symbol symbols (push! (mut (.wave m)) symbol))
   (run-wave! m ta level threads))
