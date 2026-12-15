@@ -72,7 +72,7 @@
 ;;;   DECLARATIVE_TIMES        time each step of the plan, reported at the end
 (defstruct Settings
   [(check bool) (show (ptr i8)) (only i64) (trial i64) (off i64) (off-at i64) (off-for String)
-   (small i64) (growth i64) (threads i64) (once i64)
+   (small i64) (site-limit bool) (growth i64) (threads i64) (once i64)
    (times bool) (totals (slice i64)) (near i64) (literals (ptr graph/Literals))])
 
 (extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
@@ -129,6 +129,7 @@
             :off-at (tuned c"DECLARATIVE_OFF_AT" -1)
             :off-for (off-names)
             :small (tuned c"DECLARATIVE_SMALL" SMALL)
+            :site-limit (= (primitive/cast u64 (getenv c"DECLARATIVE_SMALL")) 0)
             :growth (tuned c"DECLARATIVE_GROWTH" GROWTH)
             :threads (tuned c"DECLARATIVE_THREADS" 0)
             :once (tuned c"DECLARATIVE_ONCE" ONCE-SIZE)
@@ -168,6 +169,7 @@
         (mut sb) (str/StringBuilder::new a)]
     (str/format! (mut sb) "only={} trial={} off={} off-at={} small={} growth={} once={} near={}"
                  (.only s) (.trial s) (.off s) (.off-at s) (.small s) (.growth s) (.once s) (.near s))
+    (when (.site-limit s) (str/format! (mut sb) " site-limit"))
     (when (and (!= (.off s) 0) (!= (len (.off-for s)) 0))
       (str/format! (mut sb) " off-for={}" (.off-for s)))
     (finish! (mut sb))))
@@ -340,7 +342,7 @@
     (panic "native backend: {} is not a library routine it knows" name)))
 
 (defstruct Adapter
-  [(rare bool) (f (ptr cir/Func))
+  [(rare bool) (hot bool) (on-cycle (ArrayList bool)) (f (ptr cir/Func))
    (ta (ptr asm/Asm))
    (g graph/Graph)
    (a (dyn Allocator))
@@ -441,6 +443,10 @@
         (mut stack) (ArrayList::new [u32] (.a s))
         (mut at) (ArrayList::new [i64] (.a s))
         (mut post) (ArrayList::new [u32] (.a s))]
+    ; A back edge gives a cheap proof that blocks on the path from
+    ; its target are in a cycle. Only modules can inline direct calls.
+    (when (and (>= (.level s) 3) (.site-limit (.settings s)) (!= (primitive/cast u64 (.module s)) 0))
+      (extend-zeroed! (mut (.on-cycle s)) count))
     ; `first-out` holds each block's first edge, and after those each block's
     ; one past its last.
     (for _ (range 0 (* count 2)) (push! (mut (.first-out s)) 0))
@@ -468,6 +474,15 @@
                       (push! (mut at) 0))
                 (= state 1)
                   (do (set! (mut (.backward s)) (+ from k) true)
+                      (when (> (len (.on-cycle s)) 0)
+                        ; Bound the work per back edge in deep or irreducible graphs.
+                        (let [(mut j) (len stack)]
+                          (set! (mut (.on-cycle s)) (i64-of t) true)
+                          (while (and (> j 0) (> j (- (len stack) 64)))
+                            (set! j (- j 1))
+                            (let [on (get stack j)]
+                              (set! (mut (.on-cycle s)) (i64-of on) true)
+                              (when (= on t) (set! j 0))))))
                       (set! (mut (.backward-in s)) (i64-of t) (+ (get (.backward-in s) (i64-of t)) 1)))
                 :else (set! (mut (.forward-in s)) (i64-of t) (+ (get (.forward-in s) (i64-of t)) 1))))
             (do (set! (mut (.seen s)) (i64-of b) 2)
@@ -1725,6 +1740,10 @@
                (box! (.a s) st/State (st/create (zeroed graph/Graph) (.a s)))
                saved)]
     (st/begin-graph! cx (.g s) (.a s))
+    (set! (.aggressive cx) (>= (cast i64 (.level s)) 3))
+    (let [contract (and (!= (primitive/cast u64 (.ta s)) 0) (.fp-contract (.ta s)))]
+      (set! (.contract-scalars cx) contract)
+      (set! (.contract-vectors cx) (and (.aggressive cx) contract)))
     (set! (.trial cx) (or (< (.trial settings) 0) (< index (.trial settings))))
     (when (!= (.off settings) 0)
       (set! (.off cx) (disabled-bits (.off settings) (.off-at settings) (.off-for settings) index (.name (.f s)))))
@@ -1734,6 +1753,10 @@
       (set! (.off cx) (| (.off cx) (<< 1 37))))
     (when (and (!= (primitive/cast u64 (.ta s)) 0) (.no-loop-simd (.ta s)))
       (set! (.no-loop-simd cx) true))
+    (when (and (!= (primitive/cast u64 (.ta s)) 0) (.no-slp (.ta s)))
+      (set! (.no-slp cx) true))
+    (when (and (!= (primitive/cast u64 (.ta s)) 0) (.no-unroll (.ta s)))
+      (set! (.no-unroll cx) true))
     (set! (.near-routines cx) true)
     (set! (.omit-frame-pointer cx) (and (!= (primitive/cast u64 (.ta s)) 0) (.omit-frame-pointer (.ta s))))
     (set! (.checking cx) (.check settings))
@@ -1893,7 +1916,7 @@
 (defn adapter-empty [(g graph/Graph) (lists (dyn Allocator))] (-> Adapter)
   (let [a lists]
     (Adapter
-      :rare false :f (primitive/cast (ptr cir/Func) 0) :ta (primitive/cast (ptr asm/Asm) 0) :g g :a a
+      :rare false :hot false :on-cycle (ArrayList::new [bool] a) :f (primitive/cast (ptr cir/Func) 0) :ta (primitive/cast (ptr asm/Asm) 0) :g g :a a
       :node (ArrayList::new [i32] a) :high (ArrayList::new [i32] a) :truth (ArrayList::new [i32] a)
       :seen (ArrayList::new [u8] a) :first-out (ArrayList::new [i32] a)
       :targets (ArrayList::new [u32] a) :backward (ArrayList::new [bool] a) :arrival (ArrayList::new [i32] a)
@@ -1913,6 +1936,7 @@
 (defn adapter-release! [(s (mut Adapter))] (-> void)
   (graph/release! (mut (.g s)))
   (free! (mut (.node s))) (free! (mut (.high s))) (free! (mut (.truth s)))
+  (free! (mut (.on-cycle s)))
   (free! (mut (.seen s))) (free! (mut (.first-out s)))
   (free! (mut (.targets s))) (free! (mut (.backward s))) (free! (mut (.arrival s)))
   (free! (mut (.forward-in s))) (free! (mut (.backward-in s)))
@@ -1935,6 +1959,8 @@
   (set! (.settings s) settings)
   (set! (.budget s) budget)
   (set! (.depth s) depth)
+  (set! (.hot s) false)
+  (clear! (mut (.on-cycle s)))
   (set! (.c s) 0)
   (set! (.params s) 0)
   (set! (.ints s) 0)
@@ -1988,7 +2014,7 @@
 ;;; The function's blocks, entered from control `entry`. The walk is done and
 ;;; the parameters have their nodes.
 (defn body! [(s (mut Adapter)) (entry i32)] (-> void)
-  (let [f (.f s)]
+  (let [f (.f s) enclosing (.hot s)]
     (heads! (mut s))
     (if (!= (get (.loop s) 0) 0)
         (graph/set-input! (mut (.g s)) (get (.loop s) 0) 0 entry)
@@ -2012,6 +2038,7 @@
         ; and, once the block is built, all that was made for it.
         ; Do not spend the caller's budget on the reporting path of a
         ; failed check. Fold direct accessors as usual.
+        (set! (.hot s) (or enclosing (and (> (len (.on-cycle s)) 0) (get (.on-cycle s) at))))
         (set! (.rare s) (or (.cold bb)
                             (and (> (len (.order s)) 1)
                                  (= (cast i64 (.op (cir/val f (.term bb)))) cop/OP-UNREACHABLE))))
@@ -2225,6 +2252,28 @@
         (when (or (= op cop/OP-RET) (= op cop/OP-TAILCALL)) (set! found true))))
     found))
 
+;;; Spend the existing growth budget where a copy can eliminate work.
+;;; Do not materialize arguments just for costing. The caller may have
+;;; supplied a constant through several levels of wrappers.
+(defn site-limit [(s (mut Adapter)) (v u32) (size i64)] (-> i64)
+  (let [base (.small (.settings s))]
+    (if (or (< (.level s) 3) (not (.site-limit (.settings s))) (!= base SMALL)
+            (<= size base) (> size (+ base 88)))
+        base
+        (let [f (.f s) x (cir/val f v) m (.module s) sym (.imm x)
+              (mut credit) (if (.hot s) 40 0)]
+          (for i (range 0 (i64-of (.nops x)))
+            (let [a (cir/operand f x (cast u32 i))
+                  op (cast i64 (.op (cir/val f a)))
+                  node (get (.node s) (i64-of a))]
+              (when (or (= op cop/OP-CONST) (= op cop/OP-SYM)
+                        (and (!= node 0) (= (graph/op (.g s) node) ir/CONST)))
+                (set! credit (+ credit 16)))))
+          (when (> credit 88) (set! credit 88))
+          (when (or (> (get (.calls m) sym) 8) (>= (.depth s) 3) (> (get (.outgoing m) sym) 3))
+            (set! credit (/ credit 2)))
+          (+ base credit)))))
+
 ;;; Call `v` as the called function's own instructions, if the module has the
 ;;; function and it is small or asks for this; false if the call must be made.
 (defn in-place! [(s (mut Adapter)) (v u32)] (-> bool)
@@ -2264,7 +2313,7 @@
                     (and (not always)
                          (or (.rare s)
                              (and (not once)
-                                  (or (> size (.small (.settings s)))
+                                  (or (> size (site-limit (mut s) v size))
                                       (and (not tiny) (>= (cast i64 (get (.outgoing m) symbol)) MANY-CALLS))))))
                     ; A deliberately lowered growth limit still applies to every call.
                     (and extra (not once)
@@ -2281,6 +2330,8 @@
                       (cir/af-byval? (get (.argflags f) (+ (i64-of (.opb x)) i))))
               (return-from :done false)))
           (let [(mut inner) (adapter callee (.ta s) (.g s) (.a s) m (.settings s) budget (+ (.depth s) 1))]
+            (set! (.level inner) (.level s))
+            (set! (.hot inner) (.hot s))
             (walk! (mut inner))
             (unless (returns? (mut inner)) (return-from :done false))
             (for i (range 0 (i64-of (.nops x)))

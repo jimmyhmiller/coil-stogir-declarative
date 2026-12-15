@@ -53,6 +53,7 @@ column pieces: Vreg -> Int             # and how many they are
 column slot: Vreg -> Int               # its frame slot + 1, once any piece waits there; for a constant
                                        # that is made again instead, `remade` + its node
 column hint: Vreg -> Int               # an operand it is copied to or from, or 0
+column hint-rank: Vreg -> Int          # hottest non-coalescible copy taken into account
 column class: Vreg -> Int              # which kind of register it lives in
 column late: Vreg -> Bool              # it waits in the frame in cold blocks only, and is stored
                                        # where it leaves its register for there
@@ -331,6 +332,18 @@ fn fixed-range(p: Phys, a: Int, b: Int) {
   p.last-fixed = r
 }
 
+# Physical call operands survive coalescing. If there is a choice,
+# pay for the move at the cold edge instead of every time around a loop.
+fn prefer(v: Vreg, other: Int, b: Block) {
+  if aggressive and cfg.on?(45) {
+    let rank = (if other < 0 then 16 else 0) + (if b.cold then 1 else 2 + min(b.loop-depth, 6))
+    if rank > v.hint-rank {
+      v.hint = other
+      v.hint-rank = rank
+    }
+  } else if v.hint == 0 or (cfg.on?(45) and other < 0 and v.hint > 0) { v.hint = other }
+}
+
 fn touch(i: Inst, kind: Int, a: Int, class: Int) {
   let at = int(i)
   if a > 0 {
@@ -396,8 +409,8 @@ fn occurrences() {
         # A physical operand at a call or return gives a definite
         # preference. A copy to another virtual register can disappear
         # in coalescing, leaving no preference for the whole range.
-        if target > 0 and (id(target).hint == 0 or (cfg.on?(45) and source < 0 and id(target).hint > 0)) { id(target).hint = source }
-        if source > 0 and (id(source).hint == 0 or (cfg.on?(45) and target < 0 and id(source).hint > 0)) { id(source).hint = target }
+        if target > 0 { prefer(id(target), source, b) }
+        if source > 0 { prefer(id(source), target, b) }
       }
     }
   }
@@ -722,7 +735,10 @@ fn join(i: Inst) {
   a.grown = true
   a.weight = a.weight + b.weight
   if b.shown-hot { a.shown-hot = true }
-  if a.hint >= 0 and b.hint < 0 { a.hint = b.hint }
+  if (a.hint >= 0 and b.hint < 0) or b.hint-rank > a.hint-rank {
+    a.hint = b.hint
+    a.hint-rank = b.hint-rank
+  }
   i.gone = true
   coalesced = coalesced + 1
 }
@@ -1383,6 +1399,20 @@ fn take-whole(p: Piece) -> Bool {
   true
 }
 
+# Under pressure, credit the useful interval until the first conflict
+# against the traffic introduced by the split. Reconstituting a constant
+# or reloading an existing spill avoids storing at every definition. A
+# value unused throughout the enclosing loop can wait outside it.
+fn spill-price(v: Vreg, pos: Int) -> Int {
+  if v.induction { return 64 }
+  let i: Inst = id(pos / 2)
+  if i.home.cold { return 1 }
+  if i.home.loop-depth > 0 and waiting-cost(v, pos) < (1 << (3 * min(i.home.loop-depth, 6))) { return 1 }
+  if v.slot != 0 or (cfg.on?(27) and remakable?(v)) { return 2 }
+  if v.writes.len > 1 or v.wide { return 5 }
+  4
+}
+
 # Take the register whose holder is needed furthest away. If an instruction
 # names it before the piece's life is over, the piece waits from there.
 fn take-last-needed(p: Piece) {
@@ -1390,19 +1420,33 @@ fn take-last-needed(p: Piece) {
   var best = -1
   var needed = pos
   var until = far()
+  let priced = aggressive and cfg.on?(46)
+  var highest = 0
   for r in Phys {
     if fits?(p.owner, int(r) - 1) {
       var need = if r.live != none then needed-next(r.live, pos) else far()
       if r.live != none and r.live.owner.induction { need = min(need, pos + 1) }
-      if need > needed {
+      if need > (if priced then pos else needed) {
         let x = meeting(r.fixed, p.ranges, far())
         if x != 0 { need = min(need, x) }
+        var price = 1
+        if priced and need > pos {
+          if r.live != none { price = price + spill-price(r.live.owner, pos) }
+          if x != 0 and x < p.pend { price = price + spill-price(p.owner, x) }
+        }
         nearby.clear()
         gather(r.idle, p.pend)
         for a in nearby {
-          if needed-next(a, pos) < need and meeting(a.ranges, p.ranges, far()) != 0 { need = needed-next(a, pos) }
+          if (priced or needed-next(a, pos) < need) and meeting(a.ranges, p.ranges, far()) != 0 {
+            need = min(need, needed-next(a, pos))
+            if priced { price = price + spill-price(a.owner, pos) }
+          }
         }
-        if need > needed {
+        # Look ahead at most 128 instructions. Beyond that the next
+        # use may be in a different arm. Break ties by exact distance.
+        let score = if priced then (min(need - pos, 256) * 256) / price else 0
+        if need > pos and (score > highest or (score == highest and need > needed)) {
+          highest = score
           best = int(r) - 1
           needed = need
           until = if x != 0 then x else far()
@@ -1551,7 +1595,7 @@ fn settle-start(b: Block) {
 # A loop with a large dispatch table has many paths back to its head.
 # Keeping a rarely used loop invariant in a register there makes each
 # returning path restore it. Let the arms that consume it reload instead.
-fn wait-for-arm(b: Block) {
+fn wait-for-arm(b: Block, join: Bool) {
   let pos = 2 * b.first-inst
   advance(pos)
   for a in active {
@@ -1560,8 +1604,13 @@ fn wait-for-arm(b: Block) {
     # iteration. If that register is clobbered by calls in the arms,
     # leave the invariant in its spill slot until an arm actually uses it.
     let shared = b.preds.len == 2 and v.writes.len == 1 and not isa.in-set?(frames.preserved(), a.reg - 1)
-    if not v.induction and a.pstart < pos and (v.reads.len < b.succs.len or shared) and
-       next-need(a, pos) > 2 * b.last-inst + 1 {
+    # At a join with many incoming paths (for example an exception
+    # handler) each incoming edge may have to reload the same set
+    # of registers. Wait until the first actual use. A value defined
+    # on most incoming paths would instead need a store on each one.
+    let sparse = if join then v.writes.len * 4 < b.preds.len
+                 else v.reads.len < b.succs.len or shared
+    if not v.induction and a.pstart < pos and sparse and next-need(a, pos) > 2 * b.last-inst + 1 {
       to-frame-from(a, pos)
     }
   }
@@ -1608,8 +1657,9 @@ fn scan() {
       run-over = if b.run-closed then b.run-end else far()
       if b.run-from != none { settle-start(b) }
     }
-    if b != none and b.succs.len >= 16 and int(i) == b.first-inst and b.head is LOOP and cfg.on?(39) and (frame-at == none or b.framed) {
-      wait-for-arm(b)
+    if b != none and int(i) == b.first-inst and cfg.on?(39) and (frame-at == none or b.framed) {
+      if b.succs.len >= 16 and b.head is LOOP { wait-for-arm(b, false) }
+      else if aggressive and b.preds.len >= 12 and b.succs.len <= 2 { wait-for-arm(b, true) }
     }
     for p in i.starts-even { place(p) }
     for p in i.starts-odd { place(p) }

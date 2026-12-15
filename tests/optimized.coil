@@ -75,10 +75,16 @@
   (compiled-with (mut f) m (primitive/cast (ptr asm/Asm) 0)))
 
 (defn compiled-with [(f (mut cir/Func)) (m (ptr machine/Module)) (ap (ptr asm/Asm))] (-> Loaded)
+  (compiled-at (mut f) m ap (: 2 i32)))
+
+(defn compiled-speed [(f (mut cir/Func))] (-> Loaded)
+  (compiled-at (mut f) (primitive/cast (ptr machine/Module) 0) (primitive/cast (ptr asm/Asm) 0) (: 3 i32)))
+
+(defn compiled-at [(f (mut cir/Func)) (m (ptr machine/Module)) (ap (ptr asm/Asm)) (level i32)] (-> Loaded)
   (let [(mut out) (machine/compiled-none)
         fp (primitive/cast (ptr cir/Func) f)]
     (cir/finish! fp)
-    (machine/compile-to! m (machine/settings-read) fp ap 0 (: 2 i32) -1 false (mut out))
+    (machine/compile-to! m (machine/settings-read) fp ap 0 level -1 false (mut out))
     (when (!= (len (.reloc-at out)) 0) (panic "optimized: the code refers to symbols"))
     (let [(mut words) (ArrayList::new [u32] (malloc-allocator))
           code (.code out)]
@@ -114,6 +120,53 @@
 
 (defn shaped [(what String) (got i64) (want i64)] (-> i64)
   (if (or (not (aarch64?)) (= got want)) 0 (do (println "optimized: {}: {} such instructions, not {}" what got want) 1)))
+
+;;; A linear feedback chain with an optional data stream. Compare all input
+;;; basis vectors and mixed words to a scalar reference, including a tap
+;;; that does not admit the cheap decomposition, and an irregular bit order.
+(defn feedback-code [(tap i64) (steps i64) (stream bool) (skip bool)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))]
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [(mut x) (cir/arg! fp cop/T-I64 false)
+          d (cir/arg! fp cop/T-I64 false)
+          one (cir/iconst! fp 1)]
+      (for i (range 0 steps)
+        (let [off (if (and skip (= i 3)) 12 i)
+              bits (if stream
+                         (cir/op2! fp cop/OP-XOR cop/T-I64 x
+                           (cir/op2! fp cop/OP-LSHR cop/T-I64 d (cir/iconst! fp off) 0 0) 0 0)
+                         x)
+              low (cir/op2! fp cop/OP-AND cop/T-I64 bits one 0 0)
+              c (cir/op2! fp cop/OP-ICMP cop/T-I64 low one cir/P-EQ 0)
+              y (cir/op2! fp cop/OP-LSHR cop/T-I64 x one 0 0)]
+          (set! x (cir/op3! fp cop/OP-SELECT cop/T-I64 c
+                       (cir/op2! fp cop/OP-XOR cop/T-I64 y (cir/iconst! fp tap) 0 0) y 0 0))))
+      (cir/ret1! fp x))
+    (compiled-speed (mut f))))
+
+(defn feedback-test [] (-> i64)
+  (let [(mut bad) 0]
+    (for tap [0xA001 0xEDB88320 0x4000000000000040 0x10000]
+      (for stream [false true]
+        (for skip [false true]
+          (let [steps (if (= tap 0x10000) 11 8)
+                c (feedback-code tap steps stream skip)]
+            (when (and (not skip) (or (= tap 0xA001) (= tap 0x10000)))
+              (set! bad (+ bad (shaped "conditional selects left in parallel feedback" (count-of c (: 0x7FE00C00 u32) (: 0x1A800000 u32)) 0))))
+            (for j (range 0 260)
+              (let [bit (<< (: 1 u64) (cast u64 (% j 64)))
+                    d (cond (< j 64) (: 0 u64) (< j 128) bit :else (^ bit (: 0x5555AAAAFE21 u64)))
+                    arg (cond (< j 64) bit (< j 128) (: 0 u64) :else (^ bit (: 0xFE12AB34FE12AB34 u64)))
+                    (mut x) arg]
+                (for i (range 0 steps)
+                  (let [off (if (and skip (= i 3)) 12 i)
+                        input (if stream (>> d (cast u64 off)) (: 0 u64))
+                        odd (!= (& (^ x input) 1) 0)]
+                    (set! x (^ (>> x 1) (if odd (cast u64 tap) (: 0 u64))))))
+                (when (!= (call2 c (cast i64 arg) (cast i64 d)) (cast i64 x))
+                  (set! bad (+ bad 1)))))))))
+    (load bad)))
 
 ;;; x / K or x % K, K a constant.
 (defn divided [(op i64) (k i64)] (-> Loaded)
@@ -708,6 +761,60 @@
              (failed "two surviving product bits" (call2 pair 1 11) (+ (<< 3 30) (<< 11 10))))
           (+ (failed "another use of a shifted value" (call2 shared 1 11) (^ (<< 1 20) (<< 11 12)))
              (failed "shift by a variable count" (call2 varying 1 11) (+ (<< 1 31) (<< 11 11))))))))
+
+;;; A zero-trip test optimized into n != 0 must not hide an ascending
+;;; array loop. The pointer and scalar index may use different latches.
+(defn widening-code [(indexed bool) (vol bool)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        entry (cir/new-block! fp)
+        head (cir/new-block! fp)
+        body (cir/new-block! fp)
+        out (cir/new-block! fp)
+        i (cir/new-var! fp cop/T-I64)
+        pos (cir/new-var! fp cop/T-I64)
+        acc (cir/new-var! fp cop/T-I64)]
+    (cir/set-block! fp entry)
+    (let [p (cir/arg! fp cop/T-I64 false)
+          n (cir/arg! fp cop/T-I64 false)]
+      (cir/def-var! fp pos p)
+      (cir/def-var! fp i (cir/iconst! fp 0))
+      (cir/def-var! fp acc (cir/iconst! fp 123))
+      (cir/br! fp head)
+      (cir/set-block! fp head)
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 (cir/use-var! fp i) n cir/P-ULT 0) body out)
+      (cir/set-block! fp body)
+      (let [j (cir/use-var! fp i)
+            at (if indexed
+                   (cir/op2! fp cop/OP-ADD cop/T-I64 p (cir/op2! fp cop/OP-SHL cop/T-I64 j (cir/iconst! fp 2) 0 0) 0 0)
+                   (cir/use-var! fp pos))
+            x (cir/load-mem! fp cop/T-I64 at 0 4 false)]
+        (when vol (cir/mark-volatile! fp x))
+        (cir/def-var! fp acc (cir/op2! fp cop/OP-ADD cop/T-I64 (cir/use-var! fp acc) x 0 0))
+        (when (not indexed) (cir/def-var! fp pos (cir/op2! fp cop/OP-ADD cop/T-I64 at (cir/iconst! fp 4) 0 0)))
+        (cir/def-var! fp i (cir/op2! fp cop/OP-ADD cop/T-I64 j (cir/iconst! fp 1) 0 0)))
+      (cir/br! fp head)
+      (cir/set-block! fp out)
+      (cir/ret1! fp (cir/use-var! fp acc)))
+    (compiled-speed (mut f))))
+
+(defn widening-checks [] (-> i64)
+  (let [cells (primitive/cast i64 (primitive/alloc-static (array u32 68)))
+        (mut bad) 0]
+    (for indexed [false true]
+      (for vol [false true]
+        (let [c (widening-code indexed vol)
+              (mut expected) 123]
+          (when (aarch64?)
+            (set! bad (+ bad (failed "widening sum UADALP count"
+                                (count-of c (: 0xfffffc00 u32) (: 0x6ea06800 u32)) (if vol 0 4)))))
+          (set! bad (+ bad (failed "empty widening sum" (call2 c 0 0) 123)))
+          (for j (range 0 68)
+            (let [x (- 4294967295 (* j 1027))]
+              (store! (primitive/cast (ptr u32) (+ cells (* j 4))) (cast u32 x))
+              (set! expected (+ expected x))
+              (set! bad (+ bad (failed "widening sum tail" (call2 c cells (+ j 1)) expected))))))))
+    bad))
 
 ;;; A shared final sum can start with either read. A separate use of a
 ;;; partial sum, or narrowing it before the full-width result, matters.
@@ -1613,6 +1720,65 @@
       (cir/func-free! lp)
       (cir/func-free! fp)
       call)))
+
+;;; A helper past the ordinary size limit. Check the emitted relocation,
+;;; not just its result, and make the explicit budget a hard upper bound.
+(defn site-call [(level i32) (literal bool) (loop bool) (limit bool)] (-> i64)
+  (let [(mut m) (machine/module-create)
+        mp (primitive/cast (ptr machine/Module) (mut m))
+        (mut ta) (asm/Asm::new)
+        ap (primitive/cast (ptr asm/Asm) (mut ta))
+        (mut leaf) (cir/Func::new)
+        lp (primitive/cast (ptr cir/Func) (mut leaf))
+        (mut caller) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut caller))
+        (mut out) (machine/compiled-none)
+        (mut settings) (machine/settings-read)]
+    (set! (.small settings) 40)
+    (set! (.site-limit settings) (not limit))
+    (set! (.growth settings) 1200)
+    (asm/sym-add-anon! ap asm/SEC-TEXT 0 0)
+    (asm/sym-add-def! ap "step" asm/SEC-TEXT 0 0 (: 1 u8))
+    (asm/sym-add-def! ap "caller" asm/SEC-TEXT 0 0 (: 1 u8))
+    (cir/set-block! lp (cir/new-block! lp))
+    (let [(mut x) (cir/arg! lp cop/T-I64 false)]
+      (for _ (range 0 46)
+        (set! x (cir/op2! lp cop/OP-ADD cop/T-I64 x (cir/iconst! lp 7) 0 0)))
+      (cir/ret1! lp x))
+    (cir/finish! lp)
+    (machine/module-add! mp lp (: 1 u32) false false false)
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [x (cir/arg! fp cop/T-I64 false)]
+      (if loop
+          (let [head (cir/new-block! fp) done (cir/new-block! fp)
+                i (cir/new-var! fp cop/T-I64)]
+            (cir/def-var! fp i x)
+            (cir/br! fp head)
+            (cir/set-block! fp head)
+            (let [v (one-call! fp (: 1 u32) (cir/use-var! fp i) false)]
+              (cir/def-var! fp i v)
+              (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 v (cir/iconst! fp 1000) cir/P-ULT 0) head done))
+            (cir/set-block! fp done)
+            (cir/ret1! fp (cir/use-var! fp i)))
+          (cir/ret1! fp (one-call! fp (: 1 u32) (if literal (cir/iconst! fp 3) x) false))))
+    (cir/finish! fp)
+    (machine/module-add! mp fp (: 2 u32) false false false)
+    (machine/module-count! mp)
+    (machine/compile-to! mp settings fp ap (: 2 u32) level -1 false (mut out))
+    (let [calls (len (.reloc-at out))]
+      (machine/compiled-free! (mut out))
+      (machine/module-free! mp)
+      (asm/asm-free! ap)
+      (cir/func-free! lp)
+      (cir/func-free! fp)
+      calls)))
+
+(defn inline-sites [] (-> i64)
+  (+ (+ (failed "O2 size limit" (site-call 2 true false false) 1)
+        (failed "O3 cold size limit" (site-call 3 false false false) 1))
+     (+ (failed "O3 inline at constant" (site-call 3 true false false) 0)
+        (+ (failed "O3 inline in loop" (site-call 3 false true false) 0)
+           (failed "explicit size limit" (site-call 3 false true true) 1)))))
 
 ;;; A void wrapper can return straight from the callee even if that callee
 ;;; leaves a result in a register. Inspect the branch at the relocation.
@@ -2699,6 +2865,6 @@
     (let [(mut f) (packed/products)
           c (compiled (mut f))
           bounds (+ (+ (+ bad (check-extended-bounds)) (check-masked-extension)) (+ (check-signed-limits) (check-conditional-products)))
-          total (+ (+ bounds (+ (packed/check-products (.at c)) (packed-spill))) (+ (+ (segments) (memberships)) (+ (+ (products) (+ (+ (word-products) (+ (scaled-sums) (+ (polynomials) (shifted-sums)))) (+ (masked-doubles) (+ (+ (indexed-masks) (+ (selected-loads) (+ (offset-loads) (shared-indices)))) (table-loops))))) (+ (pass-filters) (+ (+ (inline-requests) (void-wrappers)) (+ (packed-shifts) (+ (check-shifted-products) (+ (check-product-tree) (+ (check-three-products) (+ (+ (check-repeated-xor) (check-xor-masks)) (+ (check-splats) (check-constant-left))))))))))))]
+          total (+ (+ bounds (+ (packed/check-products (.at c)) (packed-spill))) (+ (+ (segments) (memberships)) (+ (+ (products) (+ (+ (word-products) (+ (scaled-sums) (+ (polynomials) (shifted-sums)))) (+ (masked-doubles) (+ (+ (indexed-masks) (+ (selected-loads) (+ (offset-loads) (shared-indices)))) (table-loops))))) (+ (pass-filters) (+ (+ (+ (+ (inline-requests) (inline-sites)) (+ (feedback-test) (widening-checks))) (void-wrappers)) (+ (packed-shifts) (+ (check-shifted-products) (+ (check-product-tree) (+ (check-three-products) (+ (+ (check-repeated-xor) (check-xor-masks)) (+ (check-splats) (check-constant-left))))))))))))]
       (println "optimized: {} failures" total)
       (if (= total 0) 0 1))))

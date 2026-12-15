@@ -216,16 +216,23 @@ fn member(v: Node, start: Int, tests: [Node], matches: [Node], nexts: [Node]) ->
     low = min(low, k)
     high = max(high, k)
   }
+  # Two values differing only in one bit (often the case bit in
+  # text) become a single comparison after forcing that bit high.
+  let bit-difference = high ^ low
+  let pair = aggressive and n - start == 2 and bit-difference > 1 and
+             (bit-difference & (bit-difference - 1)) == 0
   # If the sparse set already fits in a machine word, the low
   # unused bits are zero. Use the original index without subtracting.
-  if high < 64 and high - low + 1 != n - start { low = 0 }
+  if not pair and high < 64 and high - low + 1 != n - start { low = 0 }
   let span = high - low + 1
-  if span != n - start and (n - start < 4 or span > 64) { return false }
-  let delta = ir.sub!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, word(low)))
-  var hit = ir.ult!(mut graph, delta, ir.make-const!(mut graph, v.type, word(span)))
+  if not pair and span != n - start and (n - start < 4 or span > 64) { return false }
+  let delta = if pair then ir.or!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, word(bit-difference)))
+              else ir.sub!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, word(low)))
+  var hit = if pair then ir.eq!(mut graph, delta, ir.make-const!(mut graph, v.type, word(high)))
+            else ir.ult!(mut graph, delta, ir.make-const!(mut graph, v.type, word(span)))
   var control = tests[start].in(0)
   var outside: Node = none
-  if span != n - start {
+  if not pair and span != n - start {
     let range = ir.if!(mut graph, control, hit)
     control = ir.true!(mut graph, range)
     outside = ir.false!(mut graph, range)
@@ -311,12 +318,171 @@ fn ladder(first-test: Node) {
   joined = joined + 1
 }
 
+# For short register-only dispatch loops, a target with cheap bit
+# branches and conditional selects can avoid an unpredictable indirect
+# jump. Split the high bits with branches, then choose between the two
+# inexpensive values at each leaf. Require a complete masked domain,
+# one exit and at most one loop-carried value varying between cases.
+# No memory operation or control transfer moves across a case.
+fn choice-cost(n: Node, depth: Int) -> Int {
+  if n.float or n.bits > 64 { return 100 }
+  if n is CONST or n is PARAM or n is PHI or n is LOAD { return 0 }
+  if depth == 0 { return 100 }
+  if n is NOT or n is NEG or n is TRUNC or n is ZEXT or n is SEXT {
+    return 1 + choice-cost(n.in(0), depth - 1)
+  }
+  if n is ADD or n is SUB or n is MUL or n is XOR or n is AND or n is OR or
+     n is SHL or n is SHR or n is SAR {
+    return 1 + choice-cost(n.in(0), depth - 1) + choice-cost(n.in(1), depth - 1)
+  }
+  100
+}
+
+fn loop-choices(s: Node) -> Bool {
+  let key = s.in(1)
+  if not (key is AND and key.in(1) is CONST) or key.bits < 8 { return false }
+  let mask = int(key.in(1).payload)
+  if (mask != 3 and mask != 7 and mask != 15) or s.uses != mask + 2 { return false }
+  let other = first u in users(s): u is DEFAULT
+  if other == none or other.uses != 1 { return false }
+  let h = first u in users(other): u is LOOP
+  if h == none or h.arity != mask + 2 or h.in(0) == other { return false }
+  # Exactly one non-case input to the loop, the entry. The remaining
+  # inputs include the unreachable default and all but the exit case.
+  var slots: [Int] = []
+  var arms: [Node] = []
+  for i in 0..mask + 1 { slots.push(0) }
+  var leaving: Node = none
+  for u in users(s) {
+    if u != other {
+      if not (u is CASE) or u.payload > word(mask) or u.uses != 1 { return false }
+      let which = int(u.payload)
+      if slots[which] != 0 or u == h.in(0) { return false }
+      var slot = 0
+      for i in 1..h.arity { if h.in(i) == u { slot = i + 1 } }
+      if slot == 0 {
+        if leaving != none { return false }
+        leaving = u
+        slot = -1
+      }
+      slots[which] = slot
+      arms.push(u)
+    }
+  }
+  if leaving == none { return false }
+  # The exit never consumes the new loop values. Give its leaf the
+  # value of the adjacent case so the bottom select disappears.
+  let exit = int(leaving.payload)
+  slots[exit] = slots[exit ^ 1]
+  var phis: [Node] = []
+  var choices = 0
+  for p in users(h) {
+    if p is PHI and p.in(0) == h {
+      phis.push(p)
+      if phis.len > 6 { return false }
+      if any i in 1..slots.len: p.in(slots[i]) != p.in(slots[0]) {
+        choices = choices + 1
+        if choices > 1 { return false }
+        var cost = 0
+        for i in 0..slots.len {
+          if i != exit { cost = cost + choice-cost(p.in(slots[i]), 4) }
+        }
+        if cost > 2 * mask { return false }
+      }
+    }
+  }
+  if choices == 0 { return false }
+  var paths: [Node] = []
+  paths.push(s.in(0))
+  var bit = (mask + 1) / 2
+  while bit > 1 {
+    let v = ir.and!(mut graph, key.type, key, ir.make-const!(mut graph, key.type, word(bit)))
+    let low = ir.eq!(mut graph, v, ir.make-const!(mut graph, key.type, word(0)))
+    let count = paths.len
+    for i in 0..count { paths.push(none) }
+    for i in reverse 0..count {
+      let split = ir.if!(mut graph, paths[i], low)
+      paths[i * 2] = ir.true!(mut graph, split)
+      paths[i * 2 + 1] = ir.false!(mut graph, split)
+    }
+    bit = bit / 2
+  }
+  let v = ir.and!(mut graph, key.type, key, ir.make-const!(mut graph, key.type, word(1)))
+  let even = ir.eq!(mut graph, v, ir.make-const!(mut graph, key.type, word(0)))
+  let test = ir.if!(mut graph, paths[exit / 2], even)
+  let yes = ir.true!(mut graph, test)
+  let no = ir.false!(mut graph, test)
+  let out = if exit % 2 == 0 then yes else no
+  paths[exit / 2] = if exit % 2 == 0 then no else yes
+  let head = ir.loop!(mut graph, paths.len + 1)
+  grow-nodes()
+  set-input(head, 0, h.in(0))
+  for i in 0..paths.len { set-input(head, i + 1, paths[i]) }
+  for p in phis {
+    let phi = ir.phi!(mut graph, p.type, head, paths.len + 1)
+    grow-nodes()
+    set-input(phi, 1, p.in(1))
+    for i in 0..paths.len {
+      let a = p.in(slots[2 * i])
+      let b = p.in(slots[2 * i + 1])
+      let choice = if a == b then a else ir.cond!(mut graph, p.type, even, a, b)
+      grow-nodes()
+      set-input(phi, i + 2, choice)
+    }
+    replace-uses(p, phi)
+    drop(p)
+  }
+  loops.follow(h, head)
+  loops.follow(leaving, out)
+  drop(h)
+  for u in arms { drop(u) }
+  drop(other)
+  drop(s)
+  joined = joined + 1
+  true
+}
+
+# Compare before the extension when every case has the corresponding
+# high bits. Do this on the graph, so the selector also sees that the
+# unextended value must be available even for a load it could fold.
+tally word-dispatches: Int
+
+fn narrow(s: Node) {
+  let v = s.in(1)
+  if not (v is SEXT or v is ZEXT) or v.bits != 64 or v.in(0).bits != 32 { return }
+  var negative: [Node] = []
+  for u in users(s) {
+    if u is CASE {
+      if v is ZEXT {
+        if u.payload > word(4294967295) { return }
+      } else {
+        if int(u.payload) < 0 - 2147483648 or int(u.payload) > 2147483647 { return }
+        if int(u.payload) < 0 { negative.push(u) }
+      }
+    }
+  }
+  set-input(s, 1, v.in(0))
+  for c in negative {
+    let low = ir.case!(mut graph, c.payload & word(4294967295), s)
+    grow-nodes()
+    loops.follow(c, low)
+    drop(c)
+  }
+  word-dispatches = word-dispatches + 1
+}
+
 fn run() {
   if isa.TABLES == 1 and cfg.on?(15) and cfg.on?(63) {
     for n in Node { if n is IF { ladder(n) } }
   }
   if not cfg.on?(5) { return }
-  for n in Node { if n is SWITCH { halve(n) } }
+  for n in Node {
+    if n is SWITCH and not n.dead {
+      if aggressive and not debugging { narrow(n) }
+      if not (aggressive and isa.BIT-BRANCHES != 0 and cfg.on?(13) and
+         not debugging and loop-choices(n)) { halve(n) }
+    }
+  }
 }
 
-fn changed?() -> Bool = joined > 0 or halved > 0
+fn changed?() -> Bool = joined > 0 or halved > 0 or word-dispatches > 0
