@@ -32,6 +32,8 @@
    (ready bool)
    (fits bool)        ; it can be put in place of a call
    (throws bool)      ; an exception can leave it
+   (writes i64)       ; what it may write, as graph/written-by says it
+   (lets-go u64)      ; and which arguments it keeps nothing of (graph/routine-lets-go)
    (returns i64)      ; from how many places it returns
    (ints i64)         ; how many integers each of them gives at least,
    (floats i64)       ; and floating values
@@ -97,6 +99,155 @@
                       (push! (mut next) 0)
                       (set! (mut number) (at d) -1)))))))))
     order))
+
+;;; Whether `op` makes a number that is not an address: what is added to one.
+(defn index? [(op i32)] (-> bool)
+  (or (= op ir/CONST) (or (= op ir/ZEXT) (or (= op ir/SHL) (= op ir/MUL)))))
+
+;;; The parameters address `n` may have come from, a bit each; -1 if it may be
+;;; from elsewhere. A frame object of the function's own is from none. `seen`
+;;; has the phis looked at.
+(defn come-from [(g graph/Graph) (n i32) (seen (mut (ArrayList i32))) (left i64)] (-> i64)
+  (let [op (graph/op g n)]
+    (cond
+      (= left 0) -1
+      (= op ir/SLOT) 0
+      (= op ir/PARAM) (let [p (cast i64 (graph/payload g n))] (if (< p 31) (<< 1 p) -1))
+      (= op ir/ADD)
+        (cond (index? (graph/op g (graph/input g n 1))) (come-from g (graph/input g n 0) (mut seen) (- left 1))
+              (index? (graph/op g (graph/input g n 0))) (come-from g (graph/input g n 1) (mut seen) (- left 1))
+              :else -1)
+      (= op ir/PHI)
+        (block :done
+          (for x (load seen) (when (= x n) (return-from :done 0)))
+          (push! (mut seen) n)
+          (let [(mut all) 0]
+            (for i (range 1 (graph/arity g n))
+              (let [one (come-from g (graph/input g n i) (mut seen) (- left 1))]
+                (when (< one 0) (return-from :done -1))
+                (set! all (| all one))))
+            all))
+      :else -1)))
+
+;;; Which parameters, a bit each for the first 64, something may have kept an
+;;; address from: in memory, or in a call that may have. With `leaving`, or in
+;;; what the function returns or goes to for good.
+(defn kept-from [(g graph/Graph) (a (dyn Allocator)) (leaving bool)] (-> u64)
+  (let [(mut all) (: 0 u64)
+        (mut seen) (filled a (graph/size g))
+        (mut work) (ArrayList::new [i32] a)]
+    (for k (range 1 (graph/size g))
+      (let [p (cast i32 k)]
+        (when (and (= (graph/op g p) ir/PARAM) (and (not (graph/dead? g p)) (< (graph/payload g p) (: 64 u64))))
+          (clear! (mut work))
+          (push! (mut work) p)
+          (set! (mut seen) k p)
+          (while (> (len work) 0)
+            (let [v (get work (- (len work) 1))
+                  (mut e) (graph/first-use g v)]
+              (pop! (mut work))
+              (while (>= e 0)
+                (let [u (graph/user g e)
+                      op (graph/op g u)
+                      slot (cast i64 (graph/slot g e))]
+                  (cond
+                    (or (= op ir/LOAD) (or (= op ir/PREFETCH) (and (= op ir/STORE) (= slot 1)))) 0
+                    (or (= op ir/COPY) (and (= op ir/FILL) (= slot 1))) 0
+                    (or (= op ir/EQ) (or (= op ir/NE) (or (= op ir/LT) (or (= op ir/LE) (or (= op ir/ULT) (= op ir/ULE)))))) 0
+                    (and (not leaving) (or (= op ir/RETURN) (= op ir/TAILCALL))) 0
+                    (and (or (= op ir/CALL) (= op ir/TAILCALL)) (lets-go? g u (- slot 2))) 0
+                    (or (= op ir/ADD) (or (= op ir/SUB) (or (= op ir/AND) (or (= op ir/COND) (or (= op ir/PHI) (= op ir/BITCAST))))))
+                      (do (when (!= (get seen (at u)) p)
+                            (set! (mut seen) (at u) p)
+                            (push! (mut work) u))
+                          0)
+                    :else (do (set! all (| all (<< (: 1 u64) (graph/payload g p)))) (clear! (mut work)) 0)))
+                (set! e (graph/next-use g e))))))))
+    all))
+
+;;; Whether call `n` keeps nothing of its `k`-th argument.
+(defn lets-go? [(g graph/Graph) (n i32) (k i64)] (-> bool)
+  (let [target (graph/input g n 1)]
+    (and (= (graph/op g target) ir/SYMBOL)
+         (and (>= k 0) (and (< k 64)
+              (!= (& (graph/routine-lets-go g (graph/payload g target)) (<< (: 1 u64) (cast u64 k))) (: 0 u64)))))))
+
+;;; To be said before the passes run: see Graph.
+(defn find-alone! [(g (mut graph/Graph)) (a (dyn Allocator))] (-> void)
+  (set! (.alone g) (if (= (.sole g) (: 0 u64)) (: 0 u64) (& (.sole g) (^ (kept-from g a false) (: 0xFFFFFFFFFFFFFFFF u64))))))
+
+;;; What control node `n` may write that a caller can read, as
+;;; graph/written-by says it.
+(defn written-at [(g graph/Graph) (n i32) (seen (mut (ArrayList i32)))] (-> i64)
+  (let [op (graph/op g n)]
+    (clear! (mut seen))
+    (cond
+      (or (= op ir/START) (= op ir/RETURN) (= op ir/REGION) (= op ir/LOOP) (= op ir/IF) (= op ir/TRUE)
+          (= op ir/FALSE) (= op ir/SWITCH) (= op ir/CASE) (= op ir/DEFAULT) (= op ir/TRAP) (= op ir/XDIV)
+          (= op ir/PREFETCH)) 0
+      (= op ir/LOAD) (if (= (graph/payload g n) (: 0 u64)) 0 -1)
+      (= op ir/STORE) (if (= (graph/payload g n) (: 0 u64)) (come-from g (graph/input g n 1) (mut seen) 8) -1)
+      (or (= op ir/COPY) (= op ir/FILL)) (come-from g (graph/input g n 1) (mut seen) 8)
+      (or (= op ir/CALL) (= op ir/TAILCALL))
+        (block :done
+          (let [target (graph/input g n 1)
+                what (if (= (graph/op g target) ir/SYMBOL) (graph/written-by g (graph/payload g target)) -1)
+                (mut all) (& what graph/WRITES-THROWING)]
+            (when (< what 0) (return-from :done -1))
+            (for k (range 0 31)
+              (when (!= (& what (<< 1 k)) 0)
+                (when (>= (+ k 2) (graph/arity g n)) (return-from :done -1))
+                (clear! (mut seen))
+                (let [one (come-from g (graph/input g n (+ k 2)) (mut seen) 8)]
+                  (when (< one 0) (return-from :done -1))
+                  (set! all (| all one)))))
+            ; What it writes before it throws is seen where that is caught.
+            (if (and (!= (& all graph/WRITES-THROWING) 0)
+                     (!= (graph/shape-invoke g (cast i64 (graph/payload g n))) 0)) -1 all)))
+      :else -1)))
+
+;;; What the function of `g` may write that its caller can read. Where the only
+;;; way on is to a trap, the caller reads nothing more unless it catches what is
+;;; thrown.
+(defn written [(g graph/Graph) (order (ArrayList i32)) (a (dyn Allocator))] (-> i64)
+  (let [(mut doomed) (ArrayList::new [bool] a)
+        (mut seen) (ArrayList::new [i32] a)
+        (mut all) 0]
+    (extend-zeroed! (mut doomed) (graph/size g))
+    (for back (range 1 (+ (len order) 1))
+      (let [x (get order (- (len order) back))
+            op (graph/op g x)]
+        (when (and (>= all 0) (and (not (ir/pure? op)) (!= op ir/RESULT)))
+          (let [end (only-to? g x (mut doomed))
+                what (written-at g x (mut seen))]
+            (set! (mut doomed) (at x) end)
+            (cond (= what 0) 0
+                  end (do (set! all (| all graph/WRITES-THROWING)) 0)
+                  (< what 0) (do (set! all -1) 0)
+                  :else (do (set! all (| all what)) 0))))))
+    all))
+
+;;; Whether from control node `x` the only way on is to one that is `marked`, as
+;;; each trap is. Those after it have been looked at, but for what comes round a loop.
+(defn only-to? [(g graph/Graph) (x i32) (marked (mut (ArrayList bool)))] (-> bool)
+  (let [op (graph/op g x)
+        (mut ways) 0
+        (mut every) true
+        (mut e) (graph/first-use g x)]
+    (cond
+      (= op ir/TRAP) true
+      (or (= op ir/RETURN) (= op ir/TAILCALL)) false
+      :else
+        (do
+          (while (>= e 0)
+            (let [u (graph/user g e)
+                  to (graph/op g u)]
+              (when (and (not (ir/pure? to)) (!= to ir/RESULT)
+                         (or (= (graph/slot g e) 0) (= to ir/REGION) (= to ir/LOOP)))
+                (set! ways (+ ways 1))
+                (unless (and (get marked (at u)) (!= to ir/LOOP)) (set! every false))))
+            (set! e (graph/next-use g e)))
+          (and every (> ways 0))))))
 
 ;;; About how many instructions a node is.
 (defn weight [(g graph/Graph) (n i32)] (-> i64)
@@ -207,6 +358,10 @@
     (extend-zeroed! (mut seldom) n)
     (set! (.fits k) movable)
     (set! (.throws k) false)
+    (set! (.writes k) (written g order a))
+    (set! (.lets-go k) (^ (kept-from g a true) (: 0xFFFFFFFFFFFFFFFF u64)))
+    (set! (.sole out) (.sole g))
+    (set! (.unwritten out) (.unwritten g))
     (set! (.returns k) 0)
     (set! (.ints k) 99)
     (set! (.floats k) 99)
@@ -444,8 +599,10 @@
           (let [x (- 0 from-call)]
             (set! (mut (.thrown c)) i (get (.node c) (at (graph/input from x 0))))
             (set! (mut (.what c)) i (get (.node c) (at (graph/input from x 2))))))))
-    (for i (range 0 (/ (len (.quiet from)) 2))
-      (graph/routine-is! (mut g) (get (.quiet from) (* i 2)) (cast i64 (get (.quiet from) (+ (* i 2) 1)))))))
+    (for i (range 0 (/ (len (.quiet from)) 3))
+      (let [symbol (get (.quiet from) (* i 3))]
+        (graph/routine-is! (mut g) symbol (cast i64 (get (.quiet from) (+ (* i 3) 1))))
+        (graph/lets-go! (mut g) symbol (get (.quiet from) (+ (* i 3) 2)))))))
 
 (defn copy-new [(k (ptr Kept)) (a (dyn Allocator))] (-> Copy)
   (let [(mut place) (ArrayList::new [u32] a)]
@@ -463,6 +620,8 @@
     (for i (range 0 (len places)) (set! (mut (.place c)) (+ i 1) (cast u32 (+ i 1))))
     (for x (.signature from) (push! (mut (.signature g)) x))
     (copy-list! (mut (.passing g)) (.passing from))
+    (set! (.sole g) (.sole from))
+    (set! (.unwritten g) (.unwritten from))
     (for i (range 1 (.count from))
       (let [x (cast i32 i)]
         (cond (= (graph/op from x) ir/START) (set! (mut (.node c)) i (ir/start! (mut g)))
@@ -497,23 +656,8 @@
     (for back (range 1 (+ (len order) 1))
       (let [x (get order (- (len order) back))
             op (graph/op g x)]
-        (cond
-          (= op ir/TRAP) (do (set! (mut out) (at x) true) 0)
-          (or (ir/pure? op) (= op ir/RESULT) (= op ir/RETURN) (= op ir/TAILCALL) (get out (at x))) 0
-          :else
-            (let [(mut ways) 0
-                  (mut every) true
-                  (mut e) (graph/first-use g x)]
-              (while (>= e 0)
-                (let [u (graph/user g e)
-                      to (graph/op g u)]
-                  (when (and (not (ir/pure? to)) (!= to ir/RESULT)
-                             (or (= (graph/slot g e) 0) (= to ir/REGION) (= to ir/LOOP)))
-                    (set! ways (+ ways 1))
-                    (unless (and (get out (at u)) (!= to ir/LOOP)) (set! every false))))
-                (set! e (graph/next-use g e)))
-              (when (and every (> ways 0)) (set! (mut out) (at x) true))
-              0))))
+        (when (and (not (ir/pure? op)) (and (!= op ir/RESULT) (only-to? g x (mut out))))
+          (set! (mut out) (at x) true))))
     out))
 
 ;;; Whether call `call` passes what `k` takes and wants only what it gives, and
