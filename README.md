@@ -44,7 +44,8 @@ Mach-O objects for Cargo debug and release builds, including Rust unwind
 tables and source-level debug information for the direct backend. Use
 `SG_ONLY=1` to reject LLVM fallback. The [build and runtime measurements](rustc/bench/BROTLI.md)
 separate frontend work, optimization and emission, linking and the speed of
-the resulting Rust programs.
+the resulting Rust programs. The [Tokio and Turbopack comparison](rustc/bench/SCALE.md)
+covers clean builds, edits and the effect of explicit ThinLTO.
 
 ## The DSLs
 
