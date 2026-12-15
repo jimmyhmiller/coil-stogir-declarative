@@ -461,13 +461,87 @@ fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
   packed-loops = packed-loops + 1
 }
 
-# When lanes start afresh the last group can overlap its predecessor
-# and still compute identical values. An update of existing outputs
-# instead resumes the scalar loop at the first unfinished element.
-fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node) {
+# A short forward dependence in a word dot product can be delayed
+# until the rest of the row has been accumulated. Require one input
+# shared by all columns and one advancing with the output.
+fn coupled(row: Block) -> Node {
+  if lane-sum.float or lane-reads.len != 2 or
+     (any p in users(row.head): p is PHI and p != across) { return none }
+  let x = word-value(lane-sum.in(2))
+  if not (x is ADD) { return none }
+  let term = if word-value(x.in(0)) == lane-sum then word-value(x.in(1))
+             else if word-value(x.in(1)) == lane-sum then word-value(x.in(0)) else none
+  if term == none or not (term is MUL) { return none }
+  let a = word-value(term.in(0))
+  let b = word-value(term.in(1))
+  if not (a is LOAD and b is LOAD) or a.bits != 32 or b.bits != 32 or a.consecutive == b.consecutive { return none }
+  if a.consecutive then a else b
+}
+
+fn constant(n: Int) -> Node = ir.make-const!(mut graph, ir.T-PTR, word(n))
+
+# The output starts d words after an input row. With row stride at
+# least eight words, 1 <= d < 8 makes that the only row where a store
+# can feed a later lane of this group. Earlier groups are already
+# complete. Exclude a self-dependence and partial-word overlap.
+fn conflict(row: Block, s: Node, depth: Node) -> Node {
+  let r = coupled(row)
+  if r == none { return none }
+  let stride = delta(r.in(1), row)
+  if stride == none or stride == along { return none }
+  let zero = constant(0)
+  let dst = at(s.in(1), row, zero, zero)
+  let src = at(r.in(1), row, zero, zero)
+  let distance = ir.sub!(mut graph, ir.T-PTR, dst, src)
+  let room = ir.ule!(mut graph, constant(32), stride)
+  # Even a rejected loop may have zero stride. Keep the divisor
+  # nonzero independently of the placement of the other guards.
+  let by = ir.cond!(mut graph, ir.T-PTR, room, stride, constant(32))
+  let line = ir.udiv!(mut graph, ir.T-PTR, distance, by)
+  let off = ir.sub!(mut graph, ir.T-PTR, distance, ir.mul!(mut graph, ir.T-PTR, line, by))
+  let aligned = ir.eq!(mut graph, ir.and!(mut graph, ir.T-PTR, off, constant(3)), zero)
+  let near = ir.ult!(mut graph, ir.sub!(mut graph, ir.T-PTR, off, constant(4)), constant(28))
+  let valid = ir.and!(mut graph, ir.T-BOOL, room, ir.and!(mut graph, ir.T-BOOL, aligned, near))
+  grow-nodes()
+  ir.cond!(mut graph, ir.T-PTR, valid, line, depth)
+}
+
+# The vector stores have published all independent terms. Revisit the
+# omitted term in column order. The first d reads precede this group.
+# Each later read sees the completed value d columns earlier.
+fn finish(row: Block, c: Node, j: Node, line: Node, dst: Node) -> Node {
+  let r = first x in lane-reads: x.consecutive
+  let other = first x in lane-reads: not x.consecutive
+  let a = at(other.in(1), row, j, line)
+  let b = at(r.in(1), row, j, line)
+  let factor = ir.load-node!(mut graph, ir.T-U32, word(0), c, a)
+  let l = ir.loop!(mut graph, 2)
+  let off = ir.phi!(mut graph, ir.T-PTR, l, 2)
+  let src = ir.add!(mut graph, ir.T-PTR, b, off)
+  let target = ir.add!(mut graph, ir.T-PTR, dst, off)
+  let value = ir.load-node!(mut graph, ir.T-U32, word(0), l, src)
+  let part = ir.load-node!(mut graph, ir.T-U32, word(0), value, target)
+  let product = ir.mul!(mut graph, ir.T-U32, factor, value)
+  let store = ir.store-node!(mut graph, word(0), part, target, ir.add!(mut graph, ir.T-U32, part, product))
+  let step = ir.add!(mut graph, ir.T-PTR, off, constant(4))
+  let branch = ir.if!(mut graph, store, ir.ne!(mut graph, step, constant(32)))
+  set-input(l, 0, factor)
+  set-input(l, 1, ir.true!(mut graph, branch))
+  set-input(off, 1, constant(0))
+  set-input(off, 2, step)
+  grow-nodes()
+  ir.false!(mut graph, branch)
+}
+
+# A last group can overlap its predecessor for independent fresh
+# outputs. Updates and dependent outputs must resume at the first
+# unfinished column. Return the phi receiving the original zero so
+# that a second version sees only guard failures, never a scalar tail.
+fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node, line: Node, incoming: Node) -> Node {
   let width = row.head.in(1).in(0).in(1).in(1)
   let depth = h.head.in(1).in(0).in(1).in(1)
   let prior = h.head.in(0) is LOAD
+  let ordered = prior or line != none
   let start = if prior then h.head.in(0).in(0) else h.head.in(0)
   let enter = start.in(0).in(1)
   let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
@@ -482,7 +556,7 @@ fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node) {
   # With room for one vector but not two, load and store the first
   # and last vectors of the row. Both seeds are read before either
   # store. A single wide load of eight halfwords needs a full group.
-  if not (any r in lane-reads: r.consecutive and r.bits == 16) {
+  if line == none and not (any r in lane-reads: r.consecutive and r.bits == 16) {
     let half = ir.make-const!(mut graph, ir.T-PTR, if wide then word(2) else word(4))
     enough = ir.ule!(mut graph, half, width)
     let scale = ir.make-const!(mut graph, ir.T-PTR, if wide then word(3) else word(2))
@@ -492,7 +566,8 @@ fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node) {
   }
   let active = ir.and!(mut graph, ir.T-BOOL, enter, ir.ne!(mut graph, depth, zero))
   let ok = ir.and!(mut graph, ir.T-BOOL, safe, ir.and!(mut graph, ir.T-BOOL, enough, active))
-  let branch = ir.if!(mut graph, row.head.in(0), ok)
+  let entry = incoming.in(0)
+  let branch = ir.if!(mut graph, entry.in(0), ok)
   let group = ir.loop!(mut graph, 2)
   let j = ir.phi!(mut graph, ir.T-PTR, group, 2)
   let inner = ir.loop!(mut graph, 2)
@@ -507,7 +582,17 @@ fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node) {
   let first-lo = if prior then ir.load-node!(mut graph, ir.T-V128, word(0), group, dst) else splat(word-value(lane-sum.in(1)))
   let first-hi = if prior then ir.load-node!(mut graph, ir.T-V128, word(0), first-lo, high) else first-lo
   var c = inner
-  for r in lane-reads { c = read(c, r, address(r.in(1), row, j, k), gap) }
+  for r in lane-reads {
+    let addr = address(r.in(1), row, j, k)
+    if line != none and not r.consecutive {
+      let value = ir.load-node!(mut graph, ir.T-U32, word(0), c, addr)
+      let skip = ir.eq!(mut graph, k, line)
+      let chosen = ir.cond!(mut graph, ir.T-U32, skip, ir.make-const!(mut graph, ir.T-U32, word(0)), value)
+      r.lower-half = ir.vsplat32!(mut graph, ir.bitcast!(mut graph, ir.T-F32, chosen))
+      r.upper-half = r.lower-half
+      c = value
+    } else { c = read(c, r, addr, gap) }
+  }
   let a = vector(lane-sum.in(2), false)
   let b = vector(lane-sum.in(2), true)
   let next = ir.add!(mut graph, ir.T-PTR, k, one)
@@ -515,13 +600,15 @@ fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node) {
   let first = ir.store-node!(mut graph, word(0), ir.false!(mut graph, more), dst, a)
   let second = ir.store-node!(mut graph, word(0), first, high, b)
   let step = ir.add!(mut graph, ir.T-PTR, j, lanes)
-  let index = if prior then step else ir.cond!(mut graph, ir.T-PTR, ir.ult!(mut graph, step, last), step, last)
-  let again = ir.if!(mut graph, second, if prior then ir.ule!(mut graph, step, last) else ir.ne!(mut graph, j, last))
+  let after = if line == none then second else finish(row, second, j, line, dst)
+  let index = if ordered then step else ir.cond!(mut graph, ir.T-PTR, ir.ult!(mut graph, step, last), step, last)
+  let again = ir.if!(mut graph, after, if ordered then ir.ule!(mut graph, step, last) else ir.ne!(mut graph, j, last))
   let join = ir.region!(mut graph, 2)
   grow-nodes()
   loops.follow(out, join)
   set-input(join, 0, out)
-  if prior {
+  var scalar = incoming
+  if ordered {
     let tail = ir.if!(mut graph, ir.false!(mut graph, again), ir.ult!(mut graph, step, width))
     let resume = ir.region!(mut graph, 2)
     let from = ir.phi!(mut graph, ir.T-PTR, resume, 2)
@@ -529,12 +616,13 @@ fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node) {
     set-input(resume, 1, ir.true!(mut graph, tail))
     set-input(from, 1, zero)
     set-input(from, 2, step)
-    set-input(row.head, 0, resume)
-    set-input(across, 1, from)
+    set-input(entry, 0, resume)
+    set-input(incoming, 1, from)
+    scalar = from
     set-input(join, 1, ir.false!(mut graph, tail))
   } else {
     set-input(join, 1, ir.false!(mut graph, again))
-    set-input(row.head, 0, ir.false!(mut graph, branch))
+    set-input(entry, 0, ir.false!(mut graph, branch))
   }
   set-input(group, 0, ir.true!(mut graph, branch))
   set-input(group, 1, ir.true!(mut graph, again))
@@ -550,4 +638,5 @@ fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node) {
   set-input(hi, 2, b)
   grow-nodes()
   packed-loops = packed-loops + 1
+  scalar
 }
