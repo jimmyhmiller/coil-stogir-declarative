@@ -60,6 +60,7 @@
 ;;;   4 C library routines   5 flags tested by diamonds   6 switches of many
 ;;;   or every case   7 switches on a flag   8 loops over an object
 ;;;   9 checked sums and differences   10 narrow values against constants
+;;;   11 loops that fill
 (def without (var-static i64 0))
 (defn shape? [(bit i64)] (-> bool) (= (& (get without) (<< 1 bit)) 0))
 
@@ -409,6 +410,7 @@
           ; start, which a function that may leave early is written to avoid.
           (= choice 23) (push! (mut (.env r)) (if (.early r) (arithmetic! (mut r)) (reserve! (mut r))))
           (= choice 26) (block! (mut r))
+          (and (= choice 27) (.linked r) (shape? 11) (= (below! (mut r) 2) 0)) (fill-loop! (mut r))
           (and (or (= choice 27) (and (= choice 28) (not (.linked r)))) (shape? 2)) (array-loop! (mut r))
           (and (or (= choice 28) (= choice 29)) (.linked r) (shape? 3)) (pair! (mut r))
           (and (= choice 30) (shape? 4)) (routine! (mut r))
@@ -768,6 +770,52 @@
                    (set! (.control r) node)
                    (ir/result! (mut (.g r)) t 0 node)))))))
 
+;;; A loop that only writes the same bytes at one address after another: while
+;;; (i < n) a[i++] = v, or do a[i++] = v while (i < n) or while (i != n), or the
+;;; same with the address itself what is stepped. What counted is read after it.
+(defn fill-loop! [(r (mut Gen))] (-> void)
+  (let [size (<< 1 (below! (mut r) 4))
+        st (cast i32 (cond (= size 1) ir/T-U8 (= size 2) ir/T-U16 (= size 4) ir/T-U32 :else ir/T-U64))
+        W (cast i32 ir/T-PTR)
+        how (below! (mut r) 4)
+        base (ir/const! (mut (.g r)) W (+ (.memory r) (cast u64 (below! (mut r) (- 256 (* 17 size))))))
+        ; At most 16 rounds; where the test is of not being there yet, at least one.
+        count (let [n (ir/and! (mut (.g r)) W (as-counter! (mut r) (pick! (mut r))) (ir/const! (mut (.g r)) W 15))]
+                (if (>= how 2) (ir/add! (mut (.g r)) W n (ir/const! (mut (.g r)) W 1)) n))
+        stepped (= how 3)
+        start (if stepped base
+                  (if (= how 2) (ir/const! (mut (.g r)) W 0) (ir/const! (mut (.g r)) W (cast u64 (below! (mut r) 3)))))
+        bytes (if (= size 1) count (ir/mul! (mut (.g r)) W count (ir/const! (mut (.g r)) W (cast u64 size))))
+        end (if stepped (ir/add! (mut (.g r)) W base bytes) count)
+        pace (ir/const! (mut (.g r)) W (cast u64 (if stepped size 1)))
+        v (if (and (= size 1) (= (below! (mut r) 2) 0))
+              (fitted! (mut r) st (pick! (mut r)))
+              (ir/const! (mut (.g r)) st
+                         (let [b (cast u64 (get [0 255 90] (below! (mut r) 3)))
+                               all (primitive/imul b (: 0x0101010101010101 u64))]
+                           (if (= size 8) all (& all (- (<< (: 1 u64) (cast u64 (* 8 size))) 1))))))
+        head (ir/loop! (mut (.g r)) 2)
+        i (ir/phi! (mut (.g r)) W head 2)
+        top (= how 0)
+        early (if top (ir/if! (mut (.g r)) head (ir/ult! (mut (.g r)) i end)) (: 0 i32))
+        at (cond stepped i
+                 (= size 1) (ir/add! (mut (.g r)) W base i)
+                 :else (ir/add! (mut (.g r)) W base (ir/mul! (mut (.g r)) W i (ir/const! (mut (.g r)) W (cast u64 size)))))
+        store (ir/store-node! (mut (.g r)) 0 (if top (ir/true! (mut (.g r)) early) head) at v)
+        next (ir/add! (mut (.g r)) W i pace)
+        late (cond top (: 0 i32)
+                   (= how 1) (ir/if! (mut (.g r)) store (ir/ult! (mut (.g r)) next end))
+                   :else (ir/if! (mut (.g r)) store (ir/ne! (mut (.g r)) next end)))]
+    (graph/set-input! (mut (.g r)) head 0 (.control r))
+    (graph/set-input! (mut (.g r)) head 1 (if top store (ir/true! (mut (.g r)) late)))
+    (graph/set-input! (mut (.g r)) i 1 start)
+    (graph/set-input! (mut (.g r)) i 2 next)
+    (set! (.control r) (ir/false! (mut (.g r)) (if top early late)))
+    (let [left (ir/sub! (mut (.g r)) W i (if stepped base (ir/const! (mut (.g r)) W 0)))]
+      (push! (mut (.env r))
+             (if (< (ir/type-bits (.type r)) 64) (ir/trunc! (mut (.g r)) (.type r) left)
+                 (if (= (.type r) W) left (ir/bitcast! (mut (.g r)) (.type r) left)))))))
+
 ;;; The memory at ADDRESS read as T, as a value of the program's type.
 (defn read-at! [(r (mut Gen)) (t i32) (address i32) (volatile u64)] (-> i32)
   (let [v (ir/load-node! (mut (.g r)) t volatile (.control r) address)]
@@ -962,13 +1010,28 @@
           (graph/set-input! (mut (.g r)) v 2 result)
           (graph/set-input! (mut (.g r)) (ir/return! (mut (.g r)) meet 1) 1 v)))))
 
-;;; A trap on a path that is never taken: a value's low bit is never 2.
+;;; A trap on a path that is never taken: a value's low bit is never 2, and no
+;;; square is 2 more than a multiple of 4, which is not seen as such.
 (defn trap! [(r (mut Gen))] (-> void)
   (let [t (.type r)
-        never (ir/eq! (mut (.g r)) (ir/and! (mut (.g r)) t (pick! (mut r)) (ir/const! (mut (.g r)) t 1))
-                      (ir/const! (mut (.g r)) t 2))
+        x (pick! (mut r))
+        never (if (= (below! (mut r) 2) 0)
+                  (ir/eq! (mut (.g r)) (ir/and! (mut (.g r)) t x (ir/const! (mut (.g r)) t 1)) (ir/const! (mut (.g r)) t 2))
+                  (ir/eq! (mut (.g r)) (ir/and! (mut (.g r)) t (ir/mul! (mut (.g r)) t x x) (ir/const! (mut (.g r)) t 3))
+                          (ir/const! (mut (.g r)) t 2)))
         branch (ir/if! (mut (.g r)) (.control r) never)]
-    (ir/trap! (mut (.g r)) (ir/true! (mut (.g r)) branch))
+    ; Mostly something is called first, as to report an error: a seldom taken way.
+    (let [away (ir/true! (mut (.g r)) branch)]
+      (if (= (below! (mut r) 4) 0)
+          (ir/trap! (mut (.g r)) away)
+          (let [narrow (< (ir/type-bits t) 64)
+                target (ir/const! (mut (.g r)) ir/T-PTR
+                                  (if narrow (primitive/cast u64 (primitive/cast (ptr i8) (fnptr-of helper1-32)))
+                                      (primitive/cast u64 (primitive/cast (ptr i8) (fnptr-of helper1)))))
+                node (ir/call-node! (mut (.g r)) 0 away target 1)]
+            (graph/set-input! (mut (.g r)) node 2 (pick! (mut r)))
+            (graph/cold! (mut (.g r)) away)
+            (ir/trap! (mut (.g r)) node))))
     (set! (.control r) (ir/false! (mut (.g r)) branch))))
 
 ;;; for (i = 0; i < small; i++) { … }, with two values carried round.
@@ -1150,8 +1213,13 @@
                   target (ir/const! (mut (.g r)) ir/T-PTR
                                     (if narrow (primitive/cast u64 (primitive/cast (ptr i8) (fnptr-of helper1-32)))
                                         (primitive/cast u64 (primitive/cast (ptr i8) (fnptr-of helper1)))))
-                  node (ir/tailcall! (mut (.g r)) type 0 (.control r) target 1)]
-              (graph/set-input! (mut (.g r)) node 2 result))
+                  returned (= (% seed 8) 5)
+                  node (if returned (ir/call-node! (mut (.g r)) 0 (.control r) target 1)
+                           (ir/tailcall! (mut (.g r)) type 0 (.control r) target 1))]
+              (graph/set-input! (mut (.g r)) node 2 result)
+              ; Or by returning what one called in the ordinary way gave back.
+              (when returned
+                (graph/set-input! (mut (.g r)) (ir/return! (mut (.g r)) node 1) 1 (ir/result! (mut (.g r)) type 0 node))))
           :else (graph/set-input! (mut (.g r)) (ir/return! (mut (.g r)) (.control r) 1) 1 result))))
     (free! (mut (.env r)))
     (.g r)))

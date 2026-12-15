@@ -1,0 +1,214 @@
+# A load of what is already in a register on the ways that lead to it. Going
+# back from the load, each way comes to where its address was last read or
+# written, or to what may have written it. Where every way comes to the value,
+# the load is that value, with a phi where ways meet. Where all but a seldom
+# taken way do, the load is made on that way alone: only there, and only where
+# every way on leads to the load, so that nothing is read that was not.
+pass in unit
+use cfg as cfg
+use forward as forward
+
+column looked: Block -> Int            # the load a block was last looked at for
+column given: Block -> Node            # what is at the address at its end, where the block says,
+column stopped: Block -> Bool          # whether something in it may have written there since,
+column passes: Block -> Bool           # and whether nothing in it keeps what follows from being reached
+column known: Block -> Bool            # whether what is at the address is known at its end
+column top-value: Block -> Node        # what it is where the block starts, once made
+column top-made: Block -> Int
+state looking: Int
+state around: [Block]                  # the blocks between the load and where its value is known
+state own: Block                       # the load's own
+state above-passes: Bool               # whether nothing before the load in it keeps the load from being reached
+state budget: Int
+tally reloads: Int
+
+fn found?() -> Bool = reloads > 0
+
+fn deeper(a: Block, b: Block) -> Block = if a.dom-depth >= b.dom-depth then a else b
+
+# The block from which on `n` can be computed; `none` if that takes long to tell.
+fn home(n: Node, deep: Int) -> Block {
+  if n is CONST or n is SYMBOL or n is EXTERN or n is SLOT or n is PARAM { return cfg.entry() }
+  if n is PHI or n is RESULT { return n.in(0).block-of }
+  if cfg.control?(n) { return n.block-of }
+  if deep == 0 { return none }
+  var at = cfg.entry()
+  for i in inputs(n) {
+    if i != none {
+      let b = home(i, deep - 1)
+      if b == none { return none }
+      at = deeper(at, b)
+    }
+  }
+  at
+}
+
+fn fits?(v: Node, l: Node) -> Bool = v.type == l.type or (v.bits == l.bits and not v.float and not l.float)
+
+# What the code of block `b` before `from-here` says of the memory `l` reads.
+fn look(b: Block, from-here: Node, l: Node) {
+  b.looked = looking
+  b.given = none
+  b.stopped = false
+  b.passes = true
+  b.known = true
+  var c = from-here
+  while not cfg.head?(c) {
+    budget = budget - 1
+    if (c is LOAD or c is STORE) and c.payload == 0 {
+      let v = if c is LOAD then c else c.in(2)
+      if c.in(1) == l.in(1) and fits?(v, l) {
+        b.given = v
+        return
+      }
+      if c is STORE and not forward.apart?(c.in(1), type-bytes(v.type), l.in(1), l) {
+        b.stopped = true
+        return
+      }
+    } else if cfg.chain?(c) {
+      if (forward.clobbers?(c) or c is LOAD or c is STORE) and not forward.private?(forward.base(l.in(1))) {
+        b.stopped = true
+        return
+      }
+      b.passes = false
+    }
+    c = c.in(0)
+  }
+}
+
+# Whether every way on from where block `b` starts comes to the load, with
+# nothing on it that might write what it reads, or stop.
+fn leads?(b: Block) -> Bool {
+  var at = b
+  var steps = 8
+  while at != own {
+    if steps == 0 or at.looked != looking or at.given != none or at.stopped or not at.passes or at.succs.len != 1 { return false }
+    at = at.succs[0]
+    steps = steps - 1
+  }
+  above-passes
+}
+
+# Whether making the load at the ends of the ways into `b` that lack it is
+# worth it: some other way, taken as often, then needs none.
+fn worth?(b: Block) -> Bool {
+  var lacking = 0
+  var often = 0
+  var depth = -1
+  var saved = -1
+  for p in b.preds {
+    if p.known {
+      if not p.cold or b.cold { saved = max(saved, p.loop-depth) }
+    } else {
+      lacking = lacking + 1
+      if not p.cold or b.cold {
+        often = often + 1
+        depth = max(depth, p.loop-depth)
+      }
+    }
+  }
+  lacking <= 3 and often <= 1 and saved >= 0 and saved >= depth
+}
+
+fn enters-known?(b: Block) -> Bool = (all p in b.preds: p.known) or (b.preds.len > 1 and leads?(b) and worth?(b))
+
+# The value at the end of block `b`.
+fn at-end(b: Block, l: Node) -> Node =
+  if b.given != none then (if b.given.type == l.type then b.given else ir.bitcast!(mut graph, l.type, b.given)) else at-top(b, l)
+
+fn at-top(b: Block, l: Node) -> Node {
+  if b.top-made == looking { return b.top-value }
+  if b.preds.len == 1 {
+    let v = at-end(b.preds[0], l)
+    b.top-made = looking
+    b.top-value = v
+    return v
+  }
+  let phi = ir.phi!(mut graph, l.type, b.head, b.preds.len)
+  grow-nodes()
+  b.top-made = looking
+  b.top-value = phi
+  for i in 0..b.preds.len {
+    let p = b.preds[i]
+    if p.known { set-input(phi, i + 1, at-end(p, l)) } else {
+      let made = ir.load-node!(mut graph, l.type, word(0), b.head.in(i), l.in(1))
+      grow-nodes()
+      made.block-of = p
+      p.last = made
+      set-input(b.head, i, made)
+      set-input(phi, i + 1, made)
+    }
+  }
+  phi
+}
+
+# Looks at the blocks `b` is entered from.
+fn approach(b: Block, start: Block, l: Node) {
+  for p in b.preds {
+    if p.looked != looking {
+      look(p, if cfg.end?(p.last) then p.last.in(0) else p.last, l)
+      if p.given == none and not p.stopped {
+        if p == start or p.preds.len == 0 { p.stopped = true } else { around.push(p) }
+      }
+      if p.stopped { p.known = false }
+    }
+  }
+}
+
+fn carry(l: Node) {
+  # The address is one node wherever it is computed: something else has to
+  # read or write there.
+  if not (any u in users(l.in(1)): u != l and ((u is LOAD and u.payload == 0) or (u is STORE and u.in(1) == l.in(1) and u.payload == 0))) { return }
+  let start = home(l.in(1), 6)
+  own = l.block-of
+  if start == none or start == own { return }
+  looking = looking + 1
+  budget = 400
+  look(own, l.in(0), l)
+  if own.given != none or own.stopped { return }
+  above-passes = own.passes
+  # Where the load is in a loop its block is come to again, from its end: the
+  # load itself is then what is known there, unless something after it writes.
+  own.looked = 0
+  around.clear()
+  approach(own, start, l)
+  var i = 0
+  while i < around.len {
+    approach(around[i], start, l)
+    if around.len > 64 or budget < 0 { return }
+    i = i + 1
+  }
+  # Known until shown not to be: what goes round a loop is known at its start
+  # if it is on the way in and nothing in it writes there.
+  var changed = true
+  while changed {
+    changed = false
+    for b in around {
+      if b.known and not enters-known?(b) {
+        b.known = false
+        changed = true
+      }
+    }
+  }
+  if not enters-known?(own) { return }
+  from(l)
+  let v = at-top(own, l)
+  grow-nodes()
+  if own.last == l { own.last = l.in(0) }
+  forward.replace(l, v)
+  from(none)
+  reloads = reloads + 1
+}
+
+fn run() {
+  reloads = 0
+  if not cfg.on?(53) or not cfg.on?(10) or debugging { return }
+  for i in reverse 0..post.len {
+    var c = cfg.follower(post[i].head)
+    while c != none and cfg.chain?(c) {
+      let next = cfg.follower(c)
+      if c is LOAD and c.payload == 0 { carry(c) }
+      c = next
+    }
+  }
+}

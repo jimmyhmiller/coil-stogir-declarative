@@ -1,7 +1,8 @@
 # Bits taken out of a value that was put together from others are taken out of
 # the one they came from: a byte of `a | b << 8` is `a` or `b`. Small records
 # held in one integer (backend/promote.pass, and what calls pass in registers)
-# are read back field by field this way, without being built.
+# are read back field by field this way, without being built. And bits taken
+# from one value and put together as they were in it are that value's.
 pass in unit
 use cfg as cfg
 
@@ -122,6 +123,138 @@ fn reduce(n: Node, v: Node, up: Int, want: Word) {
   settle(n, y)
 }
 
+# What a tree of ORs puts together: each part is some bits of a value, where
+# the tree has them.
+state part-of: [Node]                 # the value,
+state part-up: [Int]                  # how far up the tree's value its lowest bit is (less than 0: shifted out),
+state part-low: [Int]                 # and the bits of the tree's value that are from it: from here
+state part-high: [Int]                # to before here
+
+# A mask of one run of ones: where it starts, or -1.
+fn run-start(m: Word) -> Int {
+  if m == word(0) { return -1 }
+  let k = lowest-bit(m)
+  let top = m >> word(k)
+  if (top & (top + word(1))) == word(0) { k } else { -1 }
+}
+
+# Notes the parts of `v`, whose lowest bit is `up` up the tree's value and of
+# which only the bits from `lo` to before `hi` there count. False if there
+# are too many.
+fn gather(v: Node, up: Int, lo: Int, hi: Int, top: Bool) -> Bool {
+  let l = max(lo, up)
+  let h = min(hi, up + v.bits)
+  if h <= l or (v is CONST and v.payload == word(0)) { return true }
+  if part-of.len >= 12 { return false }
+  if v is OR and (top or v.uses == 1) { return gather(v.in(0), up, l, h, false) and gather(v.in(1), up, l, h, false) }
+  if (v is ZEXT or v is TRUNC or v is BITCAST) and whole?(v.in(0)) { return gather(v.in(0), up, l, h, false) }
+  if v is SHL and shift-count(v) >= 0 { return gather(v.in(0), up + shift-count(v), l, h, false) }
+  if v is SHR and shift-count(v) >= 0 { return gather(v.in(0), up - shift-count(v), l, h, false) }
+  if v is AND and v.in(1) is CONST {
+    let m = v.in(1).payload & low(v.bits)
+    let k = run-start(m)
+    if k >= 0 { return gather(v.in(0), up, max(l, up + k), min(h, up + highest-bit(m) + 1), false) }
+  }
+  part-of.push(v)
+  part-up.push(up)
+  part-low.push(l)
+  part-high.push(h)
+  true
+}
+
+# Whether `n` is part of a larger tree, which is gathered whole instead.
+fn inside?(n: Node, depth: Int) -> Bool {
+  if n.uses != 1 or depth >= 8 { return false }
+  for u in users(n) {
+    if u is OR { return true }
+    if u is SHL or u is SHR or u is ZEXT or u is TRUNC or u is AND { return inside?(u, depth + 1) }
+  }
+  false
+}
+
+# Part `i` as a value of `root`'s type.
+fn part(i: Int, root: Node) -> Node {
+  var v = part-of[i]
+  let up = part-up[i]
+  let t = root.type
+  let all = part-low[i] <= max(up, 0) and part-high[i] >= min(root.bits, up + v.bits)
+  if up < 0 { v = ir.shr!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, word(0 - up))) }
+  if v.bits > root.bits { v = ir.trunc!(mut graph, t, v) }
+  else if v.bits < root.bits { v = ir.zext!(mut graph, t, v) }
+  else if v.type != t { v = ir.bitcast!(mut graph, t, v) }
+  if up > 0 { v = ir.shl!(mut graph, t, v, ir.make-const!(mut graph, t, word(up))) }
+  if not all { v = ir.and!(mut graph, t, v, ir.make-const!(mut graph, t, low(part-high[i]) & (low(part-low[i]) ^ word(-1)))) }
+  v
+}
+
+# `root` becomes its parts put together again.
+fn put-together(root: Node) {
+  from(root)
+  var v = part(0, root)
+  for i in 1..part-of.len { v = ir.or!(mut graph, root.type, v, part(i, root)) }
+  from(none)
+  let a = root.in(0)
+  let b = root.in(1)
+  settle(root, v)
+  if not root.dead and root.uses == 0 { drop(root) }
+  fall(a)
+  fall(b)
+}
+
+# What nothing reads any more goes, and so on to what it read.
+fn fall(n: Node) {
+  if n == none or n.dead or n.uses > 0 or not n.pure { return }
+  let a = if n.arity > 0 then n.in(0) else none
+  let b = if n.arity > 1 then n.in(1) else none
+  drop(n)
+  fall(a)
+  fall(b)
+}
+
+fn forget-part(i: Int) {
+  let last = part-of.len - 1
+  part-of[i] = part-of[last]
+  part-up[i] = part-up[last]
+  part-low[i] = part-low[last]
+  part-high[i] = part-high[last]
+  part-of.pop()
+  part-up.pop()
+  part-low.pop()
+  part-high.pop()
+}
+
+fn part-count() -> Int = part-of.len
+
+fn parts?(root: Node) -> Bool {
+  part-of.clear()
+  part-up.clear()
+  part-low.clear()
+  part-high.clear()
+  gather(root, 0, 0, root.bits, true) and part-of.len > 0
+}
+
+# Parts that are neighbouring bits of one value, and neighbours in the tree's
+# value in the same way, are one part.
+fn rejoin(root: Node) {
+  if not parts?(root) { return }
+  var fewer = false
+  var i = 0
+  while i < part-of.len {
+    var j = i + 1
+    while j < part-of.len {
+      if part-of[i] == part-of[j] and part-up[i] == part-up[j] and part-low[i] <= part-high[j] and part-low[j] <= part-high[i] {
+        part-low[i] = min(part-low[i], part-low[j])
+        part-high[i] = max(part-high[i], part-high[j])
+        forget-part(j)
+        fewer = true
+        j = i + 1
+      } else { j = j + 1 }
+    }
+    i = i + 1
+  }
+  if fewer { put-together(root) }
+}
+
 # Returns how many values were found elsewhere.
 fn run() -> Int {
   if not cfg.on?(11) or debugging { return 0 }
@@ -132,6 +265,7 @@ fn run() -> Int {
       else if n is AND and n.in(1) is CONST { reduce(n, n.in(0), 0, n.in(1).payload & low(n.bits)) }
       else if n is ZEXT and whole?(n.in(0)) { reduce(n, n.in(0), 0, low(n.in(0).bits)) }
       else if n is SHR and shift-count(n) > 0 { reduce(n, n.in(0), shift-count(n), low(n.bits - shift-count(n))) }
+      else if n is OR and not inside?(n, 0) { rejoin(n) }
     }
   }
   untangled - before
