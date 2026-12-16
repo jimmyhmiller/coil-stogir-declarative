@@ -10,6 +10,7 @@ state across: Node                    # the counter that varies across lanes
 state along: Node                     # shared inner counter, if there is one
 state lane-sum: Node                  # the scalar recurrence
 state lane-reads: [Node]
+state group-size: Int                 # terms per horizontal reduction step
 column consecutive: Node -> Bool
 column lower-half: Node -> Node
 column upper-half: Node -> Node
@@ -61,6 +62,7 @@ fn stream(addr: Node, row: Block, scale: Int) -> Int {
   if not (addr is ADD) { return -1 }
   for k in 0..2 {
     let shift = addr.in(k)
+    if scale == 0 and invariant?(addr.in(1 - k), row) { return axes(shift, row, 6) }
     if shift is SHL and shift.in(1) is CONST and shift.in(1).payload == word(scale) and invariant?(addr.in(1 - k), row) {
       return axes(shift.in(0), row, 6)
     }
@@ -120,9 +122,10 @@ fn sources(first: Node, l: Node, result: Node, row: Block) -> Int {
     if not (next is LOAD) or next.float != result.float { return -1 }
     if result.float {
       if next.type != result.type { return -1 }
-    } else if next.bits != 16 and next.bits != 32 { return -1 }
-    let dir = stream(next.in(1), row, if next.bits == 16 then 1 else if next.bits == 32 then 2 else 3)
-    if dir < 0 { return -1 }
+    } else if next.bits != 16 and next.bits != 32 and not (along == none and next.bits == 8) { return -1 }
+    let scale = if next.bits == 8 then 0 else if next.bits == 16 then 1 else if next.bits == 32 then 2 else 3
+    let dir = stream(next.in(1), row, scale)
+    if dir < 0 or (next.bits == 8 and dir != 1) { return -1 }
     directions = directions | dir
     next.consecutive = (dir & 1) != 0
     lane-reads.push(next)
@@ -176,6 +179,28 @@ fn matches?(row: Block, h: Block, s: Node, done: Node) -> Bool {
   sources(first, l, result, row) == 3 and expression?(lane-sum.in(2))
 }
 
+fn byte-input?(x: Node) -> Bool {
+  (x is ZEXT or x is SEXT) and x.in(0).bits == 8 and (any r in lane-reads: r == x.in(0))
+}
+
+# Compare the same zero-extended bytes used in both subtractions.
+# The order on ties does not matter. A signed byte difference, or a
+# difference of the opposite sign, cannot use the unsigned SAD.
+fn byte-summand?(x: Node) -> Bool {
+  if x.bits < 32 or x.float { return false }
+  if byte-input?(x) { return true }
+  if x is MUL { return byte-input?(word-value(x.in(0))) and byte-input?(word-value(x.in(1))) }
+  if not (x is COND) { return false }
+  let test = x.in(0)
+  if not (test is ULT or test is LT or test is ULE or test is LE) { return false }
+  let a = test.in(0)
+  let b = test.in(1)
+  if not (a is ZEXT and b is ZEXT and byte-input?(a) and byte-input?(b)) { return false }
+  let yes = word-value(x.in(1))
+  let no = word-value(x.in(2))
+  yes is SUB and no is SUB and yes.in(0) == b and yes.in(1) == a and no.in(0) == a and no.in(1) == b
+}
+
 # One output, with a single use of its previous low word as an
 # addend. This admits reassociation modulo 2^32. No floating-point
 # operation or second use of the recurrence can enter the term.
@@ -205,8 +230,16 @@ fn summand(h: Block, s: Node) -> Node {
        not ((update is SEXT or update is ZEXT) and update.in(0).bits == 32) { return none }
   } else if word-value(s.in(2)) != add { return none }
   if sources(if s == none then last else s.in(0), l, lane-sum, h) != 1 { return none }
+  let bytes = any r in lane-reads: r.bits == 8
+  if bytes and (any r in lane-reads: r.bits != 8) { return none }
+  group-size = if bytes then 16 else 8
   for i in 0..2 {
-    if word-value(add.in(i)) == lane-sum and expression?(add.in(1 - i)) { return add.in(1 - i) }
+    if word-value(add.in(i)) == lane-sum {
+      let term = word-value(add.in(1 - i))
+      if bytes {
+        if byte-summand?(term) { return term }
+      } else if expression?(term) { return term }
+    }
   }
   none
 }
@@ -371,23 +404,52 @@ fn prefix(h: Block, dst: Node, base: Node, n: Node) -> Node {
     if r.consecutive {
       let first = at(r.in(1), h, base, none)
       let delta = ir.sub!(mut graph, ir.T-PTR, dst, first)
-      let shift = ir.make-const!(mut graph, ir.T-PTR, if r.bits == 16 then word(1) else word(2))
-      let room = ir.shr!(mut graph, ir.T-PTR, delta, shift)
+      let room = if r.bits == 8 then delta else ir.shr!(mut graph, ir.T-PTR, delta, constant(if r.bits == 16 then 1 else 2))
       let limit = ir.cond!(mut graph, ir.T-PTR, ir.ule!(mut graph, delta, max), room, zero)
       count = ir.cond!(mut graph, ir.T-PTR, ir.ult!(mut graph, limit, count), limit, count)
     }
   }
-  let full = ir.and!(mut graph, ir.T-PTR, count, ir.make-const!(mut graph, ir.T-PTR, word(0 - 8)))
+  let full = ir.and!(mut graph, ir.T-PTR, count, constant(0 - group-size))
   ir.add!(mut graph, ir.T-PTR, base, full)
 }
 
 # A horizontal sum of signed products can add pairs immediately.
 # A row of independent outputs cannot combine neighboring lanes.
 fn pairs?(x: Node) -> Bool {
+  if group-size == 16 { return x is ZEXT or x is COND }
   if isa.PAIR-PRODUCTS == 0 or not (x is MUL) { return false }
   let a = word-value(x.in(0))
   let b = word-value(x.in(1))
   a is SEXT and b is SEXT and a.in(0).bits == 16 and b.in(0).bits == 16
+}
+
+fn extend-byte(x: Node, high: Bool) -> Node {
+  let n = word-value(x)
+  let v = n.in(0).lower-half
+  if n is SEXT { return if high then ir.vsxhi8!(mut graph, v) else ir.vsxlo8!(mut graph, v) }
+  if high then ir.vzxhi8!(mut graph, v) else ir.vzxlo8!(mut graph, v)
+}
+
+# For a byte sum or an absolute difference, each group of eight
+# contributes at most 2040. The high word of each SAD result is zero,
+# so a modular word accumulator suffices for both groups.
+fn terms(x: Node, high: Bool) -> Node {
+  if group-size == 16 {
+    if x is ZEXT { return ir.vsad8!(mut graph, x.in(0).lower-half, ir.make-const!(mut graph, ir.T-V128, word(0))) }
+    if x is COND {
+      let t = x.in(0)
+      return ir.vsad8!(mut graph, t.in(0).in(0).lower-half, t.in(1).in(0).lower-half)
+    }
+    if x is SEXT {
+      let ones = ir.vsplat16!(mut graph, ir.make-const!(mut graph, ir.T-U16, word(1)))
+      return ir.vdot16!(mut graph, extend-byte(x, high), ones)
+    }
+    return ir.vdot16!(mut graph, extend-byte(x.in(0), high), extend-byte(x.in(1), high))
+  }
+  if pairs?(x) {
+    return ir.vdot16!(mut graph, word-value(x.in(0)).in(0).lower-half, word-value(x.in(1)).in(0).lower-half)
+  }
+  vector(x, high)
 }
 
 # On machines with paired loads advance parallel streams by their
@@ -397,7 +459,7 @@ fn group-address(r: Node, h: Block, base: Node, index: Node) -> Node {
   if not r.consecutive or isa.SIMD-PAIRS == 0 or lane-reads.len == 1 { return at(r.in(1), h, index, none) }
   let first = at(r.in(1), h, base, none)
   let p = ir.phi!(mut graph, ir.T-PTR, index.in(0), 2)
-  let step = ir.make-const!(mut graph, ir.T-PTR, word(8 * type-bytes(r.type)))
+  let step = constant(group-size * type-bytes(r.type))
   set-input(p, 1, first)
   set-input(p, 2, ir.add!(mut graph, ir.T-PTR, p, step))
   grow-nodes()
@@ -440,31 +502,27 @@ fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
   let cond = latch.in(1)
   let n = cond.in(1)
   let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
-  let step = ir.make-const!(mut graph, ir.T-PTR, word(8))
+  let step = constant(group-size)
   let gap = ir.make-const!(mut graph, ir.T-PTR, word(16))
   let part = if s == none then l.in(0) else ir.loop!(mut graph, 2)
   let base = if s == none then zero else ir.phi!(mut graph, ir.T-PTR, part, 2)
   let start = if s == none then lane-sum.in(1) else ir.phi!(mut graph, lane-sum.type, part, 2)
   grow-nodes()
-  let limit = if s == none then ir.and!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, n, constant(1)), constant(0 - 8))
+  let limit = if s == none then ir.and!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, n, constant(1)), constant(0 - group-size))
               else prefix(h, s.in(1), base, n)
   let stop = ir.cond!(mut graph, ir.T-PTR, safe, limit, base)
   let work = ir.if!(mut graph, part, ir.ne!(mut graph, base, stop))
   let head = ir.loop!(mut graph, 2)
   let index = ir.phi!(mut graph, ir.T-PTR, head, 2)
-  let product = word-value(term)
-  let paired = pairs?(product)
+  let paired = pairs?(term)
   let lo = ir.phi!(mut graph, ir.T-V128, head, 2)
   let hi = if paired then none else ir.phi!(mut graph, ir.T-V128, head, 2)
   let clear = ir.make-const!(mut graph, ir.T-V128, word(0))
   grow-nodes()
   var c = head
   for r in lane-reads { c = read(c, r, group-address(r, h, base, index), gap) }
-  let first = if paired then ir.vdot16!(mut graph, word-value(product.in(0)).in(0).lower-half,
-                                        word-value(product.in(1)).in(0).lower-half)
-              else vector(term, false)
-  let a = ir.vadd32!(mut graph, lo, first)
-  let b = if paired then none else ir.vadd32!(mut graph, hi, vector(term, true))
+  let a = ir.vadd32!(mut graph, lo, terms(term, false))
+  let b = if paired then none else ir.vadd32!(mut graph, hi, terms(term, true))
   let next = ir.add!(mut graph, ir.T-PTR, index, step)
   let more = ir.if!(mut graph, c, ir.ne!(mut graph, next, stop))
   let pairs = ir.vpairsum32!(mut graph, if paired then a else ir.vadd32!(mut graph, a, b))
