@@ -1,0 +1,217 @@
+# Vectorize independent word outputs computed from a sliding input
+# window and a fixed set of coefficients. Keep the original loop for
+# short, overlapping and partial ranges.
+pass in unit
+use forward as forward
+
+state window-reads: [Node]
+state window-lanes: [Node]
+# Variable offsets are nonpositive multiples of four. A one marks a
+# fixed address, loaded once at entry to the vector loop.
+state window-offsets: [Int]
+state window-source: Node
+state window-low: Int
+state window-coeff: Node
+state window-first: Int
+state window-last: Int
+state window-budget: Int
+tally filtered: Int
+
+fn fixed?(v: Node) -> Bool =
+  v is PARAM or v is SYMBOL or v is EXTERN or v is SLOT or v is CONST
+
+fn uniform?(v: Node, depth: Int) -> Bool {
+  if fixed?(v) { return true }
+  if depth == 0 or not (v is TRUNC or v is SEXT or v is ZEXT or v is AND) { return false }
+  all x in inputs(v): uniform?(x, depth - 1)
+}
+
+fn scaled?(v: Node) -> Bool =
+  v is SHL and v.in(1) is CONST and v.in(1).payload == 2 and v.type == ir.T-PTR
+
+# For 0 <= i < INT_MAX and a small nonpositive displacement, the
+# signed 32-bit subscript i - k is also exact at pointer width.
+fn displacement(x: Node, index: Node) -> Int {
+  let inner = if x is SEXT and x.in(0) is TRUNC and x.in(0).bits == 32 then x.in(0).in(0) else x
+  if inner == index { return 0 }
+  if inner is ADD and inner.in(0) == index and inner.in(1) is CONST {
+    let k = int(inner.in(1).payload)
+    if k <= 0 and k >= -256 { return k * 4 }
+  }
+  1
+}
+
+fn record-read(read: Node, index: Node) -> Bool {
+  if not (read is LOAD) or read.payload != 0 or not (read.type == ir.T-I32 or read.type == ir.T-U32) { return false }
+  let addr = read.in(1)
+  if addr is ADD and (scaled?(addr.in(0)) or scaled?(addr.in(1))) {
+    let first = scaled?(addr.in(0))
+    let base = addr.in(if first then 1 else 0)
+    let off = displacement(addr.in(if first then 0 else 1).in(0), index)
+    if off > 0 or not fixed?(base) or (window-source != none and window-source != base) { return false }
+    window-source = base
+    window-low = min(window-low, off)
+    window-offsets.push(off)
+  } else {
+    let base = forward.base(addr)
+    let off = forward.offset(addr)
+    if not fixed?(base) or off < -4096 or off > 4096 or (window-coeff != none and window-coeff != base) { return false }
+    window-coeff = base
+    window-first = min(window-first, off)
+    window-last = max(window-last, off + 4)
+    window-offsets.push(1)
+  }
+  window-reads.push(read)
+  window-lanes.push(none)
+  true
+}
+
+# A bounded tree over the reads in this control chain. No value from
+# another iteration or effect from an unrecognized operation is moved.
+fn supported?(n: Node) -> Bool {
+  window-budget = window-budget - 1
+  if window-budget < 0 or n.bits != 32 { return false }
+  if n is LOAD { return any r in window-reads: r == n }
+  if n is TRUNC {
+    # A literal shift may still be in the promoted pointer type.
+    let x = n.in(0)
+    if x is SAR and x.bits == 64 and x.in(0) is SEXT and x.in(1) is CONST and x.in(1).payload < word(32) {
+      return supported?(x.in(0).in(0))
+    }
+    return supported?(x)
+  }
+  if n is SAR { return uniform?(n.in(1), 3) and supported?(n.in(0)) }
+  (n is ADD or n is SUB or n is MUL) and supported?(n.in(0)) and supported?(n.in(1))
+}
+
+fn packed(n: Node) -> Node {
+  if n is LOAD {
+    for i in 0..window-reads.len {
+      if window-reads[i] == n { return window-lanes[i] }
+    }
+    panic("missing window input")
+  }
+  if n is TRUNC {
+    let v = n.in(0)
+    if v.bits == 64 { return ir.vasr32!(mut graph, v.in(1).payload, packed(v.in(0).in(0))) }
+    return packed(v)
+  }
+  let x = packed(n.in(0))
+  if n is SAR {
+    let amount = n.in(1)
+    if amount is CONST { return ir.vasr32!(mut graph, amount.payload & word(31), x) }
+    let k = ir.trunc!(mut graph, ir.T-U32, amount)
+    let count = ir.and!(mut graph, ir.T-U32, k, ir.make-const!(mut graph, ir.T-U32, word(31)))
+    return ir.vasr32by!(mut graph, x, count)
+  }
+  let y = packed(n.in(1))
+  if n is ADD { return ir.vadd32!(mut graph, x, y) }
+  if n is SUB { return ir.vsub32!(mut graph, x, y) }
+  ir.vmul32!(mut graph, x, y)
+}
+
+fn constant(k: Int) -> Node = ir.make-const!(mut graph, ir.T-PTR, word(k))
+
+fn plus(v: Node, off: Int) -> Node =
+  if off == 0 then v else ir.add!(mut graph, ir.T-PTR, v, constant(off))
+
+fn both(a: Node, b: Node) -> Node = ir.and!(mut graph, ir.T-BOOL, a, b)
+
+# Compare distances both ways. A range near the top of the address
+# space must not appear to end below an overlapping range.
+fn apart(a: Node, m: Node, b: Node, n: Node) -> Node =
+  both(ir.ule!(mut graph, m, ir.sub!(mut graph, ir.T-PTR, b, a)),
+       ir.ule!(mut graph, n, ir.sub!(mut graph, ir.T-PTR, a, b)))
+
+fn filter(h: Node) {
+  if h.arity != 2 or h.uses != 2 or not (h.in(1) is TRUE and h.in(1).in(0) is IF) { return }
+  let branch = h.in(1).in(0)
+  let store = branch.in(0)
+  let test = branch.in(1)
+  if not (store is STORE and store.payload == 0 and (test is LT or test is ULT)) { return }
+  let limit = test.in(1)
+  let step = test.in(0)
+  if not (step is ADD and step.in(1) is CONST and step.in(1).payload == 1) or not uniform?(limit, 3) { return }
+  let index = step.in(0)
+  if not (index is PHI and index.type == ir.T-PTR and index.in(0) == h and index.arity == 3 and
+          index.in(1) is CONST and index.in(1).payload == 0 and index.in(2) == step) { return }
+  let addr = store.in(1)
+  if not (addr is ADD) { return }
+  let first = scaled?(addr.in(0))
+  let scale = addr.in(if first then 0 else 1)
+  let out = addr.in(if first then 1 else 0)
+  if not (scaled?(scale) and scale.in(0) == index and fixed?(out)) { return }
+  window-reads.clear()
+  window-offsets.clear()
+  window-lanes.clear()
+  window-source = none
+  window-low = 0
+  window-coeff = none
+  window-first = 4096
+  window-last = -4096
+  var c = store.in(0)
+  while c != h {
+    if window-reads.len >= 33 or not record-read(c, index) { return }
+    c = c.in(0)
+  }
+  if window-source == none or window-coeff == none or window-low == 0 { return }
+  window-budget = 96
+  if not supported?(store.in(2)) { return }
+
+  # The scalar suffix runs one to four iterations. It recreates all
+  # live-out values and retains all the original exit edges.
+  from(store)
+  let count = ir.and!(mut graph, ir.T-PTR, plus(limit, -1), constant(-4))
+  let bytes = ir.shl!(mut graph, ir.T-PTR, count, constant(2))
+  let end = ir.add!(mut graph, ir.T-PTR, window-source, bytes)
+  let length = ir.ule!(mut graph, plus(limit, -5), constant(2147483642))
+  let source = apart(out, bytes, plus(window-source, window-low), plus(bytes, 0 - window-low))
+  let coeff = apart(out, bytes, plus(window-coeff, window-first), constant(window-last - window-first))
+  let guard = ir.if!(mut graph, h.in(0), both(length, both(source, coeff)))
+  let start = ir.true!(mut graph, guard)
+  let skip = ir.false!(mut graph, guard)
+  # Do not read a coefficient until the trip count and disjointness
+  # checks have succeeded. All these loads are invariant on this path.
+  var entry = start
+  for i in reverse 0..window-reads.len {
+    if window-offsets[i] == 1 {
+      let read = window-reads[i]
+      entry = ir.load-node!(mut graph, read.type, word(0), entry, read.in(1))
+      window-lanes[i] = ir.vsplat32!(mut graph, ir.bitcast!(mut graph, ir.T-F32, entry))
+    }
+  }
+  let head = ir.loop!(mut graph, 2)
+  let src = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  let dst = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  var control = head
+  for i in reverse 0..window-reads.len {
+    if window-offsets[i] != 1 {
+      control = ir.load-node!(mut graph, ir.T-V128, word(0), control, plus(src, window-offsets[i]))
+      window-lanes[i] = control
+    }
+  }
+  let value = packed(store.in(2))
+  let write = ir.store-node!(mut graph, word(0), control, dst, value)
+  let next = plus(src, 16)
+  let advance = plus(dst, 16)
+  let back = ir.if!(mut graph, write, ir.ne!(mut graph, next, end))
+  let again = ir.true!(mut graph, back)
+  let done = ir.false!(mut graph, back)
+  let tail = ir.region!(mut graph, 2)
+  let from-index = ir.phi!(mut graph, ir.T-PTR, tail, 2)
+  grow-nodes()
+  set-input(head, 0, entry)
+  set-input(head, 1, again)
+  set-input(src, 1, window-source)
+  set-input(src, 2, next)
+  set-input(dst, 1, out)
+  set-input(dst, 2, advance)
+  set-input(tail, 0, skip)
+  set-input(tail, 1, done)
+  set-input(from-index, 1, index.in(1))
+  set-input(from-index, 2, count)
+  set-input(h, 0, tail)
+  set-input(index, 1, from-index)
+  from(none)
+  filtered = filtered + 1
+}
