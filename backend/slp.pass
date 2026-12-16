@@ -331,21 +331,99 @@ fn saturation(read: Node, value: Node) -> Node {
   if not reversed and not (v.in(2) is CONST and v.in(2).payload == 0) { return none }
   let arm = v.in(if reversed then 2 else 1)
   let diff = if arm is TRUNC then arm.in(0) else arm
-  if not (diff is SUB) or diff.bits < 32 { return none }
+  if not (diff is SUB or diff is ADD) or diff.bits < 32 { return none }
   let x = diff.in(0)
-  let amount = diff.in(1)
-  if not (x is ZEXT and x.in(0) == read) or test.in(if reversed then 0 else 1) != x or
-     test.in(if reversed then 1 else 0) != amount { return none }
-  amount
+  let amount = test.in(if reversed then 1 else 0)
+  if not (x is ZEXT and x.in(0) == read) or test.in(if reversed then 0 else 1) != x { return none }
+  if diff is SUB { return if diff.in(1) == amount then amount else none }
+  # Constant subtraction may have become addition of the negated amount.
+  if amount is CONST and diff.in(1) is CONST and diff.in(1).payload + amount.payload == 0 then amount else none
+}
+
+fn subtract-group(head: Node, ptr: Node, bytes: Int, amount: Node) -> Node {
+  # Clamp before narrowing. An amount above the lane maximum clears
+  # every element, including when its low bits happen to be zero.
+  let cap = ir.make-const!(mut graph, amount.type, word(if bytes == 1 then 255 else 65535))
+  let clamp = ir.umin!(mut graph, amount.type, amount, cap)
+  let low = ir.trunc!(mut graph, ir.T-U32, clamp)
+  let repeat = ir.make-const!(mut graph, ir.T-U32, word(if bytes == 1 then 16843009 else 65537))
+  let bits = ir.mul!(mut graph, ir.T-U32, low, repeat)
+  let splat = ir.vsplat32!(mut graph, ir.bitcast!(mut graph, ir.T-F32, bits))
+  var control = head
+  var values: [Node] = []
+  for i in 0..4 {
+    let off = 16 * i
+    let p = if off == 0 then ptr else ir.add!(mut graph, ir.T-PTR, ptr, ir.make-const!(mut graph, ir.T-PTR, word(off)))
+    control = ir.load-node!(mut graph, ir.T-V128, word(0), control, p)
+    values.push(control)
+  }
+  # Finish with the base pair for targets with post-index stores.
+  for i in 0..4 {
+    let x = values[(i + 2) % 4]
+    let y = if bytes == 1 then ir.vqsub8!(mut graph, x, splat) else ir.vqsub16!(mut graph, x, splat)
+    control = ir.store-node!(mut graph, word(0), control, x.in(1), y)
+  }
+  control
+}
+
+fn element-offset?(v: Node, index: Node, bytes: Int) -> Bool =
+  if bytes == 1 then v == index else
+    v is SHL and v.in(0) == index and v.in(1) is CONST and v.in(1).payload == 1
+
+# Count up to a fixed bound with one index phi. The loop has no
+# other effects or carried values. Every address is base + i * bytes.
+fn indexed-subtract(h: Node, read: Node, amount: Node, test: Node) {
+  if not (h.in(1) is TRUE and (test is ULT or test is NE) and test.in(1) is CONST) { return }
+  let end = test.in(0)
+  let inc = if end is AND and end.in(1) is CONST and end.in(1).payload == word(4294967295) then end.in(0) else end
+  if not (inc is ADD and inc.in(1) is CONST and inc.in(1).payload == 1) { return }
+  let index = inc.in(0)
+  if not (index is PHI and index.in(0) == h and index.arity == 3 and index.type == ir.T-PTR and
+          index.in(2) == end and index.in(1) is CONST) { return }
+  # A positive trip count in this range reaches the bound without
+  # wrapping, even when the update is masked to 32 bits.
+  let start = int(index.in(1).payload)
+  let limit = int(test.in(1).payload)
+  let bytes = type-bytes(read.type)
+  let lanes = 64 / bytes
+  if start < 0 or limit > 2147483647 or start >= limit or limit - start <= lanes { return }
+  let addr = read.in(1)
+  if not (addr is ADD) { return }
+  let first = element-offset?(addr.in(0), index, bytes)
+  if not first and not element-offset?(addr.in(1), index, bytes) { return }
+  let base = addr.in(if first then 1 else 0)
+  let root = forward.base(base)
+  if not (root is SYMBOL or root is EXTERN or root is SLOT or uniform?(root, h, read, 4)) { return }
+
+  # Keep the last partial or full group scalar, leaving all live
+  # values at the exit (including the last load) intact.
+  from(read)
+  let resume = start + ((limit - start - 1) / lanes) * lanes
+  let tail = ir.make-const!(mut graph, ir.T-PTR, word(resume))
+  let lo = if start == 0 then base else ir.add!(mut graph, ir.T-PTR, base, ir.make-const!(mut graph, ir.T-PTR, word(start * bytes)))
+  let hi = ir.add!(mut graph, ir.T-PTR, base, ir.make-const!(mut graph, ir.T-PTR, word(resume * bytes)))
+  let head = ir.loop!(mut graph, 2)
+  let ptr = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  let control = subtract-group(head, ptr, bytes, amount)
+  let next = ir.add!(mut graph, ir.T-PTR, ptr, ir.make-const!(mut graph, ir.T-PTR, word(64)))
+  let branch = ir.if!(mut graph, control, ir.ne!(mut graph, next, hi))
+  let again = ir.true!(mut graph, branch)
+  let done = ir.false!(mut graph, branch)
+  grow-nodes()
+  set-input(head, 0, h.in(0))
+  set-input(head, 1, again)
+  set-input(ptr, 1, lo)
+  set-input(ptr, 2, next)
+  set-input(h, 0, done)
+  set-input(index, 1, tail)
+  from(none)
 }
 
 fn saturating(h: Node) {
-  if h.arity != 2 or h.uses != 3 { return }
+  if h.arity != 2 or (h.uses != 3 and h.uses != 2) { return }
   let back = h.in(1)
   if not (back is TRUE or back is FALSE) or not (back.in(0) is IF) { return }
   let test = back.in(0).in(1)
-  if not ((back is TRUE and test is NE) or (back is FALSE and test is EQ)) or
-     not (test.in(1) is CONST and test.in(1).payload == 0) { return }
   let write = back.in(0).in(0)
   if not (write is STORE and write.payload == 0) { return }
   let read = write.in(0)
@@ -353,6 +431,12 @@ fn saturating(h: Node) {
      not (read.type == ir.T-U8 or read.type == ir.T-U16) { return }
   let amount = saturation(read, write.in(2))
   if amount == none or not uniform?(amount, h, read, 4) { return }
+  if h.uses == 2 {
+    indexed-subtract(h, read, amount, test)
+    return
+  }
+  if not ((back is TRUE and test is NE) or (back is FALSE and test is EQ)) or
+     not (test.in(1) is CONST and test.in(1).payload == 0) { return }
   let bytes = type-bytes(read.type)
   let addr = read.in(1)
   let base = if addr is ADD then addr.in(0) else addr
@@ -388,14 +472,6 @@ fn saturating(h: Node) {
   # a full-width count retain the trip counter to avoid relying on
   # the byte distance not wrapping.
   let left = if masked then none else ir.phi!(mut graph, ir.T-PTR, head, 2)
-  # Clamp before narrowing. An amount above the lane maximum clears
-  # every element, including when its low bits happen to be zero.
-  let cap = ir.make-const!(mut graph, amount.type, word(if bytes == 1 then 255 else 65535))
-  let clamp = ir.umin!(mut graph, amount.type, amount, cap)
-  let low = ir.trunc!(mut graph, ir.T-U32, clamp)
-  let repeat = ir.make-const!(mut graph, ir.T-U32, word(if bytes == 1 then 16843009 else 65537))
-  let bits = ir.mul!(mut graph, ir.T-U32, low, repeat)
-  let splat = ir.vsplat32!(mut graph, ir.bitcast!(mut graph, ir.T-F32, bits))
   # Each iteration only touches its own element. Read and write a
   # contiguous group in increasing address order for both directions.
   let origin = if up then start else resume
@@ -404,20 +480,7 @@ fn saturating(h: Node) {
   let size = ir.make-const!(mut graph, ir.T-PTR, word(bytes))
   let lo = if adjust then ir.add!(mut graph, ir.T-PTR, origin, size) else origin
   let hi = if adjust then ir.add!(mut graph, ir.T-PTR, limit, size) else limit
-  var control = head
-  var values: [Node] = []
-  for i in 0..4 {
-    let off = 16 * i
-    let p = if off == 0 then ptr else ir.add!(mut graph, ir.T-PTR, ptr, ir.make-const!(mut graph, ir.T-PTR, word(off)))
-    control = ir.load-node!(mut graph, ir.T-V128, word(0), control, p)
-    values.push(control)
-  }
-  # Finish with the base pair for targets with post-index stores.
-  for i in 0..4 {
-    let x = values[(i + 2) % 4]
-    let y = if bytes == 1 then ir.vqsub8!(mut graph, x, splat) else ir.vqsub16!(mut graph, x, splat)
-    control = ir.store-node!(mut graph, word(0), control, x.in(1), y)
-  }
+  let control = subtract-group(head, ptr, bytes, amount)
   let next = ir.add!(mut graph, ir.T-PTR, ptr, ir.make-const!(mut graph, ir.T-PTR, word(64)))
   let rest = if masked then next else ir.sub!(mut graph, ir.T-PTR, left, ir.make-const!(mut graph, ir.T-PTR, word(lanes)))
   let branch = ir.if!(mut graph, control, ir.ne!(mut graph, rest, if masked then hi else zero))
