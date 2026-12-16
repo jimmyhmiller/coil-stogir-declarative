@@ -3,6 +3,8 @@
 # short, overlapping and partial ranges.
 pass in unit
 use forward as forward
+use lanes as lanes
+import target as isa
 
 state window-reads: [Node]
 state window-lanes: [Node]
@@ -68,33 +70,87 @@ fn record-read(read: Node, index: Node) -> Bool {
 
 # A bounded tree over the reads in this control chain. No value from
 # another iteration or effect from an unrecognized operation is moved.
-fn supported?(n: Node) -> Bool {
+fn supported?(value: Node) -> Bool {
   window-budget = window-budget - 1
-  if window-budget < 0 or n.bits != 32 { return false }
+  if window-budget < 0 or value.bits < 32 or value.float { return false }
+  # Addition, subtraction and multiplication preserve the low word.
+  # A shift observes high bits, so a promoted operand must be the
+  # sign extension of exactly the word being shifted.
+  let n = lanes.word-value(value)
   if n is LOAD { return any r in window-reads: r == n }
-  if n is TRUNC {
-    # A literal shift may still be in the promoted pointer type.
-    let x = n.in(0)
-    if x is SAR and x.bits == 64 and x.in(0) is SEXT and x.in(1) is CONST and x.in(1).payload < word(32) {
-      return supported?(x.in(0).in(0))
-    }
-    return supported?(x)
+  if n is SAR {
+    if n.bits == 32 { return uniform?(n.in(1), 3) and supported?(n.in(0)) }
+    return n.bits == 64 and n.in(0) is SEXT and n.in(0).in(0).bits == 32 and
+           n.in(1) is CONST and n.in(1).payload < word(32) and supported?(n.in(0))
   }
-  if n is SAR { return uniform?(n.in(1), 3) and supported?(n.in(0)) }
   (n is ADD or n is SUB or n is MUL) and supported?(n.in(0)) and supported?(n.in(1))
 }
 
-fn packed(n: Node) -> Node {
+state dot-coefficients: [Node]
+state dot-inputs: [Int]
+
+fn input-index(x: Node) -> Int {
+  let v = lanes.word-value(x)
+  for i in 0..window-reads.len { if window-reads[i] == v { return i } }
+  -1
+}
+
+fn collect-products?(value: Node) -> Bool {
+  let n = lanes.word-value(value)
+  if n is ADD { return collect-products?(n.in(0)) and collect-products?(n.in(1)) }
+  if not (n is MUL) { return false }
+  let a = input-index(n.in(0))
+  let b = input-index(n.in(1))
+  if a < 0 or b < 0 or (window-offsets[a] == 1) == (window-offsets[b] == 1) { return false }
+  let first = window-offsets[a] == 1
+  dot-coefficients.push(window-lanes[if first then a else b])
+  dot-inputs.push(if first then b else a)
+  true
+}
+
+# SSE2 multiplies the even words into two doublewords. Each low
+# word is a complete product modulo 2^32. Keep even and odd sums
+# separate until the end. The next window, when it is already read,
+# supplies the odd words without a shuffle or an extra memory access.
+fn dot(n: Node) -> Node {
+  dot-inputs.clear()
+  dot-coefficients.clear()
+  if not collect-products?(n) { return none }
+  var even: Node = none
+  var odd: Node = none
+  for i in reverse 0..window-reads.len {
+    for j in 0..dot-inputs.len {
+      if dot-inputs[j] == i {
+        let samples = window-lanes[i]
+        let coeff = dot-coefficients[j]
+        var adjacent: Node = none
+        for k in 0..window-reads.len {
+          if window-offsets[k] == window-offsets[i] + 4 { adjacent = window-lanes[k] }
+        }
+        if adjacent == none { adjacent = ir.xpshufd!(mut graph, word(245), samples) }
+        let a = ir.xpmuludq!(mut graph, samples, coeff)
+        let b = ir.xpmuludq!(mut graph, adjacent, coeff)
+        even = if even == none then a else ir.vadd32!(mut graph, even, a)
+        odd = if odd == none then b else ir.vadd32!(mut graph, odd, b)
+      }
+    }
+  }
+  let lo = ir.xpshufd!(mut graph, word(136), even)
+  let hi = ir.xpshufd!(mut graph, word(136), odd)
+  ir.vziplo32!(mut graph, lo, hi)
+}
+
+fn packed(value: Node) -> Node {
+  let n = lanes.word-value(value)
   if n is LOAD {
     for i in 0..window-reads.len {
       if window-reads[i] == n { return window-lanes[i] }
     }
     panic("missing window input")
   }
-  if n is TRUNC {
-    let v = n.in(0)
-    if v.bits == 64 { return ir.vasr32!(mut graph, v.in(1).payload, packed(v.in(0).in(0))) }
-    return packed(v)
+  if isa.NARROW-PRODUCTS != 0 and (n is ADD or n is MUL) {
+    let pair = dot(n)
+    if pair != none { return pair }
   }
   let x = packed(n.in(0))
   if n is SAR {
@@ -156,7 +212,7 @@ fn filter(h: Node) {
   }
   if window-source == none or window-coeff == none or window-low == 0 { return }
   window-budget = 96
-  if not supported?(store.in(2)) { return }
+  if store.in(2).bits != 32 or not supported?(store.in(2)) { return }
 
   # The scalar suffix runs one to four iterations. It recreates all
   # live-out values and retains all the original exit edges.
