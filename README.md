@@ -36,6 +36,28 @@ frame live if an address into it escaped, even for a call without arguments.
 Set `Asm.no-sibling-calls` to keep ordinary calls and disable conversion
 of tail recursion to loops. Explicit CIR tail calls retain their semantics.
 
+### Reductions at `-O3`
+
+A loop like `*out += a[i] * b[i]` can spend much of its time storing
+intermediate results. Moving those stores past a read of `*out` would
+change the answer. [Loop analysis](backend/loops.pass) first looks for
+stores that dominate the only exit and cannot overlap any other access.
+It can move several independent fields to that exit.
+
+When the addresses depend on runtime inputs, [range checks](backend/ranges.pass)
+bound subscripts before computing byte spans. They cover the initial
+index and reject wraparound. A failing check keeps the original scalar
+loop. Calls, volatile and atomic operations, barriers and unsupported
+exits prevent this transformation.
+
+[SIMD lowering](backend/lanes.pass) can accumulate independent output
+columns in parallel. Each floating-point lane still evaluates its terms
+in the original order. For modular integer sums it can also combine
+terms of a single output. If the output overlaps a later input, it can
+publish the sum before the overlap, run the conflicting group in scalar
+order and resume vector work. The target descriptions set the minimum
+number of groups needed to justify the setup.
+
 ## The DSLs
 
 | File | What you describe |
