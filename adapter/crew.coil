@@ -1,0 +1,177 @@
+;;; Threads that do a module's tasks, each as soon as those it is to wait for
+;;; are done. A task is a number. The thread that asks for the work does of it
+;;; too; the others are started as they are allowed, and stay for what is asked
+;;; next, until the crew is let go.
+(module native-backend.crew)
+(import "coil.alloc" :as alloc :use [malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "coil.sync" :use [Mutex Condition SyncError])
+(import "coil.thread" :use [Thread ThreadConfig])
+
+;;; A thread's stack: a pass may go as deep as a function's graph is.
+(const STACK 268435456)
+(const MOST-THREADS 64)
+;;; What `take!` gives when there is no more to do.
+(const NO-TASK -1)
+
+(defstruct Crew
+  [(lock Mutex)
+   (change Condition)
+   ; What each thread but the asking one runs, on what: `take!` and `done!` by turns.
+   (run (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)))
+   (argument (ptr i8))
+   (allowed (ptr i64))             ; how many threads there may be now, which may grow
+   (threads (ArrayList (ptr Thread)))
+   (ready (ArrayList i64))         ; the tasks that wait for nothing, in the order that came to be,
+   (next i64)                      ; the first of them nobody has taken,
+   (left i64)                      ; and how many tasks of all are not done
+   (closing bool)
+   (order Order)])
+
+;;; A lock can fail only if it is misused.
+(defn must! [T] [(done (Result T SyncError))] (-> void)
+  (match done
+    (Ok [_] (do))
+    (Err [e] (panic "native backend: compiling threads: {}" e))))
+
+;;; What waits for what. A task from `gates` on is a gate: nothing to do, but
+;;; to wait for many and be waited for by many.
+(defstruct Order
+  [(gates i64)
+   (waits (ArrayList i64))         ; by task: how many tasks it still waits for
+   (pairs (ArrayList Pair))        ; as they were said
+   (from (ArrayList i64))          ; by task: where in `after` those that wait for it are
+   (after (ArrayList i64))])
+(defstruct Pair [(task i64) (first i64)])
+
+(impl Order
+  (new [(tasks i64)] (-> Order)
+    (let [a (malloc-allocator)
+          (mut o) (Order :gates tasks :waits (ArrayList::new [i64] a) :pairs (ArrayList::new [Pair] a)
+                         :from (ArrayList::new [i64] a) :after (ArrayList::new [i64] a))]
+      (extend-zeroed! (mut (.waits o)) tasks)
+      o))
+  (free! [(o (mut Order))] (-> void)
+    (free! (mut (.waits o)))
+    (free! (mut (.pairs o)))
+    (free! (mut (.from o)))
+    (free! (mut (.after o)))))
+
+(defn gate! [(o (mut Order))] (-> i64)
+  (push! (mut (.waits o)) 0)
+  (- (len (.waits o)) 1))
+;;; `task` is not begun before `first` is done.
+(defn after! [(o (mut Order)) (task i64) (first i64)] (-> void)
+  (push! (mut (.pairs o)) (Pair :task task :first first)))
+
+;;; The pairs by what is first.
+(defn arrange! [(o (mut Order))] (-> void)
+  (let [n (len (.waits o))]
+    (extend-zeroed! (mut (.from o)) (+ n 1))
+    (extend-zeroed! (mut (.after o)) (len (.pairs o)))
+    (for p (.pairs o)
+      (set! (mut (.waits o)) (.task p) (+ (get (.waits o) (.task p)) 1))
+      (set! (mut (.from o)) (.first p) (+ (get (.from o) (.first p)) 1)))
+    (let [(mut sum) 0]
+      (for i (range 0 (+ n 1))
+        (set! sum (+ sum (get (.from o) i)))
+        (set! (mut (.from o)) i sum)))
+    ; Each place is counted down to where its own begin.
+    (for p (.pairs o)
+      (let [at (- (get (.from o) (.first p)) 1)]
+        (set! (mut (.from o)) (.first p) at)
+        (set! (mut (.after o)) at (.task p))))))
+
+(defn create [(run (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8))) (argument (ptr i8))] (-> (ptr Crew))
+  (let [a (malloc-allocator)
+        c (box! a Crew (zeroed Crew))]
+    (must! (Mutex::init (field c lock)))
+    (must! (Condition::init (field c change)))
+    (set! (.run c) run)
+    (set! (.argument c) argument)
+    (set! (.threads c) (ArrayList::new [(ptr Thread)] a))
+    (set! (.ready c) (ArrayList::new [i64] a))
+    (set! (.order c) (Order::new 0))
+    c))
+
+(defn hold! [(c (ptr Crew))] (-> void) (must! (Mutex::lock! (field c lock))))
+(defn release! [(c (ptr Crew))] (-> void) (must! (Mutex::unlock! (field c lock))))
+(defn tell! [(c (ptr Crew))] (-> void) (must! (Condition::notify-all! (field c change))))
+
+;;; One more thread, if it may be and there is something for it. It goes on to
+;;; do the same. A thread that cannot be started is only one fewer.
+(defn another! [(c (ptr Crew))] (-> void)
+  (when (and (< (.next c) (len (.ready c)))
+             (< (+ (len (.threads c)) 1) (min (atomic/read (.allowed c)) MOST-THREADS)))
+    (let [t (box! (malloc-allocator) Thread (zeroed Thread))]
+      (if (= (Thread::spawn-configured t (.run c) (.argument c) (ThreadConfig::new STACK -1)) (: 0 i32))
+          (push! (mut (.threads c)) t)
+          (alloc/destroy [Thread] (malloc-allocator) t)))))
+
+;;; These tasks are to be done, as `order` has it, by as many threads as are
+;;; `allowed`, which may change meanwhile. The caller takes of them until there
+;;; are none.
+(defn begin! [(c (ptr Crew)) (order Order) (tasks (slice i64)) (allowed (ptr i64))] (-> void)
+  (hold! c)
+  (set! (.allowed c) allowed)
+  (Order::free! (mut (.order c)))
+  (set! (.order c) order)
+  (clear! (mut (.ready c)))
+  (arrange! (mut (.order c)))
+  (for t tasks (when (= (get (.waits (.order c)) t) 0) (push! (mut (.ready c)) t)))
+  ; What is let go from now on is let go by a task that is done.
+  (set! (.next c) 0)
+  (set! (.left c) (len tasks))
+  (tell! c)
+  (release! c))
+
+;;; A task to do. For the asking thread NO-TASK once all are done, and for the
+;;; others once the crew is let go.
+(defn take! [(c (ptr Crew)) (asking bool)] (-> i64)
+  (hold! c)
+  (while (and (>= (.next c) (len (.ready c))) (not (if asking (= (.left c) 0) (.closing c))))
+    (must! (Condition::wait! (field c change) (field c lock))))
+  (let [task (if (< (.next c) (len (.ready c))) (get (.ready c) (.next c)) NO-TASK)]
+    (when (!= task NO-TASK)
+      (set! (.next c) (+ (.next c) 1))
+      (another! c))
+    (release! c)
+    task))
+
+;;; `more` are tasks nobody knew of before, which wait for nothing.
+(defn done! [(c (ptr Crew)) (task i64) (more (slice i64))] (-> void)
+  (hold! c)
+  (let [before (len (.ready c))]
+    (let-go! c task)
+    (for t more (push! (mut (.ready c)) t))
+    (set! (.left c) (- (+ (.left c) (len more)) 1))
+    (when (or (= (.left c) 0) (> (len (.ready c)) before)) (tell! c)))
+  (release! c))
+
+(defn let-go! [(c (ptr Crew)) (task i64)] (-> void)
+  (let [o (field c order)]
+    (when (< (+ task 1) (len (.from o)))
+      (for i (range (get (.from o) task) (get (.from o) (+ task 1)))
+        (let [t (get (.after o) i)
+              waits (- (get (.waits o) t) 1)]
+          (set! (mut (.waits o)) t waits)
+          (when (= waits 0)
+            (if (>= t (.gates o)) (let-go! c t) (push! (mut (.ready c)) t))))))))
+
+(defn dismiss! [(c (ptr Crew))] (-> void)
+  (hold! c)
+  (set! (.closing c) true)
+  (tell! c)
+  (release! c)
+  (for t (.threads c)
+    (unless (= (Thread::join t) (: 0 i32)) (panic "native backend: a compiling thread could not be waited for"))
+    (alloc/destroy [Thread] (malloc-allocator) t))
+  (free! (mut (.threads c)))
+  (free! (mut (.ready c)))
+  (Order::free! (mut (.order c)))
+  (must! (Condition::destroy! (field c change)))
+  (must! (Mutex::destroy! (field c lock)))
+  (alloc/destroy [Crew] (malloc-allocator) c))

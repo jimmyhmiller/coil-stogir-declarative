@@ -21,7 +21,6 @@
 (import "coil.string" :as str)
 (import "coil.scratch" :as scratch)
 (import "coil.atomic" :as atomic)
-(import "coil.thread" :use [Thread ThreadConfig])
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as cop)
 (import "native.asm" :as asm)
@@ -41,6 +40,7 @@
 (import "native-backend.cir.ops" :as cops)
 (import "native-backend.dump" :as dump)
 (import "native-backend.inline" :as in)
+(import "native-backend.crew" :as crew :use [Order])
 
 (defn fail [(f (ptr cir/Func)) (what String)] (-> never)
   (panic "native backend: {}: {}" (.name f) what))
@@ -240,11 +240,17 @@
    (calls (ArrayList i32))
    (outgoing (ArrayList i32))
    (taken (ArrayList bool))
-   ; By symbol, three words each, as far as anything was promised: what the
+   ; By symbol, PROMISE-WORDS each, as far as anything was promised: what the
    ; function was of its parameters (SOLE and UNWRITTEN, see graph/Graph), and
-   ; which arguments any call of it lets go of (graph/routine-lets-go).
+   ; which arguments any call of it lets go of (graph/routine-lets-go) and
+   ; forgets (graph/routine-forgets).
    (promises (ArrayList u64))
    (listed (ArrayList bool))                ; a constant holds its address: a call may turn out to be of it
+   (far (ArrayList bool))                   ; and one of too many for it to be known whose calls (THROUGH)
+   ; By symbol, two words each: where in `callees` the functions it may come to
+   ; call are, from and to.
+   (callees-at (ArrayList i64))
+   (callees (ArrayList i64))
    (compiled (ArrayList Compiled))          ; by symbol
    ; By symbol: its graph once its calls were seen to and it was simplified;
    ; and one more than the greatest rank of what it calls, but for calls that
@@ -258,18 +264,20 @@
    (finishing bool)                         ; though what is needed anyhow is compiled with it
    (order (ArrayList u32))                  ; the functions' symbols, in the order they were added
    (position (ArrayList i64))               ; by symbol: where it is in `order`
-   (wave (ArrayList u32))                   ; the functions being compiled now
+   (reaching bool)                          ; what a function refers to is compiled after it
+   (reached (ArrayList i64))                ; by symbol: how often it was come to, then
    (settings Settings)
    (literals graph/Literals)
    ; How many threads there may be now, in place of what is asked for, if this
    ; is anywhere: whoever compiles the module may change it meanwhile.
    (allowed (ptr i64))
-   ; For the threads compiling: the assembler, the level, the next of `order` to take.
+   (limit i64)                              ; what is asked for
+   (crew (ptr crew/Crew))                   ; the threads, once there was work for them
+   ; For the threads compiling: the assembler and the level.
    (ta (ptr asm/Asm))
    (level i32)
    (debug-lines bool)
-   (next i64)
-   ; What the thread that asks works with, from one wave to the next.
+   ; What the thread that asks works with, from one time to the next.
    (columns (ptr st/State))
    (arena (ptr scratch/ScratchArena))])
 
@@ -278,14 +286,15 @@
     (Module :functions (ArrayList::new [(ptr cir/Func)] a) :never (ArrayList::new [bool] a)
             :always (ArrayList::new [bool] a) :private (ArrayList::new [bool] a)
             :calls (ArrayList::new [i32] a) :outgoing (ArrayList::new [i32] a)
-            :taken (ArrayList::new [bool] a) :listed (ArrayList::new [bool] a) :promises (ArrayList::new [u64] a) :compiled (ArrayList::new [Compiled] a)
+            :taken (ArrayList::new [bool] a) :listed (ArrayList::new [bool] a) :far (ArrayList::new [bool] a)
+            :callees-at (ArrayList::new [i64] a) :callees (ArrayList::new [i64] a) :promises (ArrayList::new [u64] a) :compiled (ArrayList::new [Compiled] a)
             :kept (ArrayList::new [in/Kept] a) :rank (ArrayList::new [i32] a)
             :counted false :prepared false :preparing false :finishing false
             :order (ArrayList::new [u32] a) :position (ArrayList::new [i64] a)
-            :wave (ArrayList::new [u32] a) :settings (work-settings)
+            :reaching false :reached (ArrayList::new [i64] a) :settings (work-settings)
             :literals (graph/literals-none)
-            :allowed (primitive/cast (ptr i64) 0)
-            :ta (primitive/cast (ptr asm/Asm) 0) :level 0 :debug-lines false :next 0
+            :allowed (primitive/cast (ptr i64) 0) :limit 1 :crew (primitive/cast (ptr crew/Crew) 0)
+            :ta (primitive/cast (ptr asm/Asm) 0) :level 0 :debug-lines false
             :columns (primitive/cast (ptr st/State) 0) :arena (primitive/cast (ptr scratch/ScratchArena) 0))))
 
 ;;; A definition of the module's that is never written: its `size` bytes, and
@@ -307,6 +316,7 @@
       (for i (range 0 size) (push! to (primitive/load (primitive/index bytes i)))))))
 
 (defn module-free! [(m (ptr Module))] (-> void)
+  (when (!= (primitive/cast u64 (.crew m)) 0) (crew/dismiss! (.crew m)))
   (graph/literals-free! (field m literals))
   (finish-times! (.totals (.settings m)))
   (for i (range 0 (len (.compiled m)))
@@ -329,23 +339,28 @@
   (free! (mut (.promises m)))
   (free! (mut (.compiled m)))
   (free! (mut (.position m)))
-  (free! (mut (.wave m)))
+  (free! (mut (.far m)))
+  (free! (mut (.callees-at m)))
+  (free! (mut (.callees m)))
+  (free! (mut (.reached m)))
   (free! (mut (.order m))))
 
 ;;; What is promised of the parameters of the function `symbol` names, whether
 ;;; the module has it or only calls it. Bit k is the k-th, as the graph counts
 ;;; them: one of 128 bits is two.
-(defn module-promises! [(m (ptr Module)) (symbol u32) (sole u64) (unwritten u64) (lets-go u64)] (-> void)
-  (let [at (* 3 (cast i64 symbol))]
-    (extend-zeroed! (mut (.promises m)) (max 0 (- (+ at 3) (len (.promises m)))))
+(const PROMISE-WORDS 4)
+(defn module-promises! [(m (ptr Module)) (symbol u32) (sole u64) (unwritten u64) (lets-go u64) (forgets u64)] (-> void)
+  (let [at (* PROMISE-WORDS (cast i64 symbol))]
+    (extend-zeroed! (mut (.promises m)) (max 0 (- (+ at PROMISE-WORDS) (len (.promises m)))))
     (set! (mut (.promises m)) at sole)
     (set! (mut (.promises m)) (+ at 1) unwritten)
-    (set! (mut (.promises m)) (+ at 2) lets-go)))
+    (set! (mut (.promises m)) (+ at 2) lets-go)
+    (set! (mut (.promises m)) (+ at 3) forgets)))
 
 (defn promised [(m (ptr Module)) (symbol i64) (which i64)] (-> u64)
-  (if (or (= (primitive/cast u64 m) 0) (or (< symbol 0) (>= (* symbol 3) (len (.promises m)))))
+  (if (or (= (primitive/cast u64 m) 0) (or (< symbol 0) (>= (* symbol PROMISE-WORDS) (len (.promises m)))))
       (: 0 u64)
-      (get (.promises m) (+ (* symbol 3) which))))
+      (get (.promises m) (+ (* symbol PROMISE-WORDS) which))))
 
 ;;; `f` is the function `symbol` names. It must stay as it is until the last
 ;;; function of the module is compiled.
@@ -360,6 +375,7 @@
     (push! (mut (.outgoing m)) 0)
     (push! (mut (.taken m)) false)
     (push! (mut (.listed m)) false)
+    (push! (mut (.far m)) false)
     (push! (mut (.position m)) -1)
     (push! (mut (.compiled m)) (compiled-none))
     (push! (mut (.kept m)) (in/kept-none))
@@ -1011,6 +1027,7 @@
               (when (reads-only-body? (mut s) (.imm x))
                 (graph/routine-is! (mut (.g s)) (cast u64 (.imm x)) graph/READS)))
           (graph/lets-go! (mut (.g s)) (cast u64 (.imm x)) (promised (.module s) (.imm x) 2))
+          (graph/forgets! (mut (.g s)) (cast u64 (.imm x)) (promised (.module s) (.imm x) 3))
           (ir/symbol! (mut (.g s)) (cast u64 (.imm x)))))))
 
 ;;; The next result of call node `call` of CIR type `ty`, for CIR value `v`:
@@ -1064,6 +1081,7 @@
       (for i (range (i64-of (.block x)) (+ (i64-of (.block x)) (i64-of (.next x))))
         (push! (mut code) (get (.bytes f) i))))
     (graph/shape-pin! (mut (.g s)) shape (cast u64 (.imm2 x)) (slice results) (slice code))
+    (when (cir/shim-throws? f v) (graph/shape-mark! (mut (.g s)) shape graph/CALL-THROWS))
     (for i (range 0 (len code))
       (let [fix (view/inline-fix f (i64-of v) i)]
         (when (>= fix 0)
@@ -1118,9 +1136,11 @@
         shape (marked-shape (mut s) how variadic (.imm2 x))
         ; Even a callee with no arguments can reach an escaped address
         ; through a global. Keep the frame live through the entire call.
-        (mut direct) (and (not variadic) (not (.returns-twice f)) (not (.frame-escapes f)))]
+        must (!= (& (.imm2 x) graph/CALL-LAST) 0)
+        (mut direct) (or must (and (not variadic) (not (.returns-twice f)) (not (.frame-escapes f))))]
     (for h how
-      (when (!= (& h (| graph/PASS-INDIRECT graph/PASS-COPIED)) 0) (set! direct false)))
+      (when (!= (& h (if must graph/PASS-COPIED (| graph/PASS-INDIRECT graph/PASS-COPIED))) 0) (set! direct false)))
+    (when (and must (not direct)) (fail f "a call that has to end the function is given copied bytes"))
     (if direct
         (let [call (ir/tailcall! (mut (.g s)) (if (> (cast i64 (.aux x)) 0) (type-of (mut s) (cast i64 (.ty x))) W)
                                  shape (.c s) (callee (mut s) v) (len values))]
@@ -1720,6 +1740,13 @@
           (define! (mut s) v mark))
       (= op cop/OP-STACKRESTORE)
         (set! (.c s) (ir/release! (mut (.g s)) (.c s) (value (mut s) a)))
+      ; One that asks for more than 16 is an address in a larger object.
+      (= op cop/OP-ENDED)
+        (let [(mut o) (value (mut s) a)]
+          (while (and (!= (graph/op (.g s) o) ir/SLOT) (> (graph/arity (.g s) o) 0)) (set! o (graph/input (.g s) o 0)))
+          (when (!= (graph/op (.g s) o) ir/SLOT) (fail f "the end of what is no stack slot"))
+          (when (graph/ends? (graph/payload (.g s) o)) (ir/ended! (mut (.g s)) (cast u64 o) (.c s)))
+          0)
       (= op cop/OP-X87)
         (set! (.c s) (ir/x87! (mut (.g s)) (cast u64 (.imm x)) (.c s) (value (mut s) a) (value (mut s) b)
                               (value (mut s) (cir/operand f x 2))))
@@ -2027,19 +2054,19 @@
 
 ;;; Puts compiled code in the assembler's text, as `symbol`.
 (defn place-code! [(ta (ptr asm/Asm)) (symbol u32) (c (ptr Compiled))] (-> void)
-  (place-code-in! ta symbol c asm/SEC-TEXT))
+  (place-code-in! ta symbol c asm/SEC-TEXT isa/ALIGN))
 
 ;;; A frontend may request a separate executable section, for example
 ;;; startup functions. Keep the definition, references and tables together.
-(defn place-code-in! [(ta (ptr asm/Asm)) (symbol u32) (c (ptr Compiled)) (text i64)] (-> void)
+(defn place-code-in! [(ta (ptr asm/Asm)) (symbol u32) (c (ptr Compiled)) (text i64) (align i64)] (-> void)
   (unless (.done c) (panic "native backend: a function is put in place before it is compiled"))
   ; Zero bytes decode as a two-byte add on x86. An odd-sized gap would
   ; consume the next function's first byte in a linear disassembler.
   (when (target/machine-pick false true)
     (let [b (asm/sect-buf ta text)]
-      (while (!= (& (.len b) (- isa/ALIGN 1)) 0) (buf/emit8! b (: 144 u8)))))
+      (while (!= (& (.len b) (- (max isa/ALIGN align) 1)) 0) (buf/emit8! b (: 144 u8)))))
   (let [code (.code c)
-        at (asm/sect-append! ta text (.data code) (len code) isa/ALIGN)
+        at (asm/sect-append! ta text (.data code) (len code) (max isa/ALIGN align))
         nr (len (.reloc-at c))
         (mut count) nr
         (mut table) (: 0 u32)]
@@ -2422,6 +2449,32 @@
           (or (<= price 0)
               (and (<= price enough) (or once (< (graph/size g) (.growth settings)))))))))
 
+;;; Whether what is kept of `to` was there before `own` was begun, whatever the
+;;; threads did: if it is among what `own` may come to call, which waited for
+;;; that. Else a constant of many addresses gave the call. Only what is near is
+;;; looked through.
+(const NEAR 64)
+(defn sure? [(m (ptr Module)) (own i64) (to i64) (a (dyn Allocator))] (-> bool)
+  (or (not (get (.far m) to))
+      (let [(mut near) (ArrayList::new [i64] a)
+            (mut next) 0
+            (mut found) false]
+        (push! (mut near) own)
+        (while (and (not found) (< next (len near)))
+          (let [at (get near next)
+                from (get (.callees-at m) (* 2 at))
+                end (get (.callees-at m) (+ (* 2 at) 1))]
+            (for i (range from end)
+              (let [x (get (.callees m) i)]
+                (when (= x to) (set! found true))
+                (when (and (< (len near) NEAR) (not (any-is? near x))) (push! (mut near) x))))
+            (set! next (+ next 1))))
+        found)))
+(defn any-is? [(xs (ArrayList i64)) (x i64)] (-> bool)
+  (let [(mut is) false]
+    (for y xs (when (= y x) (set! is true)))
+    is))
+
 ;;; Every call of `g` of a known function: the function in its place if that is
 ;;; worth it, and no handler if it never throws. Returns how many calls
 ;;; changed. A call is looked at again each time, as its arguments may have
@@ -2443,7 +2496,8 @@
           (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
                 k (kept-of m symbol)]
             (when (and (!= (primitive/cast u64 k) 0) (not (weak-definition? (.ta s) (cast u32 symbol)))
-                       (or (not listed) (< (get (.rank m) symbol) (get (.rank m) own))))
+                       (or (not listed)
+                           (and (< (get (.rank m) symbol) (get (.rank m) own)) (sure? m own symbol (.a s)))))
               (push! (mut calls) call))))))
     (when (> (len calls) 0)
       (let [cold (in/seldom g (.a s))]
@@ -2800,13 +2854,13 @@
 ;;; One function on its own, compiled into the assembler as `symbol`.
 ;;; Both routes keep the output buffers until the caller releases the work.
 (defn compile-one! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (debug bool) (work (ptr Work))] (-> void)
-  (compile-one-in! f ta symbol level debug work asm/SEC-TEXT))
-(defn compile-one-in! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (debug bool) (work (ptr Work)) (text i64)] (-> void)
+  (compile-one-in! f ta symbol level debug work asm/SEC-TEXT isa/ALIGN))
+(defn compile-one-in! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (debug bool) (work (ptr Work)) (text i64) (align i64)] (-> void)
   (if (< (cast i64 level) 2)
       (compile-quick! work f ta debug)
       (compile-using! (primitive/cast (ptr Module) 0) (.settings work) f ta symbol level -1 debug
                       (field work out) (optimized! work) (field work arena)))
-  (place-code-in! ta symbol (field work out) text))
+  (place-code-in! ta symbol (field work out) text align))
 
 (defn compile! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (work (ptr Work))] (-> void)
   (clear! (mut (.track work)))
@@ -2844,71 +2898,69 @@
       (push! (mut locs) (+ base (get (.locs out) (+ (* i 3) 1))))
       (push! (mut locs) (get (.locs out) (+ (* i 3) 2))))))
 
-;;; What each thread compiling a module does: takes the next function of the
-;;; wave nobody has taken, until there is none. A function is numbered by its
-;;; place in the module, whatever wave it is compiled in.
-(defn work-with! [(m (ptr Module)) (saved (ptr st/State)) (arena (ptr scratch/ScratchArena))] (-> void)
-  (loop
-    (let [next (atomic/add (field m next) 1)]
-      (when (>= next (len (.wave m))) (break))
-      (let [symbol (get (.wave m) next)
-            at (i64-of symbol)]
-        (cond
-          (.preparing m) (prepare-one! m symbol saved arena (.finishing m))
-          (.done (elem (mut (.compiled m)) at)) 0
-          (and (.ready (elem (mut (.kept m)) at)) (not (only-direct? (.settings m) (get (.position m) at))))
-            (compile-kept! m symbol saved arena)
-          :else
-            (compile-using! m (.settings m) (get (.functions m) at) (.ta m) symbol (.level m)
-                            (get (.position m) at) (.debug-lines m) (elem (mut (.compiled m)) at) saved arena))))))
+;;; What each thread compiling a module does: takes functions until there are
+;;; none, or, if it was started for that (not `asking`), until the module is
+;;; done with. A function is numbered by its place in the module, whoever
+;;; compiles it and when.
+(defn work-with! [(m (ptr Module)) (asking bool) (saved (ptr st/State)) (arena (ptr scratch/ScratchArena))] (-> void)
+  (let [(mut refs) (ArrayList::new [u32] (malloc-allocator))
+        (mut more) (ArrayList::new [i64] (malloc-allocator))]
+    (loop
+      (let [at (crew/take! (.crew m) asking)]
+        (when (= at crew/NO-TASK) (break))
+        (let [symbol (cast u32 at)]
+          (cond
+            (.preparing m) (prepare-one! m symbol saved arena (.finishing m))
+            (.done (elem (mut (.compiled m)) at)) 0
+            (and (.ready (elem (mut (.kept m)) at)) (not (only-direct? (.settings m) (get (.position m) at))))
+              (compile-kept! m symbol saved arena)
+            :else
+              (compile-using! m (.settings m) (get (.functions m) at) (.ta m) symbol (.level m)
+                              (get (.position m) at) (.debug-lines m) (elem (mut (.compiled m)) at) saved arena))
+          (clear! (mut more))
+          (when (and (.reaching m) (not (.preparing m)))
+            (clear! (mut refs))
+            (references! m symbol (mut refs))
+            (for r refs (when (first-come? m (cast i64 r)) (push! (mut more) (cast i64 r)))))
+          (crew/done! (.crew m) at (slice more)))))
+    (free! (mut refs))
+    (free! (mut more))))
+(defn first-come? [(m (ptr Module)) (symbol i64)] (-> bool)
+  (and (defines? m symbol) (= (atomic/add (elem (mut (.reached m)) symbol) 1) 0)))
 
 (defn work [(argument (ptr i8))] (-> (ptr i8))
   (let [saved (columns)
         arena (primitive/alloc-stack scratch/ScratchArena)]
     (scratch/ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
-    (work-with! (primitive/cast (ptr Module) argument) saved arena)
+    (work-with! (primitive/cast (ptr Module) argument) false saved arena)
     (close! arena)
     (release-columns! saved)
     argument))
 
-;;; A thread's stack: a pass may go as deep as a function's graph is.
-(const STACK 268435456)
-(const MOST-THREADS 64)
-
-;;; Compiles the functions of the wave, on `threads` threads (or as many as
-;;; DECLARATIVE_THREADS says, or the module is allowed; one while a function is
-;;; being shown), and no more threads than functions.
-(defn run-wave! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64)] (-> void)
+;;; The functions `tasks` names, as `order` has it, on `threads` threads (or as
+;;; many as DECLARATIVE_THREADS says, or the module is allowed; one while a
+;;; function is being shown).
+(defn run-tasks! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64) (order Order) (tasks (slice i64))] (-> void)
   (let [settings (.settings m)
-        asked (cond (> (.threads settings) 0) (.threads settings)
-                    (!= (primitive/cast u64 (.allowed m)) 0) (max 1 (min (atomic/read (.allowed m)) MOST-THREADS))
-                    :else threads)
-        wanted (if (!= (primitive/cast u64 (.show settings)) 0) 1 asked)
-        count (if (< (len (.wave m)) wanted) (if (< (len (.wave m)) 1) 1 (len (.wave m))) wanted)
-        (mut others) (ArrayList::new [Thread] (malloc-allocator))
-        (mut started) 0]
-    (when (or (< wanted 1) (> wanted MOST-THREADS)) (panic "native backend: {} threads is not between 1 and {}" wanted MOST-THREADS))
+        showing (!= (primitive/cast u64 (.show settings)) 0)
+        free (and (not showing) (= (.threads settings) 0) (!= (primitive/cast u64 (.allowed m)) 0))]
+    (set! (.limit m) (cond showing 1 (> (.threads settings) 0) (.threads settings) :else threads))
+    (when (or (< (.limit m) 1) (> (.limit m) crew/MOST-THREADS))
+      (panic "native backend: {} threads is not between 1 and {}" (.limit m) crew/MOST-THREADS))
     (set! (.ta m) ta)
     (set! (.level m) level)
-    (set! (.next m) 0)
-    ; A thread's handle must not move once the thread is started into it.
-    (for _ (range 1 count) (push! (mut others) (zeroed Thread)))
-    (for i (range 0 (len others))
-      (when (= (Thread::spawn-configured (elem (mut others) i) (fnptr-of work) (primitive/cast (ptr i8) m)
-                                         (ThreadConfig::new STACK -1))
-               (: 0 i32))
-        (set! started (+ started 1))))
-    ; This thread compiles too, so a thread that could not be started is only fewer.
     (when (= (primitive/cast u64 (.columns m)) 0)
       (let [heap (malloc-allocator)]
         (set! (.columns m) (columns))
         (set! (.arena m) (box! heap scratch/ScratchArena (zeroed scratch/ScratchArena)))
-        (scratch/ScratchArena::init-with-capacity (.arena m) heap 65536)))
-    (work-with! m (.columns m) (.arena m))
-    (for i (range 0 started)
-      (unless (= (Thread::join (elem (mut others) i)) (: 0 i32))
-        (panic "native backend: a compiling thread could not be waited for")))
-    (free! (mut others))))
+        (scratch/ScratchArena::init-with-capacity (.arena m) heap 65536)
+        (set! (.crew m) (crew/create (fnptr-of work) (primitive/cast (ptr i8) m)))))
+    (crew/begin! (.crew m) order tasks (if free (.allowed m) (field m limit)))
+    (work-with! m true (.columns m) (.arena m))))
+
+;;; The same in any order.
+(defn run-any! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64) (tasks (slice i64))] (-> void)
+  (run-tasks! m ta level threads (Order::new (len (.functions m))) tasks))
 
 ;;; At most this many addresses of a constant are looked through for functions:
 ;;; a table of methods is, a program's table of everything is not.
@@ -2917,23 +2969,24 @@
 (defn defines? [(m (ptr Module)) (to i64)] (-> bool)
   (and (>= to 0) (< to (len (.functions m))) (!= (primitive/cast u64 (get (.functions m) to)) 0)))
 
-;;; The functions each function may come to call, one's after another's from
-;;; `from` on: those it calls or has the address of, and those a constant it
-;;; has the address of holds the addresses of.
-(defn callees! [(m (ptr Module)) (from (mut (ArrayList i64))) (callees (mut (ArrayList i64)))] (-> void)
+;;; The functions each function may come to call: those it calls or has the
+;;; address of, and those a constant it has the address of holds the addresses of.
+(defn callees! [(m (ptr Module))] (-> void)
   (let [l (field m literals)]
-    (extend-zeroed! (mut from) (+ (* 2 (len (.functions m))) 2))
+    (clear! (mut (.callees-at m)))
+    (clear! (mut (.callees m)))
+    (extend-zeroed! (mut (.callees-at m)) (* 2 (len (.functions m))))
     (for symbol (.order m)
       (let [at (i64-of symbol)
             f (get (.functions m) at)]
-        (set! (mut from) (* 2 at) (len callees))
+        (set! (mut (.callees-at m)) (* 2 at) (len (.callees m)))
         (for v (range 0 (i64-of (cir/value-count f)))
           (let [x (cir/val f (cast u32 v))
                 op (cast i64 (.op x))
                 to (.imm x)]
             (when (or (= op cop/OP-CALL) (= op cop/OP-TAILCALL) (= op cop/OP-SYM))
               (if (defines? m to)
-                  (push! (mut callees) to)
+                  (push! (mut (.callees m)) to)
                   (when (and (= op cop/OP-SYM) (>= to 0) (< (* 2 to) (len (.index l))))
                     (let [start (get (.index l) (* 2 to))
                           end (+ start (get (.index l) (+ (* 2 to) 1)))
@@ -2942,62 +2995,173 @@
                       (while (and (< word last) (< word (len (.addresses l))) (< (get (.addresses l) word) end))
                         (let [listed (get (.targets l) word)]
                           (when (defines? m listed)
-                            (push! (mut callees) listed)
+                            (push! (mut (.callees m)) listed)
                             (set! (mut (.listed m)) listed true)))
                         (set! word (+ word 1)))))))))
-        (set! (mut from) (+ (* 2 at) 1) (len callees))))))
+        (set! (mut (.callees-at m)) (+ (* 2 at) 1) (len (.callees m)))))
+    ; What is past those looked through.
+    (for to (range 0 (/ (len (.index l)) 2))
+      (let [start (get (.index l) (* 2 to))
+            end (+ start (get (.index l) (+ (* 2 to) 1)))]
+        (when (> end start)
+          (let [(mut word) (+ (graph/address-past l start) THROUGH)]
+            (while (and (< word (len (.addresses l))) (< (get (.addresses l) word) end))
+              (let [listed (get (.targets l) word)]
+                (when (defines? m listed) (set! (mut (.far m)) listed true)))
+              (set! word (+ word 1)))))))))
 
-;;; The rank of each function: more than those of the functions it may call, as
-;;; far as the calls do not come round to it again.
-(defn rank! [(m (ptr Module))] (-> i64)
+;;; What `callees!` found, put in order. `rank` of each function: more than
+;;; those of the functions it may call, as far as the calls do not come round to
+;;; it again. And `round`: of those that do, one's calls coming to all the
+;;; others', the one of them that stands for all (Tarjan's components).
+(defstruct Walk
+  [(state (ArrayList u8))         ; 1 while what it calls is looked at, then 2
+   (found (ArrayList i64))        ; the how manieth it was found,
+   (low (ArrayList i64))          ; and the first found that its calls come round to
+   (open (ArrayList i64))         ; found, and not yet known whom they go round with
+   (round (ArrayList i64))])
+(impl Walk
+  (new [(count i64)] (-> Walk)
+    (let [a (malloc-allocator)
+          (mut w) (Walk :state (ArrayList::new [u8] a) :found (ArrayList::new [i64] a) :low (ArrayList::new [i64] a)
+                        :open (ArrayList::new [i64] a) :round (ArrayList::new [i64] a))]
+      (extend-zeroed! (mut (.state w)) count)
+      (extend-zeroed! (mut (.found w)) count)
+      (extend-zeroed! (mut (.low w)) count)
+      (for _ (range 0 count) (push! (mut (.round w)) -1))
+      w))
+  (free! [(w (mut Walk))] (-> void)
+    (free! (mut (.state w)))
+    (free! (mut (.found w)))
+    (free! (mut (.low w)))
+    (free! (mut (.open w)))
+    (free! (mut (.round w)))))
+
+(defn rank! [(m (ptr Module))] (-> Walk)
   (let [heap (malloc-allocator)
-        (mut from) (ArrayList::new [i64] heap)
-        (mut callees) (ArrayList::new [i64] heap)
-        (mut state) (ArrayList::new [u8] heap)     ; 1 while what it calls is looked at, then 2
-        (mut stack) (ArrayList::new [u32] heap)
+        (mut w) (Walk::new (len (.functions m)))
+        (mut stack) (ArrayList::new [i64] heap)
         (mut next) (ArrayList::new [i64] heap)
-        (mut greatest) 0]
-    (callees! m (mut from) (mut callees))
-    (extend-zeroed! (mut state) (len (.functions m)))
-    (for start (.order m)
-      (when (= (get state (i64-of start)) 0)
-        (push! (mut stack) start)
-        (push! (mut next) 0)
-        (set! (mut state) (i64-of start) 1)
-        (set! (mut (.rank m)) (i64-of start) 1)
-        (while (> (len stack) 0)
-          (let [top (- (len stack) 1)
-                at (i64-of (get stack top))
-                end (get from (+ (* 2 at) 1))
-                (mut i) (+ (get from (* 2 at)) (get next top))
-                (mut down) -1]
-            (while (and (< down 0) (< i end))
-              (let [to (get callees i)]
-                (set! i (+ i 1))
-                (cond (= (get state to) 0) (set! down to)
-                      (and (= (get state to) 2) (<= (get (.rank m) at) (get (.rank m) to)))
-                        (set! (mut (.rank m)) at (+ (get (.rank m) to) 1))
-                      :else 0)))
-            (set! (mut next) top (- i (get from (* 2 at))))
-            (if (>= down 0)
-                (do (push! (mut stack) (cast u32 down))
-                    (push! (mut next) 0)
-                    (set! (mut state) down 1)
-                    (set! (mut (.rank m)) down 1))
-                (do (set! (mut state) at 2)
-                    (pop! (mut stack))
-                    (pop! (mut next))
-                    (when (> (cast i64 (get (.rank m) at)) greatest) (set! greatest (cast i64 (get (.rank m) at))))
-                    (when (> (len stack) 0)
-                      (let [caller (i64-of (get stack (- (len stack) 1)))]
-                        (when (<= (get (.rank m) caller) (get (.rank m) at))
-                          (set! (mut (.rank m)) caller (+ (get (.rank m) at) 1)))))))))))
-    (free! (mut from))
-    (free! (mut callees))
-    (free! (mut state))
+        (mut count) 0]
+    (for symbol (.order m)
+      (let [(mut down) (i64-of symbol)]
+        (when (= (get (.state w) down) 0)
+          (while (or (>= down 0) (> (len stack) 0))
+            (when (>= down 0)
+              (push! (mut stack) down)
+              (push! (mut next) (get (.callees-at m) (* 2 down)))
+              (push! (mut (.open w)) down)
+              (set! (mut (.state w)) down 1)
+              (set! (mut (.found w)) down count)
+              (set! (mut (.low w)) down count)
+              (set! (mut (.rank m)) down 1)
+              (set! count (+ count 1))
+              (set! down -1))
+            (let [top (- (len stack) 1)
+                  at (get stack top)
+                  end (get (.callees-at m) (+ (* 2 at) 1))
+                  (mut i) (get next top)]
+              (while (and (< down 0) (< i end))
+                (let [to (get (.callees m) i)]
+                  (set! i (+ i 1))
+                  (if (= (get (.state w) to) 0)
+                      (set! down to)
+                      (called! m (mut w) at to))))
+              (set! (mut next) top i)
+              (when (< down 0)
+                (set! (mut (.state w)) at 2)
+                (pop! (mut stack))
+                (pop! (mut next))
+                (when (= (get (.low w) at) (get (.found w) at)) (close-round! (mut w) at))
+                (when (> (len stack) 0) (called! m (mut w) (get stack (- (len stack) 1)) at))))))))
     (free! (mut stack))
     (free! (mut next))
-    greatest))
+    w))
+(defn called! [(m (ptr Module)) (w (mut Walk)) (at i64) (to i64)] (-> void)
+  (when (and (= (get (.state w) to) 2) (<= (get (.rank m) at) (get (.rank m) to)))
+    (set! (mut (.rank m)) at (+ (get (.rank m) to) 1)))
+  (when (and (< (get (.round w) to) 0) (< (get (.low w) to) (get (.low w) at)))
+    (set! (mut (.low w)) at (get (.low w) to))))
+(defn close-round! [(w (mut Walk)) (at i64)] (-> void)
+  (let [(mut more) true]
+    (while more
+      (let [x (get (.open w) (- (len (.open w)) 1))]
+        (pop! (mut (.open w)))
+        (set! (mut (.round w)) x at)
+        (set! more (!= x at))))))
+
+;;; Which of `tasks` is to wait for which, so that what a function may put in
+;;; place of a call is ready when the function is begun. Functions whose calls
+;;; come round to one another go by rank, all of one before the first of the
+;;; next; and what calls one of them waits for all, as it may be given a call
+;;; of any with what it calls.
+(defn order-of [(m (ptr Module)) (w Walk) (tasks (ArrayList i64))] (-> Order)
+  (let [heap (malloc-allocator)
+        n (len (.functions m))
+        (mut order) (Order::new n)
+        (mut wanted) (ArrayList::new [bool] heap)
+        (mut last) (ArrayList::new [i64] heap)      ; by symbol: the last that was made to wait for it
+        (mut size) (ArrayList::new [i64] heap)      ; by `round`: how many there are,
+        (mut gates) (ArrayList::new [i64] heap)     ; what is done once all of them up to a rank are,
+        (mut rank) (ArrayList::new [i64] heap)      ; that rank, and the same of the rank before
+        (mut before) (ArrayList::new [i64] heap)
+        (mut by-rank) (ArrayList::new [i64] heap)]
+    (extend-zeroed! (mut wanted) n)
+    (extend-zeroed! (mut size) n)
+    (extend-zeroed! (mut rank) n)
+    (for _ (range 0 n)
+      (push! (mut last) -1)
+      (push! (mut gates) -1)
+      (push! (mut before) -1))
+    (for t tasks
+      (let [r (get (.round w) t)]
+        (set! (mut wanted) t true)
+        (set! (mut size) r (+ (get size r) 1))))
+    (for t tasks (when (> (get size (get (.round w) t)) 1) (push! (mut by-rank) t)))
+    (sort-by-rank! m (mut by-rank))
+    (for t by-rank
+      (let [r (get (.round w) t)
+            own (cast i64 (get (.rank m) t))]
+        (when (!= (get rank r) own)
+          (set! (mut before) r (get gates r))
+          (set! (mut gates) r (crew/gate! (mut order)))
+          (set! (mut rank) r own)
+          (when (>= (get before r) 0) (crew/after! (mut order) (get gates r) (get before r))))
+        (when (>= (get before r) 0) (crew/after! (mut order) t (get before r)))
+        (crew/after! (mut order) (get gates r) t)))
+    (for t tasks
+      (for i (range (get (.callees-at m) (* 2 t)) (get (.callees-at m) (+ (* 2 t) 1)))
+        (let [to (get (.callees m) i)
+              r (get (.round w) to)]
+          (when (and (get wanted to) (!= r (get (.round w) t)) (!= (get last r) t))
+            (set! (mut last) r t)
+            (crew/after! (mut order) t (if (> (get size r) 1) (get gates r) to))))))
+    (free! (mut wanted))
+    (free! (mut last))
+    (free! (mut size))
+    (free! (mut gates))
+    (free! (mut rank))
+    (free! (mut before))
+    (free! (mut by-rank))
+    order))
+(defn sort-by-rank! [(m (ptr Module)) (tasks (mut (ArrayList i64)))] (-> void)
+  ; By counting: a rank is no more than how many functions there are.
+  (let [heap (malloc-allocator)
+        (mut at) (ArrayList::new [i64] heap)
+        (mut sorted) (ArrayList::new [i64] heap)]
+    (extend-zeroed! (mut at) (+ (len (.functions m)) 2))
+    (extend-zeroed! (mut sorted) (len tasks))
+    (for t tasks
+      (let [next (+ (cast i64 (get (.rank m) t)) 1)]
+        (set! (mut at) next (+ (get at next) 1))))
+    (for i (range 1 (len at)) (set! (mut at) i (+ (get at i) (get at (- i 1)))))
+    (for t tasks
+      (let [r (cast i64 (get (.rank m) t))]
+        (set! (mut sorted) (get at r) t)
+        (set! (mut at) r (+ (get at r) 1))))
+    (for i (range 0 (len tasks)) (set! (mut tasks) i (get sorted i)))
+    (free! (mut at))
+    (free! (mut sorted))))
 
 ;;; Every function simplified and kept, those it calls before it. A private
 ;;; function that nothing calls is passed over, unless `everything` is wanted.
@@ -3015,15 +3179,16 @@
           (set! (mut (.outside l)) i (and (through-table? ta to m) (= (graph/size-in l (cast u64 to)) 0))))))
     (set! (.preparing m) true)
     (set! (.finishing m) finishing)
-    (let [greatest (rank! m)]
-      (for rank (range 1 (+ greatest 1))
-        (clear! (mut (.wave m)))
-        (for symbol (.order m)
-          (let [at (i64-of symbol)]
-            (when (and (= (cast i64 (get (.rank m) at)) rank)
-                       (or everything (not (get (.private m) at)) (> (get (.calls m) at) 0) (get (.taken m) at)))
-              (push! (mut (.wave m)) symbol))))
-        (when (> (len (.wave m)) 0) (run-wave! m ta level threads))))
+    (callees! m)
+    (let [(mut w) (rank! m)
+          (mut tasks) (ArrayList::new [i64] (malloc-allocator))]
+      (for symbol (.order m)
+        (let [at (i64-of symbol)]
+          (when (or everything (not (get (.private m) at)) (> (get (.calls m) at) 0) (get (.taken m) at))
+            (push! (mut tasks) at))))
+      (run-tasks! m ta level threads (order-of m w tasks) (slice tasks))
+      (free! (mut tasks))
+      (Walk::free! (mut w)))
     (set! (.preparing m) false)))
 
 ;;; Compiles every function of the module. Nothing is put in the assembler:
@@ -3031,18 +3196,32 @@
 ;;; in, which is what makes the object the same however many threads there are.
 (defn compile-module! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64)] (-> void)
   (prepare! m ta level threads true true)
-  (clear! (mut (.wave m)))
-  (for symbol (.order m) (push! (mut (.wave m)) symbol))
-  (run-wave! m ta level threads))
+  (compile-these! m ta level threads (slice (.order m)) false))
 
 ;;; Compiles these functions of the module only: for a caller that compiles
 ;;; what is reached from what must be there, wave by wave, and leaves out
 ;;; functions nothing reaches once the calls of them were put in place.
 (defn compile-wave! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64) (symbols (slice u32))] (-> void)
   (prepare! m ta level threads false true)
-  (clear! (mut (.wave m)))
-  (for symbol symbols (push! (mut (.wave m)) symbol))
-  (run-wave! m ta level threads))
+  (compile-these! m ta level threads symbols false))
+
+;;; Compiles these and all that they come to refer to. `reached?` says which
+;;; those were.
+(defn compile-reached! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64) (symbols (slice u32))] (-> void)
+  (prepare! m ta level threads false true)
+  (compile-these! m ta level threads symbols true))
+(defn reached? [(m (ptr Module)) (symbol i64)] (-> bool)
+  (and (< symbol (len (.reached m))) (> (get (.reached m) symbol) 0)))
+
+(defn compile-these! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64) (symbols (slice u32)) (reaching bool)] (-> void)
+  (let [(mut tasks) (ArrayList::new [i64] (malloc-allocator))]
+    (set! (.reaching m) reaching)
+    (clear! (mut (.reached m)))
+    (extend-zeroed! (mut (.reached m)) (len (.functions m)))
+    (for symbol symbols
+      (when (or (not reaching) (first-come? m (i64-of symbol))) (push! (mut tasks) (i64-of symbol))))
+    (run-any! m ta level threads (slice tasks))
+    (free! (mut tasks))))
 
 ;;; The symbols the compiled function `symbol` refers to, added to `out`.
 (defn references! [(m (ptr Module)) (symbol u32) (out (mut (ArrayList u32)))] (-> void)
