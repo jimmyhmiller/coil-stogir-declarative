@@ -21,32 +21,37 @@ setting fixed-registers: Int
 setting return-signing: Int
 setting every-record: Bool            # each function has a frame record, whether or not it needs one
 
-# An optional stream of (code offset, register, distance) triples for
-# AArch64 unwind tables. A negative distance locates a saved register
-# relative to the caller's SP (the CFA). A positive distance or SP + 0
-# defines the CFA. Zero for any other register restores its original rule.
+# An optional stream of (code offset, register, distance) triples for unwind
+# tables. A negative distance locates a saved register relative to the caller's
+# SP (the CFA). A positive distance defines the CFA, as does any for SP, which
+# is to where it was at the function's first instruction: where calls leave the
+# return address on the stack, the CFA is that word further. Zero for any other
+# register restores its original rule.
 # Registers -1 and -2 delimit an epilogue: remember and restore the body
 # rules for any following block in the code, even when it is unreachable
 # from the return. The two emitters resolve the offsets at final layout.
 setting unwind-tables: Bool
 
-# A Rust personality installs the exception in x0 and a null selector in x1.
-# A normal return sets x1 to one. The landing pad starts *after* that write,
-# so the existing value and edge machinery can handle both paths. When the
-# normal result uses x0 and x1, save its second word in the caller-saved x2.
+# A Rust personality installs the exception in the first register of a result and
+# a null selector in the second. A normal return sets that to one. The landing pad
+# starts *after* that write, so the existing value and edge machinery can handle
+# both paths. When the normal result uses both, its second word is kept in a
+# register for arguments that is neither.
 # Both emitters write these instructions after scheduling and allocation.
 # Result exception() is the exception, as the landing pad's own value.
 fn exception() -> Int = 8
 
+fn second-kept() -> Int = if abi.RETURN-SLOTS == 0 then abi.int-arg(2) else abi.int-arg(3)
+
 fn call-result(index: Int, action: Int) -> Int =
-  if index == exception() and action != 0 then abi.int-result(0) else if action >= 4 and index == 2 then abi.int-arg(2) else abi.int-result(index)
+  if index == exception() and action != 0 then abi.int-result(0) else if action >= 4 and index == 2 then second-kept() else abi.int-result(index)
 
 fn after-invoke(action: Int) {
-  if not unwind-tables or abi.LINK != 30 { panic("invoke requires AArch64 unwind tables") }
+  if not unwind-tables { panic("invoke requires unwind tables") }
   # Record the return address and the landing pad separately. Their final
   # positions are resolved by the same layout pass as the other CFI events.
   mach.unwind-row(-3, action)
-  if action >= 4 { lower.move(marker(abi.int-arg(2)), marker(abi.int-result(1))) }
+  if action >= 4 { lower.move(marker(second-kept()), marker(abi.int-result(1))) }
   lower.constant(marker(abi.int-result(1)), 1)
   mach.unwind-row(-4, action)
 }
@@ -229,8 +234,8 @@ fn others(keeping: Bool, moving: Bool) {
     if moving == (at == 0 and opens-saving?()) {
       if moving { lowest(r, r2, keeping) } else { other(r, r2, at, keeping) }
       if unwind-tables {
-        mach.unwind-row(r, if keeping then at * 8 - frame else 0)
-        if r2 >= 0 { mach.unwind-row(r2, if keeping then (at + 1) * 8 - frame else 0) }
+        mach.unwind-row(r, if keeping then below-caller(at) else 0)
+        if r2 >= 0 { mach.unwind-row(r2, if keeping then below-caller(at + 1) else 0) }
       }
     }
     at = at + (if r2 >= 0 then 2 else 1)
@@ -266,11 +271,12 @@ fn probe(bytes: Int) {
 # The lowest numbered register still lives in the first save slot.
 fn packed-saves?() -> Bool = abi.RETURN-SLOTS == 1 and (object-bytes == 0 or borrow-frame or before-saves > 0)
 
-fn push-saved(rest: Word) {
+fn push-saved(rest: Word, at: Int) {
   if rest != word(0) {
     let r = lowest-bit(rest)
-    push-saved(clear-bit(rest, r))
+    push-saved(clear-bit(rest, r), at + 1)
     lower.push-register(marker(r))
+    if unwind-tables { mach.unwind-row(r, below-caller(at)) }
   }
 }
 
@@ -279,9 +285,13 @@ fn pop-saved() {
   while rest != word(0) {
     let r = lowest-bit(rest)
     lower.pop-register(marker(r))
+    if unwind-tables { mach.unwind-row(r, 0) }
     rest = clear-bit(rest, r)
   }
 }
+
+# How far slot `at` is from the caller's stack pointer, for unwinding.
+fn below-caller(at: Int) -> Int = (at - abi.RETURN-SLOTS) * 8 - frame
 
 # An over-aligned SysV memory argument needs an aligned call-time stack
 # even if our caller provided only 16 bytes of alignment. Keep the frame
@@ -315,6 +325,21 @@ fn enter-with-unwind(bytes: Int) {
   }
 }
 
+# The same where a call has left the return address on the stack. The caller's
+# frame register goes just below that, and those saved are pushed below the
+# frame objects.
+fn enter-below-return(bytes: Int) {
+  lower.push-register(marker(abi.FRAME))
+  mach.unwind-row(abi.STACK, 8)
+  mach.unwind-row(abi.FRAME, -16)
+  lower.frame-record(marker(abi.STACK), 0)
+  mach.unwind-row(abi.FRAME, 16)
+  probe(bytes - 8)
+  if before-saves > 0 { lower.grow-stack(before-saves) }
+  push-saved(others-saved(), others-slot())
+  if others-slot() > 0 { lower.grow-stack(others-slot() * 8) }
+}
+
 fn leave-with-unwind() {
   let sp = marker(abi.STACK)
   let closing = if frame > probe-interval() then 16 else frame
@@ -343,10 +368,16 @@ fn enter() {
   if return-signing != 0 and keeps-record?() { lower.sign-link(return-signing & 3) }
   let bytes = frame + max(0, room-unit * 8 - 16)
   if unwind-tables {
-    if abi.LINK < 0 or not keeps-record?() or return-signing != 0 { panic("unsupported frame for AArch64 unwind tables") }
-    enter-with-unwind(bytes)
-    others(true, false)
+    if not keeps-record?() or return-signing != 0 { panic("no unwind tables say what this frame is") }
+    if abi.RETURN-SLOTS == 0 {
+      enter-with-unwind(bytes)
+      others(true, false)
+    } else {
+      if not packed-saves?() { panic("no unwind tables say what this frame is") }
+      enter-below-return(bytes)
+    }
     if dynamic { lower.base-from-stack(marker(anchor())) }
+    align-arguments()
     return
   }
   # A debugger can follow the frame chain even in the middle of the
@@ -359,7 +390,7 @@ fn enter() {
     if before-saves > 0 { lower.grow-stack(before-saves) }
   } else { probe(bytes) }
   if packed-saves?() {
-    push-saved(others-saved())
+    push-saved(others-saved(), others-slot())
     if others-slot() > 0 { lower.grow-stack(others-slot() * 8) }
   } else {
     if early { lower.grow-stack(record-slot() * 8) }
@@ -385,18 +416,18 @@ fn rows(open: Bool) {
   if open {
     mach.unwind-row(abi.FRAME, 16)
     mach.unwind-row(abi.FRAME, -16)
-    mach.unwind-row(abi.LINK, -8)
+    if abi.LINK >= 0 { mach.unwind-row(abi.LINK, -8) }
   } else {
     mach.unwind-row(abi.STACK, 0)
     mach.unwind-row(abi.FRAME, 0)
-    mach.unwind-row(abi.LINK, 0)
+    if abi.LINK >= 0 { mach.unwind-row(abi.LINK, 0) }
   }
   var rest = others-saved()
   var at = others-slot()
   while rest != word(0) {
     let r = lowest-bit(rest)
     rest = clear-bit(rest, r)
-    mach.unwind-row(r, if open then at * 8 - frame else 0)
+    mach.unwind-row(r, if open then below-caller(at) else 0)
     at = at + 1
   }
 }
@@ -412,7 +443,13 @@ fn leave(returning: Bool) {
     if others-slot() > 0 { lower.shrink-stack(others-slot() * 8) }
     pop-saved()
     if before-saves > 0 { lower.shrink-stack(before-saves) }
-    if keeps-record?() { lower.pop-register(marker(abi.FRAME)) }
+    if keeps-record?() {
+      lower.pop-register(marker(abi.FRAME))
+      if unwind-tables {
+        mach.unwind-row(abi.STACK, 0)
+        mach.unwind-row(abi.FRAME, 0)
+      }
+    }
     return
   }
   others(false, false)
