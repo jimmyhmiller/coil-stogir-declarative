@@ -1,0 +1,174 @@
+# Sum word magnitudes over unit-stride windows. Several sums can share
+# both the reads and the intermediate differences. Each update retains
+# its original truncation or sign/zero extension before accumulation.
+pass in unit
+use lanes as lanes
+use windows as windows
+use loops as loops
+
+state reduce-source: Node
+state reduce-reads: [Node]
+state reduce-offsets: [Int]
+state reduce-sums: [Node]
+state reduce-terms: [Node]
+state reduce-signed: [Bool]
+tally reduce-packed: Int
+
+fn masked?(n: Node) -> Bool =
+  n is AND and n.in(1) is CONST and n.in(1).payload == word(4294967295)
+
+fn subscript?(r: Node, index: Node) -> Bool {
+  if not (r is LOAD and r.payload == 0 and r.bits == 32 and not r.float) { return false }
+  let addr = r.in(1)
+  if not (addr is ADD) { return false }
+  let first = windows.scaled?(addr.in(0))
+  let scale = addr.in(if first then 0 else 1)
+  let base = addr.in(if first then 1 else 0)
+  if not windows.scaled?(scale) or not windows.fixed?(base) { return false }
+  if reduce-source == none { reduce-source = base }
+  if reduce-source != base { return false }
+  let off = windows.displacement(scale.in(0), index)
+  if off > 0 { return false }
+  reduce-offsets.push(off)
+  reduce-reads.push(r)
+  true
+}
+
+# Return the exact signed word that the comparison or sign mask tests.
+# An arbitrary wider difference cannot be truncated before its sign test.
+fn magnitude(n: Node) -> Node {
+  if n is COND {
+    let test = n.in(0)
+    let x = n.in(2)
+    if not (test is LT and test.in(1) is CONST and test.in(1).payload == 0 and
+            n.in(1) is NEG and n.in(1).in(0) == x) { return none }
+    let a = if x is SEXT then x.in(0) else x
+    if a.bits == 32 and (test.in(0) == a or test.in(0) == x) { return a }
+  }
+  if n is SUB and n.in(0) is XOR {
+    let mask = n.in(1)
+    if not (mask is SAR and mask.in(1) is CONST and int(mask.in(1).payload) == mask.bits - 1) { return none }
+    let x = mask.in(0)
+    let mix = n.in(0)
+    if not ((mix.in(0) == x and mix.in(1) == mask) or (mix.in(1) == x and mix.in(0) == mask)) { return none }
+    if x is SEXT and x.in(0).bits == 32 { return x.in(0) }
+    if x.bits == 32 { return x }
+  }
+  none
+}
+
+fn reduction?(p: Node) -> Bool {
+  if p.arity != 3 or p.type != ir.T-PTR { return false }
+  let update = p.in(2)
+  let narrow = masked?(update)
+  let add = if narrow then update.in(0) else update
+  if not (add is ADD) { return false }
+  let term = if add.in(0) == p then add.in(1) else if add.in(1) == p then add.in(0) else none
+  if term == none { return false }
+  let sign = term is SEXT and term.in(0).bits == 32
+  if not narrow and not (masked?(term) or sign or (term is ZEXT and term.in(0).bits == 32) or
+                         term is COND or term is SUB) { return false }
+  let value = magnitude(lanes.word-value(term))
+  if value == none or not lanes.expression?(value) { return false }
+  reduce-terms.push(value)
+  reduce-signed.push(sign)
+  true
+}
+
+fn run(h: Node) {
+  if h.arity != 2 or not (h.in(1) is TRUE and h.in(1).in(0) is IF) { return }
+  let branch = h.in(1).in(0)
+  let test = branch.in(1)
+  if not (branch.in(0) is LOAD and (test is LT or test is ULT) and test.in(0).type == ir.T-PTR) { return }
+  let step = test.in(0)
+  let mask = if masked?(step) then step.in(1) else none
+  let add = if mask != none then step.in(0) else step
+  if not (add is ADD) { return }
+  let index = add.in(0)
+  if not loops.unit-step?(index, mask) or index.in(0) != h or index.in(2) != step { return }
+  let first = index.in(1)
+  let limit = test.in(1)
+  # A dynamic initial index and limit may come from an enclosing loop.
+  # The exact entry comparison proves both available and first < limit.
+  let entry = h.in(0)
+  let zero = first is CONST and first.payload == 0
+  if not (zero and windows.uniform?(limit, 3)) {
+    if not (entry is TRUE and entry.in(0) is IF) { return }
+    let guard = entry.in(0).in(1)
+    if not (guard is ULT and guard.in(0) == first and guard.in(1) == limit) { return }
+  }
+  reduce-source = none
+  reduce-reads.clear()
+  reduce-offsets.clear()
+  reduce-sums.clear()
+  reduce-terms.clear()
+  reduce-signed.clear()
+  var c = branch.in(0)
+  while c != h {
+    if reduce-reads.len >= 8 or not subscript?(c, index) { return }
+    c = c.in(0)
+  }
+  for p in users(h) {
+    if p is PHI and p != index and p.in(0) == h { reduce-sums.push(p) }
+  }
+  if reduce-sums.len == 0 or reduce-sums.len > 8 or h.uses != 2 + reduce-sums.len { return }
+  lanes.word-terms(reduce-sums[0], reduce-reads)
+  for p in reduce-sums { if not reduction?(p) { return } }
+
+  # Four consecutive indices and their negative displacements fit
+  # signed words throughout the prefix. Run one to four final scalar
+  # iterations so even values other than the totals may escape.
+  from(branch.in(0))
+  let distance = if zero then limit else ir.sub!(mut graph, ir.T-PTR, limit, first)
+  let enough = ir.ule!(mut graph, windows.constant(5), distance)
+  let safe = ir.ule!(mut graph, limit, windows.constant(2147483647))
+  let guard = ir.if!(mut graph, entry, windows.both(enough, safe))
+  let count = ir.and!(mut graph, ir.T-PTR, windows.plus(distance, -1), windows.constant(-4))
+  let stop = if zero then count else ir.add!(mut graph, ir.T-PTR, first, count)
+  let start = if zero then reduce-source else ir.add!(mut graph, ir.T-PTR, reduce-source, ir.shl!(mut graph, ir.T-PTR, first, windows.constant(2)))
+  let end = ir.add!(mut graph, ir.T-PTR, reduce-source, ir.shl!(mut graph, ir.T-PTR, stop, windows.constant(2)))
+  let head = ir.loop!(mut graph, 2)
+  let ptr = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  let clear = ir.make-const!(mut graph, ir.T-V128, word(0))
+  var control = head
+  for i in reverse 0..reduce-reads.len {
+    control = ir.load-node!(mut graph, ir.T-V128, word(0), control, windows.plus(ptr, reduce-offsets[i]))
+    lanes.word-read(reduce-reads[i], control)
+  }
+  let next = windows.plus(ptr, 16)
+  let more = ir.if!(mut graph, control, ir.ne!(mut graph, next, end))
+  let tail = ir.region!(mut graph, 2)
+  let resume = ir.phi!(mut graph, ir.T-PTR, tail, 2)
+  grow-nodes()
+  set-input(head, 0, ir.true!(mut graph, guard))
+  set-input(head, 1, ir.true!(mut graph, more))
+  set-input(ptr, 1, start)
+  set-input(ptr, 2, next)
+  set-input(tail, 0, ir.false!(mut graph, guard))
+  set-input(tail, 1, ir.false!(mut graph, more))
+  set-input(resume, 1, first)
+  set-input(resume, 2, stop)
+  set-input(h, 0, tail)
+  set-input(index, 1, resume)
+  for i in 0..reduce-sums.len {
+    let p = reduce-sums[i]
+    let narrow = masked?(p.in(2))
+    let x = ir.vabs32!(mut graph, lanes.vector(reduce-terms[i], false))
+    let acc = ir.phi!(mut graph, ir.T-V128, head, 2)
+    let term = if narrow then x else if reduce-signed[i] then ir.vpairsumi32!(mut graph, x) else ir.vpairsum32!(mut graph, x)
+    let update = if narrow then ir.vadd32!(mut graph, acc, term) else ir.vadd64!(mut graph, acc, term)
+    let pairs = if narrow then ir.vpairsum32!(mut graph, update) else update
+    let total = ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, pairs), ir.vhigh64!(mut graph, pairs))
+    let value = ir.add!(mut graph, ir.T-PTR, p.in(1), ir.bitcast!(mut graph, ir.T-PTR, total))
+    let partial = if narrow then ir.and!(mut graph, ir.T-PTR, value, p.in(2).in(1)) else value
+    let seed = ir.phi!(mut graph, ir.T-PTR, tail, 2)
+    grow-nodes()
+    set-input(acc, 1, clear)
+    set-input(acc, 2, update)
+    set-input(seed, 1, p.in(1))
+    set-input(seed, 2, partial)
+    set-input(p, 1, seed)
+  }
+  from(none)
+  reduce-packed = reduce-packed + 1
+}
