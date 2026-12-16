@@ -1,0 +1,135 @@
+# Recognize reflected CRC tables by their contents. With a zero seed
+# the CRC of a word is the XOR of the CRCs of its individual bytes,
+# each followed by as many zero bytes as come after it in the word.
+pass in unit
+import target as isa
+use forward as forward
+use facts as facts
+
+setting arm-crc: Bool
+tally crc-folded: Int
+state crc-rows: [Int]                  # literal position by input byte number
+state crc-seen: Int
+state crc-input: Node
+
+# Address must select exactly one 32-bit element in an immutable row.
+# The source can place rows in any order, even in different objects.
+fn lookup(n: Node) -> Bool {
+  let read = if n is ZEXT then n.in(0) else n
+  if not (read is LOAD and read.type == ir.T-U32 and read.payload == 0) { return false }
+  let addr = read.in(1)
+  if not (addr is ADD) { return false }
+  let reversed = addr.in(0) is SHL
+  let base = addr.in(if reversed then 1 else 0)
+  let scale = addr.in(if reversed then 0 else 1)
+  if not (scale is SHL and scale.in(1) is CONST and scale.in(1).payload == 2) { return false }
+  let sym = forward.base(base)
+  if not (sym is SYMBOL) or unique-size(sym.payload) == 0 { return false }
+  let at = literal-at(sym.payload, forward.offset(base), 1024)
+  if at < 0 { return false }
+
+  let index = scale.in(0)
+  let masked = index is AND and index.in(1) is CONST and index.in(1).payload == 255
+  let v = if masked then index.in(0) else index
+  let shifted = v is SHR and v.in(1) is CONST
+  let x = if shifted then v.in(0) else v
+  let k = if shifted then int(v.in(1).payload) else 0
+  if x.type != ir.T-PTR or k < 0 or k > 56 or (k & 7) != 0 or
+     (not masked and k != 56 and facts.width(index) > 8) or (crc-seen != 0 and x != crc-input) { return false }
+  let i = k / 8
+  if (crc-seen & (1 << i)) != 0 { return false }
+  crc-input = x
+  crc-seen = crc-seen | (1 << i)
+  crc-rows[i] = at
+  true
+}
+
+fn slices?(n: Node, depth: Int) -> Bool {
+  if not (n is XOR) { return lookup(n) }
+  depth < 7 and slices?(n.in(0), depth + 1) and slices?(n.in(1), depth + 1)
+}
+
+# Entry 128 of the last byte's table identifies a candidate polynomial.
+# Verify every entry in every participating row, including entry zero.
+fn polynomial(bytes: Int) -> Int {
+  let poly = literal-bits(crc-rows[bytes - 1] + 512, 4)
+  if poly != word(3988292384) and poly != word(2197175160) { return -1 }
+  for value in 0..256 {
+    var x = word(value)
+    for i in reverse 0..bytes {
+      for k in 0..8 {
+        x = (x >> word(1)) ^ (if has-bit(x, 0) then poly else word(0))
+      }
+      if literal-bits(crc-rows[i] + 4 * value, 4) != x { return -1 }
+    }
+  }
+  if poly == word(3988292384) then 0 else 4
+}
+
+fn fold(n: Node) {
+  crc-seen = 0
+  # For fewer than four bytes a seeded CRC also carries the unused
+  # part of the 32-bit seed. Require that exact shift on the other arm.
+  var carry: Node = none
+  var table = n
+  if n is XOR and (n.in(0) is SHR or n.in(1) is SHR) {
+    let left = n.in(0) is SHR
+    carry = n.in(if left then 0 else 1)
+    table = n.in(if left then 1 else 0)
+  }
+  if not slices?(table, 0) { return }
+  let size = if crc-seen == 255 then 3 else if crc-seen == 15 then 2 else if crc-seen == 3 then 1 else if crc-seen == 1 then 0 else -1
+  if size < 0 { return }
+  var seed: Node = none
+  var data = crc-input
+  if carry != none {
+    if size > 1 or not (carry.in(1) is CONST) or carry.in(1).payload != word(8 << size) or
+       carry.type != ir.T-PTR or facts.width(carry.in(0)) > 32 or not (data is XOR) { return }
+    seed = carry.in(0)
+    if data.in(0) != seed and data.in(1) != seed { return }
+    data = data.in(if data.in(0) == seed then 1 else 0)
+  } else if size >= 2 and data is XOR {
+    # A word consumes all 32 seed bits. A doubleword also uses the
+    # high half of the input, so it must be zero on the seed side.
+    if size == 2 or facts.width(data.in(0)) <= 32 {
+      seed = data.in(0)
+      data = data.in(1)
+    } else if facts.width(data.in(1)) <= 32 {
+      seed = data.in(1)
+      data = data.in(0)
+    }
+  }
+  let kind = polynomial(1 << size)
+  if kind < 0 { return }
+  from(n)
+  if seed == none { seed = ir.make-const!(mut graph, ir.T-PTR, word(0)) }
+  let crc = ir.crc32!(mut graph, word(kind + size), seed, data)
+  let result = if n.type == ir.T-PTR then crc else ir.trunc!(mut graph, n.type, crc)
+  grow-nodes()
+  if n is LOAD {
+    forward.replace(n, result)
+  } else {
+    replace-uses(n, result)
+    drop(n)
+  }
+  crc-folded = crc-folded + 1
+  from(none)
+}
+
+fn run() {
+  if debugging or isa.HAS-CRC32 == 0 or not arm-crc { return }
+  crc-rows.clear()
+  for i in 0..8 { crc-rows.push(0) }
+  # Try whole XOR trees before replacing individual table accesses.
+  let count = Node.count
+  for i in reverse 0..count {
+    let n: Node = id(i)
+    if n is XOR and not n.dead and n.uses > 0 { fold(n) }
+  }
+  for i in 0..count {
+    let n: Node = id(i)
+    if n is LOAD and not n.dead and n.uses > 1 { fold(n) }
+  }
+}
+
+fn changed?() -> Bool = crc-folded > 0
