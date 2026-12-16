@@ -1,6 +1,7 @@
 # Vectorize independent outputs or the terms of one modular sum.
 # Range checks bound the subscripts and protect the destination.
-# No scalar result may leave the transformed loops.
+# A local sum returns through the original scalar loop. The other
+# forms communicate their results through the final stores.
 pass in unit
 use loops as loops
 import target as isa
@@ -180,22 +181,30 @@ fn matches?(row: Block, h: Block, s: Node, done: Node) -> Bool {
 # operation or second use of the recurrence can enter the term.
 fn summand(h: Block, s: Node) -> Node {
   let l = h.head
-  let result = s.in(2)
-  if result.float or result.bits != 32 or l.in(1).in(0).in(0) != s { return none }
-  let add = word-value(result)
-  if not (add is ADD) { return none }
+  let last = l.in(1).in(0).in(0)
+  if s != none and (s.in(2).float or s.in(2).bits != 32 or last != s) { return none }
   across = counter(l, h)
   along = none
   if across == none { return none }
   lane-sum = none
   for p in users(l) {
-    if p is PHI and p != across {
-      if lane-sum != none or p.arity != 3 or p.float or p.bits < 32 or
-          word-value(p.in(2)) != add or not invariant?(p.in(1), h) { return none }
+    # Rotation can leave an unused conversion of the previous sum.
+    if p is PHI and p != across and (any u in users(p): u.uses != 0 or loops.pinned?(u)) {
+      if lane-sum != none or p.arity != 3 or p.float or p.bits < 32 or not invariant?(p.in(1), h) { return none }
       lane-sum = p
     }
   }
-  if lane-sum == none or sources(s.in(0), l, result, h) != 1 { return none }
+  if lane-sum == none { return none }
+  let update = lane-sum.in(2)
+  let add = word-value(update)
+  if not (add is ADD) { return none }
+  if s == none {
+    # A local can escape with all its bits. Require its exact backedge
+    # value to be determined by the low word, including the extension.
+    if update.bits != 32 and not (update is AND and update.in(1) is CONST and update.in(1).payload == word(4294967295)) and
+       not ((update is SEXT or update is ZEXT) and update.in(0).bits == 32) { return none }
+  } else if word-value(s.in(2)) != add { return none }
+  if sources(if s == none then last else s.in(0), l, lane-sum, h) != 1 { return none }
   for i in 0..2 {
     if word-value(add.in(i)) == lane-sum and expression?(add.in(1 - i)) { return add.in(1 - i) }
   }
@@ -380,6 +389,32 @@ fn group-address(r: Node, h: Block, base: Node, index: Node) -> Node {
   p
 }
 
+# Leave at least one scalar iteration. All uses on the original exit
+# then see the last scalar iteration's values, even a use of the sum
+# before that iteration's update.
+fn resume-local(l: Node, work: Node, more: Node, stop: Node, total: Node) {
+  let update = lane-sum.in(2)
+  var v = total
+  if update.bits > 32 {
+    if update is AND { v = ir.and!(mut graph, update.type, total, update.in(1)) }
+    else {
+      let low = ir.trunc!(mut graph, update.in(0).type, total)
+      v = if update is SEXT then ir.sext!(mut graph, update.type, low) else ir.zext!(mut graph, update.type, low)
+    }
+  }
+  let join = ir.region!(mut graph, 2)
+  let seed = ir.phi!(mut graph, lane-sum.type, join, 2)
+  set-input(join, 0, ir.false!(mut graph, work))
+  set-input(join, 1, ir.false!(mut graph, more))
+  set-input(seed, 1, lane-sum.in(1))
+  set-input(seed, 2, v)
+  set-input(l, 0, join)
+  set-input(across, 1, stop)
+  set-input(lane-sum, 1, seed)
+  grow-nodes()
+  packed-loops = packed-loops + 1
+}
+
 # Process complete groups up to an overlap, publish the partial sum,
 # and use the original loop for the conflicting group or short tail.
 # Recompute the prefix after each conflict. Failed range checks take
@@ -392,11 +427,13 @@ fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
   let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
   let step = ir.make-const!(mut graph, ir.T-PTR, word(8))
   let gap = ir.make-const!(mut graph, ir.T-PTR, word(16))
-  let part = ir.loop!(mut graph, 2)
-  let base = ir.phi!(mut graph, ir.T-PTR, part, 2)
-  let start = ir.phi!(mut graph, lane-sum.type, part, 2)
+  let part = if s == none then l.in(0) else ir.loop!(mut graph, 2)
+  let base = if s == none then zero else ir.phi!(mut graph, ir.T-PTR, part, 2)
+  let start = if s == none then lane-sum.in(1) else ir.phi!(mut graph, lane-sum.type, part, 2)
   grow-nodes()
-  let stop = ir.cond!(mut graph, ir.T-PTR, safe, prefix(h, s.in(1), base, n), base)
+  let limit = if s == none then ir.and!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, n, constant(1)), constant(0 - 8))
+              else prefix(h, s.in(1), base, n)
+  let stop = ir.cond!(mut graph, ir.T-PTR, safe, limit, base)
   let work = ir.if!(mut graph, part, ir.ne!(mut graph, base, stop))
   let head = ir.loop!(mut graph, 2)
   let index = ir.phi!(mut graph, ir.T-PTR, head, 2)
@@ -417,7 +454,23 @@ fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
   let more = ir.if!(mut graph, c, ir.ne!(mut graph, next, stop))
   let pairs = ir.vpairsum32!(mut graph, if paired then a else ir.vadd32!(mut graph, a, b))
   let sum = ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, pairs), ir.vhigh64!(mut graph, pairs))
-  let total = ir.add!(mut graph, lane-sum.type, start, ir.trunc!(mut graph, lane-sum.type, sum))
+  let increment = if lane-sum.bits == 32 then ir.trunc!(mut graph, lane-sum.type, sum)
+                  else ir.bitcast!(mut graph, lane-sum.type, sum)
+  let total = ir.add!(mut graph, lane-sum.type, start, increment)
+  set-input(head, 0, ir.true!(mut graph, work))
+  set-input(head, 1, ir.true!(mut graph, more))
+  set-input(index, 1, base)
+  set-input(index, 2, next)
+  set-input(lo, 1, clear)
+  set-input(lo, 2, a)
+  if not paired {
+    set-input(hi, 1, clear)
+    set-input(hi, 2, b)
+  }
+  if s == none {
+    resume-local(l, work, more, stop, total)
+    return
+  }
   let value = ir.trunc!(mut graph, s.in(2).type, total)
   let flush = ir.store-node!(mut graph, word(0), ir.false!(mut graph, more), s.in(1), value)
   let tail = ir.if!(mut graph, flush, ir.ne!(mut graph, stop, n))
@@ -438,16 +491,6 @@ fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
   set-input(base, 2, across.in(2))
   set-input(start, 1, lane-sum.in(1))
   set-input(start, 2, lane-sum.in(2))
-  set-input(head, 0, ir.true!(mut graph, work))
-  set-input(head, 1, ir.true!(mut graph, more))
-  set-input(index, 1, base)
-  set-input(index, 2, next)
-  set-input(lo, 1, clear)
-  set-input(lo, 2, a)
-  if not paired {
-    set-input(hi, 1, clear)
-    set-input(hi, 2, b)
-  }
   set-input(resume, 0, ir.false!(mut graph, work))
   set-input(resume, 1, ir.true!(mut graph, tail))
   set-input(seed, 1, start)
