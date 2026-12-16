@@ -11,6 +11,7 @@ state along: Node                     # shared inner counter, if there is one
 state lane-sum: Node                  # the scalar recurrence
 state lane-reads: [Node]
 state group-size: Int                 # terms per horizontal reduction step
+state full-width: Bool                # keep carries through bit 63
 column consecutive: Node -> Bool
 column lower-half: Node -> Node
 column upper-half: Node -> Node
@@ -122,7 +123,8 @@ fn sources(first: Node, l: Node, result: Node, row: Block) -> Int {
     if not (next is LOAD) or next.float != result.float { return -1 }
     if result.float {
       if next.type != result.type { return -1 }
-    } else if next.bits != 16 and next.bits != 32 and not (along == none and next.bits == 8) { return -1 }
+    } else if next.bits != 16 and next.bits != 32 and
+        not (along == none and (next.bits == 8 or (full-width and next.bits == 64))) { return -1 }
     let scale = if next.bits == 8 then 0 else if next.bits == 16 then 1 else if next.bits == 32 then 2 else 3
     let dir = stream(next.in(1), row, scale)
     if dir < 0 or (next.bits == 8 and dir != 1) { return -1 }
@@ -201,13 +203,32 @@ fn byte-summand?(x: Node) -> Bool {
   yes is SUB and no is SUB and yes.in(0) == b and yes.in(1) == a and no.in(0) == a and no.in(1) == b
 }
 
-# One output, with a single use of its previous low word as an
-# addend. This admits reassociation modulo 2^32. No floating-point
+fn extended-word?(x: Node) -> Bool {
+  (x is SEXT or x is ZEXT) and x.bits == 64 and x.in(0).bits == 32 and (any r in lane-reads: r == x.in(0))
+}
+
+# A word product widened *after* multiplication has already lost its
+# high bits. Require each operand to be widened before the multiply.
+fn full-summand?(x: Node) -> Bool {
+  if x.bits != 64 or x.float or (any r in lane-reads: not r.consecutive) { return false }
+  if x is LOAD {
+    group-size = 4
+    return (any r in lane-reads: r == x) and (all r in lane-reads: r.bits == 64)
+  }
+  group-size = 8
+  if not (all r in lane-reads: r.bits == 32) { return false }
+  if extended-word?(x) { return true }
+  x is MUL and extended-word?(x.in(0)) and extended-word?(x.in(1)) and
+    ((x.in(0) is ZEXT and x.in(1) is ZEXT) or (x.in(0) is SEXT and x.in(1) is SEXT))
+}
+
+# One output, with a single use of its previous value as an addend.
+# Reassociate modulo the width of the result. No floating-point
 # operation or second use of the recurrence can enter the term.
 fn summand(h: Block, s: Node) -> Node {
   let l = h.head
   let last = l.in(1).in(0).in(0)
-  if s != none and (s.in(2).float or s.in(2).bits != 32 or last != s) { return none }
+  if s != none and (s.in(2).float or (s.in(2).bits != 32 and s.in(2).bits != 64) or last != s) { return none }
   across = counter(l, h)
   along = none
   if across == none { return none }
@@ -221,6 +242,23 @@ fn summand(h: Block, s: Node) -> Node {
   }
   if lane-sum == none { return none }
   let update = lane-sum.in(2)
+  full-width = if s != none then s.in(2).bits == 64 else update.bits == 64 and update is ADD
+  if full-width {
+    if not (update is ADD) or update.bits != 64 or (s != none and s.in(2) != update) { return none }
+    if sources(if s == none then last else s.in(0), l, lane-sum, h) != 1 { return none }
+    for i in 0..2 {
+      if update.in(i) == lane-sum {
+        let term = update.in(1 - i)
+        if not full-summand?(term) { return none }
+        # Leave a simple unsigned word stream for slp.stream. Its
+        # pointer end test and two-word SSE2 loads avoid shuffling.
+        if s == none and term is ZEXT and lane-reads.len == 1 and across.in(2) is ADD and
+            l.in(1).in(0).in(1) is ULT and term.in(0).uses == 2 { return none }
+        return term
+      }
+    }
+    return none
+  }
   let add = word-value(update)
   if not (add is ADD) { return none }
   if s == none {
@@ -321,18 +359,20 @@ fn read(c: Node, r: Node, addr: Node, gap: Node) -> Node {
 }
 
 # Preserve the order of the recurrence separately in each lane.
-# Cache both halves so multiple uses of a product stay shared.
-column packed-at: Node -> Int
+# Cache both halves so multiple uses of a product stay shared. Key
+# each group by its final load, including groups in the same loop.
+column packed-at: Node -> Node
+state last-read: Node
 
 fn vector(x: Node, high: Bool) -> Node {
   let n = word-value(x)
   if n == lane-sum or n is LOAD { return if high then n.upper-half else n.lower-half }
   if n is CONST { return splat(n) }
-  if n.packed-at == loop-serial {
+  if n.packed-at == last-read {
     let previous = if high then n.upper-half else n.lower-half
     if previous != none { return previous }
   } else {
-    n.packed-at = loop-serial
+    n.packed-at = last-read
     n.lower-half = none
     n.upper-half = none
   }
@@ -393,29 +433,31 @@ fn operation(n: Node, high: Bool) -> Node {
 }
 
 # Count the consecutive elements before the next read of any byte
-# of the output word. The unsigned distance also covers a stream
-# starting after the output, except when it starts in the last three
-# bytes of the word. In that case no element is safe yet.
-fn prefix(h: Block, dst: Node, base: Node, n: Node) -> Node {
+# of the output. The unsigned distance also covers a stream starting
+# after the output, except when the first read is inside the output.
+# In that case no element is safe yet.
+fn prefix(h: Block, dst: Node, base: Node, n: Node, stride: Int) -> Node {
   let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
-  let max = ir.make-const!(mut graph, ir.T-PTR, word(0 - 4))
+  let max = constant(if full-width then 0 - 8 else 0 - 4)
   var count = ir.sub!(mut graph, ir.T-PTR, n, base)
   for r in lane-reads {
     if r.consecutive {
       let first = at(r.in(1), h, base, none)
       let delta = ir.sub!(mut graph, ir.T-PTR, dst, first)
-      let room = if r.bits == 8 then delta else ir.shr!(mut graph, ir.T-PTR, delta, constant(if r.bits == 16 then 1 else 2))
+      let shift = if r.bits == 16 then 1 else if r.bits == 32 then 2 else 3
+      let room = if r.bits == 8 then delta else ir.shr!(mut graph, ir.T-PTR, delta, constant(shift))
       let limit = ir.cond!(mut graph, ir.T-PTR, ir.ule!(mut graph, delta, max), room, zero)
       count = ir.cond!(mut graph, ir.T-PTR, ir.ult!(mut graph, limit, count), limit, count)
     }
   }
-  let full = ir.and!(mut graph, ir.T-PTR, count, constant(0 - group-size))
+  let full = ir.and!(mut graph, ir.T-PTR, count, constant(0 - stride))
   ir.add!(mut graph, ir.T-PTR, base, full)
 }
 
 # A horizontal sum of signed products can add pairs immediately.
 # A row of independent outputs cannot combine neighboring lanes.
 fn pairs?(x: Node) -> Bool {
+  if full-width { return false }
   if group-size == 16 { return x is ZEXT or x is COND }
   if isa.PAIR-PRODUCTS == 0 or not (x is MUL) { return false }
   let a = word-value(x.in(0))
@@ -434,6 +476,14 @@ fn extend-byte(x: Node, high: Bool) -> Node {
 # contributes at most 2040. The high word of each SAD result is zero,
 # so a modular word accumulator suffices for both groups.
 fn terms(x: Node, high: Bool) -> Node {
+  if full-width {
+    if x is LOAD { return vector(x, high) }
+    if x is ZEXT { return ir.vpairsum32!(mut graph, vector(x.in(0), high)) }
+    if x is SEXT { return ir.vpairsumi32!(mut graph, vector(x.in(0), high)) }
+    let a = vector(x.in(0).in(0), high)
+    let b = vector(x.in(1).in(0), high)
+    return if x.in(0) is SEXT then ir.vdoti32!(mut graph, a, b) else ir.vdotu32!(mut graph, a, b)
+  }
   if group-size == 16 {
     if x is ZEXT { return ir.vsad8!(mut graph, x.in(0).lower-half, ir.make-const!(mut graph, ir.T-V128, word(0))) }
     if x is COND {
@@ -455,11 +505,11 @@ fn terms(x: Node, high: Bool) -> Node {
 # On machines with paired loads advance parallel streams by their
 # group sizes. A lone stream can already use the address as its
 # exit test in loops.vector-streams.
-fn group-address(r: Node, h: Block, base: Node, index: Node) -> Node {
+fn group-address(r: Node, h: Block, base: Node, index: Node, stride: Int) -> Node {
   if not r.consecutive or isa.SIMD-PAIRS == 0 or lane-reads.len == 1 { return at(r.in(1), h, index, none) }
   let first = at(r.in(1), h, base, none)
   let p = ir.phi!(mut graph, ir.T-PTR, index.in(0), 2)
-  let step = constant(group-size * type-bytes(r.type))
+  let step = constant(stride * type-bytes(r.type))
   set-input(p, 1, first)
   set-input(p, 2, ir.add!(mut graph, ir.T-PTR, p, step))
   grow-nodes()
@@ -472,7 +522,7 @@ fn group-address(r: Node, h: Block, base: Node, index: Node) -> Node {
 fn resume-local(l: Node, work: Node, more: Node, stop: Node, total: Node) {
   let update = lane-sum.in(2)
   var v = total
-  if update.bits > 32 {
+  if not full-width and update.bits > 32 {
     if update is AND { v = ir.and!(mut graph, update.type, total, update.in(1)) }
     else {
       let low = ir.trunc!(mut graph, update.in(0).type, total)
@@ -492,6 +542,10 @@ fn resume-local(l: Node, work: Node, more: Node, stop: Node, total: Node) {
   packed-loops = packed-loops + 1
 }
 
+fn accumulate(a: Node, b: Node) -> Node {
+  if full-width then ir.vadd64!(mut graph, a, b) else ir.vadd32!(mut graph, a, b)
+}
+
 # Process complete groups up to an overlap, publish the partial sum,
 # and use the original loop for the conflicting group or short tail.
 # Recompute the prefix after each conflict. Failed range checks take
@@ -502,30 +556,53 @@ fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
   let cond = latch.in(1)
   let n = cond.in(1)
   let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
-  let step = constant(group-size)
+  # A second set of independent accumulators hides load and add
+  # latency. Bound code growth for long expressions and keep short
+  # groups around stores whose inputs may overlap.
+  let groups = if s == none and ((full-width and not (term is MUL)) or
+                    (not full-width and term is MUL and (all r in lane-reads: r.bits <= 16) and
+                        (all v in inputs(term): word-value(v) is SEXT or word-value(v) is ZEXT))) then 2 else 1
+  let stride = group-size * groups
+  let step = constant(stride)
   let gap = ir.make-const!(mut graph, ir.T-PTR, word(16))
   let part = if s == none then l.in(0) else ir.loop!(mut graph, 2)
   let base = if s == none then zero else ir.phi!(mut graph, ir.T-PTR, part, 2)
   let start = if s == none then lane-sum.in(1) else ir.phi!(mut graph, lane-sum.type, part, 2)
   grow-nodes()
-  let limit = if s == none then ir.and!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, n, constant(1)), constant(0 - group-size))
-              else prefix(h, s.in(1), base, n)
+  let limit = if s == none then ir.and!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, n, constant(1)), constant(0 - stride))
+              else prefix(h, s.in(1), base, n, stride)
   let stop = ir.cond!(mut graph, ir.T-PTR, safe, limit, base)
   let work = ir.if!(mut graph, part, ir.ne!(mut graph, base, stop))
   let head = ir.loop!(mut graph, 2)
   let index = ir.phi!(mut graph, ir.T-PTR, head, 2)
   let paired = pairs?(term)
-  let lo = ir.phi!(mut graph, ir.T-V128, head, 2)
-  let hi = if paired then none else ir.phi!(mut graph, ir.T-V128, head, 2)
   let clear = ir.make-const!(mut graph, ir.T-V128, word(0))
   grow-nodes()
+  var starts: [Node] = []
+  for r in lane-reads { starts.push(group-address(r, h, base, index, stride)) }
   var c = head
-  for r in lane-reads { c = read(c, r, group-address(r, h, base, index), gap) }
-  let a = ir.vadd32!(mut graph, lo, terms(term, false))
-  let b = if paired then none else ir.vadd32!(mut graph, hi, terms(term, true))
+  var packed: Node = none
+  for g in 0..groups {
+    for i in 0..lane-reads.len {
+      let r = lane-reads[i]
+      let addr = if g == 0 or not r.consecutive then starts[i] else
+        ir.add!(mut graph, ir.T-PTR, starts[i], constant(g * group-size * type-bytes(r.type)))
+      c = read(c, r, addr, gap)
+    }
+    last-read = c
+    var partial: Node = none
+    for half in 0..(if paired then 1 else 2) {
+      let p = ir.phi!(mut graph, ir.T-V128, head, 2)
+      let add = accumulate(p, terms(term, half != 0))
+      set-input(p, 1, clear)
+      set-input(p, 2, add)
+      partial = if half == 0 then add else accumulate(partial, add)
+    }
+    packed = if g == 0 then partial else accumulate(packed, partial)
+  }
   let next = ir.add!(mut graph, ir.T-PTR, index, step)
   let more = ir.if!(mut graph, c, ir.ne!(mut graph, next, stop))
-  let pairs = ir.vpairsum32!(mut graph, if paired then a else ir.vadd32!(mut graph, a, b))
+  let pairs = if full-width then packed else ir.vpairsum32!(mut graph, packed)
   let sum = ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, pairs), ir.vhigh64!(mut graph, pairs))
   let increment = if lane-sum.bits == 32 then ir.trunc!(mut graph, lane-sum.type, sum)
                   else ir.bitcast!(mut graph, lane-sum.type, sum)
@@ -534,17 +611,11 @@ fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
   set-input(head, 1, ir.true!(mut graph, more))
   set-input(index, 1, base)
   set-input(index, 2, next)
-  set-input(lo, 1, clear)
-  set-input(lo, 2, a)
-  if not paired {
-    set-input(hi, 1, clear)
-    set-input(hi, 2, b)
-  }
   if s == none {
     resume-local(l, work, more, stop, total)
     return
   }
-  let value = ir.trunc!(mut graph, s.in(2).type, total)
+  let value = if full-width then total else ir.trunc!(mut graph, s.in(2).type, total)
   let flush = ir.store-node!(mut graph, word(0), ir.false!(mut graph, more), s.in(1), value)
   let tail = ir.if!(mut graph, flush, ir.ne!(mut graph, stop, n))
   let after = ir.add!(mut graph, ir.T-PTR, stop, step)
@@ -709,6 +780,7 @@ fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node, line: Node, incomi
       c = value
     } else { c = read(c, r, addr, gap) }
   }
+  last-read = c
   let a = vector(lane-sum.in(2), false)
   let b = vector(lane-sum.in(2), true)
   let next = ir.add!(mut graph, ir.T-PTR, k, one)
