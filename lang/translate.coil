@@ -1,0 +1,580 @@
+;;; The `.translate` language: what each operation of one linear IR is in another.
+;;;
+;;;   translate rustc.llvm-ops into native-backend.cir.ops
+;;;   through rustc.held
+;;;   with vectors.translate
+;;;
+;;;   given width(t: type): number
+;;;   number slt = 2
+;;;
+;;;   form trim(x) when ... => x
+;;;   rule [o O in add ADD, sub SUB] : o(x, y) when width <= 64 => trim(O(x, y), width)
+;;;   rule abs(x, _)                  => select(icmp(x, 0, slt), sub(0, x), x)
+;;;   rule cmpxchg(p, a, b)           => was = CMPXCHG(p, a, b, order, bytes) ; {was, ICMP(was, a, eq)}
+;;;
+;;; Both IRs are said in `.ops` files. A rule starts at an operation of the
+;;; first, names its operands, and says what it is: operations of the second are
+;;; written there and then, and operations of the first are what their own rules
+;;; make of them, so that a hard case is said as easier ones. Rules for one
+;;; operation are tried in the order written.
+;;;
+;;; What an expression gives is one of these:
+;;;   a word     one value of the second IR;
+;;;   a value    one of the first IR: its type and the words that hold it. The
+;;;              operands a rule names are these, and so is what it gives. Where
+;;;              a word is asked for, a value is the one word that holds it;
+;;;              where a value is, `x as T` says the type of a word (or of the
+;;;              words `{x, y}`), and at the end of a rule it is the result's;
+;;;   a number   known now: an immediate, a constant `const k` names, a width;
+;;;   a type     of the first IR: an operand's, or `out`, the result's;
+;;;   the node   the operation itself, for a function that looks at it whole;
+;;;   a name     text in quotes, for a function that takes one.
+;;; A number where a word is asked for is that constant, and where a value is,
+;;; that constant of the type of the operation's other operands.
+;;;
+;;; An operation is given its operands and then its immediates. `OP:T(…)` says
+;;; the type of the result where the `.ops` file does not. `a ; b` does one and
+;;; then the other, `name = a ; …` names what it gives, and `nothing` is no value.
+;;; `if a then b else c` chooses now, of numbers; `cases(k, a, b, …)` by number.
+;;; `form` names an expression, with rules of its own; what it takes and gives
+;;; are words unless it says otherwise: `form lanes(x: value, w: number): type`.
+;;;
+;;; Everything about how the IRs are stored is in the module `through` names:
+;;; the types `State` and `Node`, and `Held`, a value, with
+;;;   (word s held)           its one word          (one s type word)   a value of one word
+;;;   (gather s type words)   a value of several    (none)              no value
+;;;   (emit s op type a b c imm imm2)               an instruction; type is the second IR's
+;;;   (number-word s n)  (number-value s type n)    constants
+;;;   (type-in s word)        a word's type
+;;;   (operand s node k)  (operand-type s node k)   what the node reads
+;;;   (constant? s node k)  (constant s node k)     and that as a number
+;;;   (same? s node j k)      whether two operands are one value: a rule that
+;;;                           gives two of them one name asks this
+;;;   (result-type node)  (node-op node)  (node-imm node)  (node-imm2 node)
+;;;   (make-node s op type count a b c d imm imm2)  a node from values
+;;;   (part-type s type)      the second IR's type of the words of a value
+;;;   (whole? s node)  (in-pieces s node)   a node no rule is to see as it is, and
+;;;                           what is done with it instead
+;;;   (unhandled s node)      what is done when no rule matches
+;;;   VOID                    the type of what gives no value
+;;; and whatever `given` says it has: a function from such things to one of them,
+;;; or that another module has: `given shifted(x: value, n: value): value in rustc.wide`.
+;;; One of a single `type` may be given a value, which stands for its type, or
+;;; nothing, for the result's.
+(module lang.translate)
+(import "coil.meta" :use [expansion-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "lang.text" :as t)
+(import "lang.ops" :as ops)
+(import "lang.project" :as project)
+
+(const WORD 0)
+(const VALUE 1)
+(const NUMBER 2)
+(const TYPE 3)
+(const NODE 4)
+(const NOTHING 5)
+(const TEXT 6)
+
+(defn kind-name [(k i64)] (-> String)
+  (cond (= k WORD) "a word" (= k VALUE) "a value" (= k NUMBER) "a number" (= k TYPE) "a type" (= k NODE) "the node" (= k TEXT) "a name" :else "nothing"))
+(defn kind-type [(k i64)] (-> String)
+  (cond (= k WORD) "u32" (= k VALUE) "to/Held" (= k NUMBER) "i64" (= k TYPE) "u32" (= k NODE) "(ptr to/Node)" (= k TEXT) "String" :else "void"))
+(defn kind! [(c (mut t/Cur))] (-> i64)
+  (let [tok (t/advance! (mut c)) name (.text tok)]
+    (cond (= name "word") WORD (= name "value") VALUE (= name "number") NUMBER (= name "test") NUMBER
+          (= name "type") TYPE (= name "node") NODE (= name "name") TEXT (= name "nothing") NOTHING
+          :else (t/die (mut c) tok (t/cat2 "expected word, value, number, test, type, node or nothing, found " name)))))
+
+;;; A piece of Coil, and what it gives.
+(defstruct Piece [(code String) (kind i64)])
+(defstruct Binding [(name String) (code String) (kind i64)
+                    (operand i64)])   ; which of the rule's operands it is, or -1
+;;; A function: one `given`, or a form (`form` is its alternatives' tests and results).
+(defstruct Callable [(name String) (params (ArrayList String)) (kinds (ArrayList i64)) (result i64) (test bool) (form bool)
+                     (from i64)   ; which of `modules` has it, or -1 for the one `through` names
+                     (tests (ArrayList String)) (codes (ArrayList String))])
+(defstruct S
+  [(c t/Cur) (from ops/Ops) (into ops/Ops)
+   (given (ArrayList Callable)) (numbers (ArrayList Binding))
+   (bindings (ArrayList Binding))
+   (root i64)          ; the index of the rule's operation, or -1 in a form
+   (rules (ArrayList Callable))   ; by the index of the operation
+   (modules (ArrayList String))   ; the others that `given` names
+   (names i64)])
+
+(defn find [(all (ArrayList Binding)) (name String)] (-> i64)
+  (let [(mut at) -1]
+    (for i (range 0 (len all)) (when (= (.name (get all i)) name) (set! at i)))
+    at))
+(defn find-callable [(all (ArrayList Callable)) (name String)] (-> i64)
+  (block :found
+    (for i (range 0 (len all)) (when (= (.name (get all i)) name) (return-from :found i)))
+    -1))
+(defn callable [(name String)] (-> Callable)
+  (Callable :name name :params (ArrayList::new [String] (expansion-allocator)) :kinds (ArrayList::new [i64] (expansion-allocator))
+            :result WORD :test false :form false :from -1
+            :tests (ArrayList::new [String] (expansion-allocator)) :codes (ArrayList::new [String] (expansion-allocator))))
+(defn bind! [(s (mut S)) (name String) (code String) (kind i64)] (-> void)
+  (push! (mut (.bindings s)) (Binding :name name :code code :kind kind :operand -1)))
+
+;; ---------------------------------------------------------------- conversions
+
+;;; `p` where something of kind `want` is asked for. `like` is the type of a
+;;; value made of a number.
+(defn as-kind [(s (mut S)) (tok t/Tok) (p Piece) (want i64) (like String)] (-> String)
+  (cond
+    (= (.kind p) want) (.code p)
+    (and (= want WORD) (= (.kind p) VALUE)) (t/cat3 "(to/word (mut s) " (.code p) ")")
+    (and (= want WORD) (= (.kind p) NUMBER)) (t/cat3 "(to/number-word (mut s) " (.code p) ")")
+    (and (= want VALUE) (= (.kind p) NUMBER) (!= like "")) (t/cat4 "(to/number-value (mut s) " like " " (t/cat2 (.code p) ")"))
+    (and (= want TYPE) (= (.kind p) VALUE)) (t/cat3 "(.type " (.code p) ")")
+    (and (= want VALUE) (= (.kind p) WORD)) (t/die (mut (.c s)) tok "this word has no type of the first IR: say it with `as`")
+    :else (t/die (mut (.c s)) tok (t/cat4 "expected " (kind-name want) " here, found " (kind-name (.kind p))))))
+
+;; ---------------------------------------------------------------- expressions
+
+(defn glued? [(s (mut S)) (text String)] (-> bool) (and (t/at? (mut (.c s)) text) (.glued (t/peek (mut (.c s))))))
+
+(defn level [(op String)] (-> i64)
+  (cond (= op "or") 1 (= op "and") 2
+        (or (= op "==") (= op "!=") (= op "<") (= op "<=") (= op ">") (= op ">=")) 3
+        (= op "|") 4 (= op "^") 5 (= op "&") 6
+        (or (= op "<<") (= op ">>")) 7
+        (or (= op "+") (= op "-")) 8
+        (or (= op "*") (= op "/") (= op "%")) 9
+        :else 0))
+
+(defn number! [(s (mut S)) (min i64)] (-> String)
+  (let [tok (t/peek (mut (.c s)))] (as-kind (mut s) tok (expr! (mut s) min) NUMBER "")))
+
+;;; A type after `:`, where the second IR's are asked for or the first's.
+(defn type! [(s (mut S)) (second bool)] (-> String)
+  (let [tok (t/peek (mut (.c s)))
+        n (ops/type-number (.into s) (.text tok))]
+    (cond
+      ; A name, whose arguments here are the operation's.
+      (and (not second) (= (.kind tok) t/T-IDENT) (>= (find (.bindings s) (.text tok)) 0))
+        (do (t/advance! (mut (.c s)))
+            (let [b (get (.bindings s) (find (.bindings s) (.text tok)))]
+              (as-kind (mut s) tok (Piece :code (.code b) :kind (.kind b)) TYPE "")))
+      second
+        (if (and (= (.kind tok) t/T-IDENT) (>= n 0))
+            (do (t/advance! (mut (.c s))) (t/int-text n))
+            (as-kind (mut s) tok (primary! (mut s)) NUMBER ""))
+      :else (as-kind (mut s) tok (primary! (mut s)) TYPE ""))))
+
+;;; The arguments of a call, as pieces, with the token each starts at.
+(defstruct Argument [(tok t/Tok) (piece Piece)])
+(defn arguments! [(s (mut S))] (-> (ArrayList Argument))
+  (let [(mut out) (ArrayList::new [Argument] (expansion-allocator))]
+    (t/expect! (mut (.c s)) "(")
+    (unless (t/accept! (mut (.c s)) ")")
+      (loop
+        (let [tok (t/peek (mut (.c s)))]
+          (push! (mut out) (Argument :tok tok :piece (expr! (mut s) 0))))
+        (when (t/accept! (mut (.c s)) ")") (break))
+        (t/expect! (mut (.c s)) ",")))
+    out))
+
+;;; What an operation's operands are said to be here: each bound to a name
+;;; first, so that they are made in order and once.
+(defn fresh [(s (mut S))] (-> String)
+  (set! (.names s) (+ (.names s) 1))
+  (t/cat2 "a" (t/cat2 (t/int-text (.names s)) "*")))
+
+(defn second-op! [(s (mut S)) (tok t/Tok) (op ops/Op)] (-> Piece)
+  (let [annotated (glued? (mut s) ":")
+        said (if annotated (do (t/advance! (mut (.c s))) (type! (mut s) true)) "")
+        args (arguments! (mut s))
+        n (len (.operands op))
+        (mut o) (t/out-new)
+        (mut words) (ArrayList::new [String] (expansion-allocator))]
+    (when (or (.variadic op) (> n 3)) (t/die (mut (.c s)) tok (t/cat2 "a rule cannot write this operation: " (.name op))))
+    (when (or (< (len args) n) (> (len args) (+ n 2)))
+      (t/die (mut (.c s)) tok (t/cat4 (.name op) " takes " (t/int-text n) " operands and then its immediates")))
+    (when (> (- (len args) n) (if (= (.imm op) "") 0 (if (= (.imm2 op) "") 1 2)))
+      (t/die (mut (.c s)) tok (t/cat2 (.name op) " has no such immediate")))
+    (t/emit! (mut o) "(let [")
+    (for k (range 0 n)
+      (let [name (fresh (mut s)) a (get args k)]
+        (push! (mut words) name)
+        (t/emit! (mut o) (t/cat4 name " " (as-kind (mut s) (.tok a) (.piece a) WORD "") " "))))
+    (let [from (t/index-of (.operands op) (.result op))
+          type (cond annotated said
+                     (= (.result op) "") (if (< (.root s) 0) (t/die (mut (.c s)) tok (t/cat3 "say the type of the result: " (.name op) ":TYPE(…)"))
+                                             "(to/part-type (mut s) (to/result-type n))")
+                     (>= from 0) (t/cat3 "(to/type-in (mut s) " (get words from) ")")
+                     :else (let [known (ops/type-number (.into s) (.result op))]
+                             (when (< known 0) (t/die (mut (.c s)) tok (t/cat2 "no such type in the .ops file: " (.result op))))
+                             (t/int-text known)))]
+      (t/emit! (mut o) (t/cat4 "] (to/emit (mut s) " (t/int-text (.number op)) " " type))
+      (for k (range 0 3) (t/emit! (mut o) (t/cat2 " " (if (< k n) (get words k) "to/NO-WORD"))))
+      (for k (range n (+ n 2))
+        (t/emit! (mut o) (t/cat2 " " (if (< k (len args)) (as-kind (mut s) (.tok (get args k)) (.piece (get args k)) NUMBER "") "0"))))
+      (t/emit! (mut o) "))"))
+    (Piece :code (t/text-of (mut o)) :kind (if (= (.result op) "VOID") NOTHING WORD))))
+
+;;; An operation of the first IR, made a node and translated by its own rules.
+(defn first-op! [(s (mut S)) (tok t/Tok) (op ops/Op)] (-> Piece)
+  (let [annotated (glued? (mut s) ":")
+        said (if annotated (do (t/advance! (mut (.c s))) (type! (mut s) false)) "")
+        args (arguments! (mut s))
+        n (len (.operands op))
+        (mut o) (t/out-new)
+        (mut values) (ArrayList::new [String] (expansion-allocator))
+        (mut like) -1]
+    (when (or (.variadic op) (> n 4)) (t/die (mut (.c s)) tok (t/cat2 "a rule cannot make this operation: " (.name op))))
+    (when (or (< (len args) n) (> (len args) (+ n 2)))
+      (t/die (mut (.c s)) tok (t/cat4 (.name op) " takes " (t/int-text n) " operands and then its immediates")))
+    (for k (range 0 n) (push! (mut values) (fresh (mut s))))
+    ; A number is a constant of the last other operand's type, which is made first.
+    (for k (range 0 n) (when (= (.kind (.piece (get args k))) VALUE) (set! like k)))
+    (t/emit! (mut o) "(let [")
+    (for pass (range 0 2)
+      (for k (range 0 n)
+        (let [a (get args k) number (= (.kind (.piece a)) NUMBER)]
+          (when (= number (= pass 1))
+            (when (and number (< like 0) (not annotated)) (t/die (mut (.c s)) (.tok a) "no operand says what type this constant has"))
+            (t/emit! (mut o) (t/cat4 (get values k) " "
+              (as-kind (mut s) (.tok a) (.piece a) VALUE (if (>= like 0) (t/cat3 "(.type " (get values like) ")") said)) " "))))))
+    (let [from (t/index-of (.operands op) (.result op))
+          type (cond annotated said
+                     (>= from 0) (t/cat3 "(.type " (get values from) ")")
+                     (= (.result op) "") (t/die (mut (.c s)) tok (t/cat3 "say the type of the result: " (.name op) ":TYPE(…)"))
+                     (= (.result op) "nothing") "to/VOID"
+                     ; The type is a function of the first operand's, given by that name.
+                     :else (t/cat4 "(to/" (.result op) " (mut s) (.type " (t/cat2 (get values 0) "))")))]
+      (t/emit! (mut o) (t/cat4 "] (let [(mut m*) (to/make-node (mut s) " (t/int-text (.number op)) " " type))
+      (t/emit! (mut o) (t/cat2 " " (t/int-text n)))
+      (for k (range 0 4) (t/emit! (mut o) (t/cat2 " " (if (< k n) (get values k) "(to/none)"))))
+      (for k (range n (+ n 2))
+        (t/emit! (mut o) (t/cat2 " " (if (< k (len args)) (as-kind (mut s) (.tok (get args k)) (.piece (get args k)) NUMBER "") "0"))))
+      (t/emit! (mut o) ")] (translate (mut s) (mut m*))))"))
+    (Piece :code (t/text-of (mut o)) :kind (if (= (.result op) "nothing") NOTHING VALUE))))
+
+;;; A form, or a function of the module the IRs are stored by.
+(defn invoke! [(s (mut S)) (tok t/Tok) (f Callable)] (-> Piece)
+  (let [args (if (t/at? (mut (.c s)) "(") (arguments! (mut s)) (ArrayList::new [Argument] (expansion-allocator)))
+        (mut o) (t/out-new)
+        of-result (and (= (len args) 0) (= (len (.kinds f)) 1) (= (get (.kinds f) 0) TYPE))]
+    (t/emit! (mut o) (t/cat4 "(" (cond (.form f) "form-" (>= (.from f) 0) (t/cat3 "m" (t/int-text (.from f)) "/") :else "to/") (.name f) " (mut s)"))
+    (if of-result
+        (let [k (find (.bindings s) "out")]
+          (when (< k 0) (t/die (mut (.c s)) tok (t/cat2 "say what type or value this is of: " (.name f))))
+          (t/emit! (mut o) (t/cat2 " " (.code (get (.bindings s) k)))))
+        (do
+          (when (!= (len args) (len (.kinds f)))
+            (t/die (mut (.c s)) tok (t/cat4 (.name f) " takes " (t/int-text (len (.kinds f))) " arguments")))
+          (for k (range 0 (len args))
+            (t/emit! (mut o) (t/cat2 " " (as-kind (mut s) (.tok (get args k)) (.piece (get args k)) (get (.kinds f) k) ""))))))
+    (t/emit! (mut o) ")")
+    (Piece :code (t/text-of (mut o)) :kind (.result f))))
+
+(defn primary! [(s (mut S))] (-> Piece)
+  (let [tok (t/advance! (mut (.c s)))
+        name (.text tok)
+        bound (if (= (.kind tok) t/T-IDENT) (find (.bindings s) name) -1)
+        constant (if (= (.kind tok) t/T-IDENT) (find (.numbers s) name) -1)
+        given (if (= (.kind tok) t/T-IDENT) (find-callable (.given s) name) -1)
+        called (and (glued? (mut s) "(") true)]
+    (cond
+      (= (.kind tok) t/T-NUM) (Piece :code (t/int-text (cast i64 (.value tok))) :kind NUMBER)
+      (= (.kind tok) t/T-STR) (Piece :code (t/cat3 "\"" name "\"") :kind TEXT)
+      (t/tok-is? tok "(") (let [e (expr! (mut s) 0)] (t/expect! (mut (.c s)) ")") e)
+      (t/tok-is? tok "-") (Piece :code (t/cat3 "(primitive/isub 0 " (as-kind (mut s) tok (primary! (mut s)) NUMBER "") ")") :kind NUMBER)
+      (t/tok-is? tok "~") (Piece :code (t/cat3 "(^ " (as-kind (mut s) tok (primary! (mut s)) NUMBER "") " -1)") :kind NUMBER)
+      (t/tok-is? tok "not") (Piece :code (t/cat3 "(not " (as-kind (mut s) tok (primary! (mut s)) NUMBER "") ")") :kind NUMBER)
+      (t/tok-is? tok "if")
+        (let [test (number! (mut s) 0)]
+          (t/expect! (mut (.c s)) "then")
+          (let [a (expr! (mut s) 0)]
+            (t/expect! (mut (.c s)) "else")
+            (let [at (t/peek (mut (.c s))) b (expr! (mut s) 0)
+                  kind (if (= (.kind a) NUMBER) (.kind b) (.kind a))]
+              (Piece :code (t/cat4 "(if " test " " (t/cat4 (as-kind (mut s) tok a kind "") " " (as-kind (mut s) at b kind "") ")")) :kind kind))))
+      ; The words of a value.
+      (t/tok-is? tok "{")
+        (let [(mut o) (t/out-new)]
+          (t/emit! (mut o) "[")
+          (loop
+            (let [at (t/peek (mut (.c s)))] (t/emit! (mut o) (t/cat2 " " (as-kind (mut s) at (expr! (mut s) 0) WORD ""))))
+            (when (t/accept! (mut (.c s)) "}") (break))
+            (t/expect! (mut (.c s)) ","))
+          (t/emit! (mut o) "]")
+          (if (t/accept! (mut (.c s)) "as")
+              (Piece :code (t/cat4 "(to/gather (mut s) " (type! (mut s) false) " " (t/cat2 (t/text-of (mut o)) ")")) :kind VALUE)
+              (do (when (< (.root s) 0) (t/die (mut (.c s)) tok "say what type these are the words of: {…} as T"))
+                  (Piece :code (t/cat3 "(to/gather (mut s) (to/result-type n) " (t/text-of (mut o)) ")") :kind VALUE))))
+      (!= (.kind tok) t/T-IDENT) (t/die (mut (.c s)) tok (t/cat2 "expected a value, found " name))
+      (and called (= name "cases"))
+        (let [(mut o) (t/out-new) (mut i) 0]
+          (t/advance! (mut (.c s)))
+          (t/emit! (mut o) (t/cat3 "(let [k* " (number! (mut s) 0) "] (cond"))
+          (while (t/accept! (mut (.c s)) ",")
+            (t/emit! (mut o) (t/cat4 " (= k* " (t/int-text i) ") " (number! (mut s) 0)))
+            (set! i (+ i 1)))
+          (t/expect! (mut (.c s)) ")")
+          (t/emit! (mut o) " :else (panic \"a rule's `cases` has no case for {}\" k*)))")
+          (Piece :code (t/text-of (mut o)) :kind NUMBER))
+      (and (>= bound 0) (not called)) (Piece :code (.code (get (.bindings s) bound)) :kind (.kind (get (.bindings s) bound)))
+      (or called (glued? (mut s) ":"))
+        (let [second (ops/op-index (.into s) name) first (ops/op-index (.from s) name)]
+          (cond (>= given 0) (invoke! (mut s) tok (get (.given s) given))
+                (>= second 0) (second-op! (mut s) tok (get (.ops (.into s)) second))
+                (>= first 0) (first-op! (mut s) tok (get (.ops (.from s)) first))
+                :else (t/die (mut (.c s)) tok (t/cat2 "no operation, form or function named " name))))
+      ; The root's immediates.
+      (and (>= (.root s) 0) (= name (.imm (get (.ops (.from s)) (.root s))))) (Piece :code "(to/node-imm n)" :kind NUMBER)
+      (and (>= (.root s) 0) (= name (.imm2 (get (.ops (.from s)) (.root s))))) (Piece :code "(to/node-imm2 n)" :kind NUMBER)
+      (>= constant 0) (Piece :code (.code (get (.numbers s) constant)) :kind NUMBER)
+      (>= given 0) (invoke! (mut s) tok (get (.given s) given))
+      :else (t/die (mut (.c s)) tok (t/cat2 "no such name in this rule: " name)))))
+
+(defn expr! [(s (mut S)) (min i64)] (-> Piece)
+  (let [start (t/peek (mut (.c s)))
+        (mut left) (primary! (mut s))]
+    (loop
+      (let [tok (t/peek (mut (.c s)))
+            l (if (= (.kind tok) t/T-NUM) 0 (level (.text tok)))]
+        (cond
+          (t/tok-is? tok "as")
+            (do (t/advance! (mut (.c s)))
+                (let [type (type! (mut s) false)]
+                  (set! left (Piece :kind VALUE
+                                    :code (cond (= (.kind left) WORD) (t/cat4 "(to/one (mut s) " type " " (t/cat2 (.code left) ")"))
+                                                (= (.kind left) VALUE) (t/cat4 "(to/seen-as (mut s) " type " " (t/cat2 (.code left) ")"))
+                                                :else (as-kind (mut s) tok left VALUE type))))))
+          (and (> l 0) (> l min))
+            (do (t/advance! (mut (.c s)))
+                (let [at (t/peek (mut (.c s))) right (expr! (mut s) l)
+                      sides (if (and (or (= (.text tok) "==") (= (.text tok) "!=")) (= (.kind left) TYPE)) TYPE NUMBER)]
+                  (set! left (Piece :kind NUMBER
+                                    :code (t/cat4 (t/cat3 "(" (if (= (.text tok) "==") "=" (.text tok)) " ")
+                                                  (as-kind (mut s) start left sides "") " "
+                                                  (t/cat2 (as-kind (mut s) at right sides "") ")"))))))
+          :else (break))))
+    left))
+
+;;; `name = a ; b ; result`, as one piece of kind `want`.
+(defn steps! [(s (mut S)) (want i64)] (-> String)
+  (let [tok (t/peek (mut (.c s))) after (t/peek-at (mut (.c s)) 1)]
+    (if (and (= (.kind tok) t/T-IDENT) (t/tok-is? after "="))
+        (do (t/advance! (mut (.c s))) (t/advance! (mut (.c s)))
+            (let [p (expr! (mut s) 0)
+                  name (t/cat2 (.text tok) (t/int-text (do (set! (.names s) (+ (.names s) 1)) (.names s))))]
+              (when (= (.kind p) NOTHING) (t/die (mut (.c s)) tok "this gives nothing to name"))
+              (t/expect! (mut (.c s)) ";")
+              (bind! (mut s) (.text tok) name (.kind p))
+              (t/cat4 "(let [" name " " (t/cat4 (.code p) "] " (steps! (mut s) want) ")"))))
+        (if (t/accept! (mut (.c s)) "nothing")
+            (if (= want VALUE) "(to/none)" "(do)")
+            (let [p (expr! (mut s) 0)]
+              (cond
+                (t/accept! (mut (.c s)) ";") (t/cat4 "(do " (.code p) " " (t/cat2 (steps! (mut s) want) ")"))
+                (= (.kind p) NOTHING) (if (= want NOTHING) (.code p)
+                                          (if (= want VALUE) (t/cat3 "(do " (.code p) " (to/none))")
+                                              (t/die (mut (.c s)) tok "this gives nothing")))
+                ; What a rule gives is the result.
+                (and (= want VALUE) (>= (.root s) 0) (= (.kind p) WORD)) (t/cat3 "(to/one (mut s) (to/result-type n) " (.code p) ")")
+                ; One of another type is seen as the result's, which holds it alike.
+                (and (= want VALUE) (>= (.root s) 0) (= (.kind p) VALUE)) (t/cat3 "(to/seen-as (mut s) (to/result-type n) " (.code p) ")")
+                (and (= want VALUE) (>= (.root s) 0)) (as-kind (mut s) tok p VALUE "(to/result-type n)")
+                (= want NOTHING) (t/cat3 "(do " (.code p) " (do))")
+                :else (as-kind (mut s) tok p want "")))))))
+
+;; ---------------------------------------------------------------- declarations
+
+(defn module-name! [(c (mut t/Cur))] (-> String)
+  (let [(mut name) (t/name! (mut c) "a module name")]
+    (while (and (t/at? (mut c) ".") (.glued (t/peek (mut c))))
+      (t/advance! (mut c))
+      (set! name (t/cat3 name "." (t/name! (mut c) "a module name"))))
+    name))
+
+;;; `(x, w: number): type`: what a function takes and gives, into `f`.
+(defn signature! [(s (mut S)) (f (mut Callable))] (-> void)
+  (t/expect! (mut (.c s)) "(")
+  (unless (t/accept! (mut (.c s)) ")")
+    (loop
+      (push! (mut (.params f)) (t/name! (mut (.c s)) "a parameter"))
+      (push! (mut (.kinds f)) (if (t/accept! (mut (.c s)) ":") (kind! (mut (.c s))) WORD))
+      (when (t/accept! (mut (.c s)) ")") (break))
+      (t/expect! (mut (.c s)) ",")))
+  (when (t/accept! (mut (.c s)) ":")
+    (set! (.test f) (t/at? (mut (.c s)) "test"))
+    (set! (.result f) (kind! (mut (.c s))))))
+
+(defn form! [(s (mut S))] (-> void)
+  (let [name (t/name! (mut (.c s)) "a form's name")
+        tok (t/peek (mut (.c s)))
+        (mut f) (callable name)]
+    (set! (.form f) true)
+    (signature! (mut s) (mut f))
+    (let [was (find-callable (.given s) name)]
+      (when (>= was 0)
+        (let [old (get (.given s) was)]
+          (when (or (not (.form old)) (!= (len (.kinds old)) (len (.kinds f))))
+            (t/die (mut (.c s)) tok (t/cat2 "a form's alternatives take the same things: " name)))))
+      (when (< was 0) (push! (mut (.given s)) f))
+      (let [at (if (< was 0) (- (len (.given s)) 1) was)
+            (mut whole) (get (.given s) at)]
+        ; An alternative says only the names again; the kinds are the first's.
+        (set! (.root s) -1)
+        (clear! (mut (.bindings s)))
+        (for k (range 0 (len (.params f))) (bind! (mut s) (get (.params f) k) (t/cat2 "p*" (t/int-text k)) (get (.kinds whole) k)))
+        (let [test (if (t/accept! (mut (.c s)) "when") (number! (mut s) 0) ":else")]
+          (t/expect! (mut (.c s)) "=>")
+          (push! (mut (.tests whole)) test)
+          (push! (mut (.codes whole)) (steps! (mut s) (.result whole)))
+          (set! (mut (.given s)) at whole))))))
+
+(defn rule! [(s (mut S)) (at t/Tok)] (-> void)
+  ; Past the name a rule may have, and the `:` after its list.
+  (when (t/at? (mut (.c s)) ":") (t/advance! (mut (.c s))))
+  (let [tok (t/peek (mut (.c s)))
+        name (t/name! (mut (.c s)) "an operation")
+        index (ops/op-index (.from s) name)]
+    (when (< index 0) (t/die (mut (.c s)) tok (t/cat2 "no operation of the first IR is named " name)))
+    (let [op (get (.ops (.from s)) index)
+          (mut tests) (t/out-new) (mut lets) (t/out-new) (mut k) 0]
+      (set! (.root s) index)
+      (clear! (mut (.bindings s)))
+      (bind! (mut s) "out" "(to/result-type n)" TYPE)
+      (bind! (mut s) "node" "n" NODE)
+      (t/emit! (mut tests) "true")
+      (when (t/accept! (mut (.c s)) "(")
+        (unless (t/accept! (mut (.c s)) ")")
+          (loop
+            (cond
+              (t/accept! (mut (.c s)) "_") (do)
+              (t/accept! (mut (.c s)) "const")
+                (do (t/emit! (mut tests) (t/cat3 " (to/constant? (mut s) n " (t/int-text k) ")"))
+                    (bind! (mut s) (t/name! (mut (.c s)) "a name for the constant") (t/cat3 "(to/constant (mut s) n " (t/int-text k) ")") NUMBER))
+              :else
+                (let [name (t/name! (mut (.c s)) "a name for the operand")]
+                  ; The same name again is the same value again.
+                  (when (>= (find (.bindings s) name) 0)
+                    (t/emit! (mut tests) (t/cat4 " (to/same? (mut s) n " (t/int-text (.operand (get (.bindings s) (find (.bindings s) name)))) " "
+                                                 (t/cat2 (t/int-text k) ")"))))
+                  ; In the test only its type is known: it has not been made.
+                  (push! (mut (.bindings s)) (Binding :name name :kind TYPE :operand k
+                                                     :code (t/cat3 "(to/operand-type (mut s) n " (t/int-text k) ")")))
+                  (t/emit! (mut lets) (t/cat4 "o*" (t/int-text k) (t/cat3 " (to/operand (mut s) n " (t/int-text k) ") ") ""))))
+            (set! k (+ k 1))
+            (when (t/accept! (mut (.c s)) ")") (break))
+            (t/expect! (mut (.c s)) ",")))
+        (when (and (!= k (len (.operands op))) (not (.variadic op)))
+          (t/die (mut (.c s)) tok (t/cat4 (.name op) " takes " (t/int-text (len (.operands op))) " operands"))))
+      (when (t/accept! (mut (.c s)) "when") (t/emit! (mut tests) (t/cat2 " " (number! (mut s) 0))))
+      (t/expect! (mut (.c s)) "=>")
+      ; From here an operand's name is its value.
+      (for i (range 0 (len (.bindings s)))
+        (let [b (get (.bindings s) i)]
+          (when (>= (.operand b) 0)
+            (set! (mut (.bindings s)) i (Binding :name (.name b) :code (t/cat2 "o*" (t/int-text (.operand b))) :kind VALUE :operand (.operand b))))))
+      (let [code (steps! (mut s) VALUE)
+            (mut all) (get (.rules s) index)]
+        (push! (mut (.tests all)) (t/text-of (mut tests)))
+        (push! (mut (.codes all)) (t/cat4 "(let [" (t/text-of (mut lets)) "] " (t/cat2 code ")")))
+        (set! (mut (.rules s)) index all)
+        (let [after (t/peek (mut (.c s)))]
+          (unless (.first after) (t/die (mut (.c s)) after (t/cat2 "expected the end of the rule, found " (.text after)))))))))
+
+(defn declarations! [(s (mut S)) (files (mut (ArrayList String))) (path String)] (-> void)
+  (while (not (t/eof? (mut (.c s))))
+    (let [tok (t/advance! (mut (.c s)))]
+      (cond
+        ; Another file's rules, as if written here.
+        (t/tok-is? tok "with")
+          (let [(mut name) (t/name! (mut (.c s)) "a file's name")]
+            (while (and (glued? (mut s) ".") (t/accept! (mut (.c s)) ".")) (set! name (t/cat3 name "." (t/name! (mut (.c s)) "a file's name"))))
+            (let [file (t/cat3 (t/directory path) "/" name)
+                  here (.c s)]
+              (push! (mut files) file)
+              (set! (.c s) (t/spread (t/cursor (project/read-file file path) file)))
+              (declarations! (mut s) (mut files) file)
+              (set! (.c s) here)))
+        (t/tok-is? tok "given")
+          (let [(mut f) (callable (t/name! (mut (.c s)) "a function's name"))]
+            (signature! (mut s) (mut f))
+            (when (t/accept! (mut (.c s)) "in")
+              (let [module (module-name! (mut (.c s)))]
+                (set! (.from f) (t/index-of (.modules s) module))
+                (when (< (.from f) 0)
+                  (set! (.from f) (len (.modules s)))
+                  (push! (mut (.modules s)) module))))
+            (push! (mut (.given s)) f))
+        (t/tok-is? tok "number")
+          (let [name (t/name! (mut (.c s)) "a number's name")]
+            (t/expect! (mut (.c s)) "=")
+            (set! (.root s) -1)
+            (clear! (mut (.bindings s)))
+            (push! (mut (.numbers s)) (Binding :name name :code (number! (mut s) 0) :kind NUMBER :operand -1)))
+        (t/tok-is? tok "form") (form! (mut s))
+        (t/tok-is? tok "rule") (rule! (mut s) tok)
+        :else (t/die (mut (.c s)) tok (t/cat2 "expected with, given, number, form or rule, found " (.text tok)))))))
+
+(defn module-text [(context Code)] (-> String)
+  (let [p (project/open context)
+        path (t/path-of context)
+        (mut c) (t/spread (t/cursor (t/source-of context) path))
+        (mut files) (ArrayList::new [String] (expansion-allocator))]
+    (t/expect! (mut c) "translate")
+    (let [from-module (module-name! (mut c))
+          _ (t/expect! (mut c) "into")
+          into-module (module-name! (mut c))
+          _ (t/expect! (mut c) "through")
+          through (project/resolve p (module-name! (mut c)) 1 1)
+          from-file (project/file-of p from-module 1 1)
+          into-file (project/file-of p into-module 1 1)
+          from (ops/parse (project/read-file from-file path) from-file)
+          (mut s) (S :c c :from from :into (ops/parse (project/read-file into-file path) into-file)
+                     :given (ArrayList::new [Callable] (expansion-allocator)) :numbers (ArrayList::new [Binding] (expansion-allocator))
+                     :bindings (ArrayList::new [Binding] (expansion-allocator)) :root -1
+                     :rules (ArrayList::new [Callable] (expansion-allocator)) :names 0
+                     :modules (ArrayList::new [String] (expansion-allocator)))
+          (mut o) (t/out-new)]
+      (push! (mut files) from-file)
+      (push! (mut files) into-file)
+      (for op (.ops from) (push! (mut (.rules s)) (callable (.name op))))
+      (declarations! (mut s) (mut files) path)
+      (t/emit! (mut o) "(depends-on")
+      (for f files (t/emit! (mut o) (t/cat3 " \"" f "\"")))
+      (t/line! (mut o) ")")
+      (t/line! (mut o) "(import \"coil.primitive\" :as primitive)")
+      (t/line! (mut o) (t/cat3 "(import \"" through "\" :as to)"))
+      (for k (range 0 (len (.modules s)))
+        (t/line! (mut o) (t/cat4 "(import \"" (project/resolve p (get (.modules s) k) 1 1) "\" :as m" (t/cat2 (t/int-text k) ")"))))
+      (for f (.given s)
+        (when (.form f)
+          (t/emit! (mut o) (t/cat3 "(defn form-" (.name f) " [(s (mut to/State))"))
+          (for k (range 0 (len (.kinds f))) (t/emit! (mut o) (t/cat4 " (p*" (t/int-text k) " " (t/cat2 (kind-type (get (.kinds f) k)) ")"))))
+          (t/line! (mut o) (t/cat3 "] (-> " (if (.test f) "bool" (kind-type (.result f))) ")"))
+          (t/emit! (mut o) "  (cond")
+          (let [(mut last) false]
+            (for k (range 0 (len (.tests f)))
+              (unless last
+                (t/emit! (mut o) (t/cat4 "\n    " (get (.tests f) k) " " (get (.codes f) k)))
+                (when (= (get (.tests f) k) ":else") (set! last true))))
+            (unless last (t/emit! (mut o) (t/cat3 "\n    :else (panic \"no alternative of the form `" (.name f) "` is for this\")"))))
+          (t/line! (mut o) "))")))
+      ; A function for each operation, and one that finds it.
+      (for k (range 0 (len (.rules s)))
+        (let [r (get (.rules s) k)]
+          (when (> (len (.tests r)) 0)
+            (t/line! (mut o) (t/cat3 "(defn rule-" (.name r) " [(s (mut to/State)) (n (ptr to/Node))] (-> to/Held)"))
+            (t/emit! (mut o) "  (cond")
+            (for i (range 0 (len (.tests r)))
+              (t/emit! (mut o) (t/cat4 "\n    (and " (get (.tests r) i) ") " (get (.codes r) i))))
+            (t/line! (mut o) "\n    :else (to/unhandled (mut s) n)))"))))
+      (t/line! (mut o) ";;; What node `n` is, by the first of its operation's rules that matches.")
+      (t/line! (mut o) "(defn translate [(s (mut to/State)) (n (ptr to/Node))] (-> to/Held)")
+      (t/emit! (mut o) "  (if (not (to/whole? (mut s) n)) (to/in-pieces (mut s) n)")
+      (t/emit! (mut o) "\n  (match (to/node-op n)")
+      (for k (range 0 (len (.rules s)))
+        (let [r (get (.rules s) k)]
+          (when (> (len (.tests r)) 0)
+            (t/emit! (mut o) (t/cat4 "\n    (" (t/int-text (.number (get (.ops from) k))) " (rule-" (t/cat2 (.name r) " (mut s) n))"))))))
+      (t/line! (mut o) "\n    (_ (to/unhandled (mut s) n)))))")
+      (t/text-of (mut o)))))
