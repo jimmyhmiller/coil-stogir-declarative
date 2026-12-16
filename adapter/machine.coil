@@ -15,6 +15,7 @@
 (module native-backend.machine)
 (import "coil.alloc" :as alloc :use [Allocator malloc-allocator box!])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "coil.var" :use [var-static])
@@ -26,6 +27,7 @@
 (import "native.asm" :as asm)
 (import "native.buf" :as buf)
 (import "native-backend.rt.graph" :as graph)
+(import "native-backend.rt.said" :as said)
 (import "native-backend.rt.clock" :as clock)
 (import "native-backend.backend.nodes" :as ir)
 (import "native-backend.target" :as target)
@@ -201,6 +203,9 @@
    ; of operands; 1 and the constant it is, or 2 and how far from the frame
    ; register it is. `objects` is then filled as for a debugger.
    (shown (ArrayList i64))
+   ; Where variables are, as far as it was said (cir.ops, SAID): as
+   ; backend/locate.pass has it, but the place as `rows` has them.
+   (said (ArrayList i64))
    (done bool)])
 
 (defn compiled-none [] (-> Compiled)
@@ -210,7 +215,8 @@
               :rows (ArrayList::new [u64] a) :marks (ArrayList::new [u64] a)
               :inlined (ArrayList::new [u64] a) :objects (ArrayList::new [i64] a)
               :unwind (ArrayList::new [i64] a)
-              :locs (ArrayList::new [u64] a) :shown (ArrayList::new [i64] a) :done false)))
+              :locs (ArrayList::new [u64] a) :shown (ArrayList::new [i64] a)
+              :said (ArrayList::new [i64] a) :done false)))
 
 (defn compiled-free! [(c (ptr Compiled))] (-> void)
   (free! (mut (.code c)))
@@ -224,6 +230,7 @@
   (free! (mut (.objects c)))
   (free! (mut (.locs c)))
   (free! (mut (.shown c)))
+  (free! (mut (.said c)))
   (set! (.done c) false))
 
 ;;; Every function of a module, by its symbol, so that a call of a small one
@@ -718,6 +725,42 @@
     (cond (and (= low (: 0 u64)) (= high (: 0 u64))) (ir/const! (mut (.g s)) ir/T-V128 0)
           (= low high) (ir/vsplat64! (mut (.g s)) half)
           :else (ir/vpack64! (mut (.g s)) half (ir/const! (mut (.g s)) ir/T-F64 high)))))
+
+;;; What SAID `v` says, after `c`. Until the function is built it is of a CIR
+;;; value by its number, + 1 (`settle!`).
+(defn say! [(s (mut Adapter)) (v u32) (what i64) (of i64)] (-> void)
+  (let [how (& what 7)
+        bytes (& (>> what 3) 0x1FFFFFFF)
+        high (>> what 32)
+        number (= how said/NUMBER)]
+    (when (= (len (.kinds (.said (.g s)))) 0)
+      (for o (range 0 256)
+        (push! (mut (.kinds (.said (.g s))))
+               (cond (or (= o ir/TRUE) (= o ir/FALSE) (= o ir/CASE) (= o ir/DEFAULT)) said/WAY
+                     (= o ir/CONST) said/CONSTANT
+                     :else said/OTHER))))
+    (said/say! (mut (.said (.g s))) (.c s)
+               (said/Saying :how how :place (+ v 1) :bytes bytes :next 0
+                            :node (if (or number (= how said/NOWHERE)) (: 0 i32) (cast i32 (+ (& of 0x7FFFFFFF) 1)))
+                            :plus (if number of high)
+                            :from (if number high (>> of 32))))
+    0))
+
+;;; The function is built: what is said is of nodes, those of the CIR values
+;;; that have one now that all have that it wants. None is made for this. All
+;;; said at one place is of one variable, whose it is by the first CIR value there.
+(defn settle! [(s (mut Adapter))] (-> void)
+  (let [(mut sayers) (HashMap::new [u64 u32] (.a s))]
+    (for k (range 0 (len (.rows (.said (.g s)))))
+      (let [x (elem (mut (.rows (.said (.g s)))) k)
+            token (get (.locs (.f s)) (- (i64-of (.place x)) 1))]
+        (let [slot (get-or-put! (mut sayers) token)]
+          (unless (.found slot) (store! (.value slot) (.place x)))
+          (set! (.place x) (load (.value slot))))
+        (when (!= (.node x) 0)
+          (set! (.node x) (get (.node s) (- (cast i64 (.node x)) 1)))
+          (when (= (.node x) 0) (set! (.how x) said/NOWHERE)))))
+    (free! (mut sayers))))
 
 ;;; The node of CIR value `v`. A constant, a symbol's address and a frame
 ;;; object have no instruction: each is made where it is first used.
@@ -1747,6 +1790,9 @@
           (when (!= (graph/op (.g s) o) ir/SLOT) (fail f "the end of what is no stack slot"))
           (when (graph/ends? (graph/payload (.g s) o)) (ir/ended! (mut (.g s)) (cast u64 o) (.c s)))
           0)
+      ; What is of the CIR value until the function is built, and then of its node.
+      (= op cop/OP-SAID)
+        (say! (mut s) v (.imm x) (.imm2 x))
       (= op cop/OP-X87)
         (set! (.c s) (ir/x87! (mut (.g s)) (cast u64 (.imm x)) (.c s) (value (mut s) a) (value (mut s) b)
                               (value (mut s) (cir/operand f x 2))))
@@ -1943,6 +1989,12 @@
   (show-graph! (mut s) (.g cx) "as compiled")
   (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx) (.unwind cx))
   (for x (.told cx) (push! (mut (.shown out)) x))
+  (for i (range 0 (len (.located cx)))
+    (let [x (get (.located cx) i)]
+      (push! (mut (.said out))
+             (cond (!= (% i 8) 0) x
+                   (< (- x 1) (len (.places s))) (primitive/cast i64 (place-of! (mut s) out (cast u32 x)))
+                   :else (primitive/cast i64 (get (.locs (.f s)) (- x 1)))))))
   (graph-objects! (mut s) (.g cx) objects out (.object-at cx))
   (when (timed? (mut s)) (atomic/add (data (.totals (.settings s))) 1))
   (passes-done! cx))
@@ -1989,6 +2041,7 @@
     (clear! (mut (.inlined out)))
     (clear! (mut (.objects out)))
     (clear! (mut (.shown out)))
+    (clear! (mut (.said out)))
     (clear! (mut (.locs out)))
     (when (.debug s)
       ; A row where the place in the source changes; a mark where a value's code first starts.
@@ -2265,6 +2318,7 @@
             ; made with the branch is where a debugger stops for that line.
             (when (.debug s) (graph/originate! (mut (.g s)) first (+ (.term bb) 1))))
           (when (.cold bb) (graph/cold-from! (mut (.g s)) made)))))
+    (when (said/any? (.said (.g s))) (settle! (mut s)))
     ; Nothing made from here on was made where a block's nodes are.
     (when (= (.sharing (.g s)) graph/SHARE-LEAVES) (graph/mark-block! (mut (.g s)) 0))))
 
