@@ -28,7 +28,8 @@
 # is not cold does nothing for its sake.
 #
 # A constant that loses its register and takes no more than two instructions
-# waits nowhere: it is made again where it is next needed, and never stored.
+# is made again at its next use. An incoming scalar argument with a private
+# slot in the caller's frame can similarly be read again without a store.
 #
 # A value copied to one that is never live where it is, as what is brought to
 # where ways meet mostly is, is the same value as that: they have one home, and
@@ -51,9 +52,10 @@ column first-piece: Vreg -> Piece
 column at-piece: Vreg -> Piece         # where emission has got to in its pieces
 column indexed: Vreg -> Int            # of a value with several pieces, all in `index` in order: where they start there
 column pieces: Vreg -> Int             # and how many they are
-column slot: Vreg -> Int               # its frame slot + 1, once any piece waits there; for a constant
-                                       # that is made again instead, `remade` + its node
+column slot: Vreg -> Int               # its frame slot + 1, once any piece waits there; for a value
+                                       # made again at its use, `remade` + its register number
 column hint: Vreg -> Int               # an operand it is copied to or from, or 0
+column hint-rank: Vreg -> Int          # hottest non-coalescible copy taken into account
 column class: Vreg -> Int              # which kind of register it lives in
 column late: Vreg -> Bool              # it waits in the frame in cold blocks only, and is stored
                                        # where it leaves its register for there
@@ -164,7 +166,7 @@ tally coalesced: Int
 state taken-piece: [Piece]             # pieces a value is taken from by another, not known to be wanted,
 state taken-next: [Int]                # and the next it is taken from, + 1
 state wanted-work: [Piece]
-state unmade: Bool                     # some constant is not made where it was to be
+state unmade: Bool                     # some value is first made closer to its use
 tally unwanted: Int                    # pieces that wait after all
 # On each way from a block to another, the values that are in one piece as the
 # one ends and in another as the other starts, found once: from `leaves-at` of
@@ -215,12 +217,18 @@ fn remade() -> Int = 1099511627776
 # Whether `v` has no place in the frame though it waits: it is made again.
 fn remade?(v: Vreg) -> Bool = v.slot > remade()
 
-# Whether `v` is an integer constant better made again than brought from the
-# frame: one that takes no more than two instructions. (In a loop that compares
+# The incoming argument already has a home in the caller's frame.
+# Check after coalescing that the load is the only definition left.
+fn incoming?(v: Vreg) -> Bool =
+  keep-inputs and frame-at == none and v.writes.len == 1 and id(v.writes[0]).kind == 4 and v.shown-at.len == 0
+
+# Besides the incoming arguments, integer constants that take at most two
+# instructions are cheaper to make again. (In a loop that compares
 # eighty words with a constant each, on an M-series processor, those made again
 # took 8% fewer cycles than those brought back where two instructions make
 # them, and 7% more where three do.)
 fn remakable?(v: Vreg) -> Bool {
+  if incoming?(v) { return true }
   if int(v) >= Node.count { return false }
   let n: Node = id(int(v))
   if n.dead or not (n is CONST) or n.float or n.bits > 64 or not n.kept { return false }
@@ -335,6 +343,18 @@ fn fixed-range(p: Phys, a: Int, b: Int) {
   p.last-fixed = r
 }
 
+# Physical call operands survive coalescing. If there is a choice,
+# pay for the move at the cold edge instead of every time around a loop.
+fn prefer(v: Vreg, other: Int, b: Block) {
+  if aggressive and cfg.on?(45) {
+    let rank = (if other < 0 then 16 else 0) + (if b.cold then 1 else 2 + min(b.loop-depth, 6))
+    if rank > v.hint-rank {
+      v.hint = other
+      v.hint-rank = rank
+    }
+  } else if v.hint == 0 or (cfg.on?(45) and other < 0 and v.hint > 0) { v.hint = other }
+}
+
 fn touch(i: Inst, kind: Int, a: Int, class: Int) {
   let at = int(i)
   if a > 0 {
@@ -407,8 +427,8 @@ fn occurrences() {
         # A physical operand at a call or return gives a definite
         # preference. A copy to another virtual register can disappear
         # in coalescing, leaving no preference for the whole range.
-        if target > 0 and (id(target).hint == 0 or (cfg.on?(45) and source < 0 and id(target).hint > 0)) { id(target).hint = source }
-        if source > 0 and (id(source).hint == 0 or (cfg.on?(45) and target < 0 and id(source).hint > 0)) { id(source).hint = target }
+        if target > 0 { prefer(id(target), source, b) }
+        if source > 0 { prefer(id(source), target, b) }
       }
     }
   }
@@ -733,7 +753,10 @@ fn join(i: Inst) {
   a.grown = true
   a.weight = a.weight + b.weight
   if b.shown-hot { a.shown-hot = true }
-  if a.hint >= 0 and b.hint < 0 { a.hint = b.hint }
+  if (a.hint >= 0 and b.hint < 0) or b.hint-rank > a.hint-rank {
+    a.hint = b.hint
+    a.hint-rank = b.hint-rank
+  }
   i.gone = true
   coalesced = coalesced + 1
 }
@@ -1391,6 +1414,20 @@ fn take-whole(p: Piece) -> Bool {
   true
 }
 
+# Under pressure, credit the useful interval until the first conflict
+# against the traffic introduced by the split. Reconstituting a constant
+# or reloading an existing spill avoids storing at every definition. A
+# value unused throughout the enclosing loop can wait outside it.
+fn spill-price(v: Vreg, pos: Int) -> Int {
+  if v.induction { return 64 }
+  let i: Inst = id(pos / 2)
+  if i.home.cold { return 1 }
+  if i.home.loop-depth > 0 and waiting-cost(v, pos) < (1 << (3 * min(i.home.loop-depth, 6))) { return 1 }
+  if v.slot != 0 or (cfg.on?(27) and remakable?(v)) { return 2 }
+  if v.writes.len > 1 or v.wide { return 5 }
+  4
+}
+
 # Take the register whose holder is needed furthest away. If an instruction
 # names it before the piece's life is over, the piece waits from there.
 fn take-last-needed(p: Piece) {
@@ -1398,19 +1435,33 @@ fn take-last-needed(p: Piece) {
   var best = -1
   var needed = pos
   var until = far()
+  let priced = aggressive and cfg.on?(46)
+  var highest = 0
   for r in Phys {
     if fits?(p.owner, int(r) - 1) {
       var need = if r.live != none then needed-next(r.live, pos) else far()
       if r.live != none and r.live.owner.induction { need = min(need, pos + 1) }
-      if need > needed {
+      if need > (if priced then pos else needed) {
         let x = meeting(r.fixed, p.ranges, far())
         if x != 0 { need = min(need, x) }
+        var price = 1
+        if priced and need > pos {
+          if r.live != none { price = price + spill-price(r.live.owner, pos) }
+          if x != 0 and x < p.pend { price = price + spill-price(p.owner, x) }
+        }
         nearby.clear()
         gather(r.idle, p.pend)
         for a in nearby {
-          if needed-next(a, pos) < need and meeting(a.ranges, p.ranges, far()) != 0 { need = needed-next(a, pos) }
+          if (priced or needed-next(a, pos) < need) and meeting(a.ranges, p.ranges, far()) != 0 {
+            need = min(need, needed-next(a, pos))
+            if priced { price = price + spill-price(a.owner, pos) }
+          }
         }
-        if need > needed {
+        # Look ahead at most 128 instructions. Beyond that the next
+        # use may be in a different arm. Break ties by exact distance.
+        let score = if priced then (min(need - pos, 256) * 256) / price else 0
+        if need > pos and (score > highest or (score == highest and need > needed)) {
+          highest = score
           best = int(r) - 1
           needed = need
           until = if x != 0 then x else far()
@@ -1564,7 +1615,7 @@ fn settle-start(b: Block) {
 # A loop with a large dispatch table has many paths back to its head.
 # Keeping a rarely used loop invariant in a register there makes each
 # returning path restore it. Let the arms that consume it reload instead.
-fn wait-for-arm(b: Block) {
+fn wait-for-arm(b: Block, join: Bool) {
   let pos = 2 * b.first-inst
   advance(pos)
   for a in active {
@@ -1573,8 +1624,13 @@ fn wait-for-arm(b: Block) {
     # iteration. If that register is clobbered by calls in the arms,
     # leave the invariant in its spill slot until an arm actually uses it.
     let shared = b.preds.len == 2 and v.writes.len == 1 and not isa.in-set?(frames.preserved(), a.reg - 1)
-    if not v.induction and a.pstart < pos and (v.reads.len < b.succs.len or shared) and
-       next-need(a, pos) > 2 * b.last-inst + 1 {
+    # At a join with many incoming paths (for example an exception
+    # handler) each incoming edge may have to reload the same set
+    # of registers. Wait until the first actual use. A value defined
+    # on most incoming paths would instead need a store on each one.
+    let sparse = if join then v.writes.len * 4 < b.preds.len
+                 else v.reads.len < b.succs.len or shared
+    if not v.induction and a.pstart < pos and sparse and next-need(a, pos) > 2 * b.last-inst + 1 {
       to-frame-from(a, pos)
     }
   }
@@ -1586,10 +1642,39 @@ fn wait-for-arm(b: Block) {
 fn favor-induction() {
   for b in order {
     if b.head is LOOP and b.succs.len >= 16 {
+      if aggressive {
+        # An invariant read throughout the switch is valuable even if it
+        # is never defined in the loop. Count distinct hot blocks, so a
+        # long routine behind a single arm cannot displace the loop state.
+        for v in b.live-in {
+          let limit = max(12, b.succs.len / 3)
+          if v.reads.len >= limit {
+            var touched = 0
+            var previous: Block = none
+            for at in v.reads {
+              let use-block = id(at).home
+              let h = use-block.loop-head
+              if h != none and h.loop-first >= b.loop-first and h.loop-first < b.loop-first + b.loop-count and
+                 use-block != previous and not use-block.cold {
+                touched = touched + 1
+                previous = use-block
+              }
+            }
+            if touched >= limit { v.induction = true }
+          }
+        }
+      }
       for n in users(b.head) {
-        if n is PHI and n.in(0) == b.head and n.arity == 3 and (n.in(2) is ADD or n.in(2) is SUB) {
+        if n is PHI and n.in(0) == b.head and n.arity >= 3 {
           let v = same(id(int(n)))
-          v.induction = true
+          # A threaded interpreter can feed its program counter and
+          # stack pointer back through many independent arms. Splitting
+          # a coalesced value here spills every defining arm even if
+          # only one of them needs an extra register.
+          if (n.arity == 3 and (n.in(2) is ADD or n.in(2) is SUB)) or
+             (aggressive and v.writes.len * 4 >= b.succs.len and v.reads.len >= 8) {
+            v.induction = true
+          }
         }
       }
     }
@@ -1635,8 +1720,9 @@ fn scan() {
       run-over = if b.run-closed then b.run-end else far()
       if b.run-from != none { settle-start(b) }
     }
-    if b != none and b.succs.len >= 16 and int(i) == b.first-inst and b.head is LOOP and cfg.on?(39) and (frame-at == none or b.framed) {
-      wait-for-arm(b)
+    if b != none and int(i) == b.first-inst and cfg.on?(39) and (frame-at == none or b.framed) {
+      if b.succs.len >= 16 and b.head is LOOP { wait-for-arm(b, false) }
+      else if aggressive and b.preds.len >= 12 and b.succs.len <= 2 { wait-for-arm(b, true) }
     }
     for p in i.starts-even { place(p) }
     for p in i.starts-odd { place(p) }
@@ -1720,7 +1806,7 @@ fn stow(p: Piece) {
 fn place-shown() {
   for v in Vreg {
     if v.shown-at.len > 0 and v.slot == 0 { v.slot = frames.new-slot(false) }
-    if v.shown-at.len > 0 and remade?(v) { panic("register allocation: a constant is shown in the frame") }
+    if v.shown-at.len > 0 and remade?(v) { panic("register allocation: a rematerialized value is shown in the frame") }
   }
 }
 
@@ -1900,7 +1986,7 @@ fn drop-unwanted() {
     if may-wait?(v) {
       var p = v.first-piece
       for r in v.reads { p = want-at(v, p, 2 * r) }
-      # A constant is not wanted for being made.
+      # A value we can recreate need not be kept at its definition.
       if not remade?(v) {
         p = v.first-piece
         for w in v.writes { p = want-at(v, p, 2 * w + 1) }

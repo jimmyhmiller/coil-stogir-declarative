@@ -17,6 +17,14 @@ state ending: [Node]                  # and the objects of which the control nod
 tally forwarded: Int
 tally overwritten: Int
 
+# FRESH names one lifetime of a frame object. Until its address is
+# exposed, a store through an unrelated pointer cannot reach it. Mark
+# every block reachable after a possible escape, stopping when the
+# lifetime starts over. Track up to one machine word of objects.
+column identity: Node -> Word
+column exposed: Block -> Word
+state escapes: [Block]
+
 # What an address is an offset from, and the offset.
 fn base(a: Node) -> Node =
   if a is ADD and a.in(1) is CONST then a.in(0) else if a is ADD and a.in(0) is CONST then a.in(1) else a
@@ -56,6 +64,68 @@ fn private?(a: Node) -> Bool {
   if a.privacy == 0 { a.privacy = if directly-used?(a) then 1 else -1 }
   a.privacy == 1
 }
+
+fn expose(b: Block, bit: Word) {
+  if (b.exposed & bit) == word(0) {
+    b.exposed = b.exposed | bit
+    escapes.push(b)
+  }
+}
+
+# A library copy or fill returning no used pointer can change bytes
+# without publishing the address. Leave the call's effects intact.
+fn borrows?(n: Node, pos: Int) -> Bool {
+  if not (n is CALL) or n.payload != 0 or pos < 2 or pos > 3 or
+     not (n.in(1) is SYMBOL or n.in(1) is EXTERN) or (any r in users(n): r is RESULT) { return false }
+  let k = routine-kind(n.in(1).payload)
+  (n.arity == 5 and (k == 2 or k == 3 or (k == 4 and pos == 2))) or
+    (n.arity == 6 and (k == 6 or k == 7 or (k == 8 and pos == 2)))
+}
+
+# Only base or base + constant can be distinguished by apart? below.
+# Treat an indexed or further derived address conservatively, at its
+# first pinned use. Reject any other way out of this bounded walk.
+fn exposures(a: Node, bit: Word, depth: Int, direct: Bool) -> Bool {
+  for e in edges(a) {
+    let u = edge-user(e)
+    let k = edge-slot(e)
+    if a is FRESH and (u is REGION or u is LOOP or (k == 0 and cfg.control?(u))) { }
+    else if direct and (u is LOAD or u is STORE) and k == 1 { }
+    else if u is ADD and depth < 2 {
+      if not exposures(u, bit, depth + 1, depth == 0 and u.in(1 - k) is CONST) { return false }
+    } else if u is PHI {
+      if u.in(0).block-of == none { return false }
+      expose(u.in(0).block-of, bit)
+    }
+    else if cfg.control?(u) {
+      if u.block-of == none { return false }
+      if not borrows?(u, k) { expose(u.block-of, bit) }
+    } else { return false }
+  }
+  true
+}
+
+fn lifetimes() {
+  if not aggressive or debugging or not cfg.on?(49) { return }
+  var bit = word(1)
+  for n in births {
+    if not n.dead and n.in(1) is SLOT and n.in(1).uses == 1 and bit != word(0) {
+      let start = n.block-of
+      if exposures(n, bit, 0, true) {
+        n.identity = bit
+        while escapes.len > 0 {
+          let b = escapes.pop()
+          for s in b.succs { if s != start { expose(s, bit) } }
+        }
+      } else { escapes.clear() }
+      bit = bit << word(1)
+    }
+  }
+}
+
+fn confined?(x: Node, b: Block) -> Bool =
+  x is FRESH and x.identity != word(0) and b != none and b != x.block-of and
+  (b.exposed & x.identity) == word(0) and cfg.dominates(x.block-of, b)
 
 # Every value reaching this index fits in [-2^31, 2^32). This
 # includes cast indices and forward counters with a checked back edge.
@@ -156,12 +226,45 @@ fn bounds-apart?(a: Node, x: Int, m: Int, b: Node, y: Int, n: Int) -> Bool {
   origin(b) == from-a and disjoint?(low, span + m, origin-low + y, origin-span + n)
 }
 
+# A scaled subscript leaves its low bits zero, even on wraparound.
+# Strip one such term on either side and compare the two byte ranges
+# modulo the smaller stride. With just one subscript the other address
+# is a fixed field relative to the same base.
+fn subscript(a: Node) -> Node {
+  if not (a is ADD) or a.bits != 64 { return none }
+  for i in 0..2 {
+    let t = a.in(i)
+    if t is SHL and t.bits == 64 and t.in(1) is CONST and t.in(1).payload > word(0) and t.in(1).payload < word(64) { return t }
+  }
+  none
+}
+
+fn unscaled(a: Node, t: Node) -> Node =
+  if t == none then a else if a.in(0) == t then a.in(1) else a.in(0)
+
+fn residues-apart?(a: Node, x: Int, m: Int, b: Node, y: Int, n: Int) -> Bool {
+  let p = subscript(a)
+  let q = subscript(b)
+  if p == none and q == none { return false }
+  let left = unscaled(a, p)
+  let right = unscaled(b, q)
+  if base(left) != base(right) { return false }
+  let k = if p == none then word(64) else p.in(1).payload
+  let j = if q == none then word(64) else q.in(1).payload
+  let step = word(1) << (if k < j then k else j)
+  let diff = (word(y) + word(offset(right))) - (word(x) + word(offset(left)))
+  let delta = diff & (step - word(1))
+  delta >= word(m) and delta + word(n) <= step
+}
+
 # Distinct fields of records from the same array cannot alias, even
 # when we do not know whether the two subscripts are equal. Bound both
 # products: e.g. a stride of 56 alone is insufficient modulo 2^64.
 fn fields-apart?(a: Node, x: Int, m: Int, b: Node, y: Int, n: Int) -> Bool {
   if bounds-apart?(a, x, m, b, y, n) { return true }
-  if not (a is ADD) or not (b is ADD) or a.in(0) != b.in(0) or not cfg.on?(36) { return false }
+  if not cfg.on?(36) { return false }
+  if aggressive and residues-apart?(a, x, m, b, y, n) { return true }
+  if not (a is ADD) or not (b is ADD) or a.in(0) != b.in(0) { return false }
   let p = a.in(1)
   let q = b.in(1)
   if not (p is MUL) or not (q is MUL) or p.bits != 64 or q.bits != 64 or not (p.in(1) is CONST) or p.in(1) != q.in(1) { return false }
@@ -247,10 +350,11 @@ fn apart?(a: Node, bytes: Int, b: Node, value: Node) -> Bool {
 
 # A store of `bytes` bytes at `address`: what is known of memory it may have
 # written is known no longer.
-fn written(address: Node, bytes: Int) {
+fn written(address: Node, bytes: Int, b: Block) {
   var kept = 0
   for i in 0..at.len {
-    if apart?(address, bytes, at[i], as[i]) {
+    let y = base(at[i])
+    if (confined?(y, b) and y != base(address)) or apart?(address, bytes, at[i], as[i]) {
       at[kept] = at[i]
       as[kept] = as[i]
       kept = kept + 1
@@ -353,7 +457,9 @@ fn unwrite(s: Node) {
 fn reads(l: Node) {
   var kept = 0
   for i in 0..open.len {
-    if apart?(open[i].in(1), type-bytes(open[i].in(2).type), l.in(1), l) {
+    let x = base(open[i].in(1))
+    if (confined?(x, l.block-of) and x != base(l.in(1))) or
+       apart?(open[i].in(1), type-bytes(open[i].in(2).type), l.in(1), l) {
       open[kept] = open[i]
       kept = kept + 1
     }
@@ -520,12 +626,213 @@ fn forget-ended() {
   }
 }
 
+# A natural loop with one entry and no writes preserves everything
+# known at entry. Inspect the whole loop, including nested back edges.
+# An exit through a store outside this set is still handled by walk.
+fn read-only-entry(h: Block) -> Block {
+  if not aggressive or not cfg.on?(53) or not (h.head is LOOP) or h.preds.len != 2 or h.loop-blocks.len > 12 { return none }
+  let back = if cfg.dominates(h, h.preds[0]) then 0 else 1
+  let entry = h.preds[1 - back]
+  if entry == h or entry.known-at.len == 0 or not cfg.dominates(entry, h) or not cfg.dominates(h, h.preds[back]) { return none }
+  var budget = 64
+  for b in h.loop-blocks {
+    var c = cfg.follower(b.head)
+    while c != none and cfg.chain?(c) {
+      if not (c is LOAD) or c.payload != 0 or budget == 0 { return none }
+      budget = budget - 1
+      c = cfg.follower(c)
+    }
+  }
+  entry
+}
+
+# Strip contributions outside the observed mask. A bitfield update
+# commonly combines the preserved part of a byte with a shifted value.
+fn cleared?(v: Node, mask: Word) -> Bool =
+  (v is CONST and (v.payload & mask) == word(0)) or
+  (v is AND and v.in(1) is CONST and (v.in(1).payload & mask) == word(0))
+
+fn place-bits(v: Node, l: Node, mask: Word, shift: Word) -> Node {
+  var x = if v is TRUNC then v.in(0) else v
+  if x is OR or x is XOR {
+    if cleared?(x.in(0), mask) { x = x.in(1) }
+    else if cleared?(x.in(1), mask) { x = x.in(0) }
+  }
+  if cleared?(x, mask) { return ir.make-const!(mut graph, l.type, word(0)) }
+  if x is AND and x.in(1) is CONST and (x.in(1).payload & mask) == mask { x = x.in(0) }
+  var count = shift
+  if x is SHL and x.in(1) is CONST and x.in(1).payload < word(x.bits) {
+    if x.in(1).payload >= word(v.bits) { return ir.make-const!(mut graph, l.type, word(0)) }
+    count = count + x.in(1).payload
+    x = x.in(0)
+  }
+  let part = if x.type == l.type then x else if x.bits < l.bits then ir.zext!(mut graph, l.type, x)
+             else ir.trunc!(mut graph, l.type, x)
+  if count == word(0) then part else ir.shl!(mut graph, l.type, part, ir.make-const!(mut graph, l.type, count))
+}
+
+# In successive bitfield assignments a byte store can be followed by
+# a word read preserving just the bits written by the byte. Match the
+# sole data use of that read. Upper bits of a zero extension do not
+# come from memory, even if they are set in the preserving mask.
+fn stored-bits(l: Node) -> Node {
+  if l.uses != 2 or l.float or l.bits <= 8 or l.bits > 64 { return none }
+  let use = first u in users(l): u is AND or u is ZEXT
+  if use == none { return none }
+  let ext = use is ZEXT
+  if ext and use.uses != 1 { return none }
+  let masked = if ext then first u in users(use): u is AND else use
+  if masked == none or not (masked.in(1) is CONST) { return none }
+  let bits = if l.bits == 64 then word(-1) else (word(1) << word(l.bits)) - word(1)
+  let wanted = masked.in(1).payload & bits
+  let root = base(l.in(1))
+  let off = word(offset(l.in(1)))
+  # The known bytes can survive other accesses and block boundaries.
+  # Any intervening write that could alias has invalidated the fact.
+  for i in reverse 0..at.len {
+    let v = as[i]
+    if not v.float and v.bits < l.bits and base(at[i]) == root {
+      let delta = word(offset(at[i])) - off
+      if delta <= word((l.bits - v.bits) / 8) {
+        let shift = delta * word(8)
+        let source = (word(1) << word(v.bits)) - word(1)
+        if (wanted & (source << shift)) == wanted {
+          from(l)
+          let result = place-bits(v, l, wanted >> shift, shift)
+          grow-nodes()
+          from(none)
+          return result
+        }
+      }
+    }
+  }
+  none
+}
+
+# A wide load can capture several fields at once. Look for the exact
+# scalar store feeding the requested bytes at the time of the load.
+# A later write to the source does not change the captured value. Stop
+# at control boundaries, unknown effects or any partial overlap.
+fn captured(wide: Node, skip: Int, field: Node) -> Node {
+  if not (wide is LOAD) or wide.payload != 0 or wide.bits <= field.bits { return none }
+  let size = type-bytes(field.type)
+  if size <= 0 or word(skip) > word(type-bytes(wide.type) - size) { return none }
+  let src = base(wide.in(1))
+  let pos = int(word(offset(wide.in(1))) + word(skip))
+  var p = wide.in(0)
+  var budget = 16
+  while budget > 0 and (p is STORE or p is LOAD) and p.payload == 0 {
+    if p is STORE {
+      let v = p.in(2)
+      let dst = base(p.in(1))
+      let off = offset(p.in(1))
+      let bytes = type-bytes(v.type)
+      if dst == src {
+        if off == pos and v.type == field.type { return v }
+        if not disjoint?(off, bytes, pos, size) { return none }
+      } else if not distinct?(src, pos, size, dst, off, bytes) { return none }
+    }
+    p = p.in(0)
+    budget = budget - 1
+  }
+  none
+}
+
+# A projection can read a lane without storing the vector again. Keep
+# the original load for any other users of the vector.
+fn projections(l: Node) {
+  let low = first u in users(l): u is VLOWF32
+  if low == none { return }
+  let value = captured(l, 0, low)
+  if value == none { return }
+  var use = low
+  while use != none {
+    replace-uses(use, value)
+    drop(use)
+    use = first u in users(l): u is VLOWF32
+  }
+}
+
+fn copied-field(l: Node) -> Node {
+  let root = base(l.in(1))
+  for i in reverse 0..at.len {
+    let wide = as[i]
+    if wide.bits > l.bits and base(at[i]) == root {
+      let skip = int(word(offset(l.in(1))) - word(offset(at[i])))
+      let v = captured(wide, skip, l)
+      if v != none { return v }
+      if skip == 0 and wide.type == ir.T-V128 and l.type == ir.T-F32 {
+        let low = ir.vlowf32!(mut graph, wide)
+        grow-nodes()
+        return low
+      }
+    }
+  }
+  none
+}
+
+# A later plain store replaces every byte of an unread earlier store.
+# Test containment by unsigned distance, including negative displacements.
+fn covered?(s: Node, c: Node) -> Bool {
+  let m = type-bytes(s.in(2).type)
+  let n = type-bytes(c.in(2).type)
+  if m == n and s.in(1) == c.in(1) { return true }
+  aggressive and m < n and base(s.in(1)) == base(c.in(1)) and
+    word(offset(s.in(1))) - word(offset(c.in(1))) <= word(n - m)
+}
+
+# A call can return a record in registers, then check a status
+# before copying the record to its destination. One path may clobber
+# the stack copy. At a join, reuse known fields from the other paths
+# and put the remaining read on just the incoming edge that needs it.
+# Only move a first ordinary read with a fixed in-bounds address. Each
+# predecessor must go directly to this join, with no intervening use.
+fn incoming(l: Node, b: Block) -> Node {
+  let r = b.head
+  if l.in(0) != r or not (r is REGION) or r.arity < 2 or r.arity > 4 or l.uses < 2 or l.bits > 64 { return none }
+  let addr = l.in(1)
+  let slot = base(addr)
+  let pos = offset(addr)
+  if not (slot is SLOT) or not within-object?(slot, pos, type-bytes(l.type)) { return none }
+  var values: [Node] = []
+  var missing = -1
+  for p in b.preds {
+    if p.succs.len != 1 or cfg.dominates(b, p) { return none }
+    var v: Node = none
+    for i in 0..p.known-at.len {
+      if p.known-as[i].type == l.type and base(p.known-at[i]) == slot and offset(p.known-at[i]) == pos {
+        v = p.known-as[i]
+      }
+    }
+    if v == none {
+      if missing >= 0 { return none }
+      missing = values.len
+    }
+    values.push(v)
+  }
+  from(l)
+  let phi = ir.phi!(mut graph, l.type, r, r.arity)
+  grow-nodes()
+  if missing >= 0 {
+    let read = ir.load-node!(mut graph, l.type, word(0), r.in(missing), addr)
+    grow-nodes()
+    let p = b.preds[missing]
+    read.block-of = p
+    p.last = read
+    set-input(r, missing, read)
+    values[missing] = read
+  }
+  for i in 0..values.len { set-input(phi, i + 1, values[i]) }
+  from(none)
+  phi
+}
+
 fn walk(b: Block) {
   at.clear()
   as.clear()
   open.clear()
   let p = if b.preds.len == 1 then b.preds[0] else
-    if cfg.pure-choice?(b.head) then b.head.in(0).in(0).block-of else none
+    if cfg.pure-choice?(b.head) then b.head.in(0).in(0).block-of else read-only-entry(b)
   if p != none and p != b {
     for i in 0..p.known-at.len {
       at.push(p.known-at[i])
@@ -577,6 +884,14 @@ fn walk(b: Block) {
         }
       }
       if found == none and cfg.on?(50) and not debugging { found = assembled(c) }
+      if found == none and aggressive and not debugging {
+        if isa.LITTLE-ENDIAN != 0 and cfg.on?(55) {
+          if c.type == ir.T-V128 { projections(c) }
+          else { found = copied-field(c) }
+          if found == none { found = stored-bits(c) }
+        }
+        if found == none and cfg.on?(53) { found = incoming(c, b) }
+      }
       if found != none { replace(c, found) }
       else {
         reads(c)
@@ -585,17 +900,21 @@ fn walk(b: Block) {
           as.push(c)
         }
       }
+    } else if c is FRESH {
+      at.clear()
+      as.clear()
+      open.clear()
     } else if c is XDIV {
       simplify-divisor(c, b)
     } else if c is STORE and c.payload == 0 and not debugging and cfg.on?(50) and unchanged?(c) {
       unwrite(c)
     } else if c is STORE {
-      # A store nothing has read, to the same place and as wide, is written over.
+      # A store nothing has read can be completely written over.
       if c.payload == 0 and cfg.on?(6) and not debugging {
         var kept = 0
         for i in 0..open.len {
           let s = open[i]
-          if s.in(1) == c.in(1) and type-bytes(s.in(2).type) == type-bytes(c.in(2).type) { unwrite(s) } else {
+          if covered?(s, c) { unwrite(s) } else {
             open[kept] = s
             kept = kept + 1
           }
@@ -604,7 +923,7 @@ fn walk(b: Block) {
         if open.len < 24 { open.push(c) }
       } else { open.clear() }
       # What the store may have written is known no longer; what it wrote is known.
-      written(c.in(1), type-bytes(c.in(2).type))
+      written(c.in(1), type-bytes(c.in(2).type), b)
       if c.payload == 0 and at.len < 24 {
         at.push(c.in(1))
         as.push(c.in(2))
@@ -640,10 +959,16 @@ fn walk(b: Block) {
 
 fn run() {
   if not cfg.on?(10) { return }
+  lifetimes()
   # Layout may place a join before a cold predecessor. Use reverse
   # postorder so all forward paths have contributed their facts.
   any-ends = any n in Node: n is ENDED
   for i in reverse 0..post.len { walk(post[i]) }
+}
+
+# All lifetime-sensitive decisions are done. Only the address remains.
+fn finish-lifetimes() {
+  for n in Node { if n is FRESH { replace(n, n.in(1)) } }
 }
 
 # Whether nothing reads what load `l` reads: all that uses it is what follows it.
@@ -766,29 +1091,46 @@ fn fields() {
 # wider container. Read those bytes at the same point in the chain.
 # On the little-endian targets the least significant byte is first.
 fn field-read?(cut: Node) -> Bool {
-  if cut.bits != 8 and cut.bits != 16 and cut.bits != 32 { return false }
+  # A mask can request the same field as a truncation, with the
+  # result zero-extended back to the original arithmetic width.
+  var width = cut.bits
+  if cut is AND {
+    if not (cut.in(1) is CONST) { return false }
+    let mask = cut.in(1).payload
+    width = if mask == word(255) then 8 else if mask == word(65535) then 16 else if mask == word(4294967295) then 32 else 0
+    if width >= cut.bits { return false }
+  }
+  if width != 8 and width != 16 and width != 32 { return false }
   let src = cut.in(0)
   let shifted = src is SHR or src is SAR
-  let l = if shifted then src.in(0) else src
-  if not (l is LOAD) or l.payload != 0 or l.float or l.bits > 64 or cut.bits >= l.bits { return false }
+  let v = if shifted then src.in(0) else src
+  let extended = aggressive and not debugging and (v is SEXT or v is ZEXT)
+  if extended and v.uses != 1 { return false }
+  let l = if extended then v.in(0) else v
+  if not (l is LOAD) or l.payload != 0 or l.float or l.bits > 64 or width >= l.bits { return false }
   var skip = 0
   if shifted {
     if src.uses != 1 or not (src.in(1) is CONST) { return false }
     skip = int(src.in(1).payload)
-    if skip < 0 or skip > l.bits - cut.bits or skip % 8 != 0 { return false }
+    # The entire field must come from the load, including when the
+    # shift was applied to a sign-extended value.
+    if skip < 0 or skip > l.bits - width or skip % 8 != 0 { return false }
   }
-  let user = if shifted then src else cut
+  let user = if extended then v else if shifted then src else cut
   for e in edges(l) {
     let u = edge-user(e)
     if u != user and not (u is REGION or u is LOOP or (edge-slot(e) == 0 and cfg.control?(u))) { return false }
   }
   from(l)
   let p = if skip == 0 then l.in(1) else ir.add!(mut graph, ir.T-PTR, l.in(1), ir.make-const!(mut graph, ir.T-PTR, word(skip / 8)))
-  let small = ir.load-node!(mut graph, cut.type, word(0), l.in(0), p)
+  let t = if cut is TRUNC then cut.type else if width == 8 then ir.T-U8 else if width == 16 then ir.T-U16 else ir.T-U32
+  let small = ir.load-node!(mut graph, t, word(0), l.in(0), p)
+  let result = if cut is TRUNC then small else ir.zext!(mut graph, cut.type, small)
   grow-nodes()
-  replace-uses(cut, small)
+  replace-uses(cut, result)
   drop(cut)
   if shifted { drop(src) }
+  if extended { drop(v) }
   replace-uses(l, small)
   drop(l)
   from(none)
@@ -832,7 +1174,7 @@ fn prune() -> Int {
       gone = gone + 1
     } else if n is BITCAST and cfg.on?(55) and not debugging and float-read?(n) {
       gone = gone + 1
-    } else if n is TRUNC and cfg.on?(55) and field-read?(n) {
+    } else if (n is TRUNC or (n is AND and aggressive and not debugging)) and cfg.on?(55) and field-read?(n) {
       gone = gone + 1
     } else if n is SLOT and not debugging and cfg.on?(48) and write-only?(n) {
       for s in pending-stores { unwrite(s) }

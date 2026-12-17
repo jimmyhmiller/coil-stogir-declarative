@@ -6,12 +6,114 @@ pass in unit
 use cfg as cfg
 use forward as forward
 use loops as loops
+import target as isa
 use thread as thread
 
 tally chosen: Int
 state removed-shift: Bool
 
 fn removed-shift?() -> Bool = removed-shift
+
+# The second comparison must be safe even on paths where the
+# first branch used to skip it. Pinned values already dominate
+# both tests, since no control operation lies between them.
+fn cheap-input(v: Node, left: Int) -> Int {
+  if v is PARAM or v is CONST or v is PHI or v is RESULT or v is LOAD or v is SLOT { return 0 }
+  if left <= 0 or v.float or
+     not (v is ADD or v is SUB or v is AND or v is OR or v is XOR or
+          v is ZEXT or v is SEXT or v is TRUNC or v is SHL or v is SHR or v is SAR) { return 100 }
+  var cost = 1
+  for i in inputs(v) { cost = cost + cheap-input(i, left - cost) }
+  cost
+}
+
+# The two paths not taken bound the value on both sides. Interpret
+# their constants in monotone order (flip the sign bit for signed
+# comparisons) and turn strict bounds into inclusive ones without
+# wrapping either endpoint. In the original type, x - low is at
+# most high - low exactly inside this interval.
+fn interval(x: Node, y: Node, fail-x: Bool, fail-y: Bool) -> Node {
+  let signed = x is LT or x is LE
+  if not (signed or x is ULT or x is ULE) or
+     not (if signed then y is LT or y is LE else y is ULT or y is ULE) { return none }
+  let a = if x.in(0) is CONST then 0 else 1
+  let b = if y.in(0) is CONST then 0 else 1
+  let v = x.in(1 - a)
+  if not (x.in(a) is CONST and y.in(b) is CONST) or v != y.in(1 - b) or v is CONST or v.bits < 32 { return none }
+  let lower = (a == 0) != fail-x
+  if lower == ((b == 0) != fail-y) { return none }
+  let bias = if signed then word(1) << word(v.bits - 1) else word(0)
+  let mask = if v.bits == 64 then word(-1) else word(4294967295)
+  let p = (x.in(a).payload & mask) ^ bias
+  let q = (y.in(b).payload & mask) ^ bias
+  let strict-x = (x is LT or x is ULT) != fail-x
+  let strict-y = (y is LT or y is ULT) != fail-y
+  var low = if lower then p else q
+  var high = if lower then q else p
+  if (if lower then strict-x else strict-y) {
+    if low == mask { return none }
+    low = low + word(1)
+  }
+  if (if lower then strict-y else strict-x) {
+    if high == word(0) { return none }
+    high = high - word(1)
+  }
+  if low > high { return none }
+  let base = low ^ bias
+  let delta = if base == word(0) then v else ir.sub!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, base))
+  let last = ir.make-const!(mut graph, v.type, high - low)
+  if fail-y then ir.ult!(mut graph, last, delta) else ir.ule!(mut graph, delta, last)
+}
+
+# A pair of consecutive short-circuit branches with the same
+# destination can share a single conditional branch. Leave actual
+# work on either edge, or different phi inputs, where they are.
+fn joint-test(r: Node, early: Node, late: Node) {
+  if early.uses != 1 or late.uses != 1 { return }
+  let a = early.in(0)
+  let b = late.in(0)
+  if not (a is IF and b is IF) or a.uses != 2 or b.uses != 2 { return }
+  let via = b.in(0)
+  if via.uses != 1 or not ((early is FALSE and via is TRUE) or (early is TRUE and via is FALSE)) or via.in(0) != a { return }
+  let x = a.in(1)
+  let y = b.in(1)
+  if x.uses != 1 or y.uses != 1 or (any u in users(r): u is PHI) { return }
+  var c = interval(x, y, early is TRUE, late is TRUE)
+  if c == none {
+    if isa.CONDITIONAL-COMPARES == 0 or (early is TRUE) != (late is TRUE) or
+       thread.outcomes(x, false) == 0 or x.in(0).bits < 32 or x.in(0) is CONST or x.in(1) is CONST { return }
+    if not ((late is FALSE and y is NE) or (late is TRUE and y is EQ)) or
+       not (y.in(1) is CONST) or y.in(1).payload >= word(32) or y.in(0).bits < 32 or
+       cheap-input(y.in(0), 3) > 3 { return }
+    c = if late is FALSE then ir.and!(mut graph, ir.T-BOOL, x, y)
+        else ir.or!(mut graph, ir.T-BOOL, x, y)
+  }
+  grow-nodes()
+  set-input(b, 0, a.in(0))
+  set-input(b, 1, c)
+  loops.follow(r, late)
+  drop(r)
+  drop(early)
+  drop(via)
+  drop(a)
+  if x.uses == 0 { drop(x) }
+  if y.uses == 0 { drop(y) }
+  chosen = chosen + 1
+}
+
+fn joint-tests() {
+  if not aggressive or debugging or not cfg.on?(13) { return }
+  for n in Node {
+    if n is REGION and n.arity == 2 {
+      let a = n.in(0)
+      let b = n.in(1)
+      if (a is TRUE or a is FALSE) and (b is TRUE or b is FALSE) {
+        joint-test(n, a, b)
+        if not n.dead { joint-test(n, b, a) }
+      }
+    }
+  }
+}
 
 # What computing `v` costs that would not be computed anyway: nothing for a
 # value others read too or that stays where it is, one for each node only this
@@ -39,10 +141,14 @@ fn choose(r: Node, empty-only: Bool) {
     if u is PHI and u.in(0) == r {
       if empty-only or u.bits > 64 { return }
       phis.push(u)
-      cost = cost + extra(u.in(1), 2) + extra(u.in(2), 2)
+      let depth = if aggressive then 5 else 2
+      cost = cost + extra(u.in(1), depth) + extra(u.in(2), depth)
     }
   }
-  if (phis.len == 0 and not cfg.on?(51)) or phis.len > 2 or cost > 2 { return }
+  if (phis.len == 0 and not cfg.on?(51)) or phis.len > 2 { return }
+  # Before simplification the two arms of a difference may each still
+  # contain a pair of extensions of the very same forwarded loads.
+  if cost > (if aggressive then 6 else 2) and (cost > 8 or not reduction-choice?(r)) { return }
   let yes = if a is TRUE then 1 else 2
   for p in phis {
     let pick = ir.cond!(mut graph, p.type, test.in(1), p.in(yes), p.in(3 - yes))
@@ -98,13 +204,52 @@ fn split-return(ret: Node) {
   chosen = chosen + 1
 }
 
+fn word-read?(v: Node) -> Bool {
+  let x = if v is SEXT or v is ZEXT then v.in(0) else v
+  x is LOAD and not x.float and x.bits == 32
+}
+
+fn feeds-sum?(v: Node) -> Bool {
+  for a in users(v) {
+    if a is ADD {
+      let prior = a.in(if a.in(0) == v then 1 else 0)
+      if (prior is PHI and prior.in(0) is LOOP) or prior is LOAD or
+          ((prior is SEXT or prior is ZEXT) and prior.in(0) is LOAD) { return true }
+    }
+  }
+  false
+}
+
+fn sum-input?(v: Node) -> Bool {
+  feeds-sum?(v) or (any u in users(v): (u is SEXT or u is ZEXT or u is AND or u is TRUNC) and feeds-sum?(u))
+}
+
+# Conditional terms must already be values when looking for reductions.
+# Forwarding can expose the diamond by removing repeated reads on
+# each arm. Only choose() may decide whether both arms are safe.
+fn reduction-choice?(r: Node) -> Bool {
+  if not aggressive or debugging or no-loop-simd or no-unroll or
+      not cfg.on?(13) or not cfg.on?(20) or not cfg.on?(37) or r.arity != 2 { return false }
+  let arm = r.in(0)
+  if not (arm is TRUE or arm is FALSE) or not (arm.in(0) is IF) { return false }
+  let test = arm.in(0).in(1)
+  if not (test is LT or test is ULT or test is LE or test is ULE or test is EQ or test is NE) { return false }
+  let a = test.in(0)
+  let b = test.in(1)
+  if ((word-read?(a) and (word-read?(b) or b is CONST)) or (a is CONST and word-read?(b))) and
+      (any p in users(r): p is PHI and sum-input?(p)) { return true }
+  if test is EQ or test is NE { return false }
+  a is ZEXT and a.in(0) is LOAD and a.in(0).bits == 8 and
+    b is ZEXT and b.in(0) is LOAD and b.in(0).bits == 8
+}
+
 # If the last value chosen by an if has gone away, the two empty
 # paths now share all their work. Remove the branch before analyzing
-# loop headers, but leave real choices for the normal selection pass.
+# loop headers. Leave other choices for the normal selection pass.
 fn prune() -> Int {
   if not cfg.on?(51) { return 0 }
   let was = chosen
-  for n in Node { if n is REGION { choose(n, true) } }
+  for n in Node { if n is REGION { choose(n, not reduction-choice?(n)) } }
   chosen - was
 }
 
@@ -181,6 +326,84 @@ fn bypass-test(test: Node) {
   }
 }
 
+# A lookup often returns both a status and a value, used only after
+# testing the status. If an incoming edge determines the branch, the
+# entire tuple can be simplified when every other use is confined to
+# the opposite arm. A phi input is read on its own incoming edge.
+state branch-visits: Int
+state redirected-joins: Bool
+fn redirected-joins?() -> Bool = redirected-joins
+
+fn used-below?(v: Node, except: Node, arm: Block) -> Bool {
+  branch-visits = branch-visits - v.uses
+  if branch-visits < 0 { return false }
+  for e in edges(v) {
+    let u = edge-user(e)
+    if u != except {
+      if u is PHI or cfg.control?(u) {
+        let b = if u is PHI then u.in(0).in(edge-slot(e) - 1).block-of else u.block-of
+        if b == none or not cfg.dominates(arm, b) { return false }
+      } else if not used-below?(u, none, arm) { return false }
+    }
+  }
+  true
+}
+
+fn thread-values(test: Node) {
+  let r = test.in(0)
+  if not (r is REGION) or r.arity != 2 or r.uses > 10 or test.uses != 2 { return }
+  let c = test.in(1)
+  let compare = c is EQ or c is NE
+  if compare and (c.uses != 1 or not (c.in(1) is CONST)) { return }
+  let p = if compare then c.in(0) else c
+  if not (p is PHI) or p.in(0) != r or p.float or (p.uses == 1 and r.uses == 2) { return }
+  if not (all x in users(r): x == test or (x is PHI and x.in(0) == r)) { return }
+  for k in 0..2 {
+    let edge = r.in(k)
+    let v = p.in(k + 1)
+    var truth = -1
+    if compare and v is CONST { truth = if (v.payload == c.in(1).payload) == (c is EQ) then 1 else 0 }
+    else if not compare or c.in(1).payload == word(0) {
+      truth = thread.truth-on(v, edge, 4)
+      if truth >= 0 and c is EQ { truth = 1 - truth }
+    }
+    if truth >= 0 {
+      let side = first u in users(test): (truth == 1 and u is TRUE) or (truth == 0 and u is FALSE)
+      let other = first u in users(test): u != side
+      if side == none or other == none or other.block-of == none { return }
+      branch-visits = 96
+      var values: [Node] = []
+      for x in users(r) {
+        if x is PHI {
+          if not used-below?(x, if x == p then (if compare then c else test) else none, other.block-of) { return }
+          values.push(x)
+        }
+      }
+      let join = ir.region!(mut graph, 2)
+      grow-nodes()
+      loops.follow(side, join)
+      set-input(join, 0, edge)
+      set-input(join, 1, side)
+      set-input(test, 0, r.in(1 - k))
+      for x in values {
+        replace-uses(x, x.in(2 - k))
+        drop(x)
+      }
+      drop(r)
+      redirected-joins = true
+      chosen = chosen + 1
+      return
+    }
+  }
+}
+
+fn thread() {
+  if not aggressive or debugging or not cfg.on?(13) or not cfg.on?(60) { return }
+  for b in order {
+    if b.head is REGION and b.last is IF and b.last.in(0) == b.head { thread-values(b.last) }
+  }
+}
+
 # When only the low bits of a result survive, the corresponding high
 # bits of its operands are irrelevant for these operations. For SHL
 # this also holds for the count: shifts use it modulo the word size,
@@ -229,6 +452,36 @@ fn prune-high(v: Node) {
   chosen = chosen + 1
 }
 
+# A shared value can be needed in full on one path and shifted on
+# another. Discard a high contribution on the latter path alone if
+# this shift moves it past the last observed bit, including through
+# an intervening word mask.
+fn shift-source(v: Node, count: Int) -> Bool {
+  let p = v.in(0)
+  var sum = p
+  var kept = v.bits
+  if p is AND and p.in(1) is CONST {
+    let clear = word(-1) ^ p.in(1).payload
+    if clear != word(0) { kept = lowest-bit(clear) }
+    sum = p.in(0)
+  }
+  if not (sum is ADD or sum is OR or sum is XOR or sum is SUB) { return false }
+  for i in 0..2 {
+    let a = sum.in(i)
+    if a is SHL and a.in(1) is CONST and a.in(1).payload < word(a.bits) and
+       (i == 1 or not (sum is SUB)) {
+      let low = int(a.in(1).payload)
+      let bits = count + (if low < kept then low else kept)
+      if bits >= v.bits or low-only(v, bits, 8) {
+        set-input(v, 0, sum.in(1 - i))
+        chosen = chosen + 1
+        return true
+      }
+    }
+  }
+  false
+}
+
 # The low k bits after a left shift by k are zero. If all users
 # ultimately keep only those bits, the shift can disappear even
 # through intervening arithmetic and multiple uses.
@@ -237,6 +490,7 @@ fn prune-shift(v: Node) {
   let count = int(v.in(1).payload)
   # Keep the shift count bits required by low-only. CIR counts are modulo the type width.
   if count < 8 or count >= v.bits { return }
+  if aggressive and shift-source(v, count) { return }
   let p = v.in(0)
   let product = p is MUL and p.in(1) is CONST and p.uses == 1
   if not low-only(v, count, 8) {
@@ -303,6 +557,85 @@ fn known-input(p: Node, k: Int) {
   let x = test.in(0)
   if not x.float and x.type == p.type and test.in(1) == p.in(k) and not (x is CONST) and
      not (x is LOAD and x.uses == 2) { set-input(p, k, x) }
+}
+
+# A group of phis that only forward one value around a cycle is
+# that value. This can hide invariants behind multiple loop headers,
+# even after all the locally redundant phis have been simplified.
+# Traverse the graph of phi inputs in dependency order, using a stack
+# of candidate roots for the strongly connected components. Each phi
+# and each of its inputs is visited a bounded number of times.
+column position: Node -> Int       # 0 unvisited, positive on the stack, -1 done
+state pending: [Node]
+state roots: [Int]
+state descent: [Node]
+state input-at: [Int]
+tally phis-forwarded: Int
+
+fn push-phi(p: Node) {
+  pending.push(p)
+  p.position = pending.len
+  roots.push(p.position)
+  descent.push(p)
+  input-at.push(1)
+}
+
+fn finish-group(start: Int) {
+  var common: Node = none
+  var same = true
+  for i in start..pending.len {
+    let p = pending[i]
+    for k in 1..p.arity {
+      let x = p.in(k)
+      if x == none { same = false }
+      else if x.position <= start {
+        if common == none { common = x }
+        else if common != x { same = false }
+      }
+    }
+  }
+  if common != none and same {
+    for i in start..pending.len { replace-uses(pending[i], common) }
+  }
+  while pending.len > start {
+    let p = pending.pop()
+    p.position = -1
+    if common != none and same {
+      drop(p)
+      phis-forwarded = phis-forwarded + 1
+    }
+  }
+}
+
+fn forward-phis() {
+  if debugging or not cfg.on?(31) { return }
+  for p in Node {
+    if p is PHI and not p.dead and p.position == 0 {
+      push-phi(p)
+      while descent.len > 0 {
+        let top = descent.len - 1
+        let here = descent[top]
+        let k = input-at[top]
+        if k < here.arity {
+          input-at[top] = k + 1
+          let x = here.in(k)
+          if x is PHI and not x.dead {
+            if x.position == 0 { push-phi(x) }
+            else if x.position > 0 {
+              while roots[roots.len - 1] > x.position { roots.pop() }
+            }
+          }
+        } else {
+          descent.pop()
+          input-at.pop()
+          if roots[roots.len - 1] == here.position {
+            roots.pop()
+            finish-group(here.position - 1)
+          }
+        }
+      }
+    }
+  }
 }
 
 # Promotion creates a phi per local. In particular a computed goto can

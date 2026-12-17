@@ -1,0 +1,152 @@
+# Parallelize a short chain of linear feedback shifts. Each step consumes
+# the low bit of x (optionally XORed with a bit of another word), shifts x
+# right, then toggles a fixed mask if the consumed bit was one. After k
+# steps the high bits just shift by k. The low k input bits contribute a
+# linear function over GF(2), which can sometimes be much cheaper to apply
+# as a few shifts of the whole group plus one shared parity term.
+pass in unit
+
+tally folded: Int
+
+fn one?(v: Node) -> Bool = v is CONST and v.payload == word(1)
+
+# What `test`, the low bit of something, is the low bit of: in half a word it is
+# that of the whole.
+fn tested(test: Node) -> Node {
+  let v = test.in(0)
+  if v is TRUNC and v.uses == 1 then v.in(0) else v
+}
+
+# Return the input state only for an exact conditional XOR. The operand
+# and use checks also keep the cost model from counting work that must
+# remain for an outside user.
+fn prior(n: Node) -> Node {
+  if not (n is COND) or (n.bits != 32 and n.bits != 64) { return none }
+  let c = n.in(0)
+  let plus = n.in(1)
+  let shifted = n.in(2)
+  if not (shifted is SHR) or not one?(shifted.in(1)) or shifted.uses != 2 or
+     not (plus is XOR) or plus.uses != 1 or plus.in(0) != shifted or not (plus.in(1) is CONST) { return none }
+  if c.uses != 1 or not ((c is EQ and one?(c.in(1))) or
+      (c is NE and c.in(1) is CONST and c.in(1).payload == word(0))) { return none }
+  let test = c.in(0)
+  if not (test is AND) or not one?(test.in(1)) or test.uses != 1 { return none }
+  let v = tested(test)
+  let x = shifted.in(0)
+  if v == x or (v is XOR and v.uses == 1 and (v.in(0) == x or v.in(1) == x)) { return x }
+  none
+}
+
+fn data(n: Node, x: Node) -> Node {
+  let v = tested(n.in(0).in(0))
+  if v == x then none else if v.in(0) == x then v.in(1) else v.in(0)
+}
+
+fn offset(v: Node) -> Int =
+  if v != none and v is SHR and v.in(1) is CONST and v.in(1).payload < word(v.bits) then int(v.in(1).payload) else 0
+
+fn source(v: Node) -> Node = if offset(v) == 0 then v else v.in(0)
+
+fn follows?(n: Node, src: Node, pos: Int) -> Bool {
+  if n.uses != 2 { return false }
+  for u in users(n) {
+    if u is SHR and u.uses == 2 {
+      for v in users(u) {
+        if prior(v) == n {
+          let d = data(v, n)
+          if source(d) == src and (d == none or offset(d) == pos + 1) { return true }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn shift(x: Node, k: Int) -> Node =
+  if k == 0 then x else ir.shr!(mut graph, x.type, x, ir.make-const!(mut graph, x.type, word(k)))
+
+fn collapse(n: Node, prev: Node) {
+  let d = data(n, prev)
+  let src = source(d)
+  let pos = offset(d)
+  if follows?(n, src, pos) { return }
+  let tap = n.in(1).in(1).payload
+  var x = prev
+  var k = 1
+  while k < 16 and x.uses == 2 {
+    let earlier = prior(x)
+    if earlier == none or x.in(1).in(1).payload != tap { break }
+    let v = data(x, earlier)
+    if source(v) != src or (src != none and offset(v) != pos - k) { break }
+    k = k + 1
+    x = earlier
+  }
+  if k < 4 { return }
+
+  # Basis images in reverse order. The last bit contributes exactly tap.
+  # Earlier bits go through one more feedback step per position.
+  var basis: [Word] = []
+  var b = tap
+  for i in 0..k {
+    basis.push(b)
+    b = (b >> word(1)) ^ (if has-bit(b, 0) then tap else word(0))
+  }
+
+  # Try T(1 << i) = (m << i) XOR q. The first two columns determine
+  # m XOR (m << 1), whose inverse is the parallel prefix XOR. Verify
+  # the identity on EVERY basis vector before relying on linearity.
+  let mask = if n.bits == 64 then word(-1) else word(4294967295)
+  var m = basis[k - 1] ^ basis[k - 2]
+  var distance = 1
+  while distance < n.bits {
+    m = m ^ (m << word(distance))
+    distance = distance * 2
+  }
+  m = m & mask
+  let q = basis[k - 1] ^ m
+  for i in 0..k {
+    if (((m << word(i)) & mask) ^ q) != basis[k - 1 - i] { return }
+  }
+  # Account for extracting the input, the shifted state, two operations
+  # per set bit and, when needed, the parity reduction and its constant.
+  if 4 + 2 * bit-count(m) + (if q == word(0) then 0 else 10) >= 4 * k { return }
+
+  var input = x
+  if src != none { input = ir.xor!(mut graph, x.type, x, shift(src, pos + 1 - k)) }
+  let low = ir.and!(mut graph, x.type, input, ir.make-const!(mut graph, x.type, bit(k) - word(1)))
+  var result = shift(x, k)
+  while m != word(0) {
+    let j = lowest-bit(m)
+    let term = if j == 0 then low else ir.shl!(mut graph, x.type, low, ir.make-const!(mut graph, x.type, word(j)))
+    result = ir.xor!(mut graph, x.type, result, term)
+    m = clear-bit(m, j)
+  }
+  if q != word(0) {
+    var p = low
+    var step = 1
+    while step < k {
+      p = ir.xor!(mut graph, x.type, p, shift(p, step))
+      step = step * 2
+    }
+    let odd = ir.and!(mut graph, x.type, p, ir.make-const!(mut graph, x.type, word(1)))
+    let parity = ir.neg!(mut graph, x.type, odd)
+    let term = ir.and!(mut graph, x.type, parity, ir.make-const!(mut graph, x.type, q))
+    result = ir.xor!(mut graph, x.type, result, term)
+  }
+  grow-nodes()
+  replace-uses(n, result)
+  drop(n)
+  folded = folded + 1
+}
+
+fn run() {
+  if debugging { return }
+  for n in Node {
+    if n is COND and not n.dead {
+      let prev = prior(n)
+      if prev != none { collapse(n, prev) }
+    }
+  }
+}
+
+fn changed?() -> Bool = folded > 0

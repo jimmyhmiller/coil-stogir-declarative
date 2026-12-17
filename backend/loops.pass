@@ -9,10 +9,12 @@ pass in unit
 use cfg as cfg
 use blocks as blocks
 use forward as forward
+import target as isa
 
 column member: Block -> Int            # == `serial`: in the loop in hand
 column touched: Block -> Bool          # changed by a turn since blocks were last found
 column varies: Node -> Int             # == `serial`: a value that is a loop's phi or computed from one
+column exit-copy: Node -> Node         # one copy per varying expression at the exit being rotated
 column steady: Node -> Int             # == `serial`: known not to change in the loop in hand
 column ahead-seen: Node -> Int         # == `serial`: whether made before the loop in hand is known,
 column ahead: Node -> Bool             # and is this
@@ -122,6 +124,7 @@ fn spread(n: Node) -> Bool {
     } else if u.varies != loop-serial {
       u.varies = loop-serial
       changing.push(u)
+      if aggressive { u.exit-copy = none }
       if not spread(u) { return false }
     }
   }
@@ -199,11 +202,16 @@ fn reaching(p: Node, b: Block) -> Node {
 fn outside(n: Node, b: Block) -> Node {
   if of-loop?(n) { return reaching(n, b) }
   if n.varies != loop-serial { return n }
+  # All direct exits see the same new phis. Copy their arithmetic as
+  # a DAG. A shared chain of squares, for instance, has exponentially
+  # many paths but only one new node per square.
+  if aggressive and b == loop-exit and n.exit-copy != none { return n.exit-copy }
   let c = copy(n)
   grow-nodes()
   for i in 0..n.arity {
     if n.in(i) != none { set-input(c, i, outside(n.in(i), b)) }
   }
+  if aggressive and b == loop-exit { n.exit-copy = c }
   c
 }
 
@@ -318,7 +326,13 @@ fn turn(h: Block) {
   if weight(test.in(1), 6) > 8 or (top is LOAD and weight(top.in(1), 6) > 4) { return }
   way-walk = way-walk + 1
   for i in 0..use-of.len {
-    if not clear-way?(use-at[i]) or weight(use-of[i].in(use-slot[i]), 6) > 12 { return }
+    if not clear-way?(use-at[i]) { return }
+    # The direct exit has a single reaching value for each phi and a
+    # shared copy of every expression. Bound total size instead of the
+    # number of paths through its operands. Keep the light limit for
+    # exits that require reconstructing values across further joins.
+    let direct = aggressive and use-at[i] == loop-exit and changing.len <= 768 and use-of.len <= 128
+    if not direct and weight(use-of[i].in(use-slot[i]), 6) > 12 { return }
   }
   # The two tests, and where they leave to.
   let top-test = turn-test(test, l.in(0), 1)
@@ -761,7 +775,9 @@ fn immutable?(l: Node) -> Bool {
 
 # Whether store `s` surely writes none of what load `l` reads: offsets from
 # one base that do not overlap, or two different frame objects.
-fn apart?(s: Node, l: Node) -> Bool = forward.apart?(s.in(1), type-bytes(s.in(2).type), l.in(1), l)
+fn apart?(s: Node, l: Node) -> Bool =
+  (base(s.in(1)) != base(l.in(1)) and forward.confined?(base(l.in(1)), s.block-of)) or
+  forward.apart?(s.in(1), type-bytes(s.in(2).type), l.in(1), l)
 
 # Look up a load on the single path entering a loop, including the
 # test that guards its first iteration. Stop at joins and memory effects.
@@ -856,26 +872,104 @@ fn hoist(h: Block) {
   if cfg.on?(54) { check-entry(l, c) }
 }
 
+# A store anywhere on the way to the loop's only exit can be made
+# on that exit instead if its address never changes and no other
+# access can observe or overwrite it. Dominating the exit matters:
+# the entry test may skip every store, even in a one-exit loop.
+tally sunk: Int
+state loop-accesses: [Node]
+
+fn separate?(s: Node, c: Node) -> Bool {
+  let a = s.in(1)
+  let b = c.in(1)
+  let v = if c is LOAD then c else c.in(2)
+  let bytes = type-bytes(s.in(2).type)
+  if forward.apart?(a, bytes, b, v) { return true }
+  let x = base(a)
+  let y = base(b)
+  x != y and ((forward.confined?(x, c.block-of) and forward.within-object?(x.in(1), offset(a), bytes)) or
+              (forward.confined?(y, s.block-of) and forward.within-object?(y.in(1), offset(b), type-bytes(v.type))))
+}
+
+# Gather the ordinary accesses and find a dedicated exit edge. A call,
+# barrier, volatile or atomic access would make the stores observable.
+fn ordinary-exit(h: Block) -> Node {
+  if h.touched or not one-way-in?(h) { return none }
+  mark-members(h)
+  loop-accesses.clear()
+  var done: Node = none
+  for b in h.loop-blocks {
+    if b.touched or b.succs.len == 0 { return none }
+    for next in b.succs {
+      if next.member != loop-serial {
+        if done != none or next.touched or not (next.head is TRUE or next.head is FALSE) { return none }
+        done = next.head
+      }
+    }
+    var c = cfg.follower(b.head)
+    while c != none {
+      if c is IF or c is SWITCH { break }
+      if not (c is LOAD or c is STORE) or c.payload != 0 or loop-accesses.len >= 64 { return none }
+      loop-accesses.push(c)
+      c = cfg.follower(c)
+    }
+  }
+  done
+}
+
+fn move-store(s: Node, done: Node) {
+  follow(s, s.in(0))
+  follow(done, s)
+  set-input(s, 0, done)
+  sunk = sunk + 1
+}
+
+fn sink(h: Block) {
+  let done = ordinary-exit(h)
+  if done == none { return }
+  for s in loop-accesses {
+    if s is STORE and cfg.dominates(s.block-of, done.block-of) and steady?(s.in(1)) and ahead?(s.in(1), h) and
+        (all c in loop-accesses: c == s or separate?(s, c)) {
+      s.block-of.touched = true
+      move-store(s, done)
+      s.block-of = done.block-of
+      done.block-of.touched = true
+      h.touched = true
+    }
+  }
+}
+
 # ---------------------------------------------------------------- loads made of what was written the round before
+
+# A store may use an unsigned word where a later load interprets the
+# same bits as signed. Retype that word only when installing it at a use.
+fn compatible?(a: Node, b: Node) -> Bool =
+  a.type == b.type or (aggressive and not a.float and not b.float and a.bits >= 8 and a.bits == b.bits)
+
+fn read-as(v: Node, read: Node) -> Node {
+  if v.type == read.type { return v }
+  if v is TRUNC and v.in(0).type == read.type { return v.in(0) }
+  ir.trunc!(mut graph, read.type, v)
+}
 
 # What load `c`, in the loop with head `l`, would read if it were made where
 # the loop comes round: what the last store or load of its whole address left
 # or found there, `c` itself if nothing on the way round wrote any of it. Told
 # only where there is one way through the loop to there, and nothing on it may
 # write what this knows nothing of or be seen by another thread; else `none`.
-fn held(c: Node, l: Node) -> Node {
-  var x = l.in(1)
+fn held(c: Node, l: Node, back: Bool) -> Node {
+  var x = if back then l.in(1) else l.in(0)
   var steps = 0
   while x != l and steps < 64 {
     steps = steps + 1
     if x is TRUE or x is FALSE or x is CASE or x is DEFAULT { x = x.in(0).in(0) }
     else if cfg.pure-choice?(x) { x = x.in(0).in(0).in(0) }
     else if x is STORE and x.payload == 0 {
-      if x.in(1) == c.in(1) and x.in(2).type == c.type { return x.in(2) }
+      if x.in(1) == c.in(1) and compatible?(x.in(2), c) { return x.in(2) }
       if not apart?(x, c) { return none }
       x = x.in(0)
     } else if x is LOAD and x.payload == 0 {
-      if x.in(1) == c.in(1) and x.type == c.type { return x }
+      if x.in(1) == c.in(1) and compatible?(x, c) { return x }
       x = x.in(0)
     } else if x is LOAD and cfg.on?(52) and
         forward.distinct?(base(x.in(1)), offset(x.in(1)), type-bytes(x.type),
@@ -886,14 +980,14 @@ fn held(c: Node, l: Node) -> Node {
     } else if x is CALL and forward.spares?(x, c.in(1)) { x = x.in(0) }
     else { return none }
   }
-  if x == l then c else none
+  if x == l and back then c else none
 }
 
 # Whether the loop in hand, turned so that it begins at `stay`, begins with a
 # load that need not be made every round.
 fn opens?(stay: Node, l: Node) -> Bool {
   let c = cfg.follower(stay)
-  cfg.on?(20) and c != none and c is LOAD and c.payload == 0 and steady?(c.in(1)) and held(c, l) != none
+  cfg.on?(20) and c != none and c is LOAD and c.payload == 0 and steady?(c.in(1)) and held(c, l, true) != none
 }
 
 # The loads at the head of the loop are made every time the loop is entered,
@@ -904,7 +998,7 @@ fn carry(h: Block) {
   let l = h.head
   if l.arity != 2 or h.touched or not one-way-in?(h) { return }
   let before = h.preds[0]
-  if before.succs.len != 1 or before.touched { return }
+  if (not aggressive and before.succs.len != 1) or before.touched { return }
   mark-members(h)
   if before.member == loop-serial { return }
   var room = 12
@@ -917,15 +1011,21 @@ fn carry(h: Block) {
     # A first load moved ahead of a prefix of stores must see the same
     # bytes. The backedge value is subject to the same condition.
     let v = if c is LOAD and room > 0 and c.payload == 0 and steady?(c.in(1)) and
-      (all s in stores: apart?(s, c)) then held(c, l) else none
-    if v != none {
-      let first = ir.load-node!(mut graph, c.type, word(0), l.in(0), c.in(1))
+      (all s in stores: apart?(s, c)) then held(c, l, true) else none
+    # The entry test may skip the loop entirely. Reuse a dominating
+    # store or read on that path, but never speculate a new read there.
+    let initial = if aggressive and v != none then held(c, l, false) else none
+    if v != none and (initial != none or before.succs.len == 1) {
+      let first = if initial != none then read-as(initial, c) else ir.load-node!(mut graph, c.type, word(0), l.in(0), c.in(1))
+      let last = read-as(v, c)
       let p = ir.phi!(mut graph, c.type, l, 2)
       grow-nodes()
-      set-input(l, 0, first)
-      first.block-of = before
+      if initial == none {
+        set-input(l, 0, first)
+        first.block-of = before
+      }
       set-input(p, 1, first)
-      set-input(p, 2, v)
+      set-input(p, 2, last)
       # What followed the load follows what it followed; what read it reads the phi.
       var users: [Node] = []
       var slots: [Int] = []
@@ -997,6 +1097,27 @@ fn addresses?(scaled: Node, step: Int, h: Block) -> Bool {
     spot-group.push(g)
   }
   true
+}
+
+# Keep the common counter until ranges has had a chance to check an
+# accumulator against all its input streams. Once each address has
+# its own phi, the extent and the relation between them are lost.
+fn keep-index?(h: Block) -> Bool {
+  if not aggressive or debugging or no-loop-simd or no-unroll or not cfg.on?(20) or not cfg.on?(37) or
+      h.head.arity != 2 or h.loop-blocks.len != 2 { return false }
+  let back = h.head.in(1)
+  if not (back is TRUE and back.in(0) is IF) { return false }
+  let s = back.in(0).in(0)
+  if s is LOAD and not s.float and s.bits <= 64 {
+    # A sum returned to the caller has no store in the loop. A direct
+    # full-width accumulation adds a loaded term, unlike a unit index.
+    return any p in users(h.head): p is PHI and p.arity == 3 and
+      ((p.in(2) is ADD and (p.bits == 32 or not (p.in(2).in(1) is CONST))) or (p.in(2) is AND and p.in(2).in(0) is ADD) or
+       ((p.in(2) is SEXT or p.in(2) is ZEXT) and p.in(2).in(0).bits == 32))
+  }
+  if not (s is STORE) or s.in(2).float or (s.in(2).bits != 32 and s.in(2).bits != 64) { return false }
+  mark-members(h)
+  steady?(s.in(1))
 }
 
 # A loop turned to test at its bottom, counting up by one from a start its
@@ -1086,6 +1207,143 @@ fn reduce(h: Block) {
   reduced = reduced + 1
 }
 
+# A small upper bound on the trip count sometimes becomes visible only
+# after branch threading and if-conversion. Expand a straight-line read
+# loop in that case. Keep the entry test and guard every further trip,
+# so a short input never reads ahead. Code growth is bounded twice.
+setting no-unroll: Bool
+tally extra-work: Int
+
+# Collect the expressions needed for another trip, in dependency order.
+# The loop header, its phis and the ordinary reads on the back edge are
+# the only local pinned nodes. Everything else pinned is a live-in.
+fn trip-body(n: Node) -> Bool {
+  if n.varies == loop-serial or n.steady == loop-serial { return true }
+  if pinned?(n) and not (n is LOAD and n.ahead-seen == loop-serial) { return true }
+  if use-budget <= 0 { return false }
+  use-budget = use-budget - 1
+  var changes = false
+  for x in inputs(n) {
+    if x != none {
+      if not trip-body(x) { return false }
+      if x.varies == loop-serial { changes = true }
+    }
+  }
+  if changes {
+    n.varies = loop-serial
+    changing.push(n)
+  } else { n.steady = loop-serial }
+  true
+}
+
+fn on-trip(n: Node) -> Node = if n.varies == loop-serial then n.exit-copy else n
+
+fn short-trips(test: Node, p: Node, there: Node) {
+  if not aggressive or debugging or no-unroll or there.uses != 1 { return }
+  let l = p.in(0)
+  let stop = there.in(1)
+  if not (stop is ADD) { return }
+  let span = if stop.in(0) == p.in(1) then stop.in(1) else if stop.in(1) == p.in(1) then stop.in(0) else none
+  if span == none { return }
+  let stride = p.in(2).in(1).payload
+  var count = span
+  if stride != word(1) {
+    if not (span is SHL) or not (span.in(1) is CONST) or span.in(1).payload > word(12) or
+       stride != bit(int(span.in(1).payload)) { return }
+    count = span.in(0)
+  }
+  if not (count is UMIN) or not (count.in(1) is CONST) or count.bits != 64 or
+     count.in(1).payload < word(2) or count.in(1).payload > word(4) { return }
+  let cap = int(count.in(1).payload)
+  let n = count.in(0)
+  let enter = l.in(0)
+  if not (enter is TRUE or enter is FALSE) or not (enter.in(0) is IF) { return }
+  let guard = enter.in(0).in(1)
+  if not ((guard is NE and enter is TRUE) or (guard is EQ and enter is FALSE)) or
+     guard.in(0) != n or not (guard.in(1) is CONST) or guard.in(1).payload != word(0) { return }
+
+  loop-serial = loop-serial + 1
+  l.varies = loop-serial
+  changing.clear()
+  for u in users(l) {
+    if u is PHI {
+      u.varies = loop-serial
+      changing.push(u)
+    }
+  }
+  let phis = changing.len
+  if phis > 6 { return }
+  var c = test.in(0)
+  while c is LOAD and c.payload == word(0) {
+    c.ahead-seen = loop-serial
+    c = c.in(0)
+  }
+  if c != l { return }
+  use-budget = 40
+  if not trip-body(test.in(0)) { return }
+  for i in 0..phis { if not trip-body(changing[i].in(2)) { return } }
+  let cost = (changing.len + 3) * (cap - 1)
+  if cost > 36 or extra-work + cost > 96 { return }
+
+  # Only the loop's single exit can carry local values out. Collect its
+  # uses before making any copies, including uses of a pre-step value.
+  var results: [Node] = []
+  var slots: [Int] = []
+  var which: [Int] = []
+  var outside: [Node] = []
+  for x in changing {
+    x.exit-copy = x
+    let index = results.len
+    for e in edges(x) {
+      let u = edge-user(e)
+      if u != test and u != there and u.varies != loop-serial {
+        if not (u is PHI or u is RETURN) or edge-slot(e) == 0 { return }
+        if results.len == index { results.push(x) }
+        outside.push(u)
+        slots.push(edge-slot(e))
+        which.push(index)
+      }
+    }
+  }
+  let meet = ir.region!(mut graph, cap)
+  var merged: [Node] = []
+  for x in results {
+    let r = ir.phi!(mut graph, x.type, meet, cap)
+    merged.push(r)
+    set-input(r, 1, x)
+  }
+  grow-nodes()
+  for i in 0..outside.len { set-input(outside[i], slots[i], merged[which[i]]) }
+  extra-work = extra-work + cost
+  var end = test.in(0)
+  var values: [Node] = []
+  for k in 1..cap {
+    let more = ir.ult!(mut graph, ir.make-const!(mut graph, n.type, word(k)), n)
+    let branch = ir.if!(mut graph, end, more)
+    set-input(meet, k - 1, ir.false!(mut graph, branch))
+    l.exit-copy = ir.true!(mut graph, branch)
+    grow-nodes()
+    # Snapshot all back-edge inputs together. Two phis may exchange values.
+    values.clear()
+    for i in 0..phis { values.push(on-trip(changing[i].in(2))) }
+    for i in 0..phis { changing[i].exit-copy = values[i] }
+    for i in phis..changing.len {
+      let x = changing[i]
+      let y = copy(x)
+      grow-nodes()
+      for j in 0..x.arity { if x.in(j) != none { set-input(y, j, on-trip(x.in(j))) } }
+      x.exit-copy = y
+    }
+    end = on-trip(test.in(0))
+    for i in 0..results.len { set-input(merged[i], k + 1, on-trip(results[i])) }
+  }
+  set-input(meet, cap - 1, end)
+  set-input(test, 0, meet)
+  set-input(test, 1, ir.make-const!(mut graph, ir.T-BOOL, if there is NE then word(0) else word(1)))
+  grow-nodes()
+  skipped = skipped + 1
+}
+
 # A shift simplified after reduction can erase an accumulator. If only
 # a stepped address remains, all ordinary reads feed the final result.
 # reduce proved that the exit address is reached. Start one step short
@@ -1102,7 +1360,7 @@ fn last-trip(there: Node) {
   if not ((back is TRUE and there is NE) or (back is FALSE and there is EQ)) { return }
   let test = back.in(0)
   if not (test is IF) or test.in(1) != there { return }
-  for u in users(l) { if u is PHI and u != p { return } }
+  for u in users(l) { if u is PHI and u != p { short-trips(test, p, there) return } }
   var c = test.in(0)
   while c is LOAD and c.payload == word(0) { c = c.in(0) }
   if c != l { return }
@@ -1202,15 +1460,96 @@ fn idle() {
   for i in reverse 0..order.len { if order[i].head is LOOP { drop-idle(order[i]) } }
 }
 
+# The scalar part after a vector loop often begins with either
+# zero or a rounded-down signed count. It must fit, with room to
+# increment once, even when no vector iteration was taken.
+fn room-for-one?(v: Node, depth: Int) -> Bool {
+  if v is CONST { return signed-word?(v, 32) and int(v.payload) < 2147483647 }
+  if v is AND and v.in(1) is CONST {
+    let m = v.in(1).payload
+    if m < word(2147483647) { return true }
+    # Preserve the entire sign extension and clear the low bit.
+    let high = word(0 - 2147483648)
+    return (m & (high | word(1))) == high and signed-word?(v.in(0), 32)
+  }
+  if depth <= 0 or not (v is PHI) or not (v.in(0) is REGION) or v.arity > 5 { return false }
+  all k in 1..v.arity: room-for-one?(v.in(k), depth - 1)
+}
+
+# Each later value must have passed the signed comparison below a
+# 32-bit limit, so the increment on the next trip still fits. Keep
+# the wide addition available directly for the next subscript.
+fn increment(p: Node) {
+  if p.arity != 3 or p.type != ir.T-PTR or not (p.in(0) is LOOP) { return }
+  let ext = p.in(2)
+  # A two-address word add should update the induction register,
+  # keeping the loop-invariant stride intact.
+  if isa.MEMORY-OPERANDS != 0 and ext is AND and ext.in(1) is CONST and ext.in(1).payload == word(4294967295) {
+    let sum = ext.in(0)
+    if sum is ADD and sum.uses == 1 and sum.in(1) == p {
+      let step = sum.in(0)
+      set-input(sum, 0, p)
+      set-input(sum, 1, step)
+    }
+    return
+  }
+  if not (ext is SEXT) or ext.in(0).bits != 32 or not (ext.in(0) is TRUNC) { return }
+  let t = ext.in(0)
+  let next = t.in(0)
+  if not (next is ADD) or next.in(0) != p or not (next.in(1) is CONST) or next.in(1).payload != word(1) { return }
+  let edge = p.in(0).in(1)
+  if not (edge is TRUE or edge is FALSE) or not (edge.in(0) is IF) { return }
+  let test = edge.in(0).in(1)
+  if not ((edge is TRUE and test is LT and test.in(0) == t) or
+          (edge is FALSE and test is LE and test.in(1) == t)) or not room-for-one?(p.in(1), 3) { return }
+  replace-uses(ext, next)
+  drop(ext)
+}
+
+# Reuse a checked index to form its address. Earlier simplification
+# distributes the shift in base + ((i + k) << s). When i + k survived
+# for a bounds comparison, factor the displacement back into that
+# existing value. Match modulo the full pointer width.
+fn checked-index(n: Node) {
+  if n.type != ir.T-PTR or not (n.in(1) is CONST) or n.in(1).payload == word(0) { return }
+  let addr = n.in(0)
+  if not (addr is ADD) or addr.uses != 1 { return }
+  let shift = if addr.in(1) is SHL then addr.in(1) else addr.in(0)
+  if not (shift is SHL and shift.in(1) is CONST) or shift.uses != 1 or
+     shift.in(1).payload == word(0) or shift.in(1).payload > word(4) { return }
+  let x = shift.in(0)
+  if x.uses > 16 { return }
+  let index = first u in users(x): u is ADD and u.in(0) == x and u.in(1) is CONST and
+              (u.in(1).payload << shift.in(1).payload) == n.in(1).payload and u.uses <= 4 and
+              (any c in users(u): c is ULT or c is ULE or c is LT or c is LE)
+  if index == none { return }
+  set-input(shift, 0, index)
+  replace-uses(n, addr)
+  drop(n)
+}
+
 fn finish() {
   for there in address-tests { last-trip(there) }
+  if aggressive and not debugging {
+    for p in Node {
+      if p is PHI and cfg.on?(18) { increment(p) }
+      else if p is ADD and cfg.on?(18) { checked-index(p) }
+      # Hoisting and simplifying the guards can put the original read
+      # and the one moved out of the loop on the same straight path.
+      else if p is LOAD and p.payload == 0 and cfg.on?(54) and p.in(1).uses > 1 {
+        let prior = on-entry(p.in(0), p)
+        if prior != none { forward.replace(p, prior) }
+      }
+    }
+  }
 }
 
 fn skipped?() -> Bool = skipped > 0
+fn expanded?() -> Bool = extra-work > 0
 
 # How much was changed: blocks must be found again after any of it.
 fn round() -> Int {
-  let was = turned + hoisted + carried + parted + reduced
+  let was = turned + hoisted + carried + parted + reduced + sunk
   # First, while the blocks are as they were found.
   let knew = learned
   if cfg.on?(3) { for b in order { learn(b) } }
@@ -1218,14 +1557,18 @@ fn round() -> Int {
     grow-nodes()
     blocks.again()
   }
+  forward.lifetimes()
+  if aggressive and not debugging and cfg.on?(20) {
+    for h in order { if h.head is LOOP { sink(h) } }
+  }
   if cfg.on?(1) { for h in order { if h.head is LOOP { hoist(h) } } }
   if cfg.on?(20) { for h in order { if h.head is LOOP { carry(h) } } }
   if cfg.on?(0) { for h in order { if h.head is LOOP { turn(h) } } }
   # (Where a loop was found entered past its head, a ring of control may have no
   # loop in it, and the ways sent past a region may have been all that reached one.)
   if cfg.on?(2) and not irregular?() { for h in order { if h.head is REGION { part(h) } } }
-  if cfg.on?(18) { for h in order { if h.head is LOOP { reduce(h) } } }
-  turned + hoisted + carried + parted + reduced - was
+  if cfg.on?(18) { for h in order { if h.head is LOOP and not keep-index?(h) { reduce(h) } } }
+  turned + hoisted + carried + parted + reduced + sunk - was
 }
 
 # A loop may start at a value chosen by nested conditionals. Bound
@@ -1394,10 +1737,204 @@ fn regroup(p: Node) {
   from(none)
 }
 
+# In an unrolled traversal with a variable stride the naive sequence
+# i+s, (i+s)+s, ... serializes the addresses and the next iteration.
+# Take all offsets from the first address and update i just once.
+# Only integer arithmetic modulo the pointer width is rearranged. Keep
+# the original memory nodes and their control order, even for s == 0.
+fn parallel-stride(p: Node, step: Node) {
+  if step is CONST or step.type != p.type { return }
+  let end = p.in(2)
+  var chain: [Node] = []
+  var x = end
+  while x != p and chain.len < 8 {
+    if not (x is ADD) or x.type != p.type { return }
+    chain.push(x)
+    if x.in(1) == step { x = x.in(0) }
+    else if x.in(0) == step { x = x.in(1) }
+    else { return }
+  }
+  if x != p or chain.len < 3 { return }
+  let h = p.in(0).block-of
+  if h == none or h.loop-blocks.len > 8 or not one-way-in?(h) { return }
+  loop-serial = loop-serial + 1
+  if not ahead?(step, h) { return }
+  var addresses: [Node] = []
+  var base: Node = none
+  for i in reverse 0..chain.len {
+    if x.uses != 2 { return }
+    let addr = first u in users(x): u != chain[i]
+    if addr == none or not (addr is ADD) or addr.type != p.type or addr.uses != 1 { return }
+    let b = if addr.in(0) == x then addr.in(1) else addr.in(0)
+    if base == none { base = b }
+    if b != base or not (any u in users(addr): (u is LOAD or u is STORE) and u.in(1) == addr) { return }
+    addresses.push(addr)
+    x = chain[i]
+  }
+  if not ahead?(base, h) { return }
+  from(end)
+  for i in 1..chain.len + 1 {
+    let delta = if i == 1 then step else ir.mul!(mut graph, p.type, step, ir.make-const!(mut graph, p.type, word(i)))
+    let root = if i == chain.len then p else addresses[0]
+    let before = if i == chain.len then end else addresses[i]
+    let after = ir.add!(mut graph, p.type, root, delta)
+    grow-nodes()
+    replace-uses(before, after)
+    if before.uses == 0 and not before.dead { drop(before) }
+  }
+  for n in chain { if not n.dead and n.uses == 0 { drop(n) } }
+  from(none)
+}
+
+# A vector loop addresses successive groups of adjacent vectors at
+# base + (i << scale). AArch64 paired memory operations have no index
+# register but can update their base for free after the final pair.
+# Use an address phi per stream, positioned at its last pair, and a
+# count of elements left. The counter arithmetic still wraps at the
+# original width, including on a nonzero start.
+fn vector-memory?(m: Node, addr: Node, h: Block) -> Bool =
+  ((m is LOAD and m.bits == 128) or (m is STORE and m.in(2).bits == 128)) and
+  m.in(1) == addr and m.block-of == h and m.payload == 0
+
+fn vector-streams(p: Node) {
+  if isa.SIMD-PAIRS == 0 or p.arity != 3 or p.uses != 2 or p.type != ir.T-PTR or not (p.in(0) is LOOP) { return }
+  let next = p.in(2)
+  if not (next is ADD) or next.in(0) != p or next.uses != 2 or not (next.in(1) is CONST) or next.in(1).payload > word(64) { return }
+  let scaled = first u in users(p): u is SHL and u.in(0) == p and u.in(1) is CONST
+  if scaled == none or scaled.in(1).payload > word(3) or scaled.uses == 0 or scaled.uses > 3 { return }
+  let step = int(next.in(1).payload) << int(scaled.in(1).payload)
+  if step != 32 and step != 64 { return }
+  let back = p.in(0).in(1)
+  if not (back is TRUE or back is FALSE) or not (back.in(0) is IF) { return }
+  let test = back.in(0).in(1)
+  if test.uses != 1 or not ((test is NE and back is TRUE) or (test is EQ and back is FALSE)) { return }
+  let k = if test.in(0) == next then 1 else 0
+  if test.in(1 - k) != next { return }
+  let bound = test.in(k)
+  let h = p.in(0).block-of
+  if h == none or back.in(0).block-of != h or not one-way-in?(h) { return }
+  loop-serial = loop-serial + 1
+  if not ahead?(bound, h) { return }
+  var streams: [Node] = []
+  for addr in users(scaled) {
+    if not (addr is ADD) or addr.uses != step / 16 { return }
+    let base = if addr.in(0) == scaled then addr.in(1) else addr.in(0)
+    if not ahead?(base, h) { return }
+    var seen = 0
+    for u in users(addr) {
+      var off = 0
+      if u is ADD and u.in(0) == addr and u.in(1) is CONST and u.uses == 1 and
+         (any m in users(u): vector-memory?(m, u, h)) {
+        if u.in(1).payload >= word(step) { return }
+        off = int(u.in(1).payload)
+      } else if not vector-memory?(u, addr, h) { return }
+      if off % 16 != 0 or (seen & (1 << (off / 16))) != 0 { return }
+      seen = seen | (1 << (off / 16))
+    }
+    streams.push(addr)
+  }
+  let start = p.in(1)
+  let initial = ir.shl!(mut graph, p.type, start, scaled.in(1))
+  let plus = ir.make-const!(mut graph, p.type, word(step))
+  let bias = ir.make-const!(mut graph, p.type, word(step - 32))
+  let unbias = ir.make-const!(mut graph, p.type, word(32 - step))
+  for addr in streams {
+    let base = if addr.in(0) == scaled then addr.in(1) else addr.in(0)
+    let first = ir.add!(mut graph, p.type, ir.add!(mut graph, p.type, base, initial), bias)
+    let moving = ir.phi!(mut graph, p.type, p.in(0), 2)
+    let after = ir.add!(mut graph, p.type, moving, plus)
+    let at = ir.add!(mut graph, p.type, moving, unbias)
+    grow-nodes()
+    set-input(moving, 1, first)
+    set-input(moving, 2, after)
+    replace-uses(addr, at)
+    drop(addr)
+  }
+  let left = ir.sub!(mut graph, p.type, bound, start)
+  let zero = ir.make-const!(mut graph, p.type, word(0))
+  let dec = ir.make-const!(mut graph, p.type, word(0) - next.in(1).payload)
+  grow-nodes()
+  drop(scaled)
+  set-input(p, 1, left)
+  set-input(next, 1, dec)
+  set-input(test, k, zero)
+}
+
+# An index increment that is either a full-width addition or wraps
+# at the same boundary as the scaled expression.
+fn unit-step?(index: Node, mask: Node) -> Bool {
+  if not (index is PHI) or index.arity != 3 or not (index.in(0) is LOOP) { return false }
+  let back = index.in(2)
+  let add = if back is AND and back.in(1) == mask then back.in(0) else back
+  add is ADD and add.in(0) == index and add.in(1) is CONST and add.in(1).payload == word(1)
+}
+
+fn unit-index?(index: Node, mask: Node) -> Bool =
+  unit-step?(index, mask) and index.in(1) is CONST and index.in(1).payload == word(0)
+
+# For (base + index * stride) modulo 2^32, a zero-based index
+# advancing by one advances the result by stride, even where either
+# sum wraps. Keep the mask on the recurrence. Full-width address
+# arithmetic would lose wraparound at the word boundary.
+fn step-product(n: Node, term: Node, base: Node, product: Node, i: Int) -> Bool {
+  let mask = n.in(1)
+  let index = product.in(i)
+  let step = product.in(1 - i)
+  if step is CONST or not unit-index?(index, mask) { return false }
+  let h = index.in(0).block-of
+  if h == none or not one-way-in?(h) { return false }
+  mark-members(h)
+  # A product used only on the way out can already be computed once.
+  # Follow the expression to where its uses meet before adding a phi.
+  use-budget = 48
+  let at = common-use(n)
+  if at == none or at.member != loop-serial { return false }
+  if not steady?(base) or not steady?(step) or not ahead?(base, h) or not ahead?(step, h) { return false }
+  let start = ir.and!(mut graph, n.type, base, mask)
+  let p = ir.phi!(mut graph, n.type, index.in(0), 2)
+  let next = ir.add!(mut graph, n.type, p, step)
+  let low = ir.and!(mut graph, n.type, next, mask)
+  grow-nodes()
+  set-input(p, 1, start)
+  set-input(p, 2, low)
+  replace-uses(n, p)
+  let sum = n.in(0)
+  drop(n)
+  drop(sum)
+  if term != product { drop(term) }
+  drop(product)
+  reduced = reduced + 1
+  true
+}
+
+fn word-stride(n: Node) {
+  let mask = n.in(1)
+  if n.bits != 64 or not (mask is CONST) or mask.payload != word(4294967295) { return }
+  let sum = n.in(0)
+  if not (sum is ADD) or sum.uses != 1 { return }
+  for k in 0..2 {
+    let term = sum.in(k)
+    let product = if term is AND and term.in(1) == mask then term.in(0) else term
+    if product is MUL and product.uses == 1 and term.uses == 1 {
+      for i in 0..2 { if step-product(n, term, sum.in(1 - k), product, i) { return } }
+    }
+  }
+}
+
+fn stride(p: Node) {
+  if p.arity != 3 or p.uses != 2 or p.type != ir.T-PTR or not (p.in(0) is LOOP) { return }
+  let update = p.in(2)
+  if not (update is ADD) { return }
+  if update.in(0) is ADD { parallel-stride(p, update.in(1)) }
+  if not update.dead and update.in(1) is ADD { parallel-stride(p, update.in(0)) }
+}
+
 fn any-loop?() -> Bool = any n in Node: (n is LOOP or n is REGION)
 
-# Round after round, finding the blocks again each time, until a round changes
-# nothing. What the passes had worked out is forgotten, before and after.
+# Keep the final block information until range checks and address
+# recurrences have had a chance to use it.
+state loops-settled: Bool
+
 fn run() {
   if not any-loop?() { return }
   var rounds = 0
@@ -1408,10 +1945,20 @@ fn run() {
     changed = round()
     rounds = rounds + 1
   }
+  loops-settled = changed == 0
+}
+
+fn strides() {
+  if order.len == 0 { return }
   if cfg.on?(18) {
+    for h in order { if h.head is LOOP and keep-index?(h) { reduce(h) } }
     for n in Node {
       if n is SEXT or n is ZEXT { widen-index(n) }
-      else if n is PHI and not debugging { regroup(n) }
+      else if n is AND and aggressive and not debugging and loops-settled and isa.MEMORY-OPERANDS != 0 { word-stride(n) }
+      else if n is PHI and not debugging {
+        if aggressive and loops-settled { stride(n)  vector-streams(n) }
+        regroup(n)
+      }
     }
   }
   start-over()

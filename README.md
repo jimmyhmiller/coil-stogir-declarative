@@ -47,6 +47,28 @@ separate frontend work, optimization and emission, linking and the speed of
 the resulting Rust programs. The [Tokio and Turbopack comparison](rustc/bench/SCALE.md)
 covers clean builds, edits and the effect of explicit ThinLTO.
 
+### Reductions at `-O3`
+
+A loop like `*out += a[i] * b[i]` can spend much of its time storing
+intermediate results. Moving those stores past a read of `*out` would
+change the answer. [Loop analysis](backend/loops.pass) first looks for
+stores that dominate the only exit and cannot overlap any other access.
+It can move several independent fields to that exit.
+
+When the addresses depend on runtime inputs, [range checks](backend/guards.pass)
+bound subscripts before computing byte spans. They cover the initial
+index and reject wraparound. A failing check keeps the original scalar
+loop. Calls, volatile and atomic operations, barriers and unsupported
+exits prevent this transformation.
+
+[SIMD lowering](backend/lanes.pass) can accumulate independent output
+columns in parallel. Each floating-point lane still evaluates its terms
+in the original order. For modular integer sums it can also combine
+terms of a single output. If the output overlaps a later input, it can
+publish the sum before the overlap, run the conflicting group in scalar
+order and resume vector work. The target descriptions set the minimum
+number of groups needed to justify the setup.
+
 ## The DSLs
 
 | File | What you describe |

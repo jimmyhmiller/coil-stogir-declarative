@@ -89,10 +89,16 @@
   (compiled-with (mut f) m (primitive/cast (ptr asm/Asm) 0)))
 
 (defn compiled-with [(f (mut cir/Func)) (m (ptr machine/Module)) (ap (ptr asm/Asm))] (-> Loaded)
+  (compiled-at (mut f) m ap (: 2 i32)))
+
+(defn compiled-speed [(f (mut cir/Func))] (-> Loaded)
+  (compiled-at (mut f) (primitive/cast (ptr machine/Module) 0) (primitive/cast (ptr asm/Asm) 0) (: 3 i32)))
+
+(defn compiled-at [(f (mut cir/Func)) (m (ptr machine/Module)) (ap (ptr asm/Asm)) (level i32)] (-> Loaded)
   (let [(mut out) (machine/compiled-none)
         fp (primitive/cast (ptr cir/Func) f)]
     (cir/finish! fp)
-    (machine/compile-to! m (machine/settings-read) fp ap 0 (: 2 i32) -1 false (mut out))
+    (machine/compile-to! m (machine/settings-read) fp ap 0 level -1 false (mut out))
     (when (!= (len (.reloc-at out)) 0) (panic "optimized: the code refers to symbols"))
     (let [(mut words) (ArrayList::new [u32] (malloc-allocator))
           code (.code out)]
@@ -128,6 +134,53 @@
 
 (defn shaped [(what String) (got i64) (want i64)] (-> i64)
   (if (or (not (aarch64?)) (= got want)) 0 (do (println "optimized: {}: {} such instructions, not {}" what got want) 1)))
+
+;;; A linear feedback chain with an optional data stream. Compare all input
+;;; basis vectors and mixed words to a scalar reference, including a tap
+;;; that does not admit the cheap decomposition, and an irregular bit order.
+(defn feedback-code [(tap i64) (steps i64) (stream bool) (skip bool)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))]
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [(mut x) (cir/arg! fp cop/T-I64 false)
+          d (cir/arg! fp cop/T-I64 false)
+          one (cir/iconst! fp 1)]
+      (for [i (range 0 steps)]
+        (let [off (if (and skip (= i 3)) 12 i)
+              bits (if stream
+                         (cir/op2! fp cop/OP-XOR cop/T-I64 x
+                           (cir/op2! fp cop/OP-LSHR cop/T-I64 d (cir/iconst! fp off) 0 0) 0 0)
+                         x)
+              low (cir/op2! fp cop/OP-AND cop/T-I64 bits one 0 0)
+              c (cir/op2! fp cop/OP-ICMP cop/T-I64 low one cir/P-EQ 0)
+              y (cir/op2! fp cop/OP-LSHR cop/T-I64 x one 0 0)]
+          (set! x (cir/op3! fp cop/OP-SELECT cop/T-I64 c
+                       (cir/op2! fp cop/OP-XOR cop/T-I64 y (cir/iconst! fp tap) 0 0) y 0 0))))
+      (cir/ret1! fp x))
+    (compiled-speed (mut f))))
+
+(defn feedback-test [] (-> i64)
+  (let [(mut bad) 0]
+    (for [tap [0xA001 0xEDB88320 0x4000000000000040 0x10000]]
+      (for [stream [false true]]
+        (for [skip [false true]]
+          (let [steps (if (= tap 0x10000) 11 8)
+                c (feedback-code tap steps stream skip)]
+            (when (and (not skip) (or (= tap 0xA001) (= tap 0x10000)))
+              (set! bad (+ bad (shaped "conditional selects left in parallel feedback" (count-of c (: 0x7FE00C00 u32) (: 0x1A800000 u32)) 0))))
+            (for [j (range 0 260)]
+              (let [bit (<< (: 1 u64) (cast u64 (% j 64)))
+                    d (cond (< j 64) (: 0 u64) (< j 128) bit :else (^ bit (: 0x5555AAAAFE21 u64)))
+                    arg (cond (< j 64) bit (< j 128) (: 0 u64) :else (^ bit (: 0xFE12AB34FE12AB34 u64)))
+                    (mut x) arg]
+                (for [i (range 0 steps)]
+                  (let [off (if (and skip (= i 3)) 12 i)
+                        input (if stream (>> d (cast u64 off)) (: 0 u64))
+                        odd (!= (& (^ x input) 1) 0)]
+                    (set! x (^ (>> x 1) (if odd (cast u64 tap) (: 0 u64))))))
+                (when (!= (call2 c (cast i64 arg) (cast i64 d)) (cast i64 x))
+                  (set! bad (+ bad 1)))))))))
+    (load bad)))
 
 ;;; x / K or x % K, K a constant.
 (defn divided [(op i64) (k i64)] (-> Loaded)
@@ -558,10 +611,10 @@
          (failed "joined-within, from an odd number" (call3 c 1 100 4) 102)))))
 
 ;;; Of AArch64 code C, what is inside its loops, each from where a branch or a
-;;; jump goes back to up to it: LOADS, of a word or two; else the jumps
+;;; jump goes back to up to it: loads or stores of a word or two; else the jumps
 ;;; that go back without testing anything. (One that goes back to where the
 ;;; function returns passes its ret, and is no loop.)
-(defn in-loops [(c Loaded) (loads bool)] (-> i64)
+(defn inside-loops [(c Loaded) (loads bool) (stores bool)] (-> i64)
   (let [words (.words c)
         (mut n) 0]
     ; Arguments to shaped are evaluated on every target. Unrelated
@@ -575,13 +628,15 @@
                      (and branch (>= raw 262144)) (- raw 524288)
                      :else raw)]
         (when (and (< by 0) (block :loop (do (for [k (range (+ i by) i)] (when (= (get words k) (: 0xD65F03C0 u32)) (break :loop false))) true)))
-          (if loads
+          (if (or loads stores)
               (for [k (range (+ i by) i)]
-                (when (or (= (& (get words k) (: 0xFFC00000 u32)) (: 0xF9400000 u32))
-                          (= (& (get words k) (: 0xFFC00000 u32)) (: 0xA9400000 u32)))
+                (when (or (= (& (get words k) (: 0xFFC00000 u32)) (if loads (: 0xF9400000 u32) (: 0xF9000000 u32)))
+                          (= (& (get words k) (: 0xFFC00000 u32)) (if loads (: 0xA9400000 u32) (: 0xA9000000 u32))))
                   (set! n (+ (load n) 1))))
               (when jump (set! n (+ (load n) 1)))))))
     (load n)))
+
+(defn in-loops [(c Loaded) (loads bool)] (-> i64) (inside-loops c loads false))
 
 (defn call3 [(c Loaded) (a i64) (b i64) (d i64)] (-> i64)
   (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64 i64 i64] i64) (primitive/cast (ptr i8) (.at c))) a b d))
@@ -637,6 +692,38 @@
     (mprotect (primitive/cast (ptr i8) (+ (primitive/cast i64 at) (* 2 page))) page 0)
     (primitive/cast i64 at)))
 
+;;; for (i = 0; i < n; i++) { p[0] += i; p[1] += p[0]; }
+;;; Both fields of the caller's object should stay in registers.
+(defn field-updates [] (-> i64)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        e (cir/new-block! fp)
+        head (cir/new-block! fp)
+        body (cir/new-block! fp)
+        out (cir/new-block! fp)
+        i (cir/new-var! fp cop/T-I64)]
+    (cir/set-block! fp e)
+    (let [p (cir/arg! fp cop/T-I64 false)
+          n (cir/arg! fp cop/T-I64 false)]
+      (cir/def-var! fp i (cir/iconst! fp 0))
+      (cir/br! fp head)
+      (cir/set-block! fp head)
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 (cir/use-var! fp i) n cir/P-ULT 0) body out)
+      (cir/set-block! fp body)
+      (let [sum (cir/op2! fp cop/OP-ADD cop/T-I64 (cir/load-mem! fp cop/T-I64 p 0 8 false) (cir/use-var! fp i) 0 0)]
+        (cir/store-mem! fp p sum 0 8)
+        (cir/store-mem! fp p (cir/op2! fp cop/OP-ADD cop/T-I64 (cir/load-mem! fp cop/T-I64 p 8 8 false) sum 0 0) 8 8))
+      (cir/def-var! fp i (cir/op2! fp cop/OP-ADD cop/T-I64 (cir/use-var! fp i) (cir/iconst! fp 1) 0 0))
+      (cir/br! fp head)
+      (cir/set-block! fp out)
+      (cir/ret1! fp (cir/use-var! fp i)))
+    (let [c (compiled-speed (mut f))
+          at (primitive/cast i64 (primitive/alloc-static (array i64 3)))
+          bad (+ (failed "no updates" (call2 c 0 0) 0)
+                 (failed "four updates" (call2 c (object! at 11 32 0) 4) 4))]
+      (+ (+ bad (shaped "stores of promoted fields" (inside-loops c false true) 0))
+         (+ (failed "first updated field" (cell at 0) 17) (failed "second updated field" (cell at 1) 86))))))
+
 (defn iterations [] (-> i64)
   (let [c (iterated false)
         o (iterated true)
@@ -645,8 +732,8 @@
         at (primitive/cast i64 (primitive/alloc-static (array i64 4)))
         edge (- (+ memory (* 2 page)) 16)
         (mut bad) 0]
-    (set! bad (+ (shaped "loads in a loop over an object's fields" (in-loops c true) 0)
-                 (shaped "jumps back in a loop over an object's fields" (in-loops c false) 0)))
+    (set! bad (+ (field-updates) (+ (shaped "loads in a loop over an object's fields" (in-loops c true) 0)
+                                    (shaped "jumps back in a loop over an object's fields" (in-loops c false) 0))))
     (set! bad (+ (load bad) (failed "5 rounds of 7" (call3 c (object! at 100 9 7) 5 0) 135)))
     (set! bad (+ (load bad) (failed "its count after" (cell at 1) 4)))
     (set! bad (+ (load bad) (failed "its count runs out" (call3 c (object! at 100 3 7) 5 0) -1)))
@@ -757,6 +844,60 @@
              (failed "two surviving product bits" (call2 pair 1 11) (+ (<< 3 30) (<< 11 10))))
           (+ (failed "another use of a shifted value" (call2 shared 1 11) (^ (<< 1 20) (<< 11 12)))
              (failed "shift by a variable count" (call2 varying 1 11) (+ (<< 1 31) (<< 11 11))))))))
+
+;;; A zero-trip test optimized into n != 0 must not hide an ascending
+;;; array loop. The pointer and scalar index may use different latches.
+(defn widening-code [(indexed bool) (vol bool)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        entry (cir/new-block! fp)
+        head (cir/new-block! fp)
+        body (cir/new-block! fp)
+        out (cir/new-block! fp)
+        i (cir/new-var! fp cop/T-I64)
+        pos (cir/new-var! fp cop/T-I64)
+        acc (cir/new-var! fp cop/T-I64)]
+    (cir/set-block! fp entry)
+    (let [p (cir/arg! fp cop/T-I64 false)
+          n (cir/arg! fp cop/T-I64 false)]
+      (cir/def-var! fp pos p)
+      (cir/def-var! fp i (cir/iconst! fp 0))
+      (cir/def-var! fp acc (cir/iconst! fp 123))
+      (cir/br! fp head)
+      (cir/set-block! fp head)
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 (cir/use-var! fp i) n cir/P-ULT 0) body out)
+      (cir/set-block! fp body)
+      (let [j (cir/use-var! fp i)
+            at (if indexed
+                   (cir/op2! fp cop/OP-ADD cop/T-I64 p (cir/op2! fp cop/OP-SHL cop/T-I64 j (cir/iconst! fp 2) 0 0) 0 0)
+                   (cir/use-var! fp pos))
+            x (cir/load-mem! fp cop/T-I64 at 0 4 false)]
+        (when vol (cir/mark-volatile! fp x))
+        (cir/def-var! fp acc (cir/op2! fp cop/OP-ADD cop/T-I64 (cir/use-var! fp acc) x 0 0))
+        (when (not indexed) (cir/def-var! fp pos (cir/op2! fp cop/OP-ADD cop/T-I64 at (cir/iconst! fp 4) 0 0)))
+        (cir/def-var! fp i (cir/op2! fp cop/OP-ADD cop/T-I64 j (cir/iconst! fp 1) 0 0)))
+      (cir/br! fp head)
+      (cir/set-block! fp out)
+      (cir/ret1! fp (cir/use-var! fp acc)))
+    (compiled-speed (mut f))))
+
+(defn widening-checks [] (-> i64)
+  (let [cells (primitive/cast i64 (primitive/alloc-static (array u32 68)))
+        (mut bad) 0]
+    (for [indexed [false true]]
+      (for [vol [false true]]
+        (let [c (widening-code indexed vol)
+              (mut expected) 123]
+          (when (aarch64?)
+            (set! bad (+ bad (failed "widening sum UADALP count"
+                                (count-of c (: 0xfffffc00 u32) (: 0x6ea06800 u32)) (if vol 0 4)))))
+          (set! bad (+ bad (failed "empty widening sum" (call2 c 0 0) 123)))
+          (for [j (range 0 68)]
+            (let [x (- 4294967295 (* j 1027))]
+              (store! (primitive/cast (ptr u32) (+ cells (* j 4))) (cast u32 x))
+              (set! expected (+ expected x))
+              (set! bad (+ bad (failed "widening sum tail" (call2 c cells (+ j 1)) expected))))))))
+    bad))
 
 ;;; A shared final sum can start with either read. A separate use of a
 ;;; partial sum, or narrowing it before the full-width result, matters.
@@ -2600,6 +2741,112 @@
               (set! bad (+ bad (failed "packed XOR count" (count-simd-op c 239) (if inner 1 0)))))))))
     (load bad)))
 
+;;; A scalar stored into one slot, copied as a vector and extracted
+;;; from another slot. A write to the source after the copy must leave
+;;; the saved value intact. Earlier writes and changes to the copy
+;;; itself must still reach the extracted field.
+(defn copied-field [(off i64) (mode i64)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))]
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [bits (cir/arg! fp cop/T-I64 false)
+          x (cir/op1! fp cop/OP-BITCAST cop/T-F32 bits 0 0)
+          src (cir/alloca! fp 16 16)
+          dst (cir/alloca! fp 16 16)
+          byte (cir/iconst! fp 0x6d)]
+      (cir/store-mem! fp src (cir/const! fp cop/T-V128 0 0) 0 16)
+      (cir/store-mem! fp src x off 4)
+      (when (= mode 1) (cir/store-mem! fp src byte (+ off 1) 1))
+      (when (= mode 4) (cir/store-mem! fp src byte (^ off 4) 1))
+      (let [v (cir/load-mem! fp cop/T-V128 src 0 16 false)]
+        (when (= mode 5) (cir/mark-volatile! fp v))
+        (when (= mode 2) (cir/store-mem! fp src byte (+ off 1) 1))
+        (cir/store-mem! fp dst v 0 16))
+      (when (= mode 3) (cir/store-mem! fp dst byte (+ off 1) 1))
+      (let [field (cir/load-mem! fp cop/T-F32 dst off 4 false)]
+        (cir/ret1! fp (cir/op1! fp cop/OP-BITCAST cop/T-I64 field 0 0))))
+    (compiled-speed (mut f))))
+
+(defn check-copied-fields [] (-> i64)
+  (let [(mut bad) 0]
+    (for [off [0 4 8 12]]
+      (for [mode [0 1 2 3 4 5]]
+        (let [c (copied-field off mode)
+              accesses (count-of c (: 0x0a000000 u32) (: 0x08000000 u32))]
+          (when (or (= mode 0) (= mode 4))
+            (set! bad (+ (load bad) (shaped "memory accesses for a captured field" accesses 0))))
+          (when (= mode 5)
+            (set! bad (+ (load bad) (shaped "volatile vector read retained" (if (> accesses 0) 1 0) 1))))
+          (for [bits [0x12345678 0x80000000 0x7fc0ffff]]
+            (let [want (if (or (= mode 1) (= mode 3)) (| (& bits 0xffff00ff) 0x6d00) bits)]
+              (set! bad (+ (load bad) (failed "field of a vector copy" (call1 c bits) want))))))))
+    (load bad)))
+
+;;; Copy unaligned bytes through two vector temporaries. Both copies
+;;; must preserve the byte order and leave adjacent bytes untouched.
+(defn check-vector-transfer [] (-> i64)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))]
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [p (cir/arg! fp cop/T-I64 false)
+          q (cir/arg! fp cop/T-I64 false)
+          a (cir/alloca! fp 16 16)
+          b (cir/alloca! fp 16 16)]
+      (cir/op2! fp cop/OP-MEMCPY cop/T-VOID a p 16 0)
+      (cir/store-mem! fp b (cir/load-mem! fp cop/T-V128 a 0 16 false) 0 16)
+      (cir/op2! fp cop/OP-MEMCPY cop/T-VOID q b 16 0)
+      (cir/ret1! fp q))
+    (let [c (compiled-speed (mut f))
+          at (primitive/cast i64 (primitive/alloc-static (array i64 6)))
+          accesses (count-of c (: 0x0a000000 u32) (: 0x08000000 u32))]
+      (cell! at 0 0x0706050403020100)
+      (cell! at 1 0x0f0e0d0c0b0a0908)
+      (cell! at 2 0x10)
+      (for [i (range 3 6)] (cell! at i -1))
+      (call2 c (+ at 1) (+ at 25))
+      (+ (+ (shaped "vector transfer memory accesses" accesses 2)
+            (failed "leading byte" (cell at 3) 0x07060504030201ff))
+         (+ (failed "transferred bytes" (cell at 4) 0x0f0e0d0c0b0a0908)
+            (failed "trailing bytes" (cell at 5) 0xffffffffffffff10))))))
+
+;;; An alignment test and two whole-array copies around a vector loop.
+;;; Once the copies are packed, the two fields can become loop phis.
+(defn check-packed-local [] (-> i64)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        entry (cir/new-block! fp)
+        loop (cir/new-block! fp)
+        done (cir/new-block! fp)]
+    (cir/set-block! fp entry)
+    (let [p (cir/arg! fp cop/T-I64 false)
+          n (cir/arg! fp cop/T-I64 false)
+          left (cir/new-var! fp cop/T-I64)
+          local (cir/alloca! fp 32 16)
+          mask (cir/op2! fp cop/OP-AND cop/T-I64 local (cir/iconst! fp 15) 0 0)]
+      (cir/op2! fp cop/OP-MEMCPY cop/T-VOID local p 32 0)
+      (cir/def-var! fp left n)
+      (cir/br! fp loop)
+      (cir/set-block! fp loop)
+      (for [off [0 16]]
+        (let [v (cir/load-mem! fp cop/T-V128 local off 16 false)]
+          (cir/store-mem! fp local (cir/op2! fp cop/OP-VADD32 cop/T-V128 v v 0 0) off 16)))
+      (let [next (cir/op2! fp cop/OP-SUB cop/T-I64 (cir/use-var! fp left) (cir/iconst! fp 1) 0 0)]
+        (cir/def-var! fp left next)
+        (cir/condbr! fp next loop done))
+      (cir/set-block! fp done)
+      (cir/op2! fp cop/OP-MEMCPY cop/T-VOID p local 32 0)
+      (cir/ret1! fp mask))
+    (let [c (compiled-speed (mut f))
+          at (primitive/cast i64 (primitive/alloc-static (array i64 4)))
+          accesses (count-of c (: 0x0a000000 u32) (: 0x08000000 u32))
+          (mut bad) (shaped "packed local without stack traffic" (if (<= accesses 4) 1 0) 1)]
+      (for [n [1 3 9]]
+        (for [k (range 0 4)] (cell! at k (+ 0x700000003 k)))
+        (set! bad (+ bad (failed "large object alignment" (call2 c at n) 0)))
+        (for [k (range 0 4)]
+          (set! bad (+ bad (failed "local field carried around loop" (cell at k) (<< (+ 0x700000003 k) n))))))
+      (load bad))))
+
 (defn add-splat [(bits i64) (left bool)] (-> Loaded)
   (let [(mut f) (cir/Func::new)
         fp (primitive/cast (ptr cir/Func) (mut f))]
@@ -3574,6 +3821,17 @@
           c (compiled (mut f))
           branches (+ (check-conditional-compare) (check-paired-bounds))
           bounds (+ (+ (+ (+ bad branches) (check-extended-bounds)) (check-masked-extension)) (+ (check-signed-limits) (check-conditional-products)))
-          total (+ (+ bounds (+ (packed/check-products (.at c)) (packed-spill))) (+ (+ (segments) (memberships)) (+ (+ (products) (+ (+ (word-products) (+ (scaled-sums) (+ (polynomials) (shifted-sums)))) (+ (masked-doubles) (+ (+ (indexed-masks) (+ (selected-loads) (+ (offset-loads) (shared-indices)))) (table-loops))))) (+ (pass-filters) (+ (+ (inline-requests) (+ (void-wrappers) (+ (+ (few-round-loops) (+ (promises) (+ (+ (selections) (+ (orders-asked) (+ (chains-asked) (known-states)))) (+ (rings) (parts-together))))) (+ (low-halves) (exact-product))))) (+ (packed-shifts) (+ (check-shifted-products) (+ (check-product-tree) (+ (check-three-products) (+ (+ (check-repeated-xor) (check-xor-masks)) (+ (check-splats) (check-constant-left))))))))))))]
+          fields (+ (+ bounds (check-packed-local)) (+ (check-copied-fields) (check-vector-transfer)))
+          total (+ fields
+                   (packed/check-products (.at c)) (packed-spill) (segments) (memberships)
+                   (products) (word-products) (scaled-sums) (polynomials) (shifted-sums)
+                   (masked-doubles) (indexed-masks) (selected-loads) (offset-loads)
+                   (shared-indices) (table-loops) (pass-filters) (inline-requests)
+                   (feedback-test) (widening-checks) (void-wrappers) (few-round-loops)
+                   (promises) (selections) (orders-asked) (chains-asked) (known-states)
+                   (rings) (parts-together) (low-halves) (exact-product) (packed-shifts)
+                   (check-shifted-products) (check-product-tree) (check-three-products)
+                   (check-repeated-xor) (check-xor-masks) (check-splats)
+                   (check-constant-left))]
       (println "optimized: {} failures" total)
       (if (= total 0) 0 1))))

@@ -1,0 +1,952 @@
+# Vectorize independent outputs or the terms of one modular sum.
+# Range checks bound the subscripts and protect the destination.
+# A local sum returns through the original scalar loop. The other
+# forms communicate their results through the final stores.
+pass in unit
+use loops as loops
+import target as isa
+
+state across: Node                    # the counter that varies across lanes
+state along: Node                     # shared inner counter, if there is one
+state lane-sum: Node                  # the scalar recurrence
+state lane-reads: [Node]
+state group-size: Int                 # terms per horizontal reduction step
+state full-width: Bool                # keep carries through bit 63
+column consecutive: Node -> Bool
+column lower-half: Node -> Node
+column upper-half: Node -> Node
+state lane-budget: Int
+tally packed-loops: Int
+
+fn invariant?(x: Node, row: Block) -> Bool = loops.steady?(x) and loops.ahead?(x, row)
+
+# Both matrix counters start at zero. A single sum can instead
+# start at a checked invariant offset. A narrowed step needs the
+# limit itself to fit a word to reach that limit without wrapping.
+fn counter(l: Node, row: Block, offset: Bool) -> Node {
+  if l.arity != 2 or not (l.in(1) is TRUE) or not (l.in(1).in(0) is IF) { return none }
+  let test = l.in(1).in(0).in(1)
+  if not (test is ULT or test is LT) or test.in(0).type != ir.T-PTR { return none }
+  let n = test.in(1)
+  if not invariant?(n, row) { return none }
+  let step = test.in(0)
+  let mask = if step is AND then step.in(1) else none
+  if mask != none and not (mask is CONST and mask.payload == word(4294967295)) { return none }
+  if mask != none and not ((n is ZEXT and n.in(0).bits <= 32) or
+      (n is CONST and n.payload <= word(4294967295))) { return none }
+  let add = if mask != none then step.in(0) else step
+  if not (add is ADD) { return none }
+  let p = add.in(0)
+  if not loops.unit-step?(p, mask) or p.in(0) != l or p.in(2) != step { return none }
+  if offset {
+    if not invariant?(p.in(1), row) { return none }
+  } else if not (p.in(1) is CONST and p.in(1).payload == word(0)) { return none }
+  p
+}
+
+# Which counters occur in a subscript? Bit 0 for one copy of the
+# outer counter, bit 1 for any dependence on the inner one. Require
+# unit stride across outputs. A fixed inner stride may be variable.
+fn axes(x: Node, row: Block, depth: Int) -> Int {
+  if x == across { return 1 }
+  if x == along { return 2 }
+  if invariant?(x, row) { return 0 }
+  if depth == 0 { return -1 }
+  if x is SEXT and x.in(0) is TRUNC and x.in(0).bits == 32 { return axes(x.in(0).in(0), row, depth - 1) }
+  if x is AND and x.in(1) is CONST and x.in(1).payload == word(4294967295) { return axes(x.in(0), row, depth - 1) }
+  if not (x is ADD or x is MUL) { return -1 }
+  let a = axes(x.in(0), row, depth - 1)
+  let b = axes(x.in(1), row, depth - 1)
+  if a < 0 or b < 0 or (a & b & 1) != 0 or (x is MUL and ((a | b) & 1) != 0) { return -1 }
+  a | b
+}
+
+fn stream(addr: Node, row: Block, scale: Int) -> Int {
+  if invariant?(addr, row) { return 0 }
+  if not (addr is ADD) { return -1 }
+  for k in 0..2 {
+    let shift = addr.in(k)
+    if scale == 0 and invariant?(addr.in(1 - k), row) { return axes(shift, row, 6) }
+    if shift is SHL and shift.in(1) is CONST and shift.in(1).payload == word(scale) and invariant?(addr.in(1 - k), row) {
+      return axes(shift.in(0), row, 6)
+    }
+  }
+  -1
+}
+
+# Follow only the low word. In particular the store and the phi
+# may see different extensions of the same value.
+fn word-value(n: Node) -> Node {
+  var x = n
+  while x.bits >= 32 and not x.float and
+        ((x is AND and x.in(1) is CONST and x.in(1).payload == word(4294967295)) or
+         ((x is TRUNC or x is ZEXT or x is SEXT or x is BITCAST) and x.in(0).bits >= 32 and not x.in(0).float)) {
+    x = x.in(0)
+  }
+  x
+}
+
+# For a wider shift, bits from above the word may enter it. They must
+# all be discarded by an immediate mask before using a word shift.
+fn masked-shift?(n: Node) -> Bool {
+  if not (n is AND and n.in(1) is CONST) { return false }
+  let x = n.in(0)
+  (x is SAR or x is SHR) and x.in(1) is CONST and x.in(1).payload < word(32) and
+    n.in(1).payload <= (word(4294967295) >> x.in(1).payload)
+}
+
+fn zero-word?(x: Node) -> Bool =
+  (x is ZEXT and x.in(0).bits == 32) or (x is CONST and x.payload <= word(4294967295))
+
+fn signed-word?(x: Node) -> Bool =
+  (x is SEXT and x.in(0).bits == 32) or
+    (x is CONST and (x.payload <= word(2147483647) or x.payload >= word(0 - 2147483648)))
+
+# A comparison observes all operand bits. Both sign extension and zero
+# extension preserve unsigned order on words. A signed comparison of
+# two zero extensions also compares the original words as unsigned.
+fn word-test?(t: Node) -> Bool {
+  if not (t is EQ or t is NE or t is LT or t is LE or t is ULT or t is ULE) { return false }
+  let a = t.in(0)
+  let b = t.in(1)
+  if a.bits == 32 and b.bits == 32 { return true }
+  a.bits == 64 and b.bits == 64 and
+    ((zero-word?(a) and zero-word?(b)) or (signed-word?(a) and signed-word?(b)))
+}
+
+fn unsigned-test?(t: Node) -> Bool =
+  t is ULT or t is ULE or (t.in(0).bits == 64 and zero-word?(t.in(0)) and zero-word?(t.in(1)))
+
+fn expression?(n: Node) -> Bool {
+  lane-budget = lane-budget - 1
+  if lane-budget < 0 { return false }
+  let x = word-value(n)
+  if lane-sum.float {
+    if x.type != lane-sum.type { return false }
+    if x == lane-sum or x is CONST { return true }
+    if x is LOAD { return any r in lane-reads: r == x }
+    return (x is FADD or x is FSUB or x is FMUL) and expression?(x.in(0)) and expression?(x.in(1))
+  }
+  if x.float or x.bits < 32 { return false }
+  # For a horizontal reduction only the outer add may use the sum.
+  if x == lane-sum { return along != none }
+  if x is CONST { return true }
+  if x is LOAD { return x.bits == 32 and (any r in lane-reads: r == x) }
+  if x is SEXT or x is ZEXT { return x.in(0).bits == 16 and (any r in lane-reads: r == x.in(0)) }
+  if x is COND {
+    let test = x.in(0)
+    return word-test?(test) and expression?(test.in(0)) and expression?(test.in(1)) and
+      expression?(x.in(1)) and expression?(x.in(2))
+  }
+  if masked-shift?(x) { return expression?(x.in(0).in(0)) }
+  if x is SHL or ((x is SHR or x is SAR) and x.bits == 32) {
+    return x.in(1) is CONST and x.in(1).payload < word(32) and expression?(x.in(0))
+  }
+  (x is ADD or x is SUB or x is MUL or x is AND or x is OR or x is XOR) and expression?(x.in(0)) and expression?(x.in(1))
+}
+
+fn sources(first: Node, l: Node, result: Node, row: Block) -> Int {
+  lane-reads.clear()
+  var next = first
+  var directions = 0
+  while next != l {
+    if not (next is LOAD) or next.float != result.float { return -1 }
+    if result.float {
+      if next.type != result.type { return -1 }
+    } else if next.bits != 16 and next.bits != 32 and
+        not (along == none and (next.bits == 8 or (full-width and next.bits == 64))) { return -1 }
+    let scale = if next.bits == 8 then 0 else if next.bits == 16 then 1 else if next.bits == 32 then 2 else 3
+    let dir = stream(next.in(1), row, scale)
+    if dir < 0 or (next.bits == 8 and dir != 1) { return -1 }
+    directions = directions | dir
+    next.consecutive = (dir & 1) != 0
+    lane-reads.push(next)
+    next = next.in(0)
+  }
+  lane-budget = 40
+  directions
+}
+
+# Match the whole control shape, including the edge that bypasses the
+# inner loop. Accept a store in each iteration, or just the final
+# result on the join with the skipped loop.
+fn matches?(row: Block, h: Block, s: Node, done: Node) -> Bool {
+  let l = h.head
+  let prior = l.in(0) is LOAD
+  let start = if prior then l.in(0).in(0) else l.in(0)
+  let result = s.in(2)
+  let final = s.block-of != h
+  if not (start is TRUE and start.in(0) is IF) or not invariant?(start.in(0).in(1), row) or
+     (result.bits != 32 and result.type != ir.T-F64) or (not final and l.in(1).in(0).in(0) != s) { return false }
+  let init = start.in(0).in(0)
+  if prior or final {
+    if init != row.head { return false }
+  } else if not (init is STORE) or init.in(0) != row.head or init.in(1) != s.in(1) or init.in(2).bits != result.bits { return false }
+  across = counter(row.head, row, false)
+  along = counter(l, row, false)
+  if across == none or along == none or stream(s.in(1), row, if result.bits == 32 then 2 else 3) != 1 { return false }
+  let join = if final then s.in(0) else row.head.in(1).in(0).in(0)
+  if not (join is REGION) or join.arity != 2 or not (any x in inputs(join): x == done) or
+      not (any x in inputs(join): x is FALSE and x.in(0) == start.in(0)) { return false }
+  var update = word-value(result)
+  if final {
+    if not (update is PHI) or update.in(0) != join { return false }
+    update = word-value(update.in(if join.in(0) == done then 1 else 2))
+  }
+  if prior {
+    let first = l.in(0)
+    if first.in(1) != s.in(1) or first.bits != result.bits or (any p in users(row.head): p is PHI and p != across) { return false }
+  }
+  lane-sum = none
+  for p in users(l) {
+    if p is PHI and p != along {
+      if lane-sum != none or p.arity != 3 or p.float != result.float or p.bits < 32 or word-value(p.in(2)) != update { return false }
+      let seed = word-value(p.in(1))
+      if (prior and seed != l.in(0)) or (not prior and not (seed is CONST)) { return false }
+      lane-sum = p
+    }
+  }
+  if lane-sum == none { return false }
+  let first = if final then l.in(1).in(0).in(0) else s.in(0)
+  sources(first, l, result, row) == 3 and expression?(lane-sum.in(2))
+}
+
+fn byte-input?(x: Node) -> Bool {
+  (x is ZEXT or x is SEXT) and x.in(0).bits == 8 and (any r in lane-reads: r == x.in(0))
+}
+
+# Compare the same zero-extended bytes used in both subtractions.
+# The order on ties does not matter. A signed byte difference, or a
+# difference of the opposite sign, cannot use the unsigned SAD.
+fn byte-summand?(x: Node) -> Bool {
+  if x.bits < 32 or x.float { return false }
+  if byte-input?(x) { return true }
+  if x is MUL { return byte-input?(word-value(x.in(0))) and byte-input?(word-value(x.in(1))) }
+  if not (x is COND) { return false }
+  let test = x.in(0)
+  if not (test is ULT or test is LT or test is ULE or test is LE) { return false }
+  let a = test.in(0)
+  let b = test.in(1)
+  if not (a is ZEXT and b is ZEXT and byte-input?(a) and byte-input?(b)) { return false }
+  let yes = word-value(x.in(1))
+  let no = word-value(x.in(2))
+  yes is SUB and no is SUB and yes.in(0) == b and yes.in(1) == a and no.in(0) == a and no.in(1) == b
+}
+
+fn extended-word?(x: Node) -> Bool {
+  (x is SEXT or x is ZEXT) and x.bits == 64 and x.in(0).bits == 32 and (any r in lane-reads: r == x.in(0))
+}
+
+# A word product widened *after* multiplication has already lost its
+# high bits. Require each operand to be widened before the multiply.
+fn full-summand?(x: Node) -> Bool {
+  if x.bits != 64 or x.float or (any r in lane-reads: not r.consecutive) { return false }
+  if x is LOAD {
+    group-size = 4
+    return (any r in lane-reads: r == x) and (all r in lane-reads: r.bits == 64)
+  }
+  group-size = 8
+  if not (all r in lane-reads: r.bits == 32) { return false }
+  if extended-word?(x) { return true }
+  x is MUL and extended-word?(x.in(0)) and extended-word?(x.in(1)) and
+    ((x.in(0) is ZEXT and x.in(1) is ZEXT) or (x.in(0) is SEXT and x.in(1) is SEXT))
+}
+
+# One output, with a single use of its previous value as an addend.
+# Reassociate modulo the width of the result. No floating-point
+# operation or second use of the recurrence can enter the term.
+fn summand(h: Block, s: Node) -> Node {
+  let l = h.head
+  let last = l.in(1).in(0).in(0)
+  if s != none and (s.in(2).float or (s.in(2).bits != 32 and s.in(2).bits != 64) or last != s) { return none }
+  across = counter(l, h, true)
+  along = none
+  if across == none { return none }
+  lane-sum = none
+  for p in users(l) {
+    # Rotation can leave an unused conversion of the previous sum.
+    if p is PHI and p != across and (any u in users(p): u.uses != 0 or loops.pinned?(u)) {
+      if lane-sum != none or p.arity != 3 or p.float or p.bits < 32 or not invariant?(p.in(1), h) { return none }
+      lane-sum = p
+    }
+  }
+  if lane-sum == none { return none }
+  let update = lane-sum.in(2)
+  full-width = if s != none then s.in(2).bits == 64 else update.bits == 64 and update is ADD
+  if full-width {
+    if not (update is ADD) or update.bits != 64 or (s != none and s.in(2) != update) { return none }
+    if sources(if s == none then last else s.in(0), l, lane-sum, h) != 1 { return none }
+    for i in 0..2 {
+      if update.in(i) == lane-sum {
+        let term = update.in(1 - i)
+        if not full-summand?(term) { return none }
+        # Leave a simple unsigned word stream for slp.stream. Its
+        # pointer end test and two-word SSE2 loads avoid shuffling.
+        if s == none and term is ZEXT and lane-reads.len == 1 and across.in(2) is ADD and
+            l.in(1).in(0).in(1) is ULT and term.in(0).uses == 2 { return none }
+        return term
+      }
+    }
+    return none
+  }
+  let add = word-value(update)
+  if not (add is ADD) { return none }
+  if s == none {
+    # A local can escape with all its bits. Require its exact backedge
+    # value to be determined by the low word, including the extension.
+    if update.bits != 32 and not (update is AND and update.in(1) is CONST and update.in(1).payload == word(4294967295)) and
+       not ((update is SEXT or update is ZEXT) and update.in(0).bits == 32) { return none }
+  } else if word-value(s.in(2)) != add { return none }
+  if sources(if s == none then last else s.in(0), l, lane-sum, h) != 1 { return none }
+  let bytes = any r in lane-reads: r.bits == 8
+  if bytes and (any r in lane-reads: r.bits != 8) { return none }
+  group-size = if bytes then 16 else 8
+  for i in 0..2 {
+    if word-value(add.in(i)) == lane-sum {
+      let term = word-value(add.in(1 - i))
+      if bytes {
+        if byte-summand?(term) { return term }
+      } else if expression?(term) { return term }
+    }
+  }
+  none
+}
+
+# Use the scalar address expression with the two new counters. All
+# varying masks here were checked by the range test, so the result
+# cannot cross a word boundary.
+fn at(x: Node, row: Block, j: Node, k: Node) -> Node {
+  if x == across { return j }
+  if x == along { return k }
+  if invariant?(x, row) { return x }
+  if x is AND { return at(x.in(0), row, j, k) }
+  if x is SEXT { return at(x.in(0).in(0), row, j, k) }
+  let c = copy(x)
+  grow-nodes()
+  for i in 0..x.arity { set-input(c, i, at(x.in(i), row, j, k)) }
+  c
+}
+
+# Difference between consecutive addresses in the inner loop.
+# None means constant. Return the counter itself for a nonlinear
+# product, which must keep computing the original subscript.
+fn delta(x: Node, row: Block) -> Node {
+  if x == along { return ir.make-const!(mut graph, ir.T-PTR, word(1)) }
+  if x == across or invariant?(x, row) { return none }
+  if x is AND { return delta(x.in(0), row) }
+  if x is SEXT { return delta(x.in(0).in(0), row) }
+  let a = delta(x.in(0), row)
+  let b = delta(x.in(1), row)
+  if a == along or b == along { return along }
+  if a == none and b == none { return none }
+  if x is ADD {
+    if a == none { return b }
+    if b == none { return a }
+    return ir.add!(mut graph, ir.T-PTR, a, b)
+  }
+  if x is SHL { return ir.shl!(mut graph, ir.T-PTR, a, x.in(1)) }
+  if a != none and b != none { return along }
+  # axes excludes dependence on the outer counter in a product.
+  if a == none then ir.mul!(mut graph, ir.T-PTR, x.in(0), b)
+  else ir.mul!(mut graph, ir.T-PTR, a, x.in(1))
+}
+
+fn address(x: Node, row: Block, j: Node, k: Node) -> Node {
+  let by = delta(x, row)
+  if by == none or by == along { return at(x, row, j, k) }
+  let first = at(x, row, j, ir.make-const!(mut graph, ir.T-PTR, word(0)))
+  let p = ir.phi!(mut graph, ir.T-PTR, k.in(0), 2)
+  set-input(p, 1, first)
+  set-input(p, 2, ir.add!(mut graph, ir.T-PTR, p, by))
+  grow-nodes()
+  p
+}
+
+fn splat(value: Node) -> Node {
+  if value.payload == word(0) { return ir.make-const!(mut graph, ir.T-V128, word(0)) }
+  if value.type == ir.T-F64 { return ir.vsplat64!(mut graph, value) }
+  ir.vsplat32!(mut graph, ir.make-const!(mut graph, ir.T-F32, value.payload & word(4294967295)))
+}
+
+fn read(c: Node, r: Node, addr: Node, gap: Node) -> Node {
+  if r.consecutive {
+    let lo = ir.load-node!(mut graph, ir.T-V128, word(0), c, addr)
+    r.lower-half = lo
+    r.upper-half = lo
+    if r.bits >= 32 {
+      let more = ir.add!(mut graph, ir.T-PTR, addr, gap)
+      r.upper-half = ir.load-node!(mut graph, ir.T-V128, word(0), lo, more)
+    }
+    return r.upper-half
+  }
+  let t = if r.bits == 16 then ir.T-U16 else if r.bits == 32 then ir.T-F32 else ir.T-F64
+  let one = ir.load-node!(mut graph, id(t), word(0), c, addr)
+  let all = if r.bits == 16 then ir.vsplat16!(mut graph, one)
+            else if r.bits == 32 then ir.vsplat32!(mut graph, one) else ir.vsplat64!(mut graph, one)
+  r.lower-half = all
+  r.upper-half = all
+  one
+}
+
+# Preserve the order of the recurrence separately in each lane.
+# Cache both halves so multiple uses of a product stay shared. Key
+# each group by its final load, including groups in the same loop.
+column packed-at: Node -> Node
+state last-read: Node
+
+# Share expression validation and packing with several reductions
+# over one sliding input. Only their word-sized terms are shared, never
+# a recurrence or a cache entry from a different group of reads.
+fn word-terms(sum: Node, reads: [Node]) {
+  lane-sum = sum
+  along = none
+  lane-reads.clear()
+  for r in reads { lane-reads.push(r) }
+  lane-budget = 128
+}
+
+fn word-read(r: Node, packed: Node) {
+  r.lower-half = packed
+  last-read = packed
+}
+
+fn vector(x: Node, high: Bool) -> Node {
+  let n = word-value(x)
+  if n == lane-sum or n is LOAD { return if high then n.upper-half else n.lower-half }
+  if n is CONST { return splat(n) }
+  if n.packed-at == last-read {
+    let previous = if high then n.upper-half else n.lower-half
+    if previous != none { return previous }
+  } else {
+    n.packed-at = last-read
+    n.lower-half = none
+    n.upper-half = none
+  }
+  # Compute all eight unsigned products once. Interleaving the two
+  # halves avoids widening each operand before multiplying on SSE2.
+  if isa.NARROW-PRODUCTS != 0 and n is MUL {
+    let a = word-value(n.in(0))
+    let b = word-value(n.in(1))
+    if a is ZEXT and b is ZEXT and a.in(0).bits == 16 and b.in(0).bits == 16 {
+      let x = a.in(0).lower-half
+      let y = b.in(0).lower-half
+      let lo = ir.vmul16!(mut graph, x, y)
+      let hi = ir.vmulhiu16!(mut graph, x, y)
+      n.lower-half = ir.vziplo16!(mut graph, lo, hi)
+      n.upper-half = ir.vziphi16!(mut graph, lo, hi)
+      return if high then n.upper-half else n.lower-half
+    }
+  }
+  let v = operation(n, high)
+  if high { n.upper-half = v } else { n.lower-half = v }
+  v
+}
+
+# Ties are zero for both orders. Check the low words of both
+# differences against the actual operands of the comparison.
+fn absolute-difference?(n: Node) -> Bool {
+  let t = n.in(0)
+  if t is EQ or t is NE { return false }
+  let a = word-value(t.in(0))
+  let b = word-value(t.in(1))
+  let yes = word-value(n.in(1))
+  let no = word-value(n.in(2))
+  yes is SUB and no is SUB and word-value(yes.in(0)) == b and word-value(yes.in(1)) == a and
+    word-value(no.in(0)) == a and word-value(no.in(1)) == b
+}
+
+fn choice(n: Node, high: Bool) -> Node {
+  let t = n.in(0)
+  let a = vector(t.in(0), high)
+  let b = vector(t.in(1), high)
+  if absolute-difference?(n) {
+    return if unsigned-test?(t) then ir.vabdu32!(mut graph, a, b) else ir.vabdi32!(mut graph, a, b)
+  }
+  var mask: Node = none
+  if t is EQ or t is NE {
+    mask = ir.vceq32!(mut graph, a, b)
+  } else {
+    var x = a
+    var y = b
+    if unsigned-test?(t) {
+      # Flipping the top bit maps unsigned order to signed order.
+      let bias = splat(constant(2147483648))
+      x = ir.vxor!(mut graph, x, bias)
+      y = ir.vxor!(mut graph, y, bias)
+    }
+    mask = if t is LT or t is ULT then ir.vcgt32!(mut graph, y, x) else ir.vcgt32!(mut graph, x, y)
+  }
+  let yes = if t is NE or t is LE or t is ULE then 2 else 1
+  let left = vector(n.in(yes), high)
+  let right = vector(n.in(3 - yes), high)
+  if left is CONST and left.payload == word(0) { return ir.vandnot!(mut graph, mask, right) }
+  if right is CONST and right.payload == word(0) { return ir.vand!(mut graph, mask, left) }
+  let l = ir.vand!(mut graph, mask, left)
+  let r = ir.vandnot!(mut graph, mask, right)
+  ir.vor!(mut graph, l, r)
+}
+
+fn operation(n: Node, high: Bool) -> Node {
+  if n is COND { return choice(n, high) }
+  if n is SEXT or n is ZEXT {
+    let read = n.in(0).lower-half
+    if n is SEXT { return if high then ir.vsxhi16!(mut graph, read) else ir.vsxlo16!(mut graph, read) }
+    return if high then ir.vzxhi16!(mut graph, read) else ir.vzxlo16!(mut graph, read)
+  }
+  if masked-shift?(n) {
+    let shift = n.in(0)
+    let bits = ir.vlshr32!(mut graph, shift.in(1).payload, vector(shift.in(0), high))
+    return ir.vand!(mut graph, bits, splat(n.in(1)))
+  }
+  let x = vector(n.in(0), high)
+  if n is SHL { return ir.vshl32!(mut graph, n.in(1).payload, x) }
+  if n is SHR { return ir.vlshr32!(mut graph, n.in(1).payload, x) }
+  if n is SAR { return ir.vasr32!(mut graph, n.in(1).payload, x) }
+  let y = vector(n.in(1), high)
+  if n is FADD { return if n.bits == 32 then ir.vfadd32!(mut graph, x, y) else ir.vfadd64!(mut graph, x, y) }
+  if n is FSUB { return if n.bits == 32 then ir.vfsub32!(mut graph, x, y) else ir.vfsub64!(mut graph, x, y) }
+  if n is FMUL { return if n.bits == 32 then ir.vfmul32!(mut graph, x, y) else ir.vfmul64!(mut graph, x, y) }
+  if n is ADD { return ir.vadd32!(mut graph, x, y) }
+  if n is SUB { return ir.vsub32!(mut graph, x, y) }
+  if n is AND { return ir.vand!(mut graph, x, y) }
+  if n is OR { return ir.vor!(mut graph, x, y) }
+  if n is XOR { return ir.vxor!(mut graph, x, y) }
+  # When both operands and the full result fit in a halfword the
+  # upper half stays zero, including on SSE2 without PMULLD.
+  let a = word-value(n.in(0))
+  let b = word-value(n.in(1))
+  if a is AND and a.in(1) is CONST and a.in(1).payload <= word(65535) and
+      b is AND and b.in(1) is CONST and b.in(1).payload <= word(65535) and
+      a.in(1).payload * b.in(1).payload <= word(65535) {
+    return ir.vmul16!(mut graph, x, y)
+  }
+  ir.vmul32!(mut graph, x, y)
+}
+
+# Count the consecutive elements before the next read of any byte
+# of the output. The unsigned distance also covers a stream starting
+# after the output, except when the first read is inside the output.
+# In that case no element is safe yet.
+fn prefix(h: Block, dst: Node, base: Node, n: Node, stride: Int) -> Node {
+  let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
+  let max = constant(if full-width then 0 - 8 else 0 - 4)
+  var count = ir.sub!(mut graph, ir.T-PTR, n, base)
+  for r in lane-reads {
+    if r.consecutive {
+      let first = at(r.in(1), h, base, none)
+      let delta = ir.sub!(mut graph, ir.T-PTR, dst, first)
+      let shift = if r.bits == 16 then 1 else if r.bits == 32 then 2 else 3
+      let room = if r.bits == 8 then delta else ir.shr!(mut graph, ir.T-PTR, delta, constant(shift))
+      let limit = ir.cond!(mut graph, ir.T-PTR, ir.ule!(mut graph, delta, max), room, zero)
+      count = ir.cond!(mut graph, ir.T-PTR, ir.ult!(mut graph, limit, count), limit, count)
+    }
+  }
+  let full = ir.and!(mut graph, ir.T-PTR, count, constant(0 - stride))
+  ir.add!(mut graph, ir.T-PTR, base, full)
+}
+
+# A horizontal sum of signed products can add pairs immediately.
+# A row of independent outputs cannot combine neighboring lanes.
+fn pairs?(x: Node) -> Bool {
+  if full-width { return false }
+  if group-size == 16 { return x is ZEXT or x is COND }
+  if isa.PAIR-PRODUCTS == 0 or not (x is MUL) { return false }
+  let a = word-value(x.in(0))
+  let b = word-value(x.in(1))
+  a is SEXT and b is SEXT and a.in(0).bits == 16 and b.in(0).bits == 16
+}
+
+fn extend-byte(x: Node, high: Bool) -> Node {
+  let n = word-value(x)
+  let v = n.in(0).lower-half
+  if n is SEXT { return if high then ir.vsxhi8!(mut graph, v) else ir.vsxlo8!(mut graph, v) }
+  if high then ir.vzxhi8!(mut graph, v) else ir.vzxlo8!(mut graph, v)
+}
+
+# For a byte sum or an absolute difference, each group of eight
+# contributes at most 2040. The high word of each SAD result is zero,
+# so a modular word accumulator suffices for both groups.
+fn terms(x: Node, high: Bool) -> Node {
+  if full-width {
+    if x is LOAD { return vector(x, high) }
+    if x is ZEXT { return ir.vpairsum32!(mut graph, vector(x.in(0), high)) }
+    if x is SEXT { return ir.vpairsumi32!(mut graph, vector(x.in(0), high)) }
+    let a = vector(x.in(0).in(0), high)
+    let b = vector(x.in(1).in(0), high)
+    return if x.in(0) is SEXT then ir.vdoti32!(mut graph, a, b) else ir.vdotu32!(mut graph, a, b)
+  }
+  if group-size == 16 {
+    if x is ZEXT { return ir.vsad8!(mut graph, x.in(0).lower-half, ir.make-const!(mut graph, ir.T-V128, word(0))) }
+    if x is COND {
+      let t = x.in(0)
+      return ir.vsad8!(mut graph, t.in(0).in(0).lower-half, t.in(1).in(0).lower-half)
+    }
+    if x is SEXT {
+      let ones = ir.vsplat16!(mut graph, ir.make-const!(mut graph, ir.T-U16, word(1)))
+      return ir.vdot16!(mut graph, extend-byte(x, high), ones)
+    }
+    return ir.vdot16!(mut graph, extend-byte(x.in(0), high), extend-byte(x.in(1), high))
+  }
+  if pairs?(x) {
+    return ir.vdot16!(mut graph, word-value(x.in(0)).in(0).lower-half, word-value(x.in(1)).in(0).lower-half)
+  }
+  vector(x, high)
+}
+
+# On machines with paired loads advance parallel streams by their
+# group sizes. A lone stream can already use the address as its
+# exit test in loops.vector-streams.
+fn group-address(r: Node, h: Block, base: Node, index: Node, stride: Int) -> Node {
+  if not r.consecutive or isa.SIMD-PAIRS == 0 or lane-reads.len == 1 { return at(r.in(1), h, index, none) }
+  let first = at(r.in(1), h, base, none)
+  let p = ir.phi!(mut graph, ir.T-PTR, index.in(0), 2)
+  let step = constant(stride * type-bytes(r.type))
+  set-input(p, 1, first)
+  set-input(p, 2, ir.add!(mut graph, ir.T-PTR, p, step))
+  grow-nodes()
+  p
+}
+
+# Leave at least one scalar iteration. All uses on the original exit
+# then see the last scalar iteration's values, even a use of the sum
+# before that iteration's update.
+fn resume-local(l: Node, work: Node, more: Node, stop: Node, total: Node) {
+  let update = lane-sum.in(2)
+  var v = total
+  if not full-width and update.bits > 32 {
+    if update is AND { v = ir.and!(mut graph, update.type, total, update.in(1)) }
+    else {
+      let low = ir.trunc!(mut graph, update.in(0).type, total)
+      v = if update is SEXT then ir.sext!(mut graph, update.type, low) else ir.zext!(mut graph, update.type, low)
+    }
+  }
+  let join = ir.region!(mut graph, 2)
+  let seed = ir.phi!(mut graph, lane-sum.type, join, 2)
+  set-input(join, 0, ir.false!(mut graph, work))
+  set-input(join, 1, ir.false!(mut graph, more))
+  set-input(seed, 1, lane-sum.in(1))
+  set-input(seed, 2, v)
+  set-input(l, 0, join)
+  set-input(across, 1, stop)
+  set-input(lane-sum, 1, seed)
+  grow-nodes()
+  packed-loops = packed-loops + 1
+}
+
+fn accumulate(a: Node, b: Node) -> Node {
+  if full-width then ir.vadd64!(mut graph, a, b) else ir.vadd32!(mut graph, a, b)
+}
+
+# A stored sum has to locate its first overlap. A local widening
+# product needs shuffles and one final scalar iteration. Keep the
+# shorter loops scalar. A paired multiply-add handles two terms
+# together, which pays for the same setup in fewer groups.
+fn minimum(s: Node, term: Node) -> Int {
+  if s != none {
+    if term is MUL and not full-width {
+      let groups = if pairs?(term) then (isa.DOT-SETUP-GROUPS + 1) / 2 else isa.DOT-SETUP-GROUPS
+      return group-size * groups
+    }
+    return group-size * isa.SUM-SETUP-GROUPS
+  }
+  if full-width and term is MUL then group-size * isa.SUM-SETUP-GROUPS + 1 else 0
+}
+
+# Process complete groups up to an overlap, publish the partial sum,
+# and use the original loop for the conflicting group or short tail.
+# Recompute the prefix after each conflict. Failed range checks take
+# the same scalar loop from zero all the way to its original bound.
+fn reduce(h: Block, s: Node, done: Node, term: Node, safe: Node) {
+  let l = h.head
+  let latch = l.in(1).in(0)
+  let cond = latch.in(1)
+  let n = cond.in(1)
+  let first = across.in(1)
+  # A second set of independent accumulators hides load and add
+  # latency. Bound code growth for long expressions and keep short
+  # groups around stores whose inputs may overlap.
+  let groups = if s == none and ((full-width and not (term is MUL)) or
+                    (not full-width and term is MUL and (all r in lane-reads: r.bits <= 16) and
+                        (all v in inputs(term): word-value(v) is SEXT or word-value(v) is ZEXT))) then 2 else 1
+  let stride = group-size * groups
+  let step = constant(stride)
+  let gap = ir.make-const!(mut graph, ir.T-PTR, word(16))
+  let part = if s == none then l.in(0) else ir.loop!(mut graph, 2)
+  let base = if s == none then first else ir.phi!(mut graph, ir.T-PTR, part, 2)
+  let start = if s == none then lane-sum.in(1) else ir.phi!(mut graph, lane-sum.type, part, 2)
+  grow-nodes()
+  var stop: Node = none
+  if s == none {
+    # Round down the count, not the absolute end index. Keep the
+    # final iteration in the original loop for every starting offset.
+    let count = ir.sub!(mut graph, ir.T-PTR, n, first)
+    let full = ir.and!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, count, constant(1)), constant(0 - stride))
+    stop = ir.cond!(mut graph, ir.T-PTR, safe, ir.add!(mut graph, ir.T-PTR, first, full), first)
+  } else { stop = prefix(h, s.in(1), base, n, stride) }
+  let work = ir.if!(mut graph, part, ir.ne!(mut graph, base, stop))
+  let head = ir.loop!(mut graph, 2)
+  let index = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  let paired = pairs?(term)
+  let clear = ir.make-const!(mut graph, ir.T-V128, word(0))
+  grow-nodes()
+  var starts: [Node] = []
+  for r in lane-reads { starts.push(group-address(r, h, base, index, stride)) }
+  var c = head
+  var packed: Node = none
+  for g in 0..groups {
+    for i in 0..lane-reads.len {
+      let r = lane-reads[i]
+      let addr = if g == 0 or not r.consecutive then starts[i] else
+        ir.add!(mut graph, ir.T-PTR, starts[i], constant(g * group-size * type-bytes(r.type)))
+      c = read(c, r, addr, gap)
+    }
+    last-read = c
+    var partial: Node = none
+    for half in 0..(if paired then 1 else 2) {
+      let p = ir.phi!(mut graph, ir.T-V128, head, 2)
+      let add = accumulate(p, terms(term, half != 0))
+      set-input(p, 1, clear)
+      set-input(p, 2, add)
+      partial = if half == 0 then add else accumulate(partial, add)
+    }
+    packed = if g == 0 then partial else accumulate(packed, partial)
+  }
+  let next = ir.add!(mut graph, ir.T-PTR, index, step)
+  let more = ir.if!(mut graph, c, ir.ne!(mut graph, next, stop))
+  let pairs = if full-width then packed else ir.vpairsum32!(mut graph, packed)
+  let sum = ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, pairs), ir.vhigh64!(mut graph, pairs))
+  let increment = if lane-sum.bits == 32 then ir.trunc!(mut graph, lane-sum.type, sum)
+                  else ir.bitcast!(mut graph, lane-sum.type, sum)
+  let total = ir.add!(mut graph, lane-sum.type, start, increment)
+  set-input(head, 0, ir.true!(mut graph, work))
+  set-input(head, 1, ir.true!(mut graph, more))
+  set-input(index, 1, base)
+  set-input(index, 2, next)
+  if s == none {
+    resume-local(l, work, more, stop, total)
+    return
+  }
+  let value = if full-width then total else ir.trunc!(mut graph, s.in(2).type, total)
+  let flush = ir.store-node!(mut graph, word(0), ir.false!(mut graph, more), s.in(1), value)
+  let tail = ir.if!(mut graph, flush, ir.ne!(mut graph, stop, n))
+  let after = ir.add!(mut graph, ir.T-PTR, stop, step)
+  let cut = ir.ult!(mut graph, after, n)
+  let segment-end = ir.cond!(mut graph, ir.T-PTR, cut, after, n)
+  let choose = ir.if!(mut graph, l.in(0), safe)
+  let join = ir.region!(mut graph, 2)
+  let resume = ir.region!(mut graph, 3)
+  let seed = ir.phi!(mut graph, lane-sum.type, resume, 3)
+  let from = ir.phi!(mut graph, ir.T-PTR, resume, 3)
+  let end = ir.phi!(mut graph, ir.T-PTR, resume, 3)
+  grow-nodes()
+  loops.follow(done, join)
+  let again = ir.if!(mut graph, done, ir.ne!(mut graph, end, n))
+  set-input(join, 0, ir.false!(mut graph, again))
+  set-input(join, 1, ir.false!(mut graph, tail))
+  set-input(part, 0, ir.true!(mut graph, choose))
+  set-input(part, 1, ir.true!(mut graph, again))
+  set-input(base, 1, first)
+  set-input(base, 2, across.in(2))
+  set-input(start, 1, lane-sum.in(1))
+  set-input(start, 2, lane-sum.in(2))
+  set-input(resume, 0, ir.false!(mut graph, work))
+  set-input(resume, 1, ir.true!(mut graph, tail))
+  set-input(resume, 2, ir.false!(mut graph, choose))
+  set-input(seed, 1, start)
+  set-input(seed, 2, total)
+  set-input(seed, 3, lane-sum.in(1))
+  set-input(from, 1, stop)
+  set-input(from, 2, stop)
+  set-input(from, 3, first)
+  set-input(end, 1, segment-end)
+  set-input(end, 2, segment-end)
+  set-input(end, 3, n)
+  let check = if cond is LT then ir.lt!(mut graph, across.in(2), end) else ir.ult!(mut graph, across.in(2), end)
+  set-input(latch, 1, check)
+  set-input(l, 0, resume)
+  set-input(across, 1, from)
+  set-input(lane-sum, 1, seed)
+  grow-nodes()
+  packed-loops = packed-loops + 1
+}
+
+# A short forward dependence in a word dot product can be delayed
+# until the rest of the row has been accumulated. Require one input
+# shared by all columns and one advancing with the output.
+fn coupled(row: Block) -> Node {
+  if lane-sum.float or lane-reads.len != 2 or
+     (any p in users(row.head): p is PHI and p != across) { return none }
+  let x = word-value(lane-sum.in(2))
+  if not (x is ADD) { return none }
+  let term = if word-value(x.in(0)) == lane-sum then word-value(x.in(1))
+             else if word-value(x.in(1)) == lane-sum then word-value(x.in(0)) else none
+  if term == none or not (term is MUL) { return none }
+  let a = word-value(term.in(0))
+  let b = word-value(term.in(1))
+  if not (a is LOAD and b is LOAD) or a.bits != 32 or b.bits != 32 or a.consecutive == b.consecutive { return none }
+  if a.consecutive then a else b
+}
+
+fn constant(n: Int) -> Node = ir.make-const!(mut graph, ir.T-PTR, word(n))
+
+# The output starts d words after an input row. With row stride at
+# least eight words, 1 <= d < 8 makes that the only row where a store
+# can feed a later lane of this group. Earlier groups are already
+# complete. Exclude a self-dependence and partial-word overlap.
+fn conflict(row: Block, s: Node, depth: Node) -> Node {
+  let r = coupled(row)
+  if r == none { return none }
+  let stride = delta(r.in(1), row)
+  if stride == none or stride == along { return none }
+  let zero = constant(0)
+  let dst = at(s.in(1), row, zero, zero)
+  let src = at(r.in(1), row, zero, zero)
+  let distance = ir.sub!(mut graph, ir.T-PTR, dst, src)
+  let room = ir.ule!(mut graph, constant(32), stride)
+  # Even a rejected loop may have zero stride. Keep the divisor
+  # nonzero independently of the placement of the other guards.
+  let by = ir.cond!(mut graph, ir.T-PTR, room, stride, constant(32))
+  let line = ir.udiv!(mut graph, ir.T-PTR, distance, by)
+  let off = ir.sub!(mut graph, ir.T-PTR, distance, ir.mul!(mut graph, ir.T-PTR, line, by))
+  let aligned = ir.eq!(mut graph, ir.and!(mut graph, ir.T-PTR, off, constant(3)), zero)
+  let near = ir.ult!(mut graph, ir.sub!(mut graph, ir.T-PTR, off, constant(4)), constant(28))
+  let valid = ir.and!(mut graph, ir.T-BOOL, room, ir.and!(mut graph, ir.T-BOOL, aligned, near))
+  grow-nodes()
+  ir.cond!(mut graph, ir.T-PTR, valid, line, depth)
+}
+
+# The vector stores have published all independent terms. Revisit the
+# omitted term in column order. The first d reads precede this group.
+# Each later read sees the completed value d columns earlier.
+fn finish(row: Block, c: Node, j: Node, line: Node, dst: Node) -> Node {
+  let r = first x in lane-reads: x.consecutive
+  let other = first x in lane-reads: not x.consecutive
+  let a = at(other.in(1), row, j, line)
+  let b = at(r.in(1), row, j, line)
+  let factor = ir.load-node!(mut graph, ir.T-U32, word(0), c, a)
+  let l = ir.loop!(mut graph, 2)
+  let off = ir.phi!(mut graph, ir.T-PTR, l, 2)
+  let src = ir.add!(mut graph, ir.T-PTR, b, off)
+  let target = ir.add!(mut graph, ir.T-PTR, dst, off)
+  let value = ir.load-node!(mut graph, ir.T-U32, word(0), l, src)
+  let part = ir.load-node!(mut graph, ir.T-U32, word(0), value, target)
+  let product = ir.mul!(mut graph, ir.T-U32, factor, value)
+  let store = ir.store-node!(mut graph, word(0), part, target, ir.add!(mut graph, ir.T-U32, part, product))
+  let step = ir.add!(mut graph, ir.T-PTR, off, constant(4))
+  let branch = ir.if!(mut graph, store, ir.ne!(mut graph, step, constant(32)))
+  set-input(l, 0, factor)
+  set-input(l, 1, ir.true!(mut graph, branch))
+  set-input(off, 1, constant(0))
+  set-input(off, 2, step)
+  grow-nodes()
+  ir.false!(mut graph, branch)
+}
+
+# A last group can overlap its predecessor for independent fresh
+# outputs. Updates and dependent outputs must resume at the first
+# unfinished column. Return the phi receiving the original zero so
+# that a second version sees only guard failures, never a scalar tail.
+fn pack(row: Block, h: Block, s: Node, out: Node, safe: Node, line: Node, incoming: Node) -> Node {
+  let width = row.head.in(1).in(0).in(1).in(1)
+  let depth = h.head.in(1).in(0).in(1).in(1)
+  let prior = h.head.in(0) is LOAD
+  let ordered = prior or line != none
+  let start = if prior then h.head.in(0).in(0) else h.head.in(0)
+  let enter = start.in(0).in(1)
+  let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
+  let one = ir.make-const!(mut graph, ir.T-PTR, word(1))
+  let wide = lane-sum.type == ir.T-F64
+  let lanes = ir.make-const!(mut graph, ir.T-PTR, if wide then word(4) else word(8))
+  let full = ir.ule!(mut graph, lanes, width)
+  let bytes = ir.make-const!(mut graph, ir.T-PTR, word(16))
+  var enough = full
+  var gap = bytes
+  var last = ir.sub!(mut graph, ir.T-PTR, width, lanes)
+  # With room for one vector but not two, load and store the first
+  # and last vectors of the row. Both seeds are read before either
+  # store. A single wide load of eight halfwords needs a full group.
+  if line == none and not (any r in lane-reads: r.consecutive and r.bits == 16) {
+    let half = ir.make-const!(mut graph, ir.T-PTR, if wide then word(2) else word(4))
+    enough = ir.ule!(mut graph, half, width)
+    let scale = ir.make-const!(mut graph, ir.T-PTR, if wide then word(3) else word(2))
+    let tail = ir.shl!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, width, half), scale)
+    gap = ir.cond!(mut graph, ir.T-PTR, full, bytes, tail)
+    last = ir.cond!(mut graph, ir.T-PTR, full, last, zero)
+  }
+  let active = ir.and!(mut graph, ir.T-BOOL, enter, ir.ne!(mut graph, depth, zero))
+  let ok = ir.and!(mut graph, ir.T-BOOL, safe, ir.and!(mut graph, ir.T-BOOL, enough, active))
+  let entry = incoming.in(0)
+  let branch = ir.if!(mut graph, entry.in(0), ok)
+  let group = ir.loop!(mut graph, 2)
+  let j = ir.phi!(mut graph, ir.T-PTR, group, 2)
+  let inner = ir.loop!(mut graph, 2)
+  let k = ir.phi!(mut graph, ir.T-PTR, inner, 2)
+  let lo = ir.phi!(mut graph, ir.T-V128, inner, 2)
+  let hi = ir.phi!(mut graph, ir.T-V128, inner, 2)
+  lane-sum.lower-half = lo
+  lane-sum.upper-half = hi
+  grow-nodes()
+  let dst = at(s.in(1), row, j, k)
+  let high = ir.add!(mut graph, ir.T-PTR, dst, gap)
+  let first-lo = if prior then ir.load-node!(mut graph, ir.T-V128, word(0), group, dst) else splat(word-value(lane-sum.in(1)))
+  let first-hi = if prior then ir.load-node!(mut graph, ir.T-V128, word(0), first-lo, high) else first-lo
+  var c = inner
+  for r in lane-reads {
+    let addr = address(r.in(1), row, j, k)
+    if line != none and not r.consecutive {
+      let value = ir.load-node!(mut graph, ir.T-U32, word(0), c, addr)
+      let skip = ir.eq!(mut graph, k, line)
+      let chosen = ir.cond!(mut graph, ir.T-U32, skip, ir.make-const!(mut graph, ir.T-U32, word(0)), value)
+      r.lower-half = ir.vsplat32!(mut graph, ir.bitcast!(mut graph, ir.T-F32, chosen))
+      r.upper-half = r.lower-half
+      c = value
+    } else { c = read(c, r, addr, gap) }
+  }
+  last-read = c
+  let a = vector(lane-sum.in(2), false)
+  let b = vector(lane-sum.in(2), true)
+  let next = ir.add!(mut graph, ir.T-PTR, k, one)
+  let more = ir.if!(mut graph, c, ir.ult!(mut graph, next, depth))
+  let first = ir.store-node!(mut graph, word(0), ir.false!(mut graph, more), dst, a)
+  let second = ir.store-node!(mut graph, word(0), first, high, b)
+  let step = ir.add!(mut graph, ir.T-PTR, j, lanes)
+  let after = if line == none then second else finish(row, second, j, line, dst)
+  let index = if ordered then step else ir.cond!(mut graph, ir.T-PTR, ir.ult!(mut graph, step, last), step, last)
+  let again = ir.if!(mut graph, after, if ordered then ir.ule!(mut graph, step, last) else ir.ne!(mut graph, j, last))
+  let join = ir.region!(mut graph, 2)
+  grow-nodes()
+  loops.follow(out, join)
+  set-input(join, 0, out)
+  var scalar = incoming
+  if ordered {
+    let tail = ir.if!(mut graph, ir.false!(mut graph, again), ir.ult!(mut graph, step, width))
+    let resume = ir.region!(mut graph, 2)
+    let from = ir.phi!(mut graph, ir.T-PTR, resume, 2)
+    set-input(resume, 0, ir.false!(mut graph, branch))
+    set-input(resume, 1, ir.true!(mut graph, tail))
+    set-input(from, 1, zero)
+    set-input(from, 2, step)
+    set-input(entry, 0, resume)
+    set-input(incoming, 1, from)
+    scalar = from
+    set-input(join, 1, ir.false!(mut graph, tail))
+  } else {
+    set-input(join, 1, ir.false!(mut graph, again))
+    set-input(entry, 0, ir.false!(mut graph, branch))
+  }
+  set-input(group, 0, ir.true!(mut graph, branch))
+  set-input(group, 1, ir.true!(mut graph, again))
+  set-input(j, 1, zero)
+  set-input(j, 2, index)
+  set-input(inner, 0, if prior then first-hi else group)
+  set-input(inner, 1, ir.true!(mut graph, more))
+  set-input(k, 1, zero)
+  set-input(k, 2, next)
+  set-input(lo, 1, first-lo)
+  set-input(lo, 2, a)
+  set-input(hi, 1, first-hi)
+  set-input(hi, 2, b)
+  grow-nodes()
+  packed-loops = packed-loops + 1
+  scalar
+}

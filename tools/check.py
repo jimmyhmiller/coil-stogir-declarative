@@ -34,7 +34,7 @@ COIL and run:
   - cir-fuzz: COUNT random CIR functions, loops entered past their heads among
     them, compiled straight from CIR and by the optimizer, against that
     interpreter;
-  - fuzz: COUNT random graphs through the whole pipeline, in chunks under a
+  - fuzz: COUNT random graphs at each of O2 and O3, in chunks under a
     time limit so that code that never returns fails, a failing chunk run again
     a seed at a time to name the seeds; every transformation must have fired,
     and every value live between blocks must have a home of its own there.
@@ -199,38 +199,46 @@ def main() -> int:
     print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
 
     fuzz = build("fuzz")
-    fired: dict[str, int] = {}
-    for start in range(1, args.count + 1, CHUNK):
-        n = min(CHUNK, args.count + 1 - start)
-        try:
-            result = subprocess.run([str(fuzz), str(n), str(start)], cwd=work, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, timeout=300)
-            ok = result.returncode == 0
-            out = result.stdout
-        except subprocess.TimeoutExpired:
-            ok, out = False, ""
-        if not ok:
-            bad = []
-            for seed in range(start, start + n):
-                try:
-                    one = subprocess.run([str(fuzz), "1", str(seed)], cwd=work, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, timeout=60)
-                    if one.returncode != 0:
+    for level in (2, 3):
+        mode = {"FUZZ_O3": "1" if level == 3 else "0"}
+        environment = {**os.environ, **mode}
+        prefix = "FUZZ_O3=1 " if level == 3 else ""
+        # Separate multiply and add rounding changed an integer conversion.
+        # Keep that seed in the short run even when the full range is smaller.
+        if args.count < 17398:
+            run([fuzz, 1, 17398], f"fuzz -O{level} rounding regression", mode, timeout=60)
+        fired: dict[str, int] = {}
+        for start in range(1, args.count + 1, CHUNK):
+            n = min(CHUNK, args.count + 1 - start)
+            try:
+                result = subprocess.run([str(fuzz), str(n), str(start)], cwd=work, env=environment, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, timeout=300)
+                ok = result.returncode == 0
+                out = result.stdout
+            except subprocess.TimeoutExpired:
+                ok, out = False, ""
+            if not ok:
+                bad = []
+                for seed in range(start, start + n):
+                    try:
+                        one = subprocess.run([str(fuzz), "1", str(seed)], cwd=work, env=environment, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, timeout=60)
+                        if one.returncode != 0:
+                            bad.append(seed)
+                    except subprocess.TimeoutExpired:
                         bad.append(seed)
-                except subprocess.TimeoutExpired:
-                    bad.append(seed)
-            fail(f"fuzz: seeds {bad} fail ({fuzz} 1 SEED shows one); the chunk said:\n{out[-2000:]}")
-        for line in out.splitlines():
-            if line.startswith("fired:"):
-                for item in line.split()[1:]:
-                    name, count = item.split("=")
-                    fired[name] = fired.get(name, 0) + int(count)
-    never = [name for name, count in fired.items() if count == 0]
-    if not fired:
-        fail("fuzz: the fuzzer reported no transformations")
-    if never:
-        fail("fuzz: never fired, so not tested by these programs: " + " ".join(never))
-    print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
+                fail(f"fuzz -O{level}: seeds {bad} fail ({prefix}{fuzz} 1 SEED shows one); the chunk said:\n{out[-2000:]}")
+            for line in out.splitlines():
+                if line.startswith("fired:"):
+                    for item in line.split()[1:]:
+                        name, count = item.split("=")
+                        fired[name] = fired.get(name, 0) + int(count)
+        never = [name for name, count in fired.items() if count == 0]
+        if not fired:
+            fail(f"fuzz -O{level}: the fuzzer reported no transformations")
+        if never:
+            fail(f"fuzz -O{level}: never fired, so not tested by these programs: " + " ".join(never))
+        print(f"ok   fuzz -O{level}: {args.count} programs, every transformation fired ({len(fired)})")
     shutil.rmtree(work, ignore_errors=True)
     print("native-backend: PASS")
     return 0

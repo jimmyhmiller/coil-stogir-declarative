@@ -1,0 +1,269 @@
+# Keep sign-extended words narrow through merges and loop back edges.
+# A component may contain cycles. Check all of its external definitions
+# before changing any type. This also handles a value carried through a
+# second loop unchanged and only updated outside that loop.
+pass in unit
+
+column visited: Node -> Bool
+state component: [Node]
+tally words-narrowed: Int
+tally compared: Int
+
+fn signed-word?(n: Node) -> Bool = n is SEXT and n.in(0).type == ir.T-I32
+
+fn include(p: Node) {
+  if not p.visited {
+    component.push(p)
+    p.visited = true
+  }
+}
+
+fn collect(start: Node) -> Bool {
+  component.clear()
+  include(start)
+  var ok = true
+  var useful = false
+  var i = 0
+  while i < component.len {
+    let p = component[i]
+    i = i + 1
+    for k in 1..p.arity {
+      let x = p.in(k)
+      if x is PHI { include(x) }
+      else if not signed-word?(x) and not (x is CONST and int(x.payload) >= 0 - 2147483648 and int(x.payload) <= 2147483647) { ok = false }
+    }
+    for u in users(p) {
+      if u is PHI { include(u) }
+      else if u is TRUNC or u is LT or u is LE or u is EQ or u is NE or u is SHL or
+              ((u is ADD or u is SUB) and u.uses == 1 and any t in users(u): t is TRUNC) {
+        useful = true
+      }
+    }
+  }
+  ok and useful
+}
+
+fn narrow(p: Node) {
+  let low = ir.phi!(mut graph, ir.T-I32, p.in(0), p.arity - 1)
+  let value = ir.sext!(mut graph, p.type, low)
+  grow-nodes()
+  for k in 1..p.arity {
+    let v = p.in(k)
+    let word = if signed-word?(v) then v.in(0) else ir.trunc!(mut graph, ir.T-I32, v)
+    grow-nodes()
+    set-input(low, k, word)
+  }
+  replace-uses(p, value)
+  drop(p)
+  words-narrowed = words-narrowed + 1
+}
+
+# Moving a bound through an extension needs the same range proof as
+# moving the other operand. Keep the constant in the operand's own
+# type, particularly when the constant is on the left of the test.
+fn bound(n: Node, i: Int) {
+  let v = n.in(i)
+  let k = n.in(1 - i)
+  if not (k is CONST) or v.bits != 64 { return }
+  if v is ZEXT and v.in(0).bits == 32 and not (n is LT or n is LE) {
+    if k.payload > word(4294967295) { return }
+  } else if signed-word?(v) {
+    if int(k.payload) < 0 - 2147483648 or int(k.payload) > 2147483647 { return }
+  } else { return }
+  let x = v.in(0)
+  let low = ir.make-const!(mut graph, x.type, k.payload & word(4294967295))
+  grow-nodes()
+  set-input(n, i, x)
+  set-input(n, 1 - i, low)
+  compared = compared + 1
+}
+
+# Narrow a shift of an extended word when the source program already
+# restricted the count to five bits. The word shift supplies that mask.
+# Keep signed right shifts signed only for a sign-extended source.
+fn word-shift(n: Node) {
+  if n.bits != 64 { return }
+  let k = n.in(1)
+  if not (k is AND and k.in(1) is CONST and k.in(1).payload == word(31)) { return }
+  let v = n.in(0)
+  let signed = v is SEXT and n is SAR
+  if not signed and not (v is ZEXT) { return }
+  let x = v.in(0)
+  if x.bits != 32 { return }
+  let count = ir.trunc!(mut graph, x.type, k.in(0))
+  let shift = if signed then ir.sar!(mut graph, x.type, x, count) else ir.shr!(mut graph, x.type, x, count)
+  let value = if signed then ir.sext!(mut graph, n.type, shift) else ir.zext!(mut graph, n.type, shift)
+  grow-nodes()
+  replace-uses(n, value)
+  drop(n)
+  words-narrowed = words-narrowed + 1
+}
+
+# Select in the word registers, then extend the chosen index just
+# once. A load or store can often absorb the remaining extension.
+# The view of each word may differ even though both extend bit 31.
+fn word-choice(n: Node) {
+  let a = n.in(1)
+  let b = n.in(2)
+  if n.bits != 64 or not (a is SEXT and b is SEXT) or
+     a.in(0).bits != 32 or b.in(0).bits != 32 or a.uses != 1 or b.uses != 1 { return }
+  let x = a.in(0)
+  let y = if b.in(0).type == x.type then b.in(0) else ir.bitcast!(mut graph, x.type, b.in(0))
+  let choice = ir.cond!(mut graph, x.type, n.in(0), x, y)
+  let value = ir.sext!(mut graph, n.type, choice)
+  grow-nodes()
+  replace-uses(n, value)
+  drop(n)
+  words-narrowed = words-narrowed + 1
+}
+
+# If a small field is used only in comparisons, move the constants
+# into position instead of shifting the input at run time. Check
+# every user before changing any of them. Keep the bounds small
+# enough for the compares to take immediates on both targets.
+fn field-tests(n: Node) {
+  let shift = n.in(0)
+  if not (shift is SHR) or shift.uses != 1 or not (shift.in(1) is CONST) or
+     not (n.in(1) is CONST) or n.bits > 64 or n.bits < 32 or n.uses == 0 { return }
+  let mask = n.in(1).payload
+  let s = shift.in(1).payload
+  if s == word(0) or s >= word(12) or mask == word(0) or mask > (word(4095) >> s) { return }
+  for t in users(n) {
+    if not (t is EQ or t is NE) { return }
+    let k = t.in(if t.in(0) == n then 1 else 0)
+    if not (k is CONST) or (k.payload & mask) != k.payload { return }
+  }
+  for t in users(n) {
+    let i = if t.in(0) == n then 1 else 0
+    let k = ir.make-const!(mut graph, n.type, t.in(i).payload << s)
+    grow-nodes()
+    set-input(t, i, k)
+  }
+  let high = ir.make-const!(mut graph, n.type, mask << s)
+  grow-nodes()
+  set-input(n, 0, shift.in(0))
+  set-input(n, 1, high)
+  drop(shift)
+  compared = compared + 1
+}
+
+# When a bit test is materialized as an integer, extract the bit
+# directly. Keep comparisons that also feed a branch intact. A low
+# bit of a promoted word can be extracted before widening.
+fn extract-bit(n: Node) {
+  let test = n.in(0)
+  if not (test is NE or test is EQ) or test.uses != 1 or not (test.in(1) is CONST) { return }
+  let masked = test.in(0)
+  if not (masked is AND) or not (masked.in(1) is CONST) or masked.bits > 64 { return }
+  let mask = masked.in(1).payload
+  let k = test.in(1).payload
+  if mask == word(0) or (mask & (mask - word(1))) != word(0) or (k != word(0) and k != mask) { return }
+  let pos = lowest-bit(mask)
+  let src = masked.in(0)
+  if pos >= src.bits { return }
+  let x = if (src is ZEXT or src is SEXT) and src.in(0).bits >= 32 and pos < src.in(0).bits then src.in(0) else src
+  if x.bits < 32 { return }
+  let one = ir.make-const!(mut graph, x.type, word(1))
+  let moved = if pos == 0 then x else ir.shr!(mut graph, x.type, x, ir.make-const!(mut graph, x.type, word(pos)))
+  let bit = if pos == x.bits - 1 then moved else ir.and!(mut graph, x.type, moved, one)
+  let value = if (test is EQ) == (k == word(0)) then ir.xor!(mut graph, x.type, bit, one) else bit
+  let result = if n.type == value.type then value
+               else if n.bits == value.bits then ir.bitcast!(mut graph, n.type, value)
+               else if n.bits > value.bits then ir.zext!(mut graph, n.type, value)
+               else ir.trunc!(mut graph, n.type, value)
+  grow-nodes()
+  replace-uses(n, result)
+  drop(n)
+  words-narrowed = words-narrowed + 1
+}
+
+fn low-only?(u: Node, n: Node) -> Bool =
+  (u is TRUNC and u.bits <= 32) or
+  (u is AND and u.in(1) is CONST and u.in(1).payload <= word(4294967295)) or
+  ((u is SHL or u is SHR or u is SAR) and u.in(0) != n)
+
+state updates: [Node]
+
+fn arithmetic?(n: Node) -> Bool = n is ADD or n is SUB or n is MUL
+
+# A stored word may also feed a masked index or shift count. When
+# nobody observes the upper bits, neither operand needs extending.
+fn word-update(n: Node) {
+  if n.bits != 64 or n.uses == 0 { return }
+  let reversed = n is SUB and n.in(0) is CONST
+  let v = n.in(if reversed then 1 else 0)
+  let w = n.in(if reversed then 0 else 1)
+  if not (v is SEXT or v is ZEXT) or v.in(0).bits != 32 or
+     not (w is CONST or ((w is SEXT or w is ZEXT) and w.in(0).bits == 32)) or
+     not (all u in users(n): low-only?(u, n)) { return }
+  let x = v.in(0)
+  let k = if w is CONST then ir.make-const!(mut graph, x.type, w.payload & word(4294967295))
+          else if w.in(0).type == x.type then w.in(0) else ir.bitcast!(mut graph, x.type, w.in(0))
+  let value = if n is ADD then ir.add!(mut graph, x.type, x, k)
+              else if reversed then ir.sub!(mut graph, x.type, k, x)
+              else if n is SUB then ir.sub!(mut graph, x.type, x, k)
+              else ir.mul!(mut graph, x.type, x, k)
+  grow-nodes()
+  var cuts: [Node] = []
+  for u in users(n) { cuts.push(u) }
+  var wide: Node = none
+  for u in cuts {
+    if u is TRUNC {
+      if u.type == x.type { replace-uses(u, value)  drop(u) }
+      else { set-input(u, 0, value) }
+    } else {
+      if wide == none { wide = ir.zext!(mut graph, n.type, value)  grow-nodes() }
+      if u is AND and u.in(1).payload == word(4294967295) {
+        # The extension already supplies the entire mask. Expose it
+        # immediately so consecutive word updates can narrow together,
+        # even when an earlier rewrite created their producer last.
+        for v in users(u) { if arithmetic?(v) { updates.push(v) } }
+        replace-uses(u, wide)
+        drop(u)
+      } else { set-input(u, if u is AND then 0 else 1, wide) }
+    }
+  }
+  drop(n)
+  words-narrowed = words-narrowed + 1
+}
+
+fn run() {
+  if debugging { return }
+  for p in Node {
+    if not p.dead and p is PHI and p.bits == 64 and not p.float and not p.visited and
+       (any i in 1..p.arity: signed-word?(p.in(i))) and collect(p) {
+      for n in component { narrow(n) }
+    }
+  }
+  # Equal extensions preserve both equality and order. Signed extension
+  # also preserves unsigned order: the upper half maps above the lower.
+  for n in Node {
+    if not n.dead and arithmetic?(n) { word-update(n) }
+    else if not n.dead and (n is SHR or n is SAR) { word-shift(n) }
+    else if not n.dead and n is COND { word-choice(n) }
+    else if not n.dead and n is AND { field-tests(n) }
+    else if not n.dead and n is ZEXT { extract-bit(n) }
+    else if not n.dead and (n is LT or n is LE or n is EQ or n is NE or n is ULT or n is ULE) {
+      let x = n.in(0)
+      let y = n.in(1)
+      # Identical byte or halfword extensions preserve equality too.
+      # Expose a narrow memory comparison only if at least one
+      # extension can disappear. When both values are needed again
+      # a second comparison can reuse the first one's flags.
+      if ((n is EQ or n is NE) and (x.uses == 1 or y.uses == 1) and
+          ((x is SEXT and y is SEXT) or (x is ZEXT and y is ZEXT)) and
+          x.in(0).type == y.in(0).type and (x.in(0).bits == 8 or x.in(0).bits == 16)) or
+         (signed-word?(x) and signed-word?(y)) or
+         (x is ZEXT and y is ZEXT and x.in(0).bits == 32 and x.in(0).type == y.in(0).type and not (n is LT or n is LE)) {
+        set-input(n, 0, x.in(0))
+        set-input(n, 1, y.in(0))
+        compared = compared + 1
+      } else if x is CONST { bound(n, 1) }
+      else if y is CONST { bound(n, 0) }
+    }
+  }
+  while updates.len > 0 {
+    let n = updates.pop()
+    if not n.dead { word-update(n) }
+  }
+}

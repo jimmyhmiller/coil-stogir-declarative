@@ -73,13 +73,56 @@ fn call-of(c: Node, routine: Int, a: Node, b: Node, bytes: Node) -> Node {
   n
 }
 
+# A fully specified aggregate often arrives as a whole-object fill
+# followed immediately by writes of each field. Remove the fill before
+# lowering it to a call that would make the frame address escape. The
+# single chain of ordinary stores must cover every byte in order, with
+# no read, branch, padding hole or other effect between them.
+fn overwritten?(n: Node) -> Bool {
+  let dst = n.in(1)
+  if not (dst is SLOT) or n.payload > dst.payload { return false }
+  var covered = 0
+  var here = n
+  while word(covered) < n.payload {
+    if here.uses != 1 { return false }
+    let next = first u in users(here): u is STORE and u.in(0) == here and u.payload == 0
+    if next == none { return false }
+    let p = next.in(1)
+    if covered == 0 {
+      if p != dst { return false }
+    } else if not (p is ADD) or p.in(0) != dst or not (p.in(1) is CONST) or p.in(1).payload != word(covered) {
+      return false
+    }
+    covered = covered + type-bytes(next.in(2).type)
+    here = next
+  }
+  true
+}
+
+# Keep an unaligned copy into or out of a vector temporary whole. Two
+# scalar halves hide the full-width definition from slot promotion.
+# A single read before the write also satisfies the memmove ordering.
+fn transfer(c: Node, dst: Node, src: Node, bytes: Int, overlap: Bool) -> Node {
+  if bytes == 16 and aggressive and not debugging and cfg.on?(37) {
+    let into = dst is SLOT and dst.payload == 16 and
+      (any u in users(dst): u is LOAD and u.in(1) == dst and u.type == ir.T-V128)
+    let from-slot = src is SLOT and src.payload == 16 and
+      (any u in users(src): u is STORE and u.in(1) == src and u.in(2).type == ir.T-V128)
+    if into or from-slot {
+      let v = ir.load-node!(mut graph, ir.T-V128, word(0), c, src)
+      return ir.store-node!(mut graph, word(0), v, dst, v)
+    }
+  }
+  if overlap then moved(c, dst, src, bytes) else pieces(c, dst, src, none, bytes)
+}
+
 fn expand(n: Node) {
   let bytes = int(n.payload)
   var control = n.in(0)
   if n is COPY {
     if bytes > inline-bytes { control = call(control, copy-routine, n.in(1), n.in(2), bytes) }
-    else if n.in(1) != n.in(2) { control = pieces(control, n.in(1), n.in(2), none, bytes) }
-  } else {
+    else if n.in(1) != n.in(2) { control = transfer(control, n.in(1), n.in(2), bytes, false) }
+  } else if not (aggressive and cfg.on?(6) and overwritten?(n)) {
     let wide = ir.zext!(mut graph, ir.T-U64, n.in(2))
     if bytes > inline-bytes { control = call(control, fill-routine, n.in(1), wide, bytes) }
     else {
@@ -118,8 +161,18 @@ fn moved(c: Node, dst: Node, src: Node, total: Int) -> Node {
 fn plainly?(n: Node) -> Bool = n.payload == 0 or shape-marks(int(n.payload)) == 8
 
 # What the routine a call calls is known to be, if it is called plainly; else 0.
-fn routine(n: Node) -> Int =
-  if n is CALL and plainly?(n) and n.arity == 5 and (n.in(1) is SYMBOL or n.in(1) is EXTERN) then routine-kind(n.in(1).payload) else 0
+fn routine(n: Node) -> Int {
+  if not (n is CALL) or not plainly?(n) or not (n.in(1) is SYMBOL or n.in(1) is EXTERN) { return 0 }
+  if n.arity == 5 { return routine-kind(n.in(1).payload) }
+  # The checked variants take one more size_t. Inline only when both
+  # sizes are known and the original check is certain to succeed.
+  if aggressive and n.arity == 6 and n.in(4) is CONST and n.in(5) is CONST and
+     n.in(4).bits == 64 and n.in(5).bits == 64 and n.in(4).payload <= n.in(5).payload {
+    let k = routine-kind(n.in(1).payload)
+    if k >= 7 and k <= 9 { return k - 5 }
+  }
+  0
+}
 
 # A call of the C library's memcpy, memmove or memset for a known few bytes is
 # those loads and stores; what the call answers is where it wrote.
@@ -128,14 +181,16 @@ fn known-call(n: Node) {
   let kind = routine(n)
   if kind != 2 and kind != 3 and kind != 4 { return }
   if not (n.in(4) is CONST) or n.in(4).payload > word(if kind == 3 then 64 else inline-bytes) { return }
-  if kind == 4 and type-bytes(n.in(3).type) != 8 { return }
+  if kind == 4 and type-bytes(n.in(3).type) != 8 and
+     not (aggressive and n.in(3).bits == 32 and not n.in(3).float) { return }
   let bytes = int(n.in(4).payload)
   var control = n.in(0)
-  if bytes > 0 and n.in(2) != n.in(3) {
-    if kind == 2 { control = pieces(control, n.in(2), n.in(3), none, bytes) }
-    else if kind == 3 { control = moved(control, n.in(2), n.in(3), bytes) }
+  if bytes > 0 and (kind == 4 or n.in(2) != n.in(3)) {
+    if kind == 2 or kind == 3 { control = transfer(control, n.in(2), n.in(3), bytes, kind == 3) }
     else {
-      let byte = ir.and!(mut graph, ir.T-U64, ir.bitcast!(mut graph, ir.T-U64, n.in(3)), ir.make-const!(mut graph, ir.T-U64, word(255)))
+      let value = if n.in(3).bits == 32 then ir.zext!(mut graph, ir.T-U64, n.in(3))
+                  else ir.bitcast!(mut graph, ir.T-U64, n.in(3))
+      let byte = ir.and!(mut graph, ir.T-U64, value, ir.make-const!(mut graph, ir.T-U64, word(255)))
       control = pieces(control, n.in(2), none, ir.mul!(mut graph, ir.T-U64, byte, ir.make-const!(mut graph, ir.T-U64, word(72340172838076673))), bytes)
     }
   }
