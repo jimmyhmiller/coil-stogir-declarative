@@ -15,7 +15,7 @@ In these benchmarks, we generated code 8–10× as fast as LLVM at `-O0`, and ou
 
 ## How it’s built
 
-The backend describes its internals in small domain-specific languages (DSLs). The files in [`backend/`](backend/), [`a64/`](a64/), [`x64/`](x64/), [`direct/`](direct/), [`cir/`](cir/) and [`native/`](native/) define the IR, optimization rules, pass algorithms, calling conventions, and instruction encodings. Coil readers in [`lang/`](lang/) turn those descriptions into Coil modules as Coil compiles them ([`Coil.toml`](Coil.toml) maps each extension to its reader), and [`rt/`](rt/) provides the runtime they use. [`adapter/`](adapter/) takes Coil’s CIR to the backend.
+The backend describes its internals in small domain-specific languages (DSLs). The files in [`backend/`](backend/), [`targets/a64/`](targets/a64/), [`targets/x64/`](targets/x64/), [`direct/`](direct/), [`cir/`](cir/) and [`native/`](native/) define the IR, optimization rules, pass algorithms, calling conventions, and instruction encodings. Coil readers in [`lang/`](lang/) turn those descriptions into Coil modules as Coil compiles them ([`Coil.toml`](Coil.toml) maps each extension to its reader), and [`rt/`](rt/) provides the runtime they use. [`adapter/`](adapter/) takes Coil’s CIR to the backend.
 
 Development happens in the [Coil repository](https://github.com/jimmyhmiller/coil), where the backend lives in [`src/native-backend/`](https://github.com/jimmyhmiller/coil/tree/main/src/native-backend) and runs as `--backend native`. This repository carries that directory at its root, with its history: each commit since the move names the Coil commit it comes from, up to Coil f4bddde8f. Coil’s `scripts/native-backend/` is [`tools/`](tools/). See Coil’s [native backend reference](https://github.com/jimmyhmiller/coil/blob/main/docs/reference/NATIVE_BACKEND.md) for current usage and integration details.
 
@@ -74,12 +74,12 @@ number of groups needed to justify the setup.
 | [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions. |
 | [`.flow`](backend/facts.flow) | Facts about values and how to derive them from inputs. Rewrite guards can use facts such as a value’s upper bound on bit width. |
 | [`.pass`](backend/alloc.pass) | Compiler algorithms that work over entities such as nodes and blocks. A pass declares typed columns for its data, while the language implementation handles the columns’ storage. |
-| [`.isa`](a64/a64.isa) | Registers, register classes, instruction operands, and the bits or bytes that encode each instruction. |
-| [`.abi`](a64/a64.abi) | Calling convention details such as argument and result registers, stack placement, and frame conventions. |
-| [`.lower`](a64/a64.lower) | Rules that match graph nodes and emit target instructions, plus reusable instruction templates. |
-| [`.select`](a64-direct/a64.select) | Rules that select instructions directly from CIR during the `-O0` and `-O1` walk. |
-| [`.layout`](a64/macho.layout) | The ordered blocks and fields that make up an object file, including headers and relocation records. |
-| [`.unit`](a64/a64.unit) | The set of schemas, target descriptions, rules, and passes that make up a compiler. |
+| [`.isa`](targets/a64/a64.isa) | Registers, register classes, instruction operands, and the bits or bytes that encode each instruction. |
+| [`.abi`](targets/a64/a64.abi) | Calling convention details such as argument and result registers, stack placement, and frame conventions. |
+| [`.lower`](targets/a64/a64.lower) | Rules that match graph nodes and emit target instructions, plus reusable instruction templates. |
+| [`.select`](targets/a64/direct/a64.select) | Rules that select instructions directly from CIR during the `-O0` and `-O1` walk. |
+| [`.layout`](targets/a64/macho.layout) | The ordered blocks and fields that make up an object file, including headers and relocation records. |
+| [`.unit`](targets/a64/a64.unit) | The set of schemas, target descriptions, rules, and passes that make up a compiler. |
 | [`.pipeline`](backend/plans.pipeline) | Named plans that order the passes. A plan can repeat a group of steps until it stops changing the graph. |
 
 The [calculator in `tests/toy/`](tests/toy/) is a small example you can read end to end. Its rewrite file contains this rule:
