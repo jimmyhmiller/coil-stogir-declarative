@@ -62,7 +62,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "toy", "variadic", "results", "passing", "cir-interp", "direct", "optimized", "kept", "loaded", "memory", "narrow", "far", "scale"]
+SINGLES = ["rules", "toy", "variadic", "results", "passing", "updates", "cir-interp", "direct", "optimized", "kept", "loaded", "memory", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
@@ -90,7 +90,7 @@ def check_library_boundary(coil: str, work: Path) -> None:
     (boundary / "Coil.toml").write_text(
         '[package]\nname = "declarative-boundary"\n'
         f'source-roots = [".", {json.dumps(str(SOURCES / "lang"))}]\n'
-        '[readers]\n".pass" = "lang.readers"\n'
+        '[readers]\n".pass" = "lang.readers/reader"\n'
         '[modules]\n"boundary.value" = "value.pass"\n')
     driver = boundary / "check.coil"
     driver.write_text('(module boundary.check)\n(import "boundary.value" :as value)\n')
@@ -133,8 +133,8 @@ def main() -> int:
     parser.add_argument("--count", type=int, default=6000, help="programs each fuzzer runs (default 6000)")
     args = parser.parse_args()
     host = (sys.platform, platform.machine().lower())
-    if host not in {("darwin", "arm64"), ("linux", "x86_64")}:
-        fail(f"the backend compiles for macOS on AArch64 and Linux on x86-64, not {host}")
+    if host not in {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64")}:
+        fail(f"the backend compiles for macOS on AArch64 and Linux on x86-64 and AArch64, not {host}")
     coil = str(Path(args.compiler).resolve())
     for variable in PROJECT_VARIABLES:
         os.environ.pop(variable, None)

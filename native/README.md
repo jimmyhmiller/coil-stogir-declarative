@@ -1,7 +1,7 @@
 # Native infrastructure sources
 
 These library passes supply the `native.*` modules to both the standalone
-backend and Coil's compiler: each is read by `lang.readers` as it is compiled,
+backend and Coil's compiler: each is read by `lang.readers/reader` as it is compiled,
 so there is one implementation for both uses and nothing generated.
 
 - `cir.pass`: CIR records, instruction builders, sealed-block SSA construction,
