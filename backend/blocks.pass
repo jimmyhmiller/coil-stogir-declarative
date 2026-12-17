@@ -12,6 +12,13 @@ setting near-routines: Bool            # they are called as the image's own func
                                        # through the table of addresses
 tally known-calls: Int                 # calls of the C library's routines done here instead
 state inline-bytes: Int               # the most bytes done by loads and stores
+fn inline-most() -> Int {
+  if inline-bytes == 0 { inline-bytes = 128 }
+  inline-bytes
+}
+# Of more than that, up to so many bytes are copied or filled here too, sixteen at a time.
+fn wide-bytes() -> Int = 256
+state only-small: Bool                # not yet, though
 
 fn at(p: Node, offset: Int) -> Node =
   if offset == 0 then p else ir.add!(mut graph, ir.T-PTR, p, ir.make-const!(mut graph, ir.T-PTR, word(offset)))
@@ -116,18 +123,53 @@ fn transfer(c: Node, dst: Node, src: Node, bytes: Int, overlap: Bool) -> Node {
   if overlap then moved(c, dst, src, bytes) else pieces(c, dst, src, none, bytes)
 }
 
+fn widely?(bytes: Int) -> Bool = bytes > inline-bytes and bytes <= wide-bytes() and not only-small and not debugging and cfg.on?(37)
+
+# `bytes` bytes, no fewer than sixteen, each of those of `word`, eight the same.
+fn wide-fill(c: Node, dst: Node, word-of: Node, bytes: Int) -> Node {
+  let value = ir.vsplat64!(mut graph, ir.bitcast!(mut graph, ir.T-F64, word-of))
+  var control = c
+  var done = 0
+  while done < bytes {
+    control = ir.store-node!(mut graph, word(0), control, at(dst, if done + 16 > bytes then bytes - 16 else done), value)
+    done = done + 16
+  }
+  control
+}
+
+# `bytes` bytes, no fewer than sixteen, two pieces of sixteen read before either is
+# written; the last one ends where the bytes do.
+fn wide-pieces(c: Node, dst: Node, src: Node, bytes: Int) -> Node {
+  var control = c
+  var done = 0
+  while done < bytes {
+    let first = if done + 16 > bytes then bytes - 16 else done
+    let a = ir.load-node!(mut graph, ir.T-V128, word(0), control, at(src, first))
+    if first + 32 <= bytes {
+      let b = ir.load-node!(mut graph, ir.T-V128, word(0), a, at(src, first + 16))
+      control = ir.store-node!(mut graph, word(0), ir.store-node!(mut graph, word(0), b, at(dst, first), a), at(dst, first + 16), b)
+      done = first + 32
+    } else {
+      control = ir.store-node!(mut graph, word(0), a, at(dst, first), a)
+      done = first + 16
+    }
+  }
+  control
+}
+
 fn expand(n: Node) {
   let bytes = int(n.payload)
   var control = n.in(0)
   if n is COPY {
-    if bytes > inline-bytes { control = call(control, copy-routine, n.in(1), n.in(2), bytes) }
+    if widely?(bytes) { if n.in(1) != n.in(2) { control = wide-pieces(control, n.in(1), n.in(2), bytes) } }
+    else if bytes > inline-bytes { control = call(control, copy-routine, n.in(1), n.in(2), bytes) }
     else if n.in(1) != n.in(2) { control = transfer(control, n.in(1), n.in(2), bytes, false) }
   } else if not (cfg.on?(6) and overwritten?(n)) {
     let wide = ir.zext!(mut graph, ir.T-U64, n.in(2))
-    if bytes > inline-bytes { control = call(control, fill-routine, n.in(1), wide, bytes) }
+    if bytes > inline-bytes and not widely?(bytes) { control = call(control, fill-routine, n.in(1), wide, bytes) }
     else {
       let every = ir.mul!(mut graph, ir.T-U64, wide, ir.make-const!(mut graph, ir.T-U64, word(72340172838076673)))
-      control = pieces(control, n.in(1), none, every, bytes)
+      control = if widely?(bytes) then wide-fill(control, n.in(1), every, bytes) else pieces(control, n.in(1), none, every, bytes)
     }
   }
   grow-nodes()
@@ -180,18 +222,21 @@ fn known-call(n: Node) {
   if not cfg.on?(7) { return }
   let kind = routine(n)
   if kind != 2 and kind != 3 and kind != 4 { return }
-  if not (n.in(4) is CONST) or n.in(4).payload > word(if kind == 3 then 64 else inline-bytes) { return }
+  if not (n.in(4) is CONST) or (n.in(4).payload > word(if kind == 3 then 64 else inline-bytes) and
+     (kind == 3 or n.in(4).payload > word(wide-bytes()) or not widely?(int(n.in(4).payload)))) { return }
   if kind == 4 and type-bytes(n.in(3).type) != 8 and
      not (n.in(3).bits == 32 and not n.in(3).float) { return }
   let bytes = int(n.in(4).payload)
   var control = n.in(0)
   if bytes > 0 and (kind == 4 or n.in(2) != n.in(3)) {
-    if kind == 2 or kind == 3 { control = transfer(control, n.in(2), n.in(3), bytes, kind == 3) }
+    if kind == 2 and widely?(bytes) { control = wide-pieces(control, n.in(2), n.in(3), bytes) }
+    else if kind == 2 or kind == 3 { control = transfer(control, n.in(2), n.in(3), bytes, kind == 3) }
     else {
       let value = if n.in(3).bits == 32 then ir.zext!(mut graph, ir.T-U64, n.in(3))
                   else ir.bitcast!(mut graph, ir.T-U64, n.in(3))
       let byte = ir.and!(mut graph, ir.T-U64, value, ir.make-const!(mut graph, ir.T-U64, word(255)))
-      control = pieces(control, n.in(2), none, ir.mul!(mut graph, ir.T-U64, byte, ir.make-const!(mut graph, ir.T-U64, word(72340172838076673))), bytes)
+      let eight = ir.mul!(mut graph, ir.T-U64, byte, ir.make-const!(mut graph, ir.T-U64, word(72340172838076673)))
+      control = if widely?(bytes) then wide-fill(control, n.in(2), eight, bytes) else pieces(control, n.in(2), none, eight, bytes)
     }
   }
   grow-nodes()
@@ -213,7 +258,8 @@ fn zero-tested?(v: Node, deep: Int) -> Bool {
     if u is EQ or u is NE {
       let other = if u.in(0) == v then u.in(1) else u.in(0)
       if not (other is CONST and other.payload == word(0)) { return false }
-    } else if (u is TRUNC or u is ZEXT or u is SEXT) and u.bits >= 8 and deep < 3 {
+    } else if ((u is TRUNC or u is ZEXT or u is SEXT) and u.bits >= 8 or
+               u is AND and edge-slot(e) == 0 and u.in(1) is CONST and u.in(1).payload == word(4294967295)) and deep < 3 {
       if not zero-tested?(u, deep + 1) { return false }
     } else { return false }
   }
@@ -257,8 +303,10 @@ fn compare(n: Node) {
       if not (a is CONST) { control = a }
       let b = read(control, width, at(n.in(3), o))
       if not (b is CONST) { control = b }
-      let x = ir.xor!(mut graph, a.type, a, b)
-      differ = ir.or!(mut graph, ir.T-PTR, differ, if width == 8 then x else ir.zext!(mut graph, ir.T-PTR, x))
+      # What is loaded comes widened, and what differs is then that wide at once.
+      let x = if width == 8 then ir.xor!(mut graph, a.type, a, b)
+              else ir.xor!(mut graph, ir.T-PTR, ir.zext!(mut graph, ir.T-PTR, a), ir.zext!(mut graph, ir.T-PTR, b))
+      differ = ir.or!(mut graph, ir.T-PTR, differ, x)
     }
   }
   grow-nodes()
@@ -290,7 +338,11 @@ fn again() -> Int {
 fn run() { expanded(true) }
 # Only those of few bytes. The others stay as they are, for what they are copied to
 # may yet be where it was, when more is known of who uses both.
-fn small() { expanded(false) }
+fn small() {
+  only-small = true
+  expanded(false)
+  only-small = false
+}
 fn expanded(all: Bool) {
   if inline-bytes == 0 { inline-bytes = 128 }
   for n in Node {
