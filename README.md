@@ -38,14 +38,10 @@ of tail recursion to loops. Explicit CIR tail calls retain their semantics.
 
 ## Using Stogir with rustc
 
-The [experimental rustc backend](rustc/README.md) runs on Apple silicon.
-It imports rustc's in-memory IR before LLVM optimization. Stogir generates
-Mach-O objects for Cargo debug and release builds, including Rust unwind
-tables and source-level debug information for the direct backend. Use
-`SG_ONLY=1` to reject LLVM fallback. The [build and runtime measurements](rustc/bench/BROTLI.md)
-separate frontend work, optimization and emission, linking and the speed of
-the resulting Rust programs. The [Tokio and Turbopack comparison](rustc/bench/SCALE.md)
-covers clean builds, edits and the effect of explicit ThinLTO.
+[stogir-rustc](https://github.com/jimmyhmiller/stogir-rustc) is an experimental
+rustc backend that runs on this one, for Cargo's debug and release builds on
+Apple silicon and Linux. It was developed here until December 2026, and has its
+history from here.
 
 ### Reductions
 
@@ -107,7 +103,7 @@ code, relocations and location information before running the result. To
 exercise a split switch followed by a function sensitive to an extra pass,
 run `cir-fuzz 4 121` from a test build.
 
-Run the suite on AArch64 macOS, x86-64 Linux or AArch64 Linux with a Coil compiler as recent as the sources (the commit in [`rustc/coil`](rustc/coil) or later):
+Run the suite on AArch64 macOS, x86-64 Linux or AArch64 Linux with a Coil compiler as recent as the sources (the commit in [`coil`](coil) or later):
 
 ```sh
 python3 tools/check.py "$(which coil)"   # --count N: programs each fuzzer runs (6000)
