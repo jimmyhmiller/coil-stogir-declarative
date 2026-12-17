@@ -1,0 +1,1382 @@
+# Calls replaced by the graph of what they call.
+#
+# The functions of a module are simplified callees first. The graph of each
+# is then kept (`keep!`), and what calls it is given a copy of it where the
+# call stands (`splice!`): already simplified, and judged by its size as it
+# is then, with what the arguments of this one call decide taken out of it
+# (`price`). A function that is needed after all is compiled from what was
+# kept (`restore!`).
+#
+# An exception crosses a call that was replaced as it would have crossed the
+# call. A call in the copy that has no handler gets the replaced call's; one
+# that only cleans up, and then throws on, searches as the replaced call
+# does; and throwing on is going to the replaced call's handler.
+
+library
+
+use "coil.alloc" only [Allocator];
+use "native-backend.rt.graph" as graph;
+use "native-backend.rt.said" as said;
+use "native-backend.backend.nodes" as ir;
+
+# A place in the source: whatever number the front end gave it, and the call
+# it was put in place of, as the number of that call's own place; 0 for none.
+record Place { token: u64; parent: u32; }
+
+# The graph of a function, as it was when its calls had been replaced and it
+# had been simplified. Only the lists that say what each node is are filled:
+# not who uses it. Nodes come after their inputs, but for what comes round a
+# loop. A node's origin is a number in `places`, from 1.
+record Kept {
+  g: graph::Graph;
+  places: list[Place];
+  ready: bool;
+  fits: bool;        # it can be put in place of a call
+  throws: bool;      # an exception can leave it
+  writes: i64;       # what it may write, as graph::written-by says it
+  lets-go: u64;      # and which arguments it keeps nothing of (graph::routine-lets-go)
+  returns: i64;      # from how many places it returns
+  ints: i64;         # how many integers each of them gives at least,
+  floats: i64;       # and floating values
+  size: i64;         # about how many instructions it is
+  tests: bool;       # a parameter alone may decide a branch
+  # For each parameter, the accesses of memory straight through it. They go
+  # if it is the address of an object of the caller's that becomes values.
+  through: list[i32];
+  # And the calls of it, or of what it is the table of: each is of a function that
+  # is known if the parameter is, and may itself be replaced then.
+  called: list[i32];
+  objects: list[i32];   # the function's own frame objects, in its order; 0 for one that is gone
+}
+
+fn kept-none() -> Kept = zero[Kept];
+
+fn kept-free!(k: ref[Kept]) -> void {
+  when(k.ready) {
+    graph::release!(borrow(k.g));
+    free!(borrow(k.places));
+    free!(borrow(k.through));
+    free!(borrow(k.called));
+    free!(borrow(k.objects));
+    set k.ready = false;
+  };
+}
+
+fn at(n: i32) -> i64 = as[i64](n);
+
+fn filled(a: dyn[Allocator], n: i64) -> list[i32] {
+  bind { var xs = list-in[i32](a); } {
+    extend-zeroed!(borrow(xs), n);
+    xs;
+  };
+}
+
+# ---------------------------------------------------------------- what is kept
+
+# Whether input `i` of `n` comes round a loop.
+fn comes-round?(g: graph::Graph, n: i32, i: i64) -> bool {
+  bind { op = graph::op(g, n); } {
+    (op == ir::LOOP and i > 0)
+      or (op == ir::PHI and i > 1 and graph::op(g, graph::input(g, n, 0)) == ir::LOOP);
+  };
+}
+
+# Every node something needs, each after its inputs. A value nothing reads
+# is left out. `number` is each node's place in the order, from 1.
+fn ordered(g: graph::Graph, a: dyn[Allocator], number: mut[list[i32]]) -> list[i32] {
+  bind { n = graph::size(g); var order = list-in[i32](a); var stack = list-in[i32](a); var next = list-in[i32](a); } {
+    for k in range(1, n) {
+      bind { start = as[i32](k); } {
+        when(not(graph::dead?(g, start)) and number[k] == 0
+             and (not(ir::pure?(graph::op(g, start))) or graph::use-count(g, start) > 0)) {
+          push!(borrow(stack), start);
+          push!(borrow(next), 0);
+          put(borrow(number), k, as[i32](0 - 1));
+          while(len(stack) > 0) {
+            bind { top = len(stack) - 1; x = stack[top]; i = at(next[top]); } {
+              if(i >= graph::arity(g, x),
+                 do {
+                   pop!(borrow(stack));
+                   pop!(borrow(next));
+                   push!(borrow(order), x);
+                   put(borrow(number), at(x), as[i32](len(order)));
+                 },
+                 bind { d = graph::input(g, x, i); } {
+                   put(borrow(next), top, as[i32](i + 1));
+                   when(d != 0 and number[at(d)] == 0 and not(comes-round?(g, x, i))) {
+                     push!(borrow(stack), d);
+                     push!(borrow(next), 0);
+                     put(borrow(number), at(d), as[i32](0 - 1));
+                   };
+                 });
+            };
+          };
+        };
+      };
+    };
+    order;
+  };
+}
+
+# Whether `op` is in no chain though it hangs from one: a call's result, or
+# what says that an object is wanted no more.
+fn aside?(op: i32) -> bool = op == ir::RESULT or op == ir::ENDED;
+
+# Whether `op` makes a number that is not an address: what is added to one.
+fn index?(op: i32) -> bool = op == ir::CONST or op == ir::ZEXT or op == ir::SHL or op == ir::MUL;
+
+# The parameters address `n` may have come from, a bit each; -1 if it may be
+# from elsewhere. A frame object of the function's own is from none. `seen`
+# has the phis looked at.
+fn come-from(g: graph::Graph, n: i32, seen: mut[list[i32]], left: i64) -> i64 {
+  bind { op = graph::op(g, n); } {
+    choose {
+      left == 0 => 0 - 1;
+      op == ir::SLOT => 0;
+      op == ir::PARAM => bind { p = as[i64](graph::payload(g, n)); } { if(p < 31, 1 << p, 0 - 1); };
+      op == ir::ADD => choose {
+        index?(graph::op(g, graph::input(g, n, 1))) => come-from(g, graph::input(g, n, 0), borrow(seen), left - 1);
+        index?(graph::op(g, graph::input(g, n, 0))) => come-from(g, graph::input(g, n, 1), borrow(seen), left - 1);
+        else => 0 - 1;
+      };
+      op == ir::PHI => escape done {
+        for x in read(seen) { when(x == n) { yield done(0); }; };
+        push!(borrow(seen), n);
+        bind { var all = 0; } {
+          for i in range(1, graph::arity(g, n)) {
+            bind { one = come-from(g, graph::input(g, n, i), borrow(seen), left - 1); } {
+              when(one < 0) { yield done(0 - 1); };
+              set all = all | one;
+            };
+          };
+          all;
+        };
+      };
+      else => 0 - 1;
+    };
+  };
+}
+
+# Which parameters, a bit each for the first 64, something may have kept an
+# address from: in memory, or in a call that may have. With `leaving`, or in
+# what the function returns or goes to for good.
+fn kept-from(g: graph::Graph, a: dyn[Allocator], leaving: bool) -> u64 {
+  bind { var all = typed[u64](0); var seen = filled(a, graph::size(g)); var work = list-in[i32](a); } {
+    for k in range(1, graph::size(g)) {
+      bind { p = as[i32](k); } {
+        when(graph::op(g, p) == ir::PARAM and (not(graph::dead?(g, p)) and graph::payload(g, p) < typed[u64](64))) {
+          clear!(borrow(work));
+          push!(borrow(work), p);
+          put(borrow(seen), k, p);
+          while(len(work) > 0) {
+            bind { v = work[len(work) - 1]; var e = graph::first-use(g, v); } {
+              pop!(borrow(work));
+              while(e >= 0) {
+                bind { u = graph::user(g, e); op = graph::op(g, u); slot = as[i64](graph::slot(g, e)); } {
+                  choose {
+                    op == ir::LOAD or op == ir::PREFETCH or (op == ir::STORE and slot == 1) => 0;
+                    op == ir::COPY or (op == ir::FILL and slot == 1) => 0;
+                    op == ir::EQ or op == ir::NE or op == ir::LT or op == ir::LE or op == ir::ULT or op == ir::ULE => 0;
+                    not(leaving) and (op == ir::RETURN or op == ir::TAILCALL) => 0;
+                    (op == ir::CALL or op == ir::TAILCALL) and lets-go?(g, u, slot - 2) => 0;
+                    op == ir::ADD or op == ir::SUB or op == ir::AND or op == ir::COND or op == ir::PHI or op == ir::BITCAST => do {
+                      when(seen[at(u)] != p) {
+                        put(borrow(seen), at(u), p);
+                        push!(borrow(work), u);
+                      };
+                      0;
+                    };
+                    else => do { set all = all | (typed[u64](1) << graph::payload(g, p)); clear!(borrow(work)); 0; };
+                  };
+                };
+                set e = graph::next-use(g, e);
+              };
+            };
+          };
+        };
+      };
+    };
+    all;
+  };
+}
+
+# Whether call `n` keeps nothing of its `k`-th argument.
+fn lets-go?(g: graph::Graph, n: i32, k: i64) -> bool {
+  bind { target = graph::input(g, n, 1); } {
+    graph::op(g, target) == ir::SYMBOL
+      and (k >= 0 and (k < 64
+           and (graph::routine-lets-go(g, graph::payload(g, target)) & (typed[u64](1) << as[u64](k))) != typed[u64](0)));
+  };
+}
+
+# To be said before the passes run: see Graph.
+fn find-alone!(g: mut[graph::Graph], a: dyn[Allocator]) -> void {
+  set g.alone = if(g.sole == typed[u64](0), typed[u64](0),
+                   g.sole & (kept-from(g, a, false) ^ typed[u64](0xFFFFFFFFFFFFFFFF)));
+}
+
+# What control node `n` may write that a caller can read, as
+# graph::written-by says it.
+fn written-at(g: graph::Graph, n: i32, seen: mut[list[i32]]) -> i64 {
+  bind { op = graph::op(g, n); } {
+    clear!(borrow(seen));
+    choose {
+      op == ir::START or op == ir::RETURN or op == ir::REGION or op == ir::LOOP or op == ir::IF or op == ir::TRUE
+        or op == ir::FALSE or op == ir::SWITCH or op == ir::CASE or op == ir::DEFAULT or op == ir::TRAP or op == ir::NEVER
+        or op == ir::XDIV or op == ir::PREFETCH => 0;
+      op == ir::LOAD => if(graph::payload(g, n) == typed[u64](0), 0, 0 - 1);
+      op == ir::STORE => if(graph::payload(g, n) == typed[u64](0), come-from(g, graph::input(g, n, 1), borrow(seen), 8), 0 - 1);
+      op == ir::COPY or op == ir::FILL => come-from(g, graph::input(g, n, 1), borrow(seen), 8);
+      op == ir::CALL or op == ir::TAILCALL => escape done {
+        bind { target = graph::input(g, n, 1);
+               what = if(graph::op(g, target) == ir::SYMBOL, graph::written-by(g, graph::payload(g, target)), 0 - 1);
+               var all = what & graph::WRITES-THROWING; } {
+          when(what < 0) { yield done(0 - 1); };
+          for k in range(0, 31) {
+            when((what & (1 << k)) != 0) {
+              when(k + 2 >= graph::arity(g, n)) { yield done(0 - 1); };
+              clear!(borrow(seen));
+              bind { one = come-from(g, graph::input(g, n, k + 2), borrow(seen), 8); } {
+                when(one < 0) { yield done(0 - 1); };
+                set all = all | one;
+              };
+            };
+          };
+          # What it writes before it throws is seen where that is caught.
+          if((all & graph::WRITES-THROWING) != 0
+               and graph::shape-invoke(g, as[i64](graph::payload(g, n))) != 0, 0 - 1, all);
+        };
+      };
+      else => 0 - 1;
+    };
+  };
+}
+
+# What the function of `g` may write that its caller can read. Where the only
+# way on is to a trap, the caller reads nothing more unless it catches what is
+# thrown.
+fn written(g: graph::Graph, order: list[i32], a: dyn[Allocator]) -> i64 {
+  bind { var doomed = list-in[bool](a); var seen = list-in[i32](a); var all = 0; } {
+    extend-zeroed!(borrow(doomed), graph::size(g));
+    for back in range(1, len(order) + 1) {
+      bind { x = order[len(order) - back]; op = graph::op(g, x); } {
+        when(all >= 0 and (not(ir::pure?(op)) and not(aside?(op)))) {
+          bind { end = only-to?(g, x, borrow(doomed)); what = written-at(g, x, borrow(seen)); } {
+            put(borrow(doomed), at(x), end);
+            choose {
+              what == 0 => 0;
+              end => do { set all = all | graph::WRITES-THROWING; 0; };
+              what < 0 => do { set all = 0 - 1; 0; };
+              else => do { set all = all | what; 0; };
+            };
+          };
+        };
+      };
+    };
+    all;
+  };
+}
+
+# Whether from control node `x` the only way on is to one that is `marked`, as
+# each trap is. Those after it have been looked at, but for what comes round a loop.
+fn only-to?(g: graph::Graph, x: i32, marked: mut[list[bool]]) -> bool {
+  bind { op = graph::op(g, x); var ways = 0; var every = true; var e = graph::first-use(g, x); } {
+    choose {
+      op == ir::TRAP or op == ir::NEVER => true;
+      op == ir::RETURN or op == ir::TAILCALL => false;
+      else => do {
+        while(e >= 0) {
+          bind { u = graph::user(g, e); to = graph::op(g, u); } {
+            when(not(ir::pure?(to)) and not(aside?(to))
+                 and (graph::slot(g, e) == 0 or to == ir::REGION or to == ir::LOOP)) {
+              set ways = ways + 1;
+              unless(marked[at(u)] and to != ir::LOOP) { set every = false; };
+            };
+          };
+          set e = graph::next-use(g, e);
+        };
+        every and ways > 0;
+      };
+    };
+  };
+}
+
+# What a call costs besides passing its arguments: what is wanted after it
+# has to be kept through it.
+const AROUND-CALL = 3;
+
+# Whether call (or tail call) `x` is known not to throw: that is said of it, its
+# registers are named, or it is of one of the C library's routines.
+fn silent?(g: graph::Graph, x: i32) -> bool {
+  bind { shape = as[i64](graph::payload(g, x)); f = graph::input(g, x, 1); } {
+    (graph::shape-marks(g, shape) & graph::CALL-QUIET) != 0
+      or graph::shape-pinned?(g, shape)
+      or (graph::op(g, f) == ir::SYMBOL and graph::routine-quiet?(g, graph::payload(g, f)));
+  };
+}
+
+# About how many instructions a node is.
+fn weight(g: graph::Graph, n: i32) -> i64 {
+  bind { op = graph::op(g, n); } {
+    choose {
+      op == ir::CALL => 1 + graph::arity(g, n) + AROUND-CALL;
+      op == ir::TAILCALL => graph::arity(g, n);
+      op == ir::START or op == ir::RETURN or op == ir::REGION or op == ir::LOOP or op == ir::PHI
+        or op == ir::TRUE or op == ir::FALSE or op == ir::DEFAULT or op == ir::RESULT
+        or op == ir::PARAM or op == ir::CONST or op == ir::SLOT or op == ir::TRAP or op == ir::NEVER or op == ir::ENDED
+        or op == ir::ZEXT or op == ir::TRUNC or op == ir::BITCAST or op == ir::NOT => 0;
+      # A jump through a table, and for each case a word of it.
+      op == ir::SWITCH => 4;
+      op == ir::CASE => 1;
+      op == ir::COPY => 4;
+      op == ir::FILL => 3;
+      # One for a debugger, which the copy has no use for.
+      op == ir::STORE and graph::payload(g, n) == graph::SHOWN => 0;
+      # What is added to an address is part of the access.
+      op == ir::ADD and graph::op(g, graph::input(g, n, 1)) == ir::CONST => 0;
+      ir::role(op) == graph::ROLE-UPDATE => 3;
+      else => 1;
+    };
+  };
+}
+
+# Operations that belong to the frame they were written for, or that the
+# copy would change the meaning of.
+fn anchored?(op: i32) -> bool =
+  op == ir::RESERVE or op == ir::RELEASE or op == ir::FRAMEADDR or op == ir::GUARDADDR or op == ir::X87;
+
+# The parameter address `n` is of, or a constant distance from; -1 if none.
+fn parameter-of(g: graph::Graph, n: i32) -> i64 {
+  choose {
+    graph::op(g, n) == ir::PARAM => as[i64](graph::payload(g, n));
+    graph::op(g, n) == ir::ADD and graph::op(g, graph::input(g, n, 1)) == ir::CONST
+      and graph::op(g, graph::input(g, n, 0)) == ir::PARAM => as[i64](graph::payload(g, graph::input(g, n, 0)));
+    else => 0 - 1;
+  };
+}
+
+# Whether only constants and parameters decide `n`, looking a little way.
+fn decided?(g: graph::Graph, n: i32, deep: i64) -> bool {
+  bind { op = graph::op(g, n); } {
+    choose {
+      op == ir::PARAM or op == ir::CONST => true;
+      deep > 5 or not(ir::pure?(op)) or op == ir::PHI or graph::arity(g, n) == 0 => false;
+      else => escape done {
+        for i in range(0, graph::arity(g, n)) {
+          unless(decided?(g, graph::input(g, n, i), deep + 1)) { yield done(false); };
+        };
+        true;
+      };
+    };
+  };
+}
+
+# Where node `n`'s nodes of the passing rules go: lists copied whole.
+fn copy-list!(to: mut[list[u64]], from: list[u64]) -> void {
+  for x in from { push!(borrow(to), x); };
+}
+
+# It returns from one more place, giving that many of each kind.
+fn gives!(k: ref[Kept], ints: i64, floats: i64) -> void {
+  set k.returns = k.returns + 1;
+  when(ints < k.ints) { set k.ints = ints; };
+  when(floats < k.floats) { set k.floats = floats; };
+}
+
+# Keep graph `g`, whose nodes' origins are numbers in `places`, and whose
+# function's frame objects are the nodes `objects`. `movable` is whether the
+# function may be put in place of calls at all.
+fn keep!(k: ref[Kept], g: graph::Graph, places: list[Place], objects: list[i32], movable: bool,
+         a: dyn[Allocator]) -> void {
+  bind { heap = malloc-allocator();
+         var number = filled(a, graph::size(g));
+         order = ordered(g, a, borrow(number));
+         n = len(order) + 1;
+         var edges = 0;
+         var seldom = list-in[bool](a);
+         var size = 0;
+         var out = zero[graph::Graph]; } {
+    for x in order { set edges = edges + graph::arity(g, x); };
+    set out.ops = list-in[u16](heap);
+    set out.tys = list-in[u8](heap);
+    set out.payload = list-in[u64](heap);
+    set out.first-in = list-in[i32](heap);
+    set out.n-in = list-in[i32](heap);
+    set out.edges = list-in[i32](heap);
+    set out.edge-user = list-in[i32](heap);
+    set out.use-next = list-in[i32](heap);
+    set out.use-prev = list-in[i32](heap);
+    set out.use-head = list-in[i32](heap);
+    set out.use-count = list-in[i32](heap);
+    set out.table = list-in[i32](heap);
+    set out.addresses = list-in[u64](heap);
+    set out.signature = list-in[i32](heap);
+    set out.passing = list-in[u64](heap);
+    set out.shapes = list-in[u64](heap);
+    set out.shape-at = list-in[i32](heap);
+    set out.shape-backs = list-in[u32](heap);
+    set out.pins = list-in[u64](heap);
+    set out.code-fixes = list-in[i64](heap);
+    set out.code = list-in[u8](heap);
+    set out.quiet = list-in[u64](heap);
+    set out.origins = list-in[u32](heap);
+    set out.colds = list-in[bool](heap);
+    set out.marks = list-in[i32](heap);
+    set out.said = said::none(heap);
+    set out.alc = heap;
+    set out.sharing = graph::SHARE-ALL;
+    set out.literals = g.literals;
+    set out.count = n;
+    set out.edge-count = edges;
+    extend-zeroed!(borrow(out.ops), n);
+    extend-zeroed!(borrow(out.tys), n);
+    extend-zeroed!(borrow(out.payload), n);
+    extend-zeroed!(borrow(out.first-in), n);
+    extend-zeroed!(borrow(out.n-in), n);
+    extend-zeroed!(borrow(out.edges), edges);
+    copy-list!(borrow(out.passing), g.passing);
+    copy-list!(borrow(out.shapes), g.shapes);
+    copy-list!(borrow(out.pins), g.pins);
+    copy-list!(borrow(out.quiet), g.quiet);
+    for x in g.signature { push!(borrow(out.signature), x); };
+    for x in g.shape-at { push!(borrow(out.shape-at), x); };
+    for x in g.shape-backs { push!(borrow(out.shape-backs), x); };
+    for x in g.code-fixes { push!(borrow(out.code-fixes), x); };
+    for x in g.code { push!(borrow(out.code), x); };
+    extend-zeroed!(borrow(seldom), n);
+    set k.fits = movable;
+    set k.throws = false;
+    set k.writes = written(g, order, a);
+    set k.lets-go = kept-from(g, a, true) ^ typed[u64](0xFFFFFFFFFFFFFFFF);
+    set out.sole = g.sole;
+    set out.unwritten = g.unwritten;
+    set k.returns = 0;
+    set k.ints = 99;
+    set k.floats = 99;
+    set k.tests = false;
+    set k.through = list-in[i32](heap);
+    extend-zeroed!(borrow(k.through), graph::param-count(g));
+    set k.called = list-in[i32](heap);
+    extend-zeroed!(borrow(k.called), graph::param-count(g));
+    bind { var edge = 0; } {
+      for i in range(0, len(order)) {
+        bind { x = order[i]; m = i + 1; op = graph::op(g, x); count = graph::arity(g, x); } {
+          put(borrow(out.ops), m, as[u16](op));
+          put(borrow(out.tys), m, as[u8](graph::ty(g, x)));
+          put(borrow(out.payload), m,
+              if(op == ir::ENDED, as[u64](number[as[i64](graph::payload(g, x))]), graph::payload(g, x)));
+          put(borrow(out.first-in), m, as[i32](edge));
+          put(borrow(out.n-in), m, as[i32](count));
+          for j in range(0, count) {
+            bind { d = graph::input(g, x, j); } {
+              put(borrow(out.edges), edge + j, if(d == 0, 0, number[at(d)]));
+            };
+          };
+          set edge = edge + count;
+          when(graph::origin(g, x) != 0) {
+            while(len(out.origins) <= m) { push!(borrow(out.origins), 0); };
+            put(borrow(out.origins), m, as[u32](graph::origin(g, x)));
+          };
+          when(graph::cold?(g, x)) { graph::cold!(borrow(out), as[i32](m)); };
+          # Control that runs on from what is seldom reached is seldom reached.
+          when(count > 0 and not(ir::pure?(op)) and not(aside?(op))) {
+            put(borrow(seldom), m,
+                graph::cold?(g, x)
+                  or if(op == ir::REGION,
+                        bind { var every = true; } {
+                          for j in range(0, count) {
+                            bind { d = graph::input(g, x, j); } {
+                              unless(d != 0 and seldom[at(number[at(d)])]) { set every = false; };
+                            };
+                          };
+                          every;
+                        },
+                        graph::input(g, x, 0) != 0
+                          and seldom[at(number[at(graph::input(g, x, 0))])]));
+          };
+          set size = size + if(seldom[m], (weight(g, x) + 3) / 4, weight(g, x));
+          when(anchored?(op)) { set k.fits = false; };
+          when(op == ir::CALL or op == ir::TAILCALL) {
+            bind { p = called-through(g, graph::input(g, x, 1)); } {
+              when(p >= 0 and p < len(k.called)) {
+                put(borrow(k.called), p, k.called[p] + 1);
+              };
+            };
+          };
+          choose {
+            op == ir::RETURN => bind { var floats = 0; } {
+              for j in range(1, count) {
+                when(ir::type-float?(graph::ty(g, graph::input(g, x, j)))) { set floats = floats + 1; };
+              };
+              gives!(k, count - 1 - floats, floats);
+            };
+            op == ir::CALL => bind { marks = graph::shape-marks(g, as[i64](graph::payload(g, x))); action = marks & 3; } {
+              # A cleanup throws on by a call of its own.
+              when(action == 0 and not(silent?(g, x))) { set k.throws = true; };
+              when((marks & (graph::CALL-RESUMES | graph::CALL-THROWS)) != 0) { set k.throws = true; };
+            };
+            op == ir::TAILCALL => do {
+              unless(silent?(g, x)) { set k.throws = true; };
+              bind { float = ir::type-float?(graph::ty(g, x)); } {
+                gives!(k, if(float, 0, 1), if(float, 1, 0));
+              };
+            };
+            # A third integer result has no register where an exception can come.
+            op == ir::RESULT => bind { call = graph::input(g, x, 0); } {
+              when(not(ir::type-float?(graph::ty(g, x))) and graph::payload(g, x) > 1
+                   and graph::op(g, call) == ir::CALL
+                   and graph::shape-invoke(g, as[i64](graph::payload(g, call))) == 0) {
+                set k.fits = false;
+              };
+            };
+            op == ir::IF or op == ir::SWITCH =>
+              when(not(k.tests) and decided?(g, graph::input(g, x, 1), 0)) { set k.tests = true; };
+            op == ir::LOAD or op == ir::STORE => bind { p = parameter-of(g, graph::input(g, x, 1)); } {
+              when(p >= 0 and p < len(k.through)) {
+                put(borrow(k.through), p, k.through[p] + 1);
+              };
+            };
+            else => 0;
+          };
+        };
+      };
+    };
+    when(said::any?(g.said)) {
+      for w in g.said.kinds { push!(borrow(out.said.kinds), w); };
+      for x in order {
+        bind { var r = said::at(g.said.first, x); } {
+          while(r != 0) {
+            bind { var y = g.said.rows[at(r - 1)]; of = said::node(g.said, at(r - 1)); } {
+              set y.plus = said::plus(g.said, at(r - 1));
+              set y.how = said::how(g.said, at(r - 1));
+              set r = y.next;
+              # A number is itself: the node of one that only this wants is not kept.
+              when(of != 0 and y.how == said::VALUE and graph::op(g, of) == ir::CONST and y.plus < 8) {
+                set y.how = said::NUMBER;
+                set y.plus = as[i64](graph::payload(g, of) >> as[u64](8 * y.plus));
+              };
+              set y.node = if(of == 0 or y.how == said::NUMBER or graph::dead?(g, of), typed[i32](0), number[at(of)]);
+              when(y.node == 0 and (y.how == said::VALUE or y.how == said::MEMORY)) { set y.how = said::NOWHERE; };
+              said::say!(borrow(out.said), number[at(x)], y);
+            };
+          };
+        };
+      };
+    };
+    set k.objects = list-in[i32](heap);
+    for x in objects { push!(borrow(k.objects), if(x == 0 or graph::dead?(g, x), typed[i32](0), number[at(x)])); };
+    set k.places = list-in[Place](heap);
+    for p in places { push!(borrow(k.places), p); };
+    set k.size = size;
+    set k.g = out;
+    set k.ready = true;
+  };
+}
+
+# ---------------------------------------------------------------- a copy
+
+# A copy of what was kept, being made.
+record Copy {
+  a: dyn[Allocator];
+  node: list[i32];      # each kept node's: for a call, what follows it
+  call: list[i32];      # for a call, the call itself
+  place: list[u32];     # each kept place's; 0 until it is wanted
+  # Where exceptions come to the replaced call's handler: the control, and
+  # the exception.
+  thrown: list[i32];
+  what: list[i32];
+}
+
+# Control after a call that does not come back.
+const NOWHERE = as[i32](0 - 1);
+
+# Shape `shape` of `from`, as one of `g` with `marks` in place of its own.
+fn shape-as!(g: mut[graph::Graph], from: graph::Graph, shape: i64, marks: i64) -> u64 {
+  if(shape == 0 and marks == 0,
+     typed[u64](0),
+     bind { made = graph::shape!(borrow(g), graph::shape-variadic?(from, shape)); } {
+       when(shape != 0) {
+         bind { start = as[i64](from.shape-at[shape - 1]); count = as[i64](from.shapes[start] & typed[u64](0xFFFFFFFF)); } {
+           for i in range(0, count) {
+             graph::shape-arg!(borrow(g), made, from.shapes[start + (i + 1)]);
+           };
+         };
+         when(graph::shape-pinned?(from, shape)) {
+           bind { var code = list-in[u8](g.alc); var results = list-in[u8](g.alc); } {
+             for i in range(0, graph::shape-results(from, shape)) {
+               push!(borrow(results), as[u8](graph::shape-result(from, shape, i)));
+             };
+             for i in range(0, graph::shape-code-bytes(from, shape)) {
+               push!(borrow(code), as[u8](graph::shape-code-byte(from, shape, i)));
+             };
+             graph::shape-pin!(borrow(g), made, graph::shape-clobbers(from, shape),
+                               span-of(results), span-of(code));
+             for i in range(0, graph::shape-code-bytes(from, shape)) {
+               bind { fix = graph::shape-fix(from, shape, i); } {
+                 when(fix >= 0) {
+                   graph::shape-fix!(borrow(g), as[i64](made), i, graph::shape-fix-kind(from, fix),
+                                     graph::shape-fix-symbol(from, fix));
+                 };
+               };
+             };
+           };
+         };
+       };
+       when(marks != 0) { graph::shape-mark!(borrow(g), made, marks); };
+       made;
+     });
+}
+
+# The number in `places` of kept place `o`, put in place of a call from `from`.
+fn placed!(c: mut[Copy], k: ref[Kept], places: mut[list[Place]], o: u32, from: u32) -> u32 {
+  if(o == 0,
+     from,
+     bind { known = c.place[as[i64](o)]; } {
+       if(known != 0,
+          known,
+          bind { p = k.places[as[i64](o) - 1];
+                 parent = if(p.parent == 0, from, placed!(borrow(c), k, borrow(places), p.parent, from)); } {
+            push!(borrow(places), make Place { token = p.token; parent = parent; });
+            put(borrow(c.place), as[i64](o), as[u32](len(places)));
+            as[u32](len(places));
+          });
+     });
+}
+
+# `v` as type `type`, which has as many bits.
+fn as-type!(g: mut[graph::Graph], v: i32, type: i32) -> i32 {
+  choose {
+    graph::ty(g, v) == type => v;
+    ir::type-bits(graph::ty(g, v)) == ir::type-bits(type) => ir::bitcast!(borrow(g), type, v);
+    else => panic("inlining: a value of type {} is wanted as {}",
+                  ir::type-name(graph::ty(g, v)), ir::type-name(type));
+  };
+}
+
+# A call of the copy: `action` is the replaced call's, 0 if it has none or
+# the function is only being restored. A call that could throw past the copy
+# is followed by the test an invoke has, its exceptional way noted.
+fn call!(c: mut[Copy], g: mut[graph::Graph], from: graph::Graph, x: i32, action: i64) -> void {
+  bind { shape = as[i64](graph::payload(from, x));
+         # What had to be the last thing done is not where this is put in place of a call.
+         marks = graph::shape-marks(from, shape) & ((0 - 1) ^ (graph::CALL-LAST | graph::CALL-MOVES));
+         own = marks & 3;
+         # Throws past the copy, unless it is known not to.
+         bare = action != 0 and own == 0 and not(silent?(from, x));
+         wanted = choose {
+           bare => marks | action;
+           # The search for a handler stops where the replaced call's does.
+           own == 1 and action > 1 => (marks & ((0 - 1) ^ 3)) | action;
+           else => marks;
+         };
+         arity = graph::arity(from, x);
+         made = graph::node!(borrow(g), ir::CALL, graph::ty(from, x), shape-as!(borrow(g), from, shape, wanted), arity); } {
+    # TAILCALL's type is what it returns, CALL's is control.
+    put(borrow(g.tys), at(made), as[u8](ir::T-CTRL));
+    put(borrow(c.call), at(x), made);
+    if(bare,
+       bind { flag = ir::result!(borrow(g), ir::T-PTR, 1, made);
+              test = ir::if!(borrow(g), made, ir::ne!(borrow(g), flag, ir::const!(borrow(g), ir::T-PTR, 0)));
+              on = ir::true!(borrow(g), test);
+              away = ir::false!(borrow(g), test); } {
+         graph::cold!(borrow(g), away);
+         put(borrow(c.node), at(x), on);
+         push!(borrow(c.thrown), away);
+         push!(borrow(c.what), ir::result!(borrow(g), ir::T-PTR, as[u64](graph::EXCEPTION), made));
+       },
+       put(borrow(c.node), at(x), made));
+  };
+}
+
+# Every node of what was kept, in `g`, but for where it starts, its
+# parameters and its returns, which `c` already has the answers to or the
+# caller sees to. `plain` is whether its tail calls become calls.
+fn copy!(c: mut[Copy], g: mut[graph::Graph], places: mut[list[Place]], k: ref[Kept],
+         action: i64, plain: bool, from-place: u32) -> void {
+  bind { from = k.g; n = from.count; tracked = len(places) > 0 or from-place != 0; } {
+    for i in range(1, n) {
+      when(c.node[i] == 0) {
+        bind { x = as[i32](i);
+               op = graph::op(from, x);
+               type = graph::ty(from, x);
+               first = graph::size(g);
+               count = graph::arity(from, x); } {
+          when(count > 0 and not(ir::pure?(op)) and op != ir::REGION and op != ir::LOOP
+               and c.node[at(graph::input(from, x, 0))] == NOWHERE) {
+            unless(op == ir::TRAP or op == ir::NEVER or aside?(op)) { panic("inlining: code follows a call that does not return"); };
+            put(borrow(c.node), i, NOWHERE);
+          };
+          when(c.node[i] == 0) {
+            choose {
+              count == 0 and ir::pure?(op) and op != ir::SLOT and op != ir::PARAM =>
+                put(borrow(c.node), i, graph::intern!(borrow(g), op, type, graph::payload(from, x), 0, 0, 0, 0));
+              # The way to the replaced call's handler, from what comes before.
+              op == ir::CALL and action != 0
+                and (graph::shape-marks(from, as[i64](graph::payload(from, x))) & graph::CALL-RESUMES) != 0 => do {
+                push!(borrow(c.thrown), 0 - x);
+                push!(borrow(c.what), 0);
+                put(borrow(c.node), i, NOWHERE);
+              };
+              op == ir::CALL or (op == ir::TAILCALL and plain) => call!(borrow(c), borrow(g), from, x, action);
+              op == ir::TAILCALL =>
+                put(borrow(c.node), i,
+                    graph::node!(borrow(g), op, type,
+                                 shape-as!(borrow(g), from, as[i64](graph::payload(from, x)),
+                                           graph::shape-marks(from, as[i64](graph::payload(from, x)))),
+                                 count));
+              op == ir::RETURN and plain => 0;
+              op == ir::STORE and graph::payload(from, x) == graph::SHOWN =>
+                put(borrow(c.node), i, graph::node!(borrow(g), op, type, 0, count));
+              else => put(borrow(c.node), i, graph::node!(borrow(g), op, type, graph::payload(from, x), count));
+            };
+            when(graph::cold?(from, x)) {
+              for m in range(first, graph::size(g)) { graph::cold!(borrow(g), as[i32](m)); };
+            };
+            when(tracked) {
+              graph::originate!(borrow(g), first,
+                                placed!(borrow(c), k, borrow(places), as[u32](graph::origin(from, x)), from-place));
+              when(op == ir::TAILCALL and not(plain) and graph::returns-from(from, x) != 0) {
+                graph::returns-from!(borrow(g), c.node[i],
+                                     placed!(borrow(c), k, borrow(places), graph::returns-from(from, x), from-place));
+              };
+            };
+          };
+        };
+      };
+    };
+    for i in range(1, n) {
+      when(graph::op(from, as[i32](i)) == ir::ENDED and c.node[i] > 0) {
+        put(borrow(g.payload), at(c.node[i]),
+            as[u64](c.node[as[i64](graph::payload(from, as[i32](i)))]));
+      };
+    };
+    # Every node is there: their inputs.
+    for i in range(1, n) {
+      bind { x = as[i32](i);
+             op = graph::op(from, x);
+             made = if(op == ir::CALL or op == ir::TAILCALL,
+                       if(c.call[i] != 0, c.call[i], c.node[i]),
+                       c.node[i]); } {
+        when(made > 0 and graph::arity(from, x) > 0) {
+          for j in range(0, graph::arity(from, x)) {
+            bind { d = graph::input(from, x, j);
+                   v = choose {
+                     d == 0 => 0;
+                     op == ir::RESULT and c.call[at(d)] != 0 => c.call[at(d)];
+                     else => c.node[at(d)];
+                   }; } {
+              when(v == NOWHERE) { panic("inlining: a call that does not return is returned from"); };
+              graph::set-input!(borrow(g), made, j, v);
+            };
+          };
+          # The second integer result of a call that got a handler moves over.
+          when(op == ir::RESULT and not(ir::type-float?(graph::ty(from, x))) and graph::payload(from, x) == 1) {
+            bind { call = graph::input(g, made, 0);
+                   shape = graph::payload(g, call);
+                   was = graph::shape-marks(from, as[i64](graph::payload(from, graph::input(from, x, 0)))); } {
+              when((was & 3) == 0 and (graph::shape-marks(g, as[i64](shape)) & 3) != 0) {
+                put(borrow(g.payload), at(made), 2);
+                graph::shape-mark!(borrow(g), shape, 4);
+              };
+            };
+          };
+        };
+      };
+    };
+    for i in range(0, len(c.thrown)) {
+      bind { from-call = c.thrown[i]; } {
+        when(from-call < 0) {
+          bind { x = 0 - from-call; } {
+            put(borrow(c.thrown), i, c.node[at(graph::input(from, x, 0))]);
+            put(borrow(c.what), i, c.node[at(graph::input(from, x, 2))]);
+          };
+        };
+      };
+    };
+    for i in range(0, len(from.quiet) / graph::ROUTINE-WORDS) {
+      bind { at = i * graph::ROUTINE-WORDS; symbol = from.quiet[at]; } {
+        graph::routine-is!(borrow(g), symbol, as[i64](from.quiet[at + 1]));
+        graph::lets-go!(borrow(g), symbol, from.quiet[at + 2]);
+        graph::forgets!(borrow(g), symbol, from.quiet[at + 3]);
+      };
+    };
+  };
+}
+
+# What was said of variables in the function that was kept is said in its copy.
+fn say-copied!(c: mut[Copy], g: mut[graph::Graph], places: mut[list[Place]], k: ref[Kept], from-place: u32) -> void {
+  bind { from = k.g.said; } {
+    when(said::any?(from)) {
+      when(len(g.said.kinds) == 0) { for w in from.kinds { push!(borrow(g.said.kinds), w); }; };
+      for i in range(1, k.g.count) {
+        bind { var r = said::at(from.first, as[i32](i)); after = c.node[i]; } {
+          while(r != 0 and after > 0) {
+            bind { var y = from.rows[at(r - 1)]; of = if(y.node == 0, typed[i32](0), c.node[at(y.node)]); } {
+              set r = y.next;
+              set y.node = if(of < 0, typed[i32](0), of);
+              when(y.node == 0 and (y.how == said::VALUE or y.how == said::MEMORY)) { set y.how = said::NOWHERE; };
+              set y.place = placed!(borrow(c), k, borrow(places), y.place, from-place);
+              said::say!(borrow(g.said), after, y);
+            };
+          };
+        };
+      };
+    };
+  };
+}
+
+fn copy-new(k: ref[Kept], a: dyn[Allocator]) -> Copy {
+  bind { var place = list-in[u32](a); } {
+    extend-zeroed!(borrow(place), len(k.places) + 1);
+    make Copy { a = a; node = filled(a, k.g.count); call = filled(a, k.g.count); place = place;
+                thrown = list-in[i32](a); what = list-in[i32](a); };
+  };
+}
+
+# What was kept, as a graph again: the function itself, to be compiled.
+# `objects` gets its frame objects' nodes.
+fn restore!(g: mut[graph::Graph], places: mut[list[Place]], objects: mut[list[i32]], k: ref[Kept],
+            a: dyn[Allocator]) -> void {
+  bind { from = k.g; var c = copy-new(k, a); } {
+    for p in k.places { push!(borrow(places), p); };
+    for i in range(0, len(places)) { put(borrow(c.place), i + 1, as[u32](i + 1)); };
+    for x in from.signature { push!(borrow(g.signature), x); };
+    copy-list!(borrow(g.passing), from.passing);
+    set g.sole = from.sole;
+    set g.unwritten = from.unwritten;
+    for i in range(1, from.count) {
+      bind { x = as[i32](i); } {
+        choose {
+          graph::op(from, x) == ir::START => put(borrow(c.node), i, ir::start!(borrow(g)));
+          graph::op(from, x) == ir::PARAM =>
+            put(borrow(c.node), i, graph::node!(borrow(g), ir::PARAM, graph::ty(from, x), graph::payload(from, x), 0));
+          else => 0;
+        };
+      };
+    };
+    copy!(borrow(c), borrow(g), borrow(places), k, 0, false, 0);
+    say-copied!(borrow(c), borrow(g), borrow(places), k, 0);
+    for x in k.objects { push!(borrow(objects), if(x == 0, typed[i32](0), c.node[at(x)])); };
+  };
+}
+
+# ---------------------------------------------------------------- whether it is worth it
+
+# Which control nodes are seldom reached: all that follows something the
+# builder was told is, and all from which the only way on is to a trap.
+fn seldom(g: graph::Graph, a: dyn[Allocator]) -> list[bool] {
+  bind { n = graph::size(g);
+         var number = filled(a, n);
+         order = ordered(g, a, borrow(number));
+         var out = list-in[bool](a); } {
+    extend-zeroed!(borrow(out), n);
+    for x in order {
+      bind { op = graph::op(g, x); } {
+        when(not(ir::pure?(op)) and not(aside?(op))) {
+          put(borrow(out), at(x), choose {
+            graph::cold?(g, x) => true;
+            graph::arity(g, x) == 0 => false;
+            op == ir::REGION => bind { var every = true; } {
+              for j in range(0, graph::arity(g, x)) {
+                unless(out[at(graph::input(g, x, j))]) { set every = false; };
+              };
+              every;
+            };
+            else => out[at(graph::input(g, x, 0))];
+          });
+        };
+      };
+    };
+    for back in range(1, len(order) + 1) {
+      bind { x = order[len(order) - back]; op = graph::op(g, x); } {
+        when(not(ir::pure?(op)) and (not(aside?(op)) and only-to?(g, x, borrow(out)))) {
+          put(borrow(out), at(x), true);
+        };
+      };
+    };
+    out;
+  };
+}
+
+# Whether call `call` passes what `k` takes and wants only what it gives, and
+# nothing of the convention's own making comes between.
+fn agrees?(g: graph::Graph, call: i32, k: ref[Kept]) -> bool {
+  bind { from = k.g; shape = as[i64](graph::payload(g, call)); } {
+    escape done {
+      when(graph::arity(g, call) - 2 != graph::param-count(from)
+           or graph::shape-variadic?(g, shape) or graph::shape-pinned?(g, shape)) {
+        yield done(false);
+      };
+      for i in range(0, graph::param-count(from)) {
+        bind { special = graph::PASS-COPIED | (graph::PASS-SHOWN | (graph::PASS-UNNAMED | graph::PASS-PINNED)); } {
+          when((graph::shape-passing(g, shape, i) & special) != 0
+               or (graph::param-passing(from, i) & special) != 0
+               or ir::type-bits(graph::ty(g, graph::input(g, call, i + 2)))
+                    != ir::type-bits(graph::param-type(from, i))
+               or ir::type-float?(graph::ty(g, graph::input(g, call, i + 2)))
+                    != ir::type-float?(graph::param-type(from, i))) {
+            yield done(false);
+          };
+        };
+      };
+      bind { handled = graph::shape-invoke(g, shape) != 0; var e = graph::first-use(g, call); } {
+        while(e >= 0) {
+          bind { r = graph::user(g, e); } {
+            when(graph::op(g, r) == ir::RESULT and graph::use-count(g, r) > 0) {
+              bind { float = ir::type-float?(graph::ty(g, r));
+                     index = as[i64](graph::payload(g, r));
+                     which = choose {
+                       float or not(handled) => index;
+                       index == 2 => 1;
+                       index == 0 => 0;
+                       else => 0 - 1;      # the flag or the exception
+                     }; } {
+                when(which >= if(float, k.floats, k.ints)) { yield done(false); };
+              };
+            };
+          };
+          set e = graph::next-use(g, e);
+        };
+      };
+      true;
+    };
+  };
+}
+
+# The parameter that says what function `f` is: it is the function, or has its
+# address in memory at a constant distance, as a table of methods does. -1 if none.
+fn called-through(g: graph::Graph, f: i32) -> i64 =
+  if(graph::op(g, f) == ir::LOAD, parameter-of(g, graph::input(g, f, 1)), parameter-of(g, f));
+
+# The frame object `v` is the address of or in, at a constant distance; 0 if none.
+fn object-of(g: graph::Graph, v: i32) -> i32 {
+  choose {
+    graph::op(g, v) == ir::SLOT => v;
+    graph::op(g, v) == ir::ADD and graph::op(g, graph::input(g, v, 1)) == ir::CONST
+      and graph::op(g, graph::input(g, v, 0)) == ir::SLOT => graph::input(g, v, 0);
+    else => 0;
+  };
+}
+
+# About how many instructions the copy for `call` would come to: `k`'s, less
+# the call and what passes its arguments, less what is not reached given the
+# arguments that are constants, and less the accesses of the caller's own
+# objects that then go, and a call's cost for each that can then be replaced.
+const KNOWN-CALL = 20;
+fn price(g: graph::Graph, call: i32, k: ref[Kept], enough: i64, a: dyn[Allocator]) -> i64 {
+  bind { from = k.g; var saved = 2 + graph::arity(g, call) + AROUND-CALL; var known = false; } {
+    for i in range(0, len(k.through)) {
+      bind { v = graph::input(g, call, i + 2); } {
+        choose {
+          graph::op(g, v) == ir::CONST => set known = true;
+          object-of(g, v) != 0 => set saved = saved + at(k.through[i]);
+          graph::op(g, v) == ir::SYMBOL => set saved = saved + KNOWN-CALL * at(k.called[i]);
+          else => 0;
+        };
+      };
+    };
+    if(k.size - saved <= enough or not(known) or not(k.tests)
+         or k.size > 16 * if(enough < 8, 8, enough),
+       k.size - saved,
+       reached(from, g, call, a) - saved);
+  };
+}
+
+# The weight of the nodes of `from` that are reached and wanted when its
+# parameters are what `call` passes.
+fn reached(from: graph::Graph, g: graph::Graph, call: i32, a: dyn[Allocator]) -> i64 {
+  bind { n = from.count;
+         var fixed = list-in[bool](a);     # its value is known,
+         var value = list-in[u64](a);      # and this
+         var live = list-in[bool](a);      # control gets there, or something there wants it
+         var total = 0; } {
+    extend-zeroed!(borrow(fixed), n);
+    extend-zeroed!(borrow(value), n);
+    extend-zeroed!(borrow(live), n);
+    for i in range(1, n) {
+      bind { x = as[i32](i);
+             op = graph::op(from, x);
+             count = graph::arity(from, x);
+             before = if(count > 0, at(graph::input(from, x, 0)), 0); } {
+        choose {
+          op == ir::START => do { put(borrow(live), i, true); 0; };
+          op == ir::CONST => do { put(borrow(fixed), i, true); put(borrow(value), i, graph::payload(from, x)); 0; };
+          op == ir::PARAM => bind { v = graph::input(g, call, 2 + as[i64](graph::payload(from, x))); } {
+            when(graph::op(g, v) == ir::CONST) {
+              put(borrow(fixed), i, true);
+              put(borrow(value), i, graph::payload(g, v));
+            };
+            0;
+          };
+          op == ir::PHI => bind { region = graph::input(from, x, 0);
+                                  var same = true;
+                                  var seen = false;
+                                  var v = typed[u64](0); } {
+            if(graph::op(from, region) == ir::LOOP,
+               set same = false,
+               for j in range(1, count) {
+                 when(live[at(graph::input(from, region, j - 1))]) {
+                   bind { d = at(graph::input(from, x, j)); } {
+                     choose {
+                       not(fixed[d]) => set same = false;
+                       not(seen) => do { set seen = true; set v = value[d]; };
+                       v != value[d] => set same = false;
+                       else => 0;
+                     };
+                   };
+                 };
+               });
+            when(same and seen) { put(borrow(fixed), i, true); put(borrow(value), i, v); };
+            0;
+          };
+          op == ir::REGION => do {
+            for j in range(0, count) {
+              when(live[at(graph::input(from, x, j))]) { put(borrow(live), i, true); };
+            };
+            0;
+          };
+          op == ir::TRUE or op == ir::FALSE => bind { test = at(graph::input(from, as[i32](before), 1)); } {
+            put(borrow(live), i,
+                live[before] and (not(fixed[test]) or ((value[test] != 0) == (op == ir::TRUE))));
+            0;
+          };
+          op == ir::CASE => bind { test = at(graph::input(from, as[i32](before), 1)); } {
+            put(borrow(live), i,
+                live[before] and (not(fixed[test]) or value[test] == graph::payload(from, x)));
+            0;
+          };
+          ir::pure?(op) =>
+            when(count > 0 and count < 4 and ir::foldable?(op)) {
+              bind { var every = true; } {
+                for j in range(0, count) { unless(fixed[at(graph::input(from, x, j))]) { set every = false; }; };
+                when(every) {
+                  put(borrow(fixed), i, true);
+                  put(borrow(value), i,
+                      ir::eval(op, ir::type-bits(graph::ty(from, x)), ir::type-bits(graph::ty(from, as[i32](before))),
+                               value[before],
+                               if(count > 1, value[at(graph::input(from, x, 1))], typed[u64](0)),
+                               if(count > 2, value[at(graph::input(from, x, 2))], typed[u64](0))));
+                };
+                0;
+              };
+            };
+          else => do { put(borrow(live), i, live[before]); 0; };
+        };
+      };
+    };
+    # What those that are reached want, from the last back; what comes round a
+    # loop is wanted from the start.
+    for i in range(1, n) {
+      bind { x = as[i32](i); } {
+        when(graph::op(from, x) == ir::PHI and live[at(graph::input(from, x, 0))]
+             and graph::op(from, graph::input(from, x, 0)) == ir::LOOP) {
+          for j in range(2, graph::arity(from, x)) { put(borrow(live), at(graph::input(from, x, j)), true); };
+        };
+      };
+    };
+    for back in range(1, n) {
+      bind { i = n - back; x = as[i32](i); op = graph::op(from, x); } {
+        when(live[i] and not(fixed[i])) {
+          set total = total + weight(from, x);
+          for j in range(0, graph::arity(from, x)) {
+            bind { d = at(graph::input(from, x, j)); } {
+              when(d != 0 and (ir::pure?(graph::op(from, as[i32](d)))
+                               or graph::op(from, as[i32](d)) == ir::RESULT)) {
+                put(borrow(live), d, true);
+              };
+            };
+          };
+        };
+      };
+    };
+    total;
+  };
+}
+
+# ---------------------------------------------------------------- in place of a call
+
+# The test that follows `call` if it is an invoke's and nothing else reads
+# what it tests: whether the call came back normally; 0 if there is none.
+fn way-back(g: graph::Graph, call: i32) -> i32 {
+  bind { var test = typed[i32](0); var flag = typed[i32](0); var others = false; var e = graph::first-use(g, call); } {
+    while(e >= 0) {
+      bind { u = graph::user(g, e); } {
+        choose {
+          graph::op(g, u) == ir::IF => if(test == 0, set test = u, set others = true);
+          graph::op(g, u) == ir::ENDED => 0;
+          graph::op(g, u) != ir::RESULT => set others = true;
+          graph::payload(g, u) == 1 and not(ir::type-float?(graph::ty(g, u))) => set flag = u;
+          else => 0;
+        };
+      };
+      set e = graph::next-use(g, e);
+    };
+    if(others or test == 0 or flag == 0,
+       typed[i32](0),
+       bind { c = graph::input(g, test, 1); } {
+         if((graph::op(g, c) == ir::NE or graph::op(g, c) == ir::EQ)
+              and graph::input(g, c, 0) == flag and graph::use-count(g, flag) == 1 and graph::use-count(g, c) == 1
+              and graph::op(g, graph::input(g, c, 1)) == ir::CONST and graph::payload(g, graph::input(g, c, 1)) == 0,
+            test,
+            typed[i32](0));
+       });
+  };
+}
+
+# Several ways meeting: one is itself.
+fn meeting!(g: mut[graph::Graph], ways: list[i32]) -> i32 {
+  if(len(ways) == 1,
+     ways[0],
+     bind { region = ir::region!(borrow(g), len(ways)); } {
+       for i in range(0, len(ways)) { graph::set-input!(borrow(g), region, i, ways[i]); };
+       region;
+     });
+}
+
+# The value there, of `type`, each way bringing its own.
+fn met!(g: mut[graph::Graph], region: i32, type: i32, values: list[i32]) -> i32 {
+  if(len(values) == 1,
+     as-type!(borrow(g), values[0], type),
+     bind { phi = ir::phi!(borrow(g), type, region, len(values)); } {
+       for i in range(0, len(values)) {
+         graph::set-input!(borrow(g), phi, i + 1, as-type!(borrow(g), values[i], type));
+       };
+       phi;
+     });
+}
+
+# The `index`th value of its kind that return (or tail call) `x` of `k` gives.
+fn given!(c: mut[Copy], g: mut[graph::Graph], from: graph::Graph, x: i32, index: i64, type: i32) -> i32 {
+  if(graph::op(from, x) == ir::TAILCALL,
+     bind { call = c.call[at(x)]; handled = (graph::shape-marks(g, as[i64](graph::payload(g, call))) & 3) != 0; } {
+       when(handled and index == 1 and not(ir::type-float?(type))) { panic("inlining: a tail call gives two values"); };
+       ir::result!(borrow(g), type, as[u64](index), call);
+     },
+     bind { var seen = 0; var found = typed[i32](0); } {
+       for j in range(1, graph::arity(from, x)) {
+         bind { v = graph::input(from, x, j); } {
+           when(ir::type-float?(graph::ty(from, v)) == ir::type-float?(type)) {
+             when(seen == index) { set found = c.node[at(v)]; };
+             set seen = seen + 1;
+           };
+         };
+       };
+       when(found == 0) { panic("inlining: a result is wanted that is never returned"); };
+       found;
+     });
+}
+
+# `call`, a CALL or TAILCALL of `g`, becomes a copy of `k`.
+fn splice!(g: mut[graph::Graph], places: mut[list[Place]], call: i32, k: ref[Kept], a: dyn[Allocator]) -> void {
+  bind { from = k.g;
+         last = graph::op(g, call) == ir::TAILCALL;
+         action = graph::shape-marks(g, as[i64](graph::payload(g, call))) & 3;
+         origin = as[u32](graph::origin(g, call));
+         test = if(action == 0, typed[i32](0), way-back(g, call));
+         before = graph::input(g, call, 0);
+         var c = copy-new(k, a); } {
+    for i in range(1, from.count) {
+      bind { x = as[i32](i); } {
+        choose {
+          graph::op(from, x) == ir::START => put(borrow(c.node), i, before);
+          graph::op(from, x) == ir::PARAM =>
+            put(borrow(c.node), i,
+                as-type!(borrow(g), graph::input(g, call, 2 + as[i64](graph::payload(from, x))), graph::ty(from, x)));
+          else => 0;
+        };
+      };
+    };
+    copy!(borrow(c), borrow(g), borrow(places), k, action, not(last), origin);
+    # Where a debugger is not told that the code is from elsewhere, nor is it of its variables.
+    when(origin != 0) { say-copied!(borrow(c), borrow(g), borrow(places), k, origin); };
+    if(last,
+       bind { back = graph::returns-from(g, call); } {
+         # The function is left from where it was: a return of the copy is that return.
+         when(back != 0) {
+           for i in range(1, from.count) {
+             bind { x = as[i32](i); made = c.node[i]; } {
+               when(made > 0) {
+                 choose {
+                   graph::op(from, x) == ir::RETURN => graph::reoriginate!(borrow(g), made, back);
+                   graph::op(from, x) == ir::TAILCALL => graph::returns-from!(borrow(g), made, back);
+                   else => 0;
+                 };
+               };
+             };
+           };
+         };
+         graph::drop!(borrow(g), call);
+       },
+       bind { first = graph::size(g);
+              var exits = list-in[i32](a);
+              var ways = list-in[i32](a);
+              var results = list-in[i32](a);
+              var after = typed[i32](0);
+              var away = typed[i32](0);
+              var exception = typed[i32](0); } {
+         for i in range(1, from.count) {
+           bind { x = as[i32](i); } {
+             choose {
+               graph::op(from, x) == ir::RETURN => do {
+                 push!(borrow(exits), x);
+                 push!(borrow(ways), c.node[at(graph::input(from, x, 0))]);
+               };
+               graph::op(from, x) == ir::TAILCALL => do { push!(borrow(exits), x); push!(borrow(ways), c.node[i]); };
+               else => 0;
+             };
+           };
+         };
+         set after = meeting!(borrow(g), ways);
+         when(len(c.thrown) > 0) {
+           set away = meeting!(borrow(g), c.thrown);
+           graph::cold!(borrow(g), away);
+           set exception = met!(borrow(g), away, ir::T-PTR, c.what);
+         };
+         # The copy's own objects are wanted no more on either way out.
+         for i in range(1, from.count) {
+           bind { made = c.node[i]; } {
+             when(graph::op(from, as[i32](i)) == ir::SLOT and graph::ends?(graph::payload(from, as[i32](i)))) {
+               ir::ended!(borrow(g), as[u64](made), after);
+               when(away != 0) { ir::ended!(borrow(g), as[u64](made), away); };
+             };
+           };
+         };
+         # Its results, each what the returns give.
+         bind { var e = graph::first-use(g, call); } {
+           while(e >= 0) {
+             when(graph::op(g, graph::user(g, e)) == ir::RESULT) { push!(borrow(results), graph::user(g, e)); };
+             set e = graph::next-use(g, e);
+           };
+         };
+         for r in results {
+           bind { type = graph::ty(g, r);
+                  index = as[i64](graph::payload(g, r));
+                  whole = action != 0 and not(ir::type-float?(type)); } {
+             choose {
+               graph::use-count(g, r) == 0 => do { graph::drop!(borrow(g), r); 0; };
+               whole and index == 1 => 0;
+               whole and index == graph::EXCEPTION => do {
+                 graph::replace-uses!(borrow(g), r,
+                                      if(exception == 0, ir::const!(borrow(g), type, 0),
+                                         as-type!(borrow(g), exception, type)));
+                 graph::drop!(borrow(g), r);
+                 0;
+               };
+               else => bind { var values = list-in[i32](a); } {
+                 for x in exits {
+                   push!(borrow(values),
+                         given!(borrow(c), borrow(g), from, x, if(whole and index == 2, 1, index), type));
+                 };
+                 graph::replace-uses!(borrow(g), r, met!(borrow(g), after, type, values));
+                 graph::drop!(borrow(g), r);
+                 0;
+               };
+             };
+           };
+         };
+         # What follows the call follows the returns, and its handler the throws.
+         when(said::any?(g.said)) { said::carry!(borrow(g.said), call, after, false); };
+         choose {
+           action == 0 => graph::replace-uses!(borrow(g), call, after);
+           test != 0 and away != 0 =>
+             bind { normal = if(graph::op(g, graph::input(g, test, 1)) == ir::NE, typed[i32](ir::TRUE), typed[i32](ir::FALSE));
+                    condition = graph::input(g, test, 1);
+                    flag = graph::input(g, condition, 0);
+                    var sides = list-in[i32](a);
+                    var e = graph::first-use(g, test); } {
+               while(e >= 0) {
+                 push!(borrow(sides), graph::user(g, e));
+                 set e = graph::next-use(g, e);
+               };
+               for side in sides {
+                 graph::replace-uses!(borrow(g), side, if(graph::op(g, side) == normal, after, away));
+                 graph::drop!(borrow(g), side);
+               };
+               graph::drop!(borrow(g), test);
+               graph::drop!(borrow(g), condition);
+               graph::drop!(borrow(g), flag);
+             };
+           # The answer to the test is known on each way; nothing throws if
+           # only one is there.
+           else =>
+             bind { var both = list-in[i32](a); var answers = list-in[i32](a); } {
+               push!(borrow(both), after);
+               push!(borrow(answers), ir::const!(borrow(g), ir::T-PTR, 1));
+               when(away != 0) {
+                 push!(borrow(both), away);
+                 push!(borrow(answers), ir::const!(borrow(g), ir::T-PTR, 0));
+               };
+               bind { join = meeting!(borrow(g), both); answer = met!(borrow(g), join, ir::T-PTR, answers); } {
+                 for r in results {
+                   when(not(graph::dead?(g, r)) and not(ir::type-float?(graph::ty(g, r))) and graph::payload(g, r) == 1) {
+                     graph::replace-uses!(borrow(g), r, as-type!(borrow(g), answer, graph::ty(g, r)));
+                     graph::drop!(borrow(g), r);
+                   };
+                 };
+                 graph::replace-uses!(borrow(g), call, join);
+               };
+             };
+         };
+         when(origin != 0) { graph::originate!(borrow(g), first, origin); };
+         graph::drop!(borrow(g), call);
+       });
+  };
+}
+
+# Something more is so of `call`.
+fn mark-call!(g: mut[graph::Graph], call: i32, marks: i64) -> void {
+  when(graph::payload(g, call) == typed[u64](0)) {
+    put(borrow(g.payload), at(call), graph::shape!(borrow(g), false));
+  };
+  graph::shape-mark!(borrow(g), graph::payload(g, call), marks);
+}
+
+# `call` is of something that never throws: it needs no handler. Returns
+# whether it had one.
+fn quiet!(g: mut[graph::Graph], call: i32) -> bool {
+  bind { shape = graph::payload(g, call);
+         handled = graph::shape-invoke(g, as[i64](shape)) != 0;
+         marks = graph::shape-marks(g, as[i64](shape)); } {
+    choose {
+      handled => unhandled!(borrow(g), call);
+      (marks & graph::CALL-QUIET) != 0 => 0;
+      else => mark-call!(borrow(g), call, graph::CALL-QUIET);
+    };
+    handled;
+  };
+}
+
+fn unhandled!(g: mut[graph::Graph], call: i32) -> void {
+  bind { shape = as[i64](graph::payload(g, call));
+         marks = graph::shape-marks(g, shape);
+         var results = list-in[i32](g.alc);
+         var e = graph::first-use(g, call); } {
+    when(graph::shape-pinned?(g, shape)) { panic("inlining: a pinned call has a handler"); };
+    while(e >= 0) {
+      when(graph::op(g, graph::user(g, e)) == ir::RESULT) { push!(borrow(results), graph::user(g, e)); };
+      set e = graph::next-use(g, e);
+    };
+    graph::shape-remark!(borrow(g), as[u64](shape), (marks & (graph::CALL-RESUMES | graph::CALL-AGAIN)) | graph::CALL-QUIET);
+    for r in results {
+      unless(ir::type-float?(graph::ty(g, r))) {
+        bind { index = as[i64](graph::payload(g, r)); } {
+          choose {
+            index == 1 => do {
+              graph::replace-uses!(borrow(g), r, ir::const!(borrow(g), graph::ty(g, r), 1));
+              graph::drop!(borrow(g), r);
+              0;
+            };
+            index == graph::EXCEPTION => do {
+              graph::replace-uses!(borrow(g), r, ir::const!(borrow(g), graph::ty(g, r), 0));
+              graph::drop!(borrow(g), r);
+              0;
+            };
+            index == 2 => do { put(borrow(g.payload), at(r), 1); 0; };
+            else => 0;
+          };
+        };
+      };
+    };
+    free!(borrow(results));
+  };
+}
