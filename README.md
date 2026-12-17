@@ -27,7 +27,7 @@ Development happens in the [Coil repository](https://github.com/jimmyhmiller/coi
 | x86-64 Linux | System V AMD64 | ELF |
 
 - **`-O0` and `-O1` compile directly from CIR.** The backend walks each function, matches CIR operations against instruction-selection rules, and assigns registers as it emits code.
-- **`-O2` and `-O3` use an optimizing graph pipeline.** The backend translates CIR into a graph, simplifies it with rewrites and inferred facts, and runs passes such as memory forwarding and loop transforms. It then schedules the graph, selects instructions, allocates registers, and lays out stack frames.
+- **`-O2` uses an optimizing graph pipeline.** Any higher level is the same. The backend translates CIR into a graph, simplifies it with rewrites and inferred facts, and runs passes such as memory forwarding and loop transforms. It then schedules the graph, selects instructions, allocates registers, and lays out stack frames.
 - **Both targets support object emission and in-memory execution.** The backend handles C calling conventions, including variadic calls and aggregate arguments and results. In Coil, the native backend also provides code generation for metaprograms, JIT sessions, and the REPL, and can emit DWARF debug information.
 
 The optimizing adapter can turn a call in return position into a jump,
@@ -47,7 +47,7 @@ separate frontend work, optimization and emission, linking and the speed of
 the resulting Rust programs. The [Tokio and Turbopack comparison](rustc/bench/SCALE.md)
 covers clean builds, edits and the effect of explicit ThinLTO.
 
-### Reductions at `-O3`
+### Reductions
 
 A loop like `*out += a[i] * b[i]` can spend much of its time storing
 intermediate results. Moving those stores past a read of `*out` would
