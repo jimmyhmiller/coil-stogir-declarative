@@ -115,18 +115,6 @@ fn joint-tests() {
   }
 }
 
-# What computing `v` costs that would not be computed anyway: nothing for a
-# value others read too or that stays where it is, one for each node only this
-# reads, and too much for one that is deep, or could fault, or is not cheap.
-fn extra(v: Node, deep: Int) -> Int {
-  if v is CONST or v is PARAM or v is PHI or v is RESULT or v is SLOT or v is SYMBOL or v is EXTERN or cfg.control?(v) { return 0 }
-  if v.uses > 1 { return 0 }
-  if deep == 0 or v is UDIV or v is SDIV or v is UREM or v is SREM or v is MUL or v.float { return 100 }
-  var cost = 1
-  for i in inputs(v) { if i != none { cost = cost + extra(i, deep - 1) } }
-  cost
-}
-
 fn choose(r: Node, empty-only: Bool) {
   if r.arity != 2 { return }
   let a = r.in(0)
@@ -141,7 +129,7 @@ fn choose(r: Node, empty-only: Bool) {
     if u is PHI and u.in(0) == r {
       if empty-only or u.bits > 64 { return }
       phis.push(u)
-      cost = cost + extra(u.in(1), 5) + extra(u.in(2), 5)
+      cost = cost + thread.extra(u.in(1), 5) + thread.extra(u.in(2), 5)
     }
   }
   if (phis.len == 0 and not cfg.on?(51)) or phis.len > 2 { return }
@@ -163,6 +151,152 @@ fn choose(r: Node, empty-only: Bool) {
   drop(b)
   drop(test)
   chosen = chosen + 1
+}
+
+# The way into `r`, other than by `k`, that comes from the same test as that does,
+# neither of the two doing anything on the way; -1 if there is none.
+fn other-arm(r: Node, k: Int) -> Int {
+  let a = r.in(k)
+  if not (a is TRUE or a is FALSE) or not (a.in(0) is IF) or a.uses != 1 { return -1 }
+  for j in 0..r.arity {
+    let b = r.in(j)
+    if b != a and (b is TRUE or b is FALSE) and b.in(0) == a.in(0) and b.uses == 1 { return j }
+  }
+  -1
+}
+
+# `r` made again, with what its phis bring: in place of way
+# `k` those of `m`, or if that is none, in place of `k` and `j` the one before
+# the test they are the two arms of.
+fn rejoin(r: Node, k: Int, j: Int, m: Node) {
+  let n = if m == none then r.arity - 1 else r.arity - 1 + m.arity
+  let made = ir.region!(mut graph, n)
+  grow-nodes()
+  let test = r.in(k).in(0)
+  var at = 0
+  for i in 0..r.arity {
+    if i != j {
+      if i != k { set-input(made, at, r.in(i))  at = at + 1 }
+      else if m == none { set-input(made, at, test.in(0))  at = at + 1 }
+      else { for w in 0..m.arity { set-input(made, at, m.in(w))  at = at + 1 } }
+    }
+  }
+  var phis: [Node] = []
+  for p in users(r) { if p is PHI { phis.push(p) } }
+  for p in phis {
+    let q = ir.phi!(mut graph, p.type, made, n)
+    let x = p.in(k + 1)
+    let one = if m != none or x == p.in(j + 1) then x
+              else if r.in(k) is TRUE then ir.cond!(mut graph, p.type, test.in(1), x, p.in(j + 1))
+              else ir.cond!(mut graph, p.type, test.in(1), p.in(j + 1), x)
+    grow-nodes()
+    at = 1
+    for i in 0..r.arity {
+      if i != j {
+        if i != k or m == none { set-input(q, at, if i == k then one else p.in(i + 1))  at = at + 1 }
+        else { for w in 0..m.arity { set-input(q, at, if x is PHI and x.in(0) == m then x.in(w + 1) else x)  at = at + 1 } }
+      }
+    }
+    replace-uses(p, q)
+    drop(p)
+  }
+  loops.follow(r, made)
+  if m == none {
+    let a = r.in(k)
+    let b = r.in(j)
+    blur-said(a, made)
+    blur-said(b, made)
+    drop(r)
+    drop(a)
+    drop(b)
+    drop(test)
+  } else {
+    drop(r)
+    phis.clear()
+    for p in users(m) { if p is PHI { phis.push(p) } }
+    carry-said(m, made)
+    for p in phis { drop(p) }
+    drop(m)
+  }
+  chosen = chosen + 1
+}
+
+# Whether all that `m`, a way into `r`, does is bring its own ways there, one of
+# which is an arm of a test whose other arm comes to `r` too.
+fn only-brings?(m: Node, r: Node, k: Int) -> Bool {
+  if not (m is REGION) or m == r or m.arity < 2 or m.arity + r.arity > 16 { return false }
+  for u in users(m) {
+    if u != r {
+      if not (u is PHI) { return false }
+      for e in edges(u) {
+        let q = edge-user(e)
+        if not (q is PHI) or q.in(0) != r or edge-slot(e) != k + 1 { return false }
+      }
+    }
+  }
+  any a in inputs(m): (a is TRUE or a is FALSE) and a.in(0) is IF and a.uses == 1 and
+    (any b in inputs(r): (b is TRUE or b is FALSE) and b != a and b.in(0) == a.in(0) and b.uses == 1)
+}
+
+# Where two floating-point values are compared one way round and then the other,
+# and either goes to `r` if it holds: first whether they are in order at all, and
+# then, for what goes to `r`, which way. The two ways there are then the arms of
+# one test.
+fn order-first(r: Node) {
+  for k in 0..r.arity {
+    let late = r.in(k)
+    if late is TRUE and late.in(0) is IF and late.in(0).in(0) is FALSE {
+      let b = late.in(0)
+      let via = b.in(0)
+      let a = via.in(0)
+      if a is IF and via.uses == 1 and late.uses == 1 {
+        let x = a.in(1)
+        let y = b.in(1)
+        if (x is FLE and (y is FLE or y is FLT) or x is FLT and y is FLE) and x.in(0) == y.in(1) and x.in(1) == y.in(0) and
+           (any early in inputs(r): early is TRUE and early.in(0) == a and early.uses == 1) {
+          let any-order = ir.ford!(mut graph, x.in(0), x.in(1))
+          grow-nodes()
+          set-input(b, 1, any-order)
+          set-input(b, 0, a.in(0))
+          set-input(a, 0, late)
+          set-input(r, k, via)
+          chosen = chosen + 1
+          return
+        }
+      }
+    }
+  }
+}
+
+# Where more than two ways meet, two of them may be all that comes of one test.
+# If they bring the same, there was nothing to test; if not, what they bring is a
+# choice, as it is where no others meet them.
+fn meet(r: Node) -> Bool {
+  for k in 0..r.arity {
+    if r.arity >= 3 {
+      let j = other-arm(r, k)
+      if j >= 0 {
+        var differ = 0
+        var cost = 0
+        for p in users(r) {
+          if p is PHI and p.in(k + 1) != p.in(j + 1) {
+            if p.bits > 64 { return false }
+            differ = differ + 1
+            cost = cost + thread.extra(p.in(k + 1), 5) + thread.extra(p.in(j + 1), 5)
+          }
+        }
+        if differ <= 2 and cost <= 6 {
+          rejoin(r, k, j, none)
+          return true
+        }
+      }
+    }
+    if only-brings?(r.in(k), r, k) {
+      rejoin(r, k, -1, r.in(k))
+      return true
+    }
+  }
+  false
 }
 
 # Keep the cheap exit from a loop cheap. A return that only joins
@@ -532,7 +666,10 @@ fn run() -> Int {
   }
   for n in Node {
     if not n.dead {
-      if n is REGION { choose(n, false) }
+      if n is REGION {
+        order-first(n)
+        if not meet(n) { choose(n, false) }
+      }
       else if n is SEXT or n is ZEXT or n is AND { prune-high(n) }
       else if n is SHL { prune-shift(n) }
     }
