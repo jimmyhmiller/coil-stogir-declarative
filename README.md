@@ -107,7 +107,7 @@ code, relocations and location information before running the result. To
 exercise a split switch followed by a function sensitive to an extra pass,
 run `cir-fuzz 4 121` from a test build.
 
-Run the suite on AArch64 macOS or x86-64 Linux with a Coil compiler as recent as the sources (the commit in [`rustc/coil`](rustc/coil) or later):
+Run the suite on AArch64 macOS, x86-64 Linux or AArch64 Linux with a Coil compiler as recent as the sources (the commit in [`rustc/coil`](rustc/coil) or later):
 
 ```sh
 python3 tools/check.py "$(which coil)"   # --count N: programs each fuzzer runs (6000)
