@@ -1,0 +1,663 @@
+# x86-64 machine code as `model::SimFunc`s: its bytes, read by the lines of x64.opcodes,
+# and the blocks they make. An instruction is as many `SimInst`s as it has parts that run
+# by themselves: a load of what it reads in memory, what it does, and a store of what it
+# writes there; the first of them has all its places in a group.
+library
+use "native-backend.x64.opcodes" as code;
+use "native-backend.sim.cpu" as cpu;
+use "native-backend.sim.model" as model;
+use "native-backend.sim.objects" as objects;
+
+# The bytes of a function and where they come from.
+record Text {
+  # Where they begin in the file, and how many there are.
+  start: i64;
+  length: i64;
+  # Where the first of them runs.
+  address: i64;
+  # What a place in memory is numbered from that code says by how far it is.
+  near: i64;
+}
+
+# An instruction. `line` is which of x64.opcodes it is, or -1 for none; `bits` how wide.
+record Read {
+  line: i64;
+  length: i64;
+  bits: i64;
+  condition: i64;
+  lock: bool;
+  # The byte of operands: whether it says memory, and the two registers it has room for.
+  has-memory: bool;
+  reg: i64;
+  rm: i64;
+  # The register in the opcode, and the one in a `vex` prefix.
+  low: i64;
+  vreg: i64;
+  # Whether registers 4 to 7 of 8 bits are the high bytes of 0 to 3.
+  high-bytes: bool;
+  base: i64;
+  index: i64;
+  scale: i64;
+  # OFF-UNKNOWN if it is not known.
+  offset: i64;
+  displaced: bool;
+  immediate: i64;
+  # Where a jump goes, in the function; -1 if it is none that says, or goes out of it.
+  target: i64;
+}
+
+fn u8-at(buf: ref[list[u8]], t: Text, at: i64) -> i64 =
+  if(at < t.length, as[i64](buf[t.start + at]), 0);
+
+# A number of `size` bytes, with its sign.
+fn signed-at(buf: ref[list[u8]], t: Text, at: i64, size: i64) -> i64 {
+  bind { var v = 0; } {
+    for i in range(0, size) { set v = v | (u8-at(buf, t, at + i) << (i * 8)); };
+    if(size >= 8, v, (v << (64 - size * 8)) >> (64 - size * 8));
+  };
+}
+
+# General registers as the model numbers them, in which the stack pointer is REG-SP.
+fn general(n: i64) -> i64 = if(n == 4, model::REG-SP, n);
+
+# How many bytes of number follow the operands of `line`, of an instruction of `bits`.
+fn immediate-bytes(kind: i64, bits: i64) -> i64 =
+  choose {
+    kind == code::K-I8 or kind == code::K-J8 => 1;
+    kind == code::K-I16 => 2;
+    kind == code::K-I32 or kind == code::K-J32 => 4;
+    kind == code::K-IZ => if(bits == 16, 2, 4);
+    kind == code::K-IV => bits / 8;
+    else => 0;
+  };
+
+# The line for an opcode with mandatory prefix `prefix`, or one that has none if there is
+# no such; `modrm` is the byte after the opcode.
+fn line-for(vex: bool, table: i64, opcode: i64, prefix: i64, modrm: i64, extended: bool) -> i64 {
+  bind {
+    var link = code::first-link(vex, table, opcode);
+    var found = -1;
+    var best = -1;
+    digit = (modrm >> 3) & 7;
+    memory = (modrm >> 6) != 3;
+  } {
+    while(link >= 0) {
+      bind { at = code::link-line(link); } {
+        when((code::line-digit(at) < 0 or code::line-digit(at) == digit)
+             and (code::line-form(at) != code::FORM-MEMORY or memory)
+             and (code::line-form(at) != code::FORM-REGISTER or not(memory))) {
+          # One that says the prefix before one that says none, and one for this opcode
+          # alone, if the register in it is not one of the upper eight, before one for eight.
+          bind {
+            rank = if(code::line-prefix(at) != 0, 2, 0) + if((code::line-span(at) == 1) != extended, 1, 0);
+          } {
+            when((code::line-prefix(at) == prefix or code::line-prefix(at) == 0) and rank > best) {
+              set found = at;
+              set best = rank;
+            };
+          };
+        };
+      };
+      set link = code::next-link(link);
+    };
+    found;
+  };
+}
+
+fn read-one(buf: ref[list[u8]], all: ref[objects::Objects], t: Text, start: i64) -> Read {
+  bind {
+    var r = make Read {
+      line = -1; length = 1; bits = 32; condition = 0; lock = false; has-memory = false; reg = 0; rm = 0; low = 0; vreg = 0;
+      high-bytes = true; base = -1; index = -1; scale = 0; offset = 0; displaced = false; immediate = 0; target = -1;
+    };
+    var at = start;
+    var rex = 0;
+    var wide-data = false;
+    var repeat-prefix = 0;
+    var narrow-address = false;
+    var segment = 0;
+    var more = true;
+    var vex = false;
+    var table = 0;
+    var prefix = 0;
+    var opcode = 0;
+  } {
+    while(more) {
+      bind { b = u8-at(buf, t, at); } {
+        choose {
+          b == 0x66 => set wide-data = true;
+          b == 0xF2 or b == 0xF3 => set repeat-prefix = b;
+          b == 0xF0 => set r.lock = true;
+          b == 0x64 or b == 0x65 => set segment = b;
+          b == 0x2E or b == 0x36 or b == 0x3E or b == 0x26 => do {};
+          b == 0x67 => set narrow-address = true;
+          else => set more = false;
+        };
+        when(more) { set at = at + 1; };
+      };
+    };
+    bind { b = u8-at(buf, t, at); } {
+      choose {
+        (b >> 4) == 4 => do { set rex = b; set r.high-bytes = false; set at = at + 1; };
+        # `vex` of two bytes and of three, whose bits are those of a `rex` turned over.
+        b == 0xC5 => bind { v = u8-at(buf, t, at + 1); } {
+          set vex = true;
+          set rex = ((v >> 7) ^ 1) << 2;
+          set r.vreg = ((v >> 3) & 15) ^ 15;
+          set prefix = v & 3;
+          set table = 1;
+          when((v & 4) != 0) { set table = -1; };
+          set at = at + 2;
+        };
+        b == 0xC4 => bind { v = u8-at(buf, t, at + 1); w = u8-at(buf, t, at + 2); } {
+          set vex = true;
+          set rex = ((v >> 5) ^ 7) | ((w >> 7) << 3);
+          set r.vreg = ((w >> 3) & 15) ^ 15;
+          set prefix = w & 3;
+          set table = v & 31;
+          # Vectors of 256 bits are not told from those of 128: there is no line for them.
+          when((w & 4) != 0 or table > 3) { set table = -1; };
+          set at = at + 3;
+        };
+        else => do {};
+      };
+    };
+    if(vex,
+      do { set prefix = choose { prefix == 1 => 0x66; prefix == 2 => 0xF3; prefix == 3 => 0xF2; else => 0; }; },
+      do {
+        set prefix = if(repeat-prefix != 0, repeat-prefix, if(wide-data, 0x66, 0));
+        when(u8-at(buf, t, at) == 0x0F) {
+          set table = 1;
+          set at = at + 1;
+          when(u8-at(buf, t, at) == 0x38) { set table = 2; set at = at + 1; };
+          when(table == 1 and u8-at(buf, t, at) == 0x3A) { set table = 3; set at = at + 1; };
+        };
+      });
+    set opcode = u8-at(buf, t, at);
+    set at = at + 1;
+    when(table >= 0) { set r.line = line-for(vex, table, opcode, prefix, u8-at(buf, t, at), (rex & 1) != 0); };
+    when(r.line >= 0) {
+      set r.bits = choose {
+        (rex & 8) != 0 or code::line-does?(r.line, code::A-WIDE) => 64;
+        wide-data and code::line-prefix(r.line) != 0x66 => 16;
+        else => 32;
+      };
+      set r.condition = opcode & 15;
+      set r.low = (opcode & 7) | ((rex & 1) << 3);
+      bind { var numbers = 0; } {
+        for i in range(0, 5) { set numbers = numbers + immediate-bytes(code::operand-kind(r.line, i), r.bits); };
+        when(code::line-modrm?(r.line)) {
+          bind { m = u8-at(buf, t, at); mode = m >> 6; } {
+            set at = at + 1;
+            set r.reg = ((m >> 3) & 7) | (((rex >> 2) & 1) << 3);
+            set r.rm = (m & 7) | ((rex & 1) << 3);
+            set r.has-memory = mode != 3;
+            when(r.has-memory) {
+              bind {
+                var base = r.rm;
+                var near = false;
+                var size = choose { mode == 1 => 1; mode == 2 => 4; else => 0; };
+              } {
+                when((m & 7) == 4) {
+                  bind { s = u8-at(buf, t, at); index = ((s >> 3) & 7) | (((rex >> 1) & 1) << 3); } {
+                    set at = at + 1;
+                    set base = (s & 7) | ((rex & 1) << 3);
+                    when(index != 4) { set r.index = general(index); set r.scale = s >> 6; };
+                    when((s & 7) == 5 and mode == 0) { set base = -1; set size = 4; };
+                  };
+                };
+                when((m & 7) == 5 and mode == 0) { set near = true; set base = -1; set size = 4; };
+                set r.base = if(base < 0, -1, general(base));
+                bind {
+                  what = if(size == 4, objects::fixup-at(all, t.start + at), -1);
+                  by = signed-at(buf, t, at, size);
+                } {
+                  set r.displaced = by != 0 or what != -1;
+                  set r.offset = choose {
+                    # A fixup says where it is from where its own 4 bytes are.
+                    what != -1 and near => what + 4 + numbers;
+                    what != -1 => what;
+                    near => t.near + t.address + at + 4 + numbers + by;
+                    else => by;
+                  };
+                  # What a thread has of its own is no other memory.
+                  when(segment != 0) { set r.offset = r.offset + (segment << 44); };
+                  when(narrow-address) { set r.offset = model::OFF-UNKNOWN; };
+                  set at = at + size;
+                };
+              };
+            };
+          };
+        };
+        for i in range(0, 5) {
+          bind { kind = code::operand-kind(r.line, i); size = immediate-bytes(kind, r.bits); } {
+            when(size > 0) {
+              set r.immediate = signed-at(buf, t, at, size);
+              when((kind == code::K-J8 or kind == code::K-J32)
+                   and (size == 1 or objects::fixup-at(all, t.start + at) == -1)) {
+                bind { to = at + size + r.immediate; } {
+                  when(to >= 0 and to < t.length) { set r.target = to; };
+                };
+              };
+              set at = at + size;
+            };
+          };
+        };
+      };
+      when(at > t.length) { set r.line = -1; };
+    };
+    set r.length = if(r.line >= 0, at - start, 1);
+    r;
+  };
+}
+
+# ---- What an instruction does ----
+
+# An operand: a register, as the model numbers them, or -1 for what is none; whether it is
+# the memory there is; how many bits of it.
+record Operand {
+  reg: i64;
+  memory: bool;
+  vector: bool;
+  bits: i64;
+  high: bool;
+}
+
+fn operand(r: Read, i: i64) -> Operand {
+  bind {
+    kind = code::operand-kind(r.line, i);
+    said = code::operand-bits(r.line, i);
+    vector = kind == code::K-X or kind == code::K-XM or kind == code::K-XS or kind == code::K-VX;
+    in-rm = kind == code::K-RM or kind == code::K-RS or kind == code::K-XM or kind == code::K-XS or kind == code::K-M;
+    memory = in-rm and r.has-memory;
+    bits = if(said > 0, said, if(vector, 128, r.bits));
+    number = choose {
+      memory => -1;
+      in-rm => r.rm;
+      kind == code::K-R or kind == code::K-X => r.reg;
+      kind == code::K-O => r.low;
+      kind == code::K-VR or kind == code::K-VX => r.vreg;
+      kind >= code::K-RAX and kind <= code::K-RDI => kind - code::K-RAX;
+      else => -1;
+    };
+    high = bits == 8 and not(vector) and r.high-bytes and number >= 4 and number < 8 and kind < code::K-RAX;
+  } {
+    make Operand {
+      reg = choose {
+        number < 0 => -1;
+        vector => model::REG-FP0 + number;
+        high => number - 4;
+        else => general(number);
+      };
+      memory = memory;
+      vector = vector;
+      bits = bits;
+      high = high;
+    };
+  };
+}
+
+# The classes of the parts that the simulator makes by itself.
+record Parts {
+  load: i64;
+  load-fp: i64;
+  load-sign: i64;
+  store: i64;
+  store-fp: i64;
+  from-int: i64;
+  step: i64;
+}
+
+fn parts-of(c: ref[cpu::Cpu]) -> Parts =
+  make Parts {
+    load = cpu::class-named(c, "load");
+    load-fp = cpu::class-named(c, "load-fp");
+    load-sign = cpu::class-named(c, "load-sign");
+    store = cpu::class-named(c, "store");
+    store-fp = cpu::class-named(c, "store-fp");
+    from-int = cpu::class-named(c, "from-int");
+    step = cpu::class-named(c, "stack-step");
+  };
+
+fn does?(r: Read, what: i64) -> bool = code::line-does?(r.line, what);
+
+# What a load or a store of `bytes` at the memory of an instruction is.
+fn to-memory(c: ref[cpu::Cpu], r: Read, cls: i64, pc: i64, bytes: i64) -> model::SimInst {
+  bind { var si = model::of-class(c, cls, pc, code::line-op(r.line)); } {
+    set si.mem-base = r.base;
+    set si.mem-index = r.index;
+    set si.mem-scale = r.scale;
+    set si.mem-off = r.offset;
+    set si.mem-size = bytes;
+    si;
+  };
+}
+
+# One at `off` past the stack pointer.
+fn to-stack(c: ref[cpu::Cpu], r: Read, cls: i64, pc: i64, off: i64) -> model::SimInst {
+  bind { var si = model::of-class(c, cls, pc, code::line-op(r.line)); } {
+    set si.mem-base = model::REG-SP;
+    set si.mem-off = off;
+    set si.mem-size = 8;
+    si;
+  };
+}
+
+# That `d` is `add` past register `from`, which takes no time.
+fn step-of(c: ref[cpu::Cpu], r: Read, cls: i64, pc: i64, d: i64, from: i64, add: i64) -> model::SimInst {
+  bind { var si = model::of-class(c, cls, pc, code::line-op(r.line)); } {
+    model::add-def(borrow(si), d);
+    model::add-use(borrow(si), from);
+    set si.sum-from = from;
+    set si.sum-add = add;
+    si;
+  };
+}
+
+fn reads-flags!(si: ref[model::SimInst], r: Read) -> void {
+  bind { pair = r.condition >> 1; } {
+    when(does?(r, code::A-ON-CARRY) or (does?(r, code::A-ON-COND) and (pair == 1 or pair == 3))) { model::add-use(si, model::REG-CARRY); };
+    when(does?(r, code::A-ON-COND) and pair != 1) {
+      if(model::has-flag?(si.flags, cpu::F-READS-FLAGS) and si.fwd-from >= 0,
+         set si.fwd-reg = model::REG-NZCV,
+         model::add-use(si, model::REG-NZCV));
+    };
+  };
+}
+
+# Adds the instruction at `pc` to `f`.
+fn add!(c: ref[cpu::Cpu], p: Parts, f: ref[model::SimFunc], r: Read, pc: i64) -> void {
+  bind {
+    start = len(f.insts);
+    op = code::line-op(r.line);
+    memory = r.has-memory and not(does?(r, code::A-UNTOUCHED)) and not(does?(r, code::A-ADDRESS));
+    first = operand(r, 0);
+    second = operand(r, 1);
+    same = first.reg >= 0 and first.reg == second.reg and first.bits == second.bits and not(first.high) and not(second.high) and first.bits != 8 and first.bits != 16;
+    cls = cpu::class-of(c, op, make cpu::Args {
+      a0 = if(first.bits > 0, first.bits, r.bits);
+      a1 = r.condition;
+      a2 = if(r.index >= 0, r.scale, 0);
+      a3 = if(r.index >= 0, 1, 0);
+      a4 = if(r.displaced, 1, 0);
+      a5 = if(r.base >= 0, 1, 0);
+      a6 = if(memory, 1, 0);
+      a7 = if(same, 1, 0);
+      a8 = if(r.lock, 1, 0);
+      a9 = if(does?(r, code::A-ONE), 1, 0);
+    });
+    var si = model::of-class(c, cls, pc, op);
+    # The memory it has: what is read and written there.
+    var at-memory = -1;
+    stacked = does?(r, code::A-PUSH) or does?(r, code::A-POP) or does?(r, code::A-LEAVE);
+    var pushed = -1;
+    var popped = -1;
+  } {
+    for i in range(0, 5) {
+      bind { o = operand(r, i); access = code::operand-access(r.line, i); } {
+        choose {
+          code::operand-kind(r.line, i) == code::K-NONE => do {};
+          o.memory => when(memory) { set at-memory = i; };
+          does?(r, code::A-UNTOUCHED) => do {};
+          does?(r, code::A-PUSH) and r.target < 0 and not(model::has-flag?(si.flags, cpu::F-CALL)) => when(o.reg >= 0) { set pushed = o.reg; };
+          does?(r, code::A-POP) and access == code::DEF => set popped = o.reg;
+          o.reg < 0 => do {};
+          else => do {
+            # What is written of 8 or 16 bits goes into what was there, as does what a
+            # vector register is written in part by, which x64.opcodes says with `mod`.
+            when((access & code::USE) != 0 or (not(o.vector) and o.bits < 32)) { model::add-use(borrow(si), o.reg); };
+            when((access & code::DEF) != 0) {
+              model::add-def(borrow(si), o.reg);
+              when(i == 0) { set si.narrow = not(o.vector) and o.bits == 32; };
+            };
+          };
+        };
+      };
+    };
+    reads-flags!(borrow(si), r);
+    when(does?(r, code::A-SETS) or does?(r, code::A-SETS-MOST)) { model::add-def(borrow(si), model::REG-NZCV); };
+    when(does?(r, code::A-SETS) or does?(r, code::A-SETS-CARRY)) { model::add-def(borrow(si), model::REG-CARRY); };
+    when(does?(r, code::A-ADDRESS)) {
+      model::add-use(borrow(si), r.base);
+      if(si.late-by > 0, set si.late-reg = r.index, model::add-use(borrow(si), r.index));
+      when(r.base >= 0 and r.index < 0 and r.bits == 64 and r.offset != model::OFF-UNKNOWN) {
+        set si.sum-from = r.base;
+        set si.sum-add = r.offset;
+      };
+    };
+    when(first.reg >= 0 and first.bits == 64 and not(does?(r, code::A-ADDRESS))) {
+      bind { by = if(r.immediate != 0 or second.reg >= 0 or at-memory >= 0, r.immediate, 1); } {
+        when(does?(r, code::A-ADDS)) { set si.sum-from = first.reg; set si.sum-add = by; };
+        when(does?(r, code::A-TAKES)) { set si.sum-from = first.reg; set si.sum-add = 0 - by; };
+      };
+    };
+    when(does?(r, code::A-COPY) and second.reg >= 0 and first.reg >= 0 and first.bits >= 64) { set si.sum-from = second.reg; set si.sum-add = 0; };
+    choose {
+      stacked => bind { places = si.uops; } {
+        when(at-memory >= 0) {
+          bind { var ld = to-memory(c, r, p.load, pc, 8); } {
+            when(does?(r, code::A-PUSH)) { model::add-def(borrow(ld), model::REG-PART); set pushed = model::REG-PART; push!(borrow(f.insts), ld); };
+          };
+        };
+        choose {
+          does?(r, code::A-PUSH) => bind { var st = to-stack(c, r, p.store, pc, -8); } {
+            # What `call` stores is known; what it goes to is read before, if it is in memory.
+            when(model::has-flag?(si.flags, cpu::F-CALL) and pushed == model::REG-PART) { model::add-use(borrow(si), model::REG-PART); set pushed = -1; };
+            model::add-use(borrow(st), pushed);
+            set st.uops = st.uops + places;
+            push!(borrow(f.insts), st);
+            push!(borrow(f.insts), step-of(c, r, p.step, pc, model::REG-SP, model::REG-SP, -8));
+          };
+          else => do {
+            when(does?(r, code::A-LEAVE)) { push!(borrow(f.insts), step-of(c, r, p.step, pc, model::REG-SP, 5, 0)); };
+            bind { var ld = to-stack(c, r, p.load, pc, 0); } {
+              set ld.uops = ld.uops + places;
+              model::add-def(borrow(ld), choose { does?(r, code::A-LEAVE) => 5; popped >= 0 => popped; else => model::REG-PART; });
+              push!(borrow(f.insts), ld);
+            };
+            push!(borrow(f.insts), step-of(c, r, p.step, pc, model::REG-SP, model::REG-SP, 8));
+            when(at-memory >= 0) {
+              bind { var st = to-memory(c, r, p.store, pc, 8); } { model::add-use(borrow(st), model::REG-PART); push!(borrow(f.insts), st); };
+            };
+          };
+        };
+        when(cls != p.step) { set si.uops = 0; push!(borrow(f.insts), si); };
+      };
+      # What is in a general register goes to the vector units first.
+      at-memory < 0 and does?(r, code::A-CROSSES) => do {
+        bind { var part = model::of-class(c, p.from-int, pc, op); } {
+          model::add-use(borrow(part), second.reg);
+          model::add-def(borrow(part), model::REG-PART);
+          set part.uops = part.uops + si.uops;
+          push!(borrow(f.insts), part);
+        };
+        set si.uops = 0;
+        when(si.u0 == second.reg) { set si.u0 = model::REG-PART; };
+        when(si.u1 == second.reg) { set si.u1 = model::REG-PART; };
+        push!(borrow(f.insts), si);
+      };
+      at-memory < 0 => push!(borrow(f.insts), si);
+      else => bind {
+        o = operand(r, at-memory);
+        access = code::operand-access(r.line, at-memory);
+        reads = (access & code::USE) != 0;
+        writes = (access & code::DEF) != 0;
+        fp = o.vector or first.vector or second.vector;
+        alone = does?(r, code::A-MOVES);
+      } {
+        if(alone,
+          # Only a load, or only a store.
+          bind { var one = to-memory(c, r, choose { reads and fp => p.load-fp; reads and does?(r, code::A-SIGN) => p.load-sign; reads => p.load; fp => p.store-fp; else => p.store; }, pc, o.bits / 8); } {
+            set one.d0 = si.d0;
+            set one.u0 = si.u0;
+            set one.narrow = si.narrow;
+            push!(borrow(f.insts), one);
+          },
+          do {
+            when(reads) {
+              bind { var ld = to-memory(c, r, if(fp, p.load-fp, p.load), pc, o.bits / 8); } {
+                model::add-def(borrow(ld), model::REG-PART);
+                set ld.narrow = o.bits == 32;
+                set ld.uops = si.uops;
+                push!(borrow(f.insts), ld);
+              };
+              set si.uops = 0;
+              model::add-use(borrow(si), model::REG-PART);
+            };
+            when(writes) {
+              model::add-def(borrow(si), model::REG-PART2);
+            };
+            push!(borrow(f.insts), si);
+            when(writes) {
+              bind { var st = to-memory(c, r, if(fp, p.store-fp, p.store), pc, o.bits / 8); } {
+                model::add-use(borrow(st), model::REG-PART2);
+                set st.uops = if(reads, 0, st.uops);
+                push!(borrow(f.insts), st);
+              };
+            };
+          });
+      };
+    };
+    for i in range(start, len(f.insts)) {
+      bind { var each = f.insts[i]; } {
+        set each.first = i == start;
+        set each.bytes = if(i == start, r.length, 0);
+        put(borrow(f.insts), i, each);
+      };
+    };
+  };
+}
+
+# ---- Functions ----
+
+# The bytes from `at` that are a table of how far what a switch goes to is from the
+# table's start, which code has after the jump that goes by it: where it ends, with what
+# it goes to marked in `is-leader`; `at` if there is none there. `nears` are the places in
+# the function whose address has been taken.
+fn table-end!(buf: ref[list[u8]], t: Text, at: i64, nears: ref[list[i64]], is-leader: ref[list[bool]]) -> i64 {
+  bind { var table = -1; } {
+    for i in range(0, len(nears)) {
+      when(nears[i] >= at and nears[i] < at + 16 and (table < 0 or nears[i] < table)) { set table = nears[i]; };
+    };
+    if(table < 0, at,
+      bind { var k = table; var go = true; } {
+        while(go) {
+          bind { away = signed-at(buf, t, k, 4); to = table + away; } {
+            set go = k + 4 <= t.length and not(is-leader[k]) and away != 0 and to >= 0 and to < t.length and (to < table or to >= k + 4);
+            when(go) {
+              put(is-leader, to, true);
+              set k = k + 4;
+            };
+          };
+        };
+        k;
+      });
+  };
+}
+
+fn decode-function(c: ref[cpu::Cpu], name: String, buf: ref[list[u8]], all: ref[objects::Objects], span: objects::FuncSpan) -> model::SimFunc {
+  bind {
+    var f = invoke model::SimFunc.new();
+    p = parts-of(c);
+    t = make Text {
+      start = span.byte-off;
+      length = span.byte-len;
+      address = span.vm-addr;
+      near = (span.section + 1048576) << 36;
+    };
+    n = span.byte-len;
+    var is-leader = repeat[bool](n + 1, false);
+    var block-at = repeat[i64](n + 1, -1);
+    var goes = repeat[i64](n + 1, -1);
+    # Where each instruction is, and how long what is not one is.
+    var rows = list[Read];
+    var places = list[i64];
+    var nears = list[i64];
+    var last-places = list[i64];
+    var at = 0;
+    var fresh = true;
+  } {
+    set f.name = name;
+    set f.code-bytes = n;
+    set f.place = span.vm-addr;
+    put(borrow(is-leader), 0, true);
+    while(at < n) {
+      bind { r = read-one(buf, all, t, at); } {
+        push!(borrow(rows), r);
+        push!(borrow(places), at);
+        when(r.line < 0) {
+          push!(borrow(f.unread), make model::Unread { pc = at; word = objects::u32-le-within(buf, t.start + at); });
+        };
+        when(r.target >= 0) {
+          put(borrow(goes), at, r.target);
+          put(borrow(is-leader), r.target, true);
+        };
+        when(r.line >= 0 and does?(r, code::A-ADDRESS) and r.base < 0 and r.index < 0
+             and r.offset >= t.near + t.address and r.offset < t.near + t.address + n) {
+          push!(borrow(nears), r.offset - t.near - t.address);
+        };
+        set at = at + r.length;
+        when(r.line >= 0 and indirect?(c, r)) { set at = table-end!(buf, t, at, borrow(nears), borrow(is-leader)); };
+      };
+    };
+    for i in range(0, len(rows)) {
+      bind { r = rows[i]; pc = places[i]; } {
+        when(r.line >= 0) {
+          when(fresh or is-leader[pc]) {
+            put(borrow(block-at), pc, len(f.blocks));
+            push!(borrow(last-places), pc);
+            push!(borrow(f.blocks), make model::SimBlock {
+              first = len(f.insts); end = len(f.insts); succ0 = -1; succ1 = -1;
+              loop-depth = 0; loop-head = -1; cold = false; weight-x100 = 100;
+            });
+          };
+          add!(c, p, borrow(f), r, pc);
+          bind { b = len(f.blocks) - 1; var blk = f.blocks[b]; } {
+            set blk.end = len(f.insts);
+            put(borrow(f.blocks), b, blk);
+            put(borrow(last-places), b, pc);
+            set fresh = ends-block?(f.insts[blk.end - 1]);
+          };
+        };
+      };
+    };
+    for b in range(0, len(f.blocks)) {
+      bind {
+        var blk = f.blocks[b];
+        last = last-places[b];
+        si = f.insts[blk.end - 1];
+        to = if(goes[last] >= 0, block-at[goes[last]], -1);
+        on = if(b + 1 < len(f.blocks), b + 1, -1);
+      } {
+        choose {
+          model::has-flag?(si.flags, cpu::F-COND-BRANCH) => do { set blk.succ0 = on; set blk.succ1 = to; };
+          ends-block?(si) => set blk.succ0 = to;
+          else => set blk.succ0 = on;
+        };
+        put(borrow(f.blocks), b, blk);
+      };
+    };
+    set f.frame-reg = if(has-frame?(borrow(f)), 5, -1);
+    f;
+  };
+}
+
+fn indirect?(c: ref[cpu::Cpu], r: Read) -> bool {
+  bind { flags = c.classes[c.inst-classes[code::line-op(r.line)]].flags; } {
+    model::has-flag?(flags, cpu::F-INDIRECT) and not(model::has-flag?(flags, cpu::F-CALL));
+  };
+}
+
+# Whether what is after an instruction begins another block.
+fn ends-block?(si: model::SimInst) -> bool =
+  model::has-flag?(si.flags, cpu::F-BRANCH | cpu::F-STOP) and not(model::has-flag?(si.flags, cpu::F-CALL));
+
+# Whether rbp is what the frame is addressed by: it is made from the stack pointer.
+fn has-frame?(f: ref[model::SimFunc]) -> bool {
+  bind { var found = false; } {
+    for i in range(0, len(f.insts)) {
+      when(f.insts[i].d0 == 5 and f.insts[i].sum-from == model::REG-SP) { set found = true; };
+    };
+    found;
+  };
+}

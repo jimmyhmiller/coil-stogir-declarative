@@ -1,0 +1,271 @@
+;;; The `.opcodes` language: the instructions of x86-64 as its manuals list them, for
+;;; reading machine code (sim/decode-x64.pass).
+;;;
+;;;   add    01 /r          (mod rm, r)          sets
+;;;   add    83 /0          (mod rm, i8)         sets adds
+;;;   mov    B8 +r          (def o, iv)
+;;;   jcc    0F 80 +cc      (j32)                on-cond
+;;;   addsd  F2 0F 58 /r    (mod x, xm:64)
+;;;   vfmadd vex 66 0F 38 A9 /r (mod x, vx, xm)
+;;;
+;;; A line is a name, which several may have; the bytes: a prefix that is part of the
+;;; opcode (66, F2, F3), the table it is in (0F, 0F 38, 0F 3A) and the opcode, with `/r`
+;;; if a byte of operands follows, `/0` to `/7` if that says which instruction it is,
+;;; `+r` if the opcode's low bits are a register and `+cc` if its low four are a
+;;; condition; the operands; and what else it does.
+;;;
+;;; An operand is written (`def`), read and written (`mod`) or read. `r`, `rm` and `o` are
+;;; general registers, or for `rm` memory; `x` and `xm` the same for vector registers; `m`
+;;; is memory and no register, `rs` and `xs` a register and no memory, so that two lines can
+;;; have one opcode; `vr` and `vx` are the register a `vex` prefix has. `i8`,
+;;; `i16`, `i32` are numbers, `iz` one as wide as the instruction but not over 32 bits, and
+;;; `iv` one as wide as it. `j8` and `j32` are how far a jump goes. `rax` to `rdi` are
+;;; those. `:16` is how many bits of it there are; otherwise as many as the instruction
+;;; is wide, or 128 of a vector register.
+;;;
+;;; `sets`: it writes the flags; `sets-most`: but not the carry; `sets-carry`: only that.
+;;; `on-cond`: it reads the flags its condition is of; `on-carry`: the carry. `wide`: it is
+;;; of 64 bits without a prefix that says so. `moves`: with memory it is a load or a store
+;;; and nothing besides. `address`: it makes the address of its memory operand, and does not
+;;; go there; `untouched`: nor does this make it, or read a register that
+;;; is there instead. `copy`: a whole register is as the other
+;;; was. `adds`, `takes`: the register is as it was with the number added, or taken away.
+;;; `sign`: what it loads it extends by its sign. `one`: it shifts by one.
+;;; `crosses`: what it reads of a general register goes to the vector registers first, which
+;;; is a part of its own. `push`, `pop`, `leave`: what it does to the stack, besides what its class says.
+(module lang.opcodes)
+(import "coil.meta" :use [expansion-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "lang.text" :as t)
+
+(defstruct Operand [(kind i64) (access i64) (bits i64)])
+(defstruct Line
+  [(name i64) (line i64) (vex bool) (prefix i64) (table i64) (code i64) (digit i64) (span i64)
+   (modrm bool) (form i64) (attributes i64) (operands (ArrayList Operand))])
+(defstruct Opcodes [(names (ArrayList String)) (lines (ArrayList Line))])
+
+;;; Number `i` is KINDS' ith word; those from `rax` on are the registers themselves.
+(const KINDS "none r rm rs o x xm xs m vr vx i8 i16 i32 iz iv j8 j32 rax rcx rdx rbx rsp rbp rsi rdi")
+(const ATTRIBUTES "sets sets-most sets-carry on-cond on-carry wide moves address untouched copy adds takes push pop leave sign one crosses")
+;;; Whether the byte of operands can say memory, or only that, or only a register.
+(const EITHER 0)
+(const MEMORY 1)
+(const REGISTER 2)
+(defn form-of [(operands (ArrayList Operand))] (-> i64)
+  (let [(mut form) EITHER]
+    (for [o operands]
+      (cond (= (.kind o) (word-number KINDS "m")) (set! form MEMORY)
+            (or (= (.kind o) (word-number KINDS "rs")) (= (.kind o) (word-number KINDS "xs"))) (set! form REGISTER)
+            :else (do)))
+    form))
+;;; What of an instruction an `alias` of a `.uarch` can ask: how wide it is, its condition,
+;;; what its index is shifted by, whether it has an index, an offset, a base, memory, and
+;;; the same register twice; whether it has the prefix that locks, and is `one`.
+(const FIELDS "width cond scale index disp base mem same lock one")
+
+;;; Which word of `words` `name` is, or -1.
+(defn word-number [(words String) (name String)] (-> i64)
+  (let [(mut found) -1
+        (mut start) 0
+        (mut count) 0]
+    (for [i (range 0 (+ (len words) 1))]
+      (when (or (= i (len words)) (= (get words i) #\space))
+        (when (= (sub words start i) name) (set! found count))
+        (set! count (+ count 1))
+        (set! start (+ i 1))))
+    found))
+
+(defn field-number [(name String)] (-> i64) (word-number FIELDS name))
+
+(defn starts-byte? [(c (mut t/Cur))] (-> bool)
+  (let [tok (t/peek (mut c))]
+    (and (or (= (.kind tok) t/T-NUM) (= (.kind tok) t/T-IDENT))
+         (>= (t/hex-value (get (.text tok) 0)) 0)
+         (not (t/at? (mut c) "def")))))
+
+;;; A byte as two hexadecimal digits, which the lexer may have taken for a number and a name.
+(defn byte! [(c (mut t/Cur))] (-> i64)
+  (let [tok (t/advance! (mut c))
+        text (if (and (= (len (.text tok)) 1) (.glued (t/peek (mut c))))
+                 (t/cat2 (.text tok) (.text (t/advance! (mut c))))
+                 (.text tok))]
+    (when (or (!= (len text) 2) (or (< (t/hex-value (get text 0)) 0) (< (t/hex-value (get text 1)) 0)))
+      (t/die (mut c) tok (t/cat2 "expected a byte as two digits, found " text)))
+    (+ (* 16 (t/hex-value (get text 0))) (t/hex-value (get text 1)))))
+
+(defn operand! [(c (mut t/Cur))] (-> Operand)
+  (let [access (cond (t/accept! (mut c) "def") 1 (t/accept! (mut c) "mod") 3 :else 2)
+        tok (t/peek (mut c))
+        kind (word-number KINDS (t/name! (mut c) "an operand"))]
+    (when (< kind 1) (t/die (mut c) tok (t/cat2 "no operand is called " (.text tok))))
+    (Operand :kind kind :access access
+             :bits (if (t/accept! (mut c) ":") (cast i64 (t/num! (mut c) "how many bits")) 0))))
+
+(defn parse [(src String) (path String)] (-> Opcodes)
+  (let [(mut c) (t/cursor src path)
+        (mut names) (ArrayList::new [String] (expansion-allocator))
+        (mut lines) (ArrayList::new [Line] (expansion-allocator))]
+    (push! (mut names) "")
+    (while (not (t/eof? (mut c)))
+      (let [tok (t/peek (mut c))
+            (mut name) (t/name! (mut c) "an instruction's name")
+            (mut number) (t/index-of names name)
+            vex (t/accept! (mut c) "vex")
+            (mut bytes) (ArrayList::new [i64] (expansion-allocator))
+            (mut prefix) 0
+            (mut table) 0
+            (mut digit) -1
+            (mut span) 1
+            (mut modrm) false
+            (mut attributes) 0
+            (mut operands) (ArrayList::new [Operand] (expansion-allocator))
+            (mut at) 0]
+        (unless (.first tok) (t/die (mut c) tok "an instruction begins its line"))
+        (when (< number 0)
+          (set! number (len names))
+          (push! (mut names) name))
+        (while (starts-byte? (mut c)) (push! (mut bytes) (byte! (mut c))))
+        (when (and (> (len bytes) 1) (or (= (get bytes 0) 0x66) (or (= (get bytes 0) 0xF2) (= (get bytes 0) 0xF3))))
+          (set! prefix (get bytes 0))
+          (set! at 1))
+        (when (and (> (- (len bytes) at) 1) (= (get bytes at) 0x0F))
+          (set! table 1)
+          (set! at (+ at 1))
+          (when (and (> (- (len bytes) at) 1) (or (= (get bytes at) 0x38) (= (get bytes at) 0x3A)))
+            (set! table (if (= (get bytes at) 0x38) 2 3))
+            (set! at (+ at 1))))
+        (when (!= (- (len bytes) at) 1) (t/die (mut c) tok "expected one byte of opcode, after its prefix and its table"))
+        (when (t/accept! (mut c) "/")
+          (set! modrm true)
+          (unless (t/accept! (mut c) "r")
+            (set! digit (cast i64 (t/num! (mut c) "r, or a digit to 7")))
+            (when (> digit 7) (t/die (mut c) tok "the digit is at most 7"))))
+        (when (t/accept! (mut c) "+")
+          (set! span (if (t/accept! (mut c) "r") 8 (do (t/expect! (mut c) "cc") 16))))
+        (t/expect! (mut c) "(")
+        (unless (t/accept! (mut c) ")")
+          (let [(mut more) true]
+            (while more
+              (push! (mut operands) (operand! (mut c)))
+              (set! more (t/accept! (mut c) ","))))
+          (t/expect! (mut c) ")"))
+        (when (> (len operands) 5) (t/die (mut c) tok "at most 5 operands"))
+        (while (not (t/at-line-start? (mut c)))
+          (let [word (t/peek (mut c))
+                which (word-number ATTRIBUTES (t/name! (mut c) "what it does"))]
+            (when (< which 0) (t/die (mut c) word (t/cat2 "no instruction does " (.text word))))
+            (set! attributes (| attributes (<< 1 which)))))
+        (let [made (Line :name number :line (.line tok) :vex vex :prefix prefix :table table :code (get bytes at)
+                         :digit digit :form (form-of operands) :span span :modrm modrm :attributes attributes :operands operands)]
+          (for [other lines]
+            (when (and (and (= (.vex other) vex) (= (.prefix other) prefix)) (= (.table other) table))
+              ; A line for one opcode is before one that has it among its eight.
+              (when (and (and (= (.span other) span) (< (.code other) (+ (.code made) span)) (< (.code made) (+ (.code other) (.span other))))
+                         (and (or (= digit (.digit other)) (or (< digit 0) (< (.digit other) 0)))
+                              (or (= (.form made) (.form other)) (or (= (.form made) EITHER) (= (.form other) EITHER)))))
+                (t/die (mut c) tok (t/cat2 "the same opcode as on line " (t/int-text (.line other)))))
+              (when (and (= (.code other) (.code made)) (!= (.modrm other) modrm))
+                (t/die (mut c) tok (t/cat2 "one has a byte of operands and the other not, as on line " (t/int-text (.line other)))))))
+          (push! (mut lines) made))))
+    (Opcodes :names names :lines lines)))
+
+(defn names-of [(src String) (path String)] (-> (ArrayList String)) (.names (parse src path)))
+
+(defn table! [(o (mut t/Out)) (name String) (values (ArrayList i64))] (-> void)
+  (do (t/emit! (mut o) (t/cat3 "(def " name " ["))
+      (for [v values] (t/emit! (mut o) (t/cat2 " " (t/int-text v))))
+      (t/line! (mut o) "])")))
+
+;;; `PREFIXword` for each of `words`, the number it has, or that bit.
+(defn numbers! [(o (mut t/Out)) (prefix String) (words String) (bit bool)] (-> void)
+  (let [(mut start) 0
+        (mut count) 0]
+    (for [i (range 0 (+ (len words) 1))]
+      (when (or (= i (len words)) (= (get words i) #\space))
+        (t/line! (mut o) (t/cat4 "(const " prefix (t/upper (sub words start i))
+                                 (t/cat3 " " (t/int-text (if bit (<< 1 count) count)) ")")))
+        (set! count (+ count 1))
+        (set! start (+ i 1))))
+    (t/line! (mut o) (t/cat4 "(const " prefix "COUNT " (t/cat2 (t/int-text count) ")")))))
+
+(defn module-text [(src String) (path String)] (-> String)
+  (let [all (parse src path)
+        lines (.lines all)
+        (mut o) (t/out-new)
+        (mut names) (ArrayList::new [i64] (expansion-allocator))
+        (mut prefixes) (ArrayList::new [i64] (expansion-allocator))
+        (mut digits) (ArrayList::new [i64] (expansion-allocator))
+        (mut spans) (ArrayList::new [i64] (expansion-allocator))
+        (mut forms) (ArrayList::new [i64] (expansion-allocator))
+        (mut modrms) (ArrayList::new [i64] (expansion-allocator))
+        (mut attributes) (ArrayList::new [i64] (expansion-allocator))
+        (mut kinds) (ArrayList::new [i64] (expansion-allocator))
+        (mut accesses) (ArrayList::new [i64] (expansion-allocator))
+        (mut bits) (ArrayList::new [i64] (expansion-allocator))
+        (mut firsts) (ArrayList::new [i64] (expansion-allocator))
+        (mut nexts) (ArrayList::new [i64] (expansion-allocator))]
+    (numbers! (mut o) "K-" KINDS false)
+    (numbers! (mut o) "A-" ATTRIBUTES true)
+    (numbers! (mut o) "FIELD-" FIELDS false)
+    (t/line! (mut o) "(const DEF 1)")
+    (t/line! (mut o) "(const USE 2)")
+    (for [entry lines]
+      (push! (mut names) (.name entry))
+      (push! (mut prefixes) (.prefix entry))
+      (push! (mut digits) (.digit entry))
+      (push! (mut spans) (.span entry))
+      (push! (mut forms) (.form entry))
+      (push! (mut modrms) (if (.modrm entry) 1 0))
+      (push! (mut attributes) (.attributes entry))
+      (for [i (range 0 5)]
+        (let [there (< i (len (.operands entry)))]
+          (push! (mut kinds) (if there (.kind (get (.operands entry) i)) 0))
+          (push! (mut accesses) (if there (.access (get (.operands entry) i)) 0))
+          (push! (mut bits) (if there (.bits (get (.operands entry) i)) 0)))))
+    ; The lines of each opcode, as a list: by whether it has a `vex` prefix, its table and its
+    ; byte; and for each such line and byte the next. A line with several bytes has
+    ; a link for each, so links are numbered apart from lines.
+    (for [_ (range 0 2048)] (push! (mut firsts) -1))
+    (let [(mut link-lines) (ArrayList::new [i64] (expansion-allocator))]
+      (for [i (range 0 (len lines))]
+        (let [entry (get lines i)]
+          (for [k (range 0 (.span entry))]
+            (let [at (+ (* 256 (+ (.table entry) (if (.vex entry) 4 0))) (+ (.code entry) k))]
+              (push! (mut link-lines) i)
+              (push! (mut nexts) (get firsts at))
+              (set! (mut firsts) at (- (len nexts) 1))))))
+      (table! (mut o) "LINK-LINES" link-lines))
+    (table! (mut o) "FIRSTS" firsts)
+    (table! (mut o) "NEXTS" nexts)
+    (table! (mut o) "LINE-NAMES" names)
+    (table! (mut o) "LINE-PREFIXES" prefixes)
+    (table! (mut o) "LINE-DIGITS" digits)
+    (table! (mut o) "LINE-SPANS" spans)
+    (table! (mut o) "LINE-FORMS" forms)
+    (table! (mut o) "LINE-MODRMS" modrms)
+    (table! (mut o) "LINE-ATTRIBUTES" attributes)
+    (table! (mut o) "OPERAND-KINDS" kinds)
+    (table! (mut o) "OPERAND-ACCESSES" accesses)
+    (table! (mut o) "OPERAND-BITS" bits)
+    (t/line! (mut o) (t/cat3 "(const INST-COUNT " (t/int-text (- (len (.names all)) 1)) ")"))
+    (t/emit! (mut o) "(def INST-NAMES [")
+    (for [name (.names all)] (t/emit! (mut o) (t/cat3 " \"" name "\"")))
+    (t/line! (mut o) "])")
+    (t/line! (mut o) "(defn inst-name [(op i64)] (-> String) (get INST-NAMES op))")
+    (t/line! (mut o) ";;; The links of the lines for a byte of a table, and what each line says.")
+    (t/line! (mut o) "(defn first-link [(vex bool) (table i64) (code i64)] (-> i64) (get FIRSTS (+ (* 256 (+ table (if vex 4 0))) code)))")
+    (t/line! (mut o) "(defn next-link [(link i64)] (-> i64) (get NEXTS link))")
+    (t/line! (mut o) "(defn link-line [(link i64)] (-> i64) (get LINK-LINES link))")
+    (t/line! (mut o) "(defn line-op [(at i64)] (-> i64) (get LINE-NAMES at))")
+    (t/line! (mut o) "(defn line-prefix [(at i64)] (-> i64) (get LINE-PREFIXES at))")
+    (t/line! (mut o) "(defn line-digit [(at i64)] (-> i64) (get LINE-DIGITS at))")
+    (t/line! (mut o) "(defn line-span [(at i64)] (-> i64) (get LINE-SPANS at))")
+    (t/line! (mut o) "(const FORM-MEMORY 1)")
+    (t/line! (mut o) "(const FORM-REGISTER 2)")
+    (t/line! (mut o) "(defn line-form [(at i64)] (-> i64) (get LINE-FORMS at))")
+    (t/line! (mut o) "(defn line-modrm? [(at i64)] (-> bool) (= (get LINE-MODRMS at) 1))")
+    (t/line! (mut o) "(defn line-does? [(at i64) (attribute i64)] (-> bool) (!= (& (get LINE-ATTRIBUTES at) attribute) 0))")
+    (t/line! (mut o) "(defn operand-kind [(at i64) (i i64)] (-> i64) (get OPERAND-KINDS (+ (* at 5) i)))")
+    (t/line! (mut o) "(defn operand-access [(at i64) (i i64)] (-> i64) (get OPERAND-ACCESSES (+ (* at 5) i)))")
+    (t/line! (mut o) "(defn operand-bits [(at i64) (i i64)] (-> i64) (get OPERAND-BITS (+ (* at 5) i)))")
+    (t/text-of (mut o))))

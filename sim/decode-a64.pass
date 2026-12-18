@@ -1,13 +1,82 @@
 # AArch64 machine code as `model::SimFunc`s: its words, read by the encodings of the
-# `.isa` files (m2::decode), and the blocks they make; and what functions a Mach-O
-# object file has.
+# `.isa` files (code::decode), and the blocks they make.
 library
 use "native-backend.a64.target" as isa;
-use "native-backend.a64.m2" as m2;
+use "native-backend.a64.reads" as code;
+use "native-backend.sim.cpu" as cpu;
 use "native-backend.sim.model" as model;
 
 # A word of a table of distances, with its sign.
 fn distance-of(w: u32) -> i64 = (as[i64](w) << 32) >> 32;
+
+# A row's register, - (number + 1), as the model numbers them. Register 31 is the
+# stack pointer where `stack` says so, and otherwise zero, which nothing waits for.
+fn reg-of(raw: i64, stack: bool) -> i64 =
+  let r = -1 - raw in if(raw >= 0 or r >= 64 or (r == model::REG-SP and not(stack)), model::REG-NONE, r);
+
+# The `k`th register after `r`, in its class: after v31 is v0.
+fn reg-after(r: i64, k: i64) -> i64 =
+  if(r < 0, model::REG-NONE, if(r >= model::REG-FP0, model::REG-FP0 + ((r - model::REG-FP0 + k) & 31), r + k));
+
+# What the model knows of an instruction, all of it from what the CPU's `.uarch`,
+# a64.reads and the two `.isa` files say: the one way an instruction is made, whoever has it.
+fn inst-of(c: ref[cpu::Cpu], row: code::Row, pc: i64, origin: i64) -> model::SimInst {
+  bind {
+    op = row.op;
+    args = make cpu::Args { a0 = row.a0; a1 = row.a1; a2 = row.a2; a3 = row.a3; a4 = row.a4; a5 = 0; a6 = 0; a7 = 0; a8 = 0; a9 = 0; };
+    cls = cpu::class-of(c, op, args);
+    flags = c.classes[cls].flags;
+    base-at = code::base-arg(op);
+    index-at = code::index-arg(op);
+    fwd-at = if(c.classes[cls].forward-from >= 0, c.forward-args[op], -1);
+    var si = model::of-class(c, cls, pc, op);
+  } {
+    set si.bytes = 4;
+    set si.origin = origin;
+    set si.mem-off = if(code::offset-known?(op), code::row-offset(row), model::OFF-UNKNOWN);
+    set si.mem-size = code::row-bytes(row);
+    set si.narrow = code::row-narrow?(row);
+    set si.mem-step = if(code::step-known?(op), code::row-step(row), model::OFF-UNKNOWN);
+    for i in range(0, 5) {
+      bind { kind = code::inst-kind(op, i); } {
+        when(kind == code::K-DEF or kind == code::K-USE or kind == code::K-MOD) {
+          bind { r = reg-of(code::row-arg(row, i), code::stack-arg?(op, i)); } {
+            choose {
+              i == base-at => do {
+                set si.mem-base = r;
+                when(model::has-flag?(flags, cpu::F-WRITEBACK-RN)) { model::add-def(borrow(si), r); };
+              };
+              i == index-at => set si.mem-index = r;
+              i == fwd-at => do {
+                when(kind != code::K-DEF) { set si.fwd-reg = r; };
+                when(kind != code::K-USE) { model::add-def(borrow(si), r); };
+              };
+              else => for k in range(0, code::run-length(op, i)) {
+                when(kind != code::K-DEF) { model::add-use(borrow(si), reg-after(r, k)); };
+                when(kind != code::K-USE) { model::add-def(borrow(si), reg-after(r, k)); };
+              };
+            };
+            when(i == code::sum-arg(op)) {
+              set si.sum-from = r;
+              set si.sum-add = code::row-sum(row);
+            };
+          };
+        };
+      };
+    };
+    when(model::has-flag?(flags, cpu::F-MOVE)) {
+      set si.sum-from = si.u0;
+      set si.sum-add = 0;
+    };
+    when(model::has-flag?(flags, cpu::F-READS-FLAGS)) {
+      if(fwd-at == cpu::FLAGS-ARG, set si.fwd-reg = model::REG-NZCV, model::add-use(borrow(si), model::REG-NZCV));
+    };
+    when(model::has-flag?(flags, cpu::F-WRITES-FLAGS)) { model::add-def(borrow(si), model::REG-NZCV); };
+    # The link register.
+    when(model::has-flag?(flags, cpu::F-CALL)) { model::add-def(borrow(si), 30); };
+    si;
+  };
+}
 
 # Which words are of tables. A switch goes by a table after its `br`, whose address an
 # `adr` before makes; an entry is how far what it goes to is from the table's start, or,
@@ -15,7 +84,7 @@ fn distance-of(w: u32) -> i64 = (as[i64](w) << 32) >> 32;
 # A table ends where a branch goes, or with what cannot be an entry: no instruction can
 # be taken for one, as the words from 0 up and down to which a function's distances come
 # are none. What the entries go to begins a block.
-fn mark-tables!(rows: ref[list[m2::Row]], words: ref[list[u32]], is-leader: ref[list[bool]], is-data: ref[list[bool]]) -> void {
+fn mark-tables!(rows: ref[list[code::Row]], words: ref[list[u32]], is-leader: ref[list[bool]], is-data: ref[list[bool]]) -> void {
   bind { n = len(words); } {
     for i in range(0, n) {
       when(rows[i].op == isa::ADDRESS-AHEAD) {
@@ -55,7 +124,7 @@ fn mark-tables!(rows: ref[list[m2::Row]], words: ref[list[u32]], is-leader: ref[
 # Build a `model::SimFunc` (with reconstructed basic blocks & CFG edges) from a
 # flat sequence of 32-bit AArch64 instruction words. The words that no encoding
 # matches are in its `unread`.
-fn decode-words(name: String, words: ref[list[u32]]) -> model::SimFunc {
+fn decode-words(c: ref[cpu::Cpu], name: String, words: ref[list[u32]]) -> model::SimFunc {
   bind {
     var n = len(words);
     var f = invoke model::SimFunc.new();
@@ -64,8 +133,9 @@ fn decode-words(name: String, words: ref[list[u32]]) -> model::SimFunc {
     while(n > 0 and words[n - 1] == typed[u32](0)) { set n = n - 1; };
     set f.name = name;
     set f.code-bytes = n * 4;
+    set f.frame-reg = 29;
     bind {
-      var rows = list[m2::Row];
+      var rows = list[code::Row];
       var is-leader = repeat[bool](len(words) + 1, false);
       var is-data = repeat[bool](len(words) + 1, false);
       # The word each goes to, or -1: also for a branch out of the function, which a
@@ -77,12 +147,12 @@ fn decode-words(name: String, words: ref[list[u32]]) -> model::SimFunc {
       put(borrow(is-leader), 0, true);
       for i in range(0, len(words)) {
         bind {
-          row = m2::decode(words[i]);
-          label = m2::label-arg(row.op);
+          row = code::decode(words[i]);
+          label = code::label-arg(row.op);
         } {
           push!(borrow(rows), row);
           when(i < n and label >= 0) {
-            bind { to = i + m2::row-arg(row, label) / 4; } {
+            bind { to = i + code::row-arg(row, label) / 4; } {
               when(to >= 0 and to < n and to != i) {
                 put(borrow(goes), i, to);
                 put(borrow(is-leader), to, true);
@@ -117,7 +187,7 @@ fn decode-words(name: String, words: ref[list[u32]]) -> model::SimFunc {
                 });
               };
               bind {
-                si = model::inst-of(rows[i], i * 4, 0);
+                si = inst-of(c, rows[i], i * 4, 0);
                 bi = len(f.blocks) - 1;
                 var blk = f.blocks[bi];
               } {
@@ -139,7 +209,7 @@ fn decode-words(name: String, words: ref[list[u32]]) -> model::SimFunc {
           on = if(bi + 1 < len(f.blocks), bi + 1, -1);
         } {
           choose {
-            model::has-flag?(si.flags, m2::F-COND-BRANCH) => do {
+            model::has-flag?(si.flags, cpu::F-COND-BRANCH) => do {
               set blk.succ0 = on;
               set blk.succ1 = to;
             };
@@ -157,223 +227,4 @@ fn decode-words(name: String, words: ref[list[u32]]) -> model::SimFunc {
 
 # Whether what is after an instruction begins another block.
 fn ends-block?(si: model::SimInst) -> bool =
-  model::has-flag?(si.flags, m2::F-BRANCH) or si.cls == m2::CLASS-TRAP;
-
-# ---- Little-endian readers for Mach-O 64-bit object files ----
-
-fn u16-le(buf: ref[list[u8]], off: i64) -> i64 =
-  as[i64](buf[off]) | (as[i64](buf[off + 1]) << 8);
-
-fn u32-le(buf: ref[list[u8]], off: i64) -> u32 =
-  as[u32](buf[off])
-  | (as[u32](buf[off + 1]) << typed[u32](8))
-  | (as[u32](buf[off + 2]) << typed[u32](16))
-  | (as[u32](buf[off + 3]) << typed[u32](24));
-
-fn u64-le(buf: ref[list[u8]], off: i64) -> i64 =
-  as[i64](u32-le(buf, off)) | (as[i64](u32-le(buf, off + 4)) << 32);
-
-fn is-text-sect?(buf: ref[list[u8]], off: i64) -> bool =
-  buf[off] == typed[u8](95) and buf[off + 1] == typed[u8](95)
-  and buf[off + 2] == typed[u8](116) and buf[off + 3] == typed[u8](101)
-  and buf[off + 4] == typed[u8](120) and buf[off + 5] == typed[u8](116)
-  and buf[off + 6] == typed[u8](0);
-
-record ObjSym {
-  str-off: i64;
-  addr: i64;
-  ext: bool;
-}
-
-record ObjFuncSpan {
-  str-off: i64;
-  vm-addr: i64;
-  byte-off: i64;
-  byte-len: i64;
-}
-
-record MachOIndex {
-  valid: bool;
-  text-off: i64;
-  text-size: i64;
-  text-addr: i64;
-  stroff: i64;
-  strsize: i64;
-  funcs: list[ObjFuncSpan];
-}
-
-construct MachOIndex.new();
-release MachOIndex as macho-index-free!(m);
-
-# Parse a 64-bit ARM64 Mach-O relocatable object (`.o`) byte buffer and index
-# every function in `__TEXT,__text`.
-fn index-macho(buf: ref[list[u8]]) -> MachOIndex {
-  bind {
-    var out = invoke MachOIndex.new();
-    n = len(buf);
-  } {
-    when(n >= 32 and u32-le(buf, 0) == typed[u32](0xfeedfacf)) {
-      bind {
-        ncmds = as[i64](u32-le(buf, 16));
-        var off = 32;
-        var text-sect-idx = -1;
-        var sect-counter = 0;
-        var symoff = 0;
-        var nsyms = 0;
-      } {
-        for _ in range(0, ncmds) {
-          when(off + 8 <= n) {
-            bind {
-              cmd = as[i64](u32-le(buf, off));
-              cmdsize = as[i64](u32-le(buf, off + 4));
-            } {
-              # LC_SEGMENT_64 = 0x19
-              when(cmd == 25 and off + 72 <= n) {
-                bind { nsects = as[i64](u32-le(buf, off + 64)); } {
-                  for s in range(0, nsects) {
-                    bind { soff = off + 72 + s * 80; } {
-                      set sect-counter = sect-counter + 1;
-                      when(soff + 80 <= n and is-text-sect?(buf, soff)) {
-                        set text-sect-idx = sect-counter;
-                        set out.text-addr = u64-le(buf, soff + 32);
-                        set out.text-size = u64-le(buf, soff + 40);
-                        set out.text-off = as[i64](u32-le(buf, soff + 48));
-                      };
-                    };
-                  };
-                };
-              };
-              # LC_SYMTAB = 0x02
-              when(cmd == 2 and off + 24 <= n) {
-                set symoff = as[i64](u32-le(buf, off + 8));
-                set nsyms = as[i64](u32-le(buf, off + 12));
-                set out.stroff = as[i64](u32-le(buf, off + 16));
-                set out.strsize = as[i64](u32-le(buf, off + 20));
-              };
-              set off = off + cmdsize;
-            };
-          };
-        };
-        when(text-sect-idx > 0 and out.text-size > 0 and out.text-off + out.text-size <= n) {
-          set out.valid = true;
-          bind { var syms = list[ObjSym]; } {
-            for i in range(0, nsyms) {
-              bind { eoff = symoff + i * 16; } {
-                when(eoff + 16 <= n) {
-                  bind {
-                    strx = as[i64](u32-le(buf, eoff));
-                    ntype = as[i64](buf[eoff + 4]);
-                    nsect = as[i64](buf[eoff + 5]);
-                    nval = u64-le(buf, eoff + 8);
-                    is-stab = (ntype & 0xe0) != 0;
-                    is-sect = (ntype & 0x0e) == 0x0e;
-                    is-ext = (ntype & 1) != 0;
-                  } {
-                    when(not(is-stab) and is-sect and nsect == text-sect-idx and strx > 0
-                         and nval >= out.text-addr and nval < out.text-addr + out.text-size) {
-                      # Filter out linker temporary labels starting with 'l' or 'L' followed by non-ident or 'ltmp'
-                      bind {
-                        first-ch = if(out.stroff + strx < n, as[i64](buf[out.stroff + strx]), 0);
-                        second-ch = if(out.stroff + strx + 1 < n, as[i64](buf[out.stroff + strx + 1]), 0);
-                        is-ltmp = (first-ch == 108 and second-ch == 116) or (first-ch == 76 and second-ch == 116);
-                      } {
-                        when(not(is-ltmp)) {
-                          push!(borrow(syms), make ObjSym {
-                            str-off = out.stroff + strx;
-                            addr = nval;
-                            ext = is-ext;
-                          });
-                        };
-                      };
-                    };
-                  };
-                };
-              };
-            };
-            # Insertion sort symbols by address (stable, fast for typical .o symbol counts)
-            for i in range(1, len(syms)) {
-              bind {
-                key = syms[i];
-                var j = i - 1;
-              } {
-                while(j >= 0 and syms[j].addr > key.addr) {
-                  put(borrow(syms), j + 1, syms[j]);
-                  set j = j - 1;
-                };
-                put(borrow(syms), j + 1, key);
-              };
-            };
-            # Deduplicate symbols at identical addresses (prefer external symbol)
-            bind { var uniq = list[ObjSym]; } {
-              for i in range(0, len(syms)) {
-                bind { s = syms[i]; } {
-                  if(len(uniq) > 0 and uniq[len(uniq) - 1].addr == s.addr,
-                    when(s.ext and not(uniq[len(uniq) - 1].ext)) {
-                      put(borrow(uniq), len(uniq) - 1, s);
-                    },
-                    push!(borrow(uniq), s));
-                };
-              };
-              # Build function byte spans
-              for i in range(0, len(uniq)) {
-                bind {
-                  s = uniq[i];
-                  rel = s.addr - out.text-addr;
-                  end-rel = if(i + 1 < len(uniq), uniq[i + 1].addr - out.text-addr, out.text-size);
-                } {
-                  when(end-rel > rel) {
-                    push!(borrow(out.funcs), make ObjFuncSpan {
-                      str-off = s.str-off;
-                      vm-addr = s.addr;
-                      byte-off = out.text-off + rel;
-                      byte-len = end-rel - rel;
-                    });
-                  };
-                };
-              };
-            };
-          };
-        };
-      };
-    };
-    out;
-  };
-}
-
-# Binary-search the function span containing unslid virtual address `pc`.
-# Returns function index in `idx.funcs`, or -1 if outside `__text`.
-fn find-func-at(idx: ref[MachOIndex], pc: i64) -> i64 {
-  bind {
-    n = len(idx.funcs);
-    var lo = 0;
-    var hi = n - 1;
-    var found = -1;
-  } {
-    while(lo <= hi and found < 0) {
-      bind {
-        mid = lo + (hi - lo) / 2;
-        sp = idx.funcs[mid];
-      } {
-        choose {
-          pc < sp.vm-addr => set hi = mid - 1;
-          pc >= sp.vm-addr + sp.byte-len => set lo = mid + 1;
-          else => set found = mid;
-        };
-      };
-    };
-    found;
-  };
-}
-
-# Extract instruction words for function span `span` from object buffer `buf`.
-fn extract-words(buf: ref[list[u8]], span: ObjFuncSpan) -> list[u32] {
-  bind {
-    n = span.byte-len / 4;
-    var words = list[u32];
-  } {
-    for i in range(0, n) {
-      push!(borrow(words), u32-le(buf, span.byte-off + i * 4));
-    };
-    words;
-  };
-}
+  model::has-flag?(si.flags, cpu::F-BRANCH | cpu::F-STOP);

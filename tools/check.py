@@ -22,8 +22,10 @@ COIL and run:
   - machine: an `.abi`, `.layout` or `.isa` that leaves out where a result is
     written, whose definitions an image goes by, what a name begins with or what
     is between functions, refused with a located error;
-  - simulator, on a Mac: the cost model (targets/a64/m2.uarch) has a cost for
-    every instruction of a64.isa, without which the simulator does not compile;
+  - simulator: the cost models (targets/a64/m2.uarch, targets/x64/zen5.uarch) have
+    a cost for every instruction that the simulator reads, without which it does
+    not compile; and every instruction of a64.isa and x64.isa is read as what it
+    was written as;
   - variadic, results, passing: calls, several results, arguments;
   - cir-interp, direct: CIR's reference interpreter (made from cir.ops), and
     hand-built functions compiled straight from CIR;
@@ -206,11 +208,12 @@ def check_simulator(coil: str) -> None:
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode != 0:
         fail(f"the simulator does not compile:\n{result.stdout[-3000:]}")
-    result = subprocess.run([coil, "run", "read-back.coil"], cwd=SOURCES / "tests",
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if result.returncode != 0:
-        fail(f"the simulator reads instructions as others:\n{result.stdout[-3000:]}")
-    print("ok   simulator: every AArch64 instruction has a cost, and is read as what it was written as")
+    for test in ("read-back.coil", "read-back-x64.coil"):
+        result = subprocess.run([coil, "run", test], cwd=SOURCES / "tests",
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode != 0:
+            fail(f"the simulator reads instructions as others:\n{result.stdout[-3000:]}")
+    print("ok   simulator: every instruction of AArch64 and x86-64 has a cost, and is read as what it was written as")
 
 
 def main() -> int:
@@ -230,8 +233,7 @@ def main() -> int:
     check_library_boundary(coil, work)
     check_translate_boundary(coil, work)
     check_machine_boundary(coil, work)
-    if host[0] == "darwin":
-        check_simulator(coil)
+    check_simulator(coil)
 
     def build(name: str, *, backend: str | None = None, level: int = 1) -> Path:
         exe = work / (name if backend is None else f"{name}-{backend}-O{level}")

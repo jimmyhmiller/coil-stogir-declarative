@@ -1,4 +1,6 @@
-;;; Unified CLI for the AArch64 out-of-order cost-model simulator and Mach profiler.
+;;; Unified CLI for the out-of-order cost-model simulator and the Mach profiler. Objects
+;;; and programs are Mach-O or ELF, of AArch64 or x86-64; `--cpu` is what they run on, and
+;;; otherwise what `cpu-of` has for the architecture.
 ;;;
 ;;; Usage:
 ;;;   sim profile -o <out.sprof> [--hz <N>] [--hook <dylib>] [--top <N>] -- <cmd> [args...]
@@ -15,9 +17,13 @@
 (import "coil.fs" :as fs)
 (import "coil.time" :as time)
 (import "native-backend.a64.m2" :as m2)
+(import "native-backend.x64.zen5" :as zen5)
+(import "native-backend.sim.cpu" :as cpu)
 (import "native-backend.sim.model" :as model)
 (import "native-backend.sim.ooo" :as ooo)
-(import "native-backend.sim.decode-a64" :as dec)
+(import "native-backend.sim.objects" :as objects)
+(import "native-backend.sim.decode-a64" :as decode-a64)
+(import "native-backend.sim.decode-x64" :as decode-x64)
 (import "native-backend.sim.profile" :as prof)
 
 (extern cli-setenv :as "setenv" :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) i32] (-> i32))
@@ -59,6 +65,14 @@
         (for [i (range 0 (len s))] (push! (mut out) (get s i)))
         out))
     (Err [_] (panic "sim: cannot read file '{}'" path))))
+
+;;; The CPUs there are, each the module of a `.uarch`.
+(defn cpu-of [(name String) (arch i64)] (-> cpu/Cpu)
+  (cond (= name "m2") (m2/describe)
+        (= name "zen5") (zen5/describe)
+        (and (= name "") (= arch cpu/ARCH-A64)) (m2/describe)
+        (and (= name "") (= arch cpu/ARCH-X64)) (zen5/describe)
+        :else (panic "sim: no CPU is called '{}': there are m2 and zen5" name)))
 
 (defn fmt-x100 [(v i64)] (-> String)
   (let [neg (< v 0)
@@ -104,7 +118,10 @@
           (let [(mut sb) (str/StringBuilder::new (malloc-allocator))]
             (str/format! (mut sb) "v{}" (- r 32))
             (finish! (mut sb)))
-        (= r 64) "nzcv"
+        (= r 64) "flags"
+        (= r model/REG-CARRY) "carry"
+        (= r model/REG-PART) "t0"
+        (= r model/REG-PART2) "t1"
         :else "?"))
 
 (defn contains-substr? [(hay String) (needle String)] (-> bool)
@@ -129,7 +146,7 @@
           (and (> (.loop-count r) 0) (< ipc 150)) "tight serial dep chain -> break recurrence / multi-acc"
           :else "latency-bound -> shorten critical chain (--timeline)")))
 
-(defn print-timeline [(f (mut model/SimFunc)) (header-blk i64)] (-> void)
+(defn print-timeline [(c (mut cpu/Cpu)) (f (mut model/SimFunc)) (header-blk i64)] (-> void)
   (let [(mut found) -1]
     (for [li (range 0 (len (.loops f)))]
       (when (= (.header (get (.loops f) li)) header-blk)
@@ -140,27 +157,31 @@
                           (let [(mut t) (ArrayList::new [i64] (malloc-allocator))]
                             (when (> (len (.blocks f)) 0) (push! (mut t) 0))
                             t))
-          rows (ooo/sim-loop-timeline (mut f) (mut trace))]
+          rows (ooo/sim-loop-timeline (mut c) (mut f) (mut trace))]
       (println "    --- Steady-state iteration timeline ({} ops) ---" (len rows))
       (println "      {:>4}  {:<18} {:>3} {:>3}  {:<4} <- {:<4} {:<4}  {:>4} {:>4} {:>4} {:>4}  {:<4}  {}"
                "PC" "Class" "Uop" "Lat" "Dst" "Src0" "Src1" "Disp" "Rdy" "Iss" "Done" "Port" "Flags")
       (for [i (range 0 (len rows))]
         (let [r (get rows i)
-              pname (if (>= (.port r) 0) (m2/port-name (.port r)) "-")
+              pname (if (>= (.port r) 0) (get (.port-names c) (.port r)) "-")
               tag (cond (and (.critical r) (.fused r)) "CRIT+FUSED"
                         (.critical r) "CRIT"
                         (.fused r) "FUSED"
                         :else "")]
           (println "      {:>4x}  {:<18} {:>3} {:>3}  {:<4} <- {:<4} {:<4}  {:>4} {:>4} {:>4} {:>4}  {:<4}  {}"
-                   (.pc r) (m2/class-name (.cls r)) (.uops r) (.latency r)
+                   (.pc r) (.name (get (.classes c) (.cls r))) (.uops r) (.latency r)
                    (reg-name (.d0 r)) (reg-name (.u0 r)) (reg-name (.u1 r))
                    (.dispatch r) (.ready r) (.issue r) (.done r) pname tag))))))
 
-;;; A function of an object, read. Each word of it that is no instruction the model
-;;; knows is said and counted in `unread`: what is made of them is for `all-read!`.
-(defn read-function [(bytes (mut (ArrayList u8))) (span dec/ObjFuncSpan) (name String) (unread (mut i64))] (-> model/SimFunc)
-  (let [(mut words) (dec/extract-words (mut bytes) span)
-        f (dec/decode-words name (mut words))]
+;;; A function of an object, read. What of it is no instruction the model knows is said
+;;; and counted in `unread`: what is made of them is for `all-read!`.
+(defn read-function [(c (mut cpu/Cpu)) (bytes (mut (ArrayList u8))) (idx (mut objects/Objects)) (at i64) (name String) (unread (mut i64))] (-> model/SimFunc)
+  (let [span (get (.funcs idx) at)
+        f (cond (= (.arch idx) cpu/ARCH-A64)
+                  (let [(mut words) (objects/words-of (mut bytes) span)]
+                    (decode-a64/decode-words (mut c) name (mut words)))
+                (= (.arch idx) cpu/ARCH-X64) (decode-x64/decode-function (mut c) name (mut bytes) (mut idx) span)
+                :else (panic "sim: no decoder for this architecture"))]
     (for [u (.unread f)]
       (println "sim: {} + {:#x}: {:08x} is no instruction the model knows" name (.pc u) (.word u))
       (set! unread (+ unread 1)))
@@ -169,12 +190,20 @@
 ;;; Stops if any word was not read: a cost that leaves some out is not one.
 (defn all-read! [(path String) (unread i64)] (-> void)
   (when (> unread 0)
-    (panic "sim: {} words of '{}' cannot be read, so it has no cost. Each needs an encoding in targets/a64/others.isa and a class in targets/a64/m2.uarch" unread path)))
+    (panic "sim: {} instructions of '{}' cannot be read, so it has no cost. Each needs an encoding (targets/a64/others.isa, targets/x64/x64.opcodes) and a class in the .uarch of each CPU" unread path)))
+
+;;; The CPU an object is simulated for: that of the same architecture, whatever it is called.
+(defn cpu-for [(name String) (idx objects/Objects) (path String)] (-> cpu/Cpu)
+  (do
+    (unless (.valid idx) (panic "sim: '{}' is not a 64-bit Mach-O or ELF file with code for AArch64 or x86-64" path))
+    (let [c (cpu-of name (.arch idx))]
+      (when (!= (.arch c) (.arch idx)) (panic "sim: '{}' is not code for the CPU '{}'" path name))
+      c)))
 
 ;;; One function, every word of which must be read.
-(defn read-whole-function [(bytes (mut (ArrayList u8))) (span dec/ObjFuncSpan) (name String)] (-> model/SimFunc)
+(defn read-whole-function [(c (mut cpu/Cpu)) (bytes (mut (ArrayList u8))) (idx (mut objects/Objects)) (at i64) (name String)] (-> model/SimFunc)
   (let [(mut unread) 0
-        f (read-function (mut bytes) span name (mut unread))]
+        f (read-function (mut c) (mut bytes) (mut idx) at name (mut unread))]
     (all-read! name unread)
     f))
 
@@ -195,7 +224,7 @@
                        bin-override
                        (slice-from-buf pbytes (.exe-path-off hdr) (.exe-path-len hdr)))
           (mut ebytes) (read-file-bytes exe-path)
-          (mut eidx) (dec/index-macho (mut ebytes))
+          (mut eidx) (objects/index-object (mut ebytes))
           (mut ps) (prof/attribute-profile (mut pbytes) (mut eidx))
           (mut wmap) (HashMap::new [String i64] (malloc-allocator))]
       (for [i (range 0 (len (.funcs ps)))]
@@ -208,12 +237,12 @@
                                :interval-us (.interval-us ps)
                                :weights wmap)]
         (prof/profile-summary-free! (mut ps))
-        (dec/macho-index-free! (mut eidx))
+        (objects/objects-free! (mut eidx))
         res))))
 
 ;;; ---- Subcommand: analyze <run.sprof> (Goal 2: optimize the program itself) ----
 
-(defn print-analyze [(prof-path String) (bin-override String) (filter String) (top-n i64)
+(defn print-analyze [(cpu-name String) (prof-path String) (bin-override String) (filter String) (top-n i64)
                      (show-timeline bool) (mispredict-pct i64)] (-> i64)
   (let [t0 (time/Instant::now)
         (mut pbytes) (read-file-bytes prof-path)
@@ -224,15 +253,14 @@
                        bin-override
                        (slice-from-buf pbytes (.exe-path-off hdr) (.exe-path-len hdr)))
           (mut ebytes) (read-file-bytes exe-path)
-          (mut eidx) (dec/index-macho (mut ebytes))
+          (mut eidx) (objects/index-object (mut ebytes))
+          (mut c) (cpu-for cpu-name eidx exe-path)
           (mut ps) (prof/attribute-profile (mut pbytes) (mut eidx))
           ms (/ (time/Duration::as-nanos (time/Instant::elapsed t0)) 1000000)
           hz (if (> (.interval-us ps) 0) (/ 1000000 (.interval-us ps)) 0)
           tot (.total-samples ps)
           in-exe (.in-exe-samples ps)]
-      (unless (.valid eidx)
-        (panic "sim: cannot index Mach-O binary '{}'" exe-path))
-      (println "=== Profile-Guided Program & Microarchitecture Analysis (Apple M2 Avalanche) ===")
+      (println "=== Profile-Guided Program & Microarchitecture Analysis ({}) ===" (.name c))
       (println "Profile: {}  ({} on-CPU samples @ {} Hz, {} in binary, parsed in {} ms)"
                prof-path tot hz in-exe ms)
       (println "Binary:  {}  ({} symbols)" exe-path (len (.funcs eidx)))
@@ -246,9 +274,8 @@
             (let [fh (get (.funcs ps) i)
                   nm (cstr-from-buf ebytes (.str-off fh))]
               (when (and (contains-substr? nm filter) (or (> (.excl fh) 0) (> (len filter) 0)))
-                (let [span (get (.funcs eidx) (.func-idx fh))
-                      (mut f) (read-whole-function (mut ebytes) span nm)
-                      (mut rep) (ooo/sim-func (mut f) mispredict-pct)
+                (let [(mut f) (read-whole-function (mut c) (mut ebytes) (mut eidx) (.func-idx fh) nm)
+                      (mut rep) (ooo/sim-func (mut c) (mut f) mispredict-pct)
                       loop-hits (prof/loop-sample-counts (mut f) (mut rep) (mut ps) (.func-idx fh))
                       spills (+ (.spill-loads rep) (.spill-stores rep))]
                   (set! shown (+ shown 1))
@@ -294,10 +321,10 @@
                         (let [hdr-b (if (>= hot-li 0)
                                         (.header (get (.loops rep) hot-li))
                                         (if (> (len (.loops rep)) 0) (.header (get (.loops rep) 0)) 0))]
-                          (print-timeline (mut f) hdr-b))))
+                          (print-timeline (mut c) (mut f) hdr-b))))
                   (model/sim-func-free! (mut f))))))))
       (prof/profile-summary-free! (mut ps))
-      (dec/macho-index-free! (mut eidx))))
+      (objects/objects-free! (mut eidx))))
   0)
 
 ;;; ---- Subcommand: profile -o <out.sprof> [--hz N] -- <cmd> [args...] ----
@@ -319,7 +346,7 @@
                       (str/format! (mut sb) "{}/libstogir_prof.dylib" dir)
                       (finish! (mut sb))))))))))
 
-(defn run-profile [(out-path String) (hz i64) (hook-path String) (top-n i64) (show-timeline bool)
+(defn run-profile [(cpu-name String) (out-path String) (hz i64) (hook-path String) (top-n i64) (show-timeline bool)
                    (cmd-argv (ArrayList String))] (-> i64)
   (if (= (len cmd-argv) 0)
       (do
@@ -351,50 +378,48 @@
                         (println "")
                         (println "[stogir-sim profile: target finished in {} ms, saved {}]" ms out-path)
                         (println "")
-                        (print-analyze out-path "" "" top-n show-timeline 5)))))))))
+                        (print-analyze cpu-name out-path "" "" top-n show-timeline 5)))))))))
 
 ;;; ---- Subcommand: inspect & diff ----
 
-(defn simulate-object [(path String) (filter String) (mispredict-pct i64)] (-> (ArrayList ooo/FuncReport))
+(defn simulate-object [(cpu-name String) (path String) (filter String) (mispredict-pct i64)] (-> (ArrayList ooo/FuncReport))
   (let [(mut bytes) (read-file-bytes path)
-        (mut idx) (dec/index-macho (mut bytes))
+        (mut idx) (objects/index-object (mut bytes))
         (mut unread) 0
+        (mut c) (cpu-for cpu-name idx path)
         (mut reports) (ArrayList::new [ooo/FuncReport] (malloc-allocator))]
-    (unless (.valid idx)
-      (panic "sim: '{}' is not a valid 64-bit Mach-O object with __text" path))
     (for [i (range 0 (len (.funcs idx)))]
       (let [span (get (.funcs idx) i)
             name (cstr-from-buf bytes (.str-off span))]
         (when (contains-substr? name filter)
-          (let [(mut f) (read-function (mut bytes) span name (mut unread))]
+          (let [(mut f) (read-function (mut c) (mut bytes) (mut idx) i name (mut unread))]
             (when (= (len (.unread f)) 0)
-              (push! (mut reports) (ooo/sim-func (mut f) mispredict-pct)))
+              (push! (mut reports) (ooo/sim-func (mut c) (mut f) mispredict-pct)))
             (model/sim-func-free! (mut f))))))
     (all-read! path unread)
-    (dec/macho-index-free! (mut idx))
+    (objects/objects-free! (mut idx))
     reports))
 
-(defn print-inspect [(path String) (filter String) (show-timeline bool) (mispredict-pct i64)] (-> i64)
+(defn print-inspect [(cpu-name String) (path String) (filter String) (show-timeline bool) (mispredict-pct i64)] (-> i64)
   (let [t0 (time/Instant::now)
         (mut bytes) (read-file-bytes path)
-        (mut idx) (dec/index-macho (mut bytes))
+        (mut idx) (objects/index-object (mut bytes))
         (mut unread) 0
+        (mut c) (cpu-for cpu-name idx path)
         (mut reports) (ArrayList::new [ooo/FuncReport] (malloc-allocator))
         (mut matched-spans) (ArrayList::new [i64] (malloc-allocator))]
-    (unless (.valid idx)
-      (panic "sim: '{}' is not a valid 64-bit Mach-O object with __text" path))
     (for [i (range 0 (len (.funcs idx)))]
       (let [span (get (.funcs idx) i)
             name (cstr-from-buf bytes (.str-off span))]
         (when (contains-substr? name filter)
-          (let [(mut f) (read-function (mut bytes) span name (mut unread))]
+          (let [(mut f) (read-function (mut c) (mut bytes) (mut idx) i name (mut unread))]
             (when (= (len (.unread f)) 0)
-              (push! (mut reports) (ooo/sim-func (mut f) mispredict-pct))
+              (push! (mut reports) (ooo/sim-func (mut c) (mut f) mispredict-pct))
               (push! (mut matched-spans) i))
             (model/sim-func-free! (mut f))))))
     (all-read! path unread)
     (let [ms (/ (time/Duration::as-nanos (time/Instant::elapsed t0)) 1000000)]
-      (println "=== AArch64 Cost Model Simulator (Apple M2 Avalanche) ===")
+      (println "=== Cost Model Simulator ({}) ===" (.name c))
       (println "Object: {}  ({} functions simulated in {} ms, branch mispredict={}%)"
                path (len reports) ms mispredict-pct)
       (println "")
@@ -449,22 +474,56 @@
                              (per-iteration (+ (+ (.stall-rob m) (.stall-lq m)) (.stall-sq m)))
                              (ooo/bottleneck-name (.bottleneck m)))
                     (print "      ports:")
-                    (for [p (range 0 m2/PORT-COUNT)]
+                    (for [p (range 0 (.port-count (.limits c)))]
                       (let [busy (get (.port-busy m) p)]
                         (when (> busy 0)
-                          (print " {}={}" (m2/port-name p) (per-iteration busy)))))
+                          (print " {}={}" (get (.port-names c) p) (per-iteration busy)))))
                     (println "")))
                 (when show-timeline
-                  (let [span (get (.funcs idx) (get matched-spans i))
-                        (mut f) (read-whole-function (mut bytes) span (.name r))]
+                  (let [(mut f) (read-whole-function (mut c) (mut bytes) (mut idx) (get matched-spans i) (.name r))]
                     (model/analyze-cfg! (mut f))
-                    (print-timeline (mut f) hot-hdr)
+                    (print-timeline (mut c) (mut f) hot-hdr)
                     (model/sim-func-free! (mut f))))))))
         (println "--------------------------------------------------------------------------------------------------------")
         (println "Aggregate ({} funcs, {} B): total={} cy  (core={}, branch={}, call={})"
                  (len reports) sum-bytes
                  (fmt-x100 sum-total) (fmt-x100 sum-core) (fmt-x100 sum-br) (fmt-x100 sum-call))))
-    (dec/macho-index-free! (mut idx))
+    (objects/objects-free! (mut idx))
+    0))
+
+;;; ---- Subcommand: loops: a line of each loop for other programs to read: the function,
+;;; cycles and operations each time round, what holds it up, its first block, how deep it
+;;; is and how many instructions it has ----
+
+(defn print-loops [(cpu-name String) (path String) (filter String)] (-> i64)
+  (do
+    (for [r (simulate-object cpu-name path filter 0)]
+      (for [lp (.loops r)]
+        (println "{}\t{}\t{}\t{}\t{}\t{}\t{}" (.name r) (fmt-x100 (.cycles-x100 (.metrics lp))) (fmt-x100 (.uops-x100 (.metrics lp)))
+                 (ooo/bottleneck-name (.bottleneck (.metrics lp))) (.header lp) (.depth lp) (.inst-count lp))))
+    0))
+
+;;; ---- Subcommand: list: what each instruction is read as, for looking at the decoder ----
+
+(defn print-list [(cpu-name String) (path String) (filter String)] (-> i64)
+  (let [(mut bytes) (read-file-bytes path)
+        (mut idx) (objects/index-object (mut bytes))
+        (mut unread) 0
+        (mut c) (cpu-for cpu-name idx path)]
+    (for [i (range 0 (len (.funcs idx)))]
+      (let [name (cstr-from-buf bytes (.str-off (get (.funcs idx) i)))]
+        (when (contains-substr? name filter)
+          (let [(mut f) (read-function (mut c) (mut bytes) (mut idx) i name (mut unread))]
+            (println "{}:" name)
+            (for [x (.insts f)]
+              (print "{:>6x} {:>2} {:<16} {} {} {} <- {} {} {}" (.pc x) (.bytes x) (.name (get (.classes c) (.cls x)))
+                     (reg-name (.d0 x)) (reg-name (.d1 x)) (reg-name (.d2 x)) (reg-name (.u0 x)) (reg-name (.u1 x)) (reg-name (.u2 x)))
+              (when (> (.mem-size x) 0)
+                (print "  [{} {}<<{} {}]:{}" (reg-name (.mem-base x)) (reg-name (.mem-index x)) (.mem-scale x) (.mem-off x) (.mem-size x)))
+              (when (>= (.sum-from x) 0) (print "  = {} {}" (reg-name (.sum-from x)) (.sum-add x)))
+              (println ""))
+            (model/sim-func-free! (mut f))))))
+    (all-read! path unread)
     0))
 
 (defstruct DiffRow
@@ -482,7 +541,7 @@
    (base-bn i64)
    (var-bn i64)])
 
-(defn print-diff [(base-path String) (var-path String) (prof-path String) (bin-override String)
+(defn print-diff [(cpu-name String) (base-path String) (var-path String) (prof-path String) (bin-override String)
                   (filter String) (top-n i64) (sort-pct bool) (slower-only bool) (mispredict-pct i64)] (-> i64)
   (let [t0 (time/Instant::now)
         has-prof (> (len prof-path) 0)
@@ -490,8 +549,8 @@
                      (load-profile-weights prof-path bin-override)
                      (LoadedWeights :total-in-exe 0 :total-samples 0 :interval-us 0
                                     :weights (HashMap::new [String i64] (malloc-allocator))))
-        base-reps (simulate-object base-path filter mispredict-pct)
-        var-reps (simulate-object var-path filter mispredict-pct)
+        base-reps (simulate-object cpu-name base-path filter mispredict-pct)
+        var-reps (simulate-object cpu-name var-path filter mispredict-pct)
         (mut by-name) (HashMap::new [String i64] (malloc-allocator))
         (mut rows) (ArrayList::new [DiffRow] (malloc-allocator))]
     (for [i (range 0 (len base-reps))]
@@ -573,7 +632,7 @@
       (let [ms (/ (time/Duration::as-nanos (time/Instant::elapsed t0)) 1000000)
             matched (+ (+ faster slower) same)
             limit (if (< top-n (len rows)) top-n (len rows))]
-        (println "=== AArch64 Cost Model Diff (Apple M2 Avalanche, {} ms) ===" ms)
+        (println "=== Cost Model Diff ({} ms) ===" ms)
         (println "Base:    {}" base-path)
         (println "Variant: {}" var-path)
         (when has-prof
@@ -630,7 +689,10 @@
   (println "  sim profile -o <out.sprof> [--hz <N>] [--hook <dylib>] [--top <N>] [--timeline] -- <cmd> [args...]")
   (println "  sim analyze <run.sprof> [--bin <exe>] [--fn <substr>] [--top <N>] [--timeline] [--mispredict <pct>]")
   (println "  sim inspect <obj.o|exe> [--fn <substr>] [--timeline] [--mispredict <pct>]")
+  (println "  sim loops <obj.o|exe> [--fn <substr>]")
+  (println "  sim list <obj.o|exe> [--fn <substr>]")
   (println "  sim diff <base.o> <variant.o> [--profile <run.sprof>] [--bin <exe>] [--fn <substr>] [--top <N>] [--sort abs|pct] [--slower] [--mispredict <pct>]")
+  (println "  all but profile: [--cpu m2|zen5], otherwise the one there is for the architecture")
   1)
 
 (defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
@@ -639,6 +701,7 @@
         (print-usage)
         (let [cmd (argv-str argv 1)
               (mut filter) ""
+              (mut cpu-name) ""
               (mut prof-path) ""
               (mut bin-override) ""
               (mut out-path) "/tmp/stogir.sprof"
@@ -661,6 +724,8 @@
                       (do (set! in-cmd true) (set! i (+ i 1)))
                     (and (= a "--fn") (< (+ i 1) n))
                       (do (set! filter (argv-str argv (+ i 1))) (set! i (+ i 2)))
+                    (and (= a "--cpu") (< (+ i 1) n))
+                      (do (set! cpu-name (argv-str argv (+ i 1))) (set! i (+ i 2)))
                     (and (or (= a "--profile") (= a "-p")) (< (+ i 1) n))
                       (do (set! prof-path (argv-str argv (+ i 1))) (set! i (+ i 2)))
                     (and (= a "--bin") (< (+ i 1) n))
@@ -693,12 +758,16 @@
                     :else
                       (do (push! (mut pos) a) (set! i (+ i 1))))))
           (cond (= cmd "profile")
-                  (run-profile out-path hz (find-hook-dylib hook-override (argv-str argv 0)) top-n show-timeline cmd-args)
+                  (run-profile cpu-name out-path hz (find-hook-dylib hook-override (argv-str argv 0)) top-n show-timeline cmd-args)
                 (= cmd "analyze")
-                  (if (< (len pos) 1) (print-usage) (print-analyze (get pos 0) bin-override filter top-n show-timeline mispredict))
+                  (if (< (len pos) 1) (print-usage) (print-analyze cpu-name (get pos 0) bin-override filter top-n show-timeline mispredict))
                 (= cmd "inspect")
-                  (if (< (len pos) 1) (print-usage) (print-inspect (get pos 0) filter show-timeline mispredict))
+                  (if (< (len pos) 1) (print-usage) (print-inspect cpu-name (get pos 0) filter show-timeline mispredict))
+                (= cmd "loops")
+                  (if (< (len pos) 1) (print-usage) (print-loops cpu-name (get pos 0) filter))
+                (= cmd "list")
+                  (if (< (len pos) 1) (print-usage) (print-list cpu-name (get pos 0) filter))
                 (= cmd "diff")
-                  (if (< (len pos) 2) (print-usage) (print-diff (get pos 0) (get pos 1) prof-path bin-override filter top-n sort-pct slower-only mispredict))
+                  (if (< (len pos) 2) (print-usage) (print-diff cpu-name (get pos 0) (get pos 1) prof-path bin-override filter top-n sort-pct slower-only mispredict))
                 :else
                   (do (println "sim: unknown subcommand '{}'" cmd) (print-usage)))))))

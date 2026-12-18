@@ -1,11 +1,12 @@
-# Cycle-accurate out-of-order CPU simulator engine for AArch64.
+# Cycle-accurate out-of-order CPU simulator engine. What CPU it is comes as a value, a
+# `cpu::Cpu` that a `.uarch` file says, and what is run as `model::SimInst`s.
 # Uses FIFO ROB/LQ/SQ ring buffers, architectural register renaming (GPR, SP,
-# SIMD, NZCV), macro-op fusion, zero-cycle moves & zero idioms, ports given out at
+# vector, flags), macro-op fusion, zero-cycle moves & zero idioms, ports given out at
 # dispatch, and loads that take what a store before them wrote: where each address
 # is is followed through copies and sums, and what such a load waits for is as the
-# `forward-` and `bypass-` parameters of m2.uarch say.
+# `forward-` and `bypass-` parameters of the CPU say.
 library
-use "native-backend.a64.m2" as m2;
+use "native-backend.sim.cpu" as cpu;
 use "native-backend.sim.model" as model;
 
 # Bottleneck categories
@@ -145,6 +146,8 @@ record FuncReport {
 }
 
 record SimState {
+  # The CPU, in numbers.
+  lim: cpu::Limits;
   reg-ready: list[i64];
   reg-ver: list[i64];
   # What each register is: `reg-off` past the value numbered `reg-sym`; and whether
@@ -198,6 +201,18 @@ record SimState {
   wary: bool;
   # The cycle that what is dispatched next was fetched in, were fetch never held up.
   fetch-cycle: i64;
+  # The line of code that is being fetched, and how many instructions of it have been.
+  fetch-line-now: i64;
+  fetch-line-used: i64;
+  # Whether it is a line that a branch went into; and how many entries there have been of
+  # it, or since it.
+  fetch-landed: bool;
+  fetch-count: i64;
+  # When each register that can be written before what wrote it retires is free again.
+  int-retire: list[i64];
+  fp-retire: list[i64];
+  int-pos: i64;
+  fp-pos: i64;
   last-retire: i64;
   retire-used: i64;
   last-pc: i64;
@@ -223,6 +238,13 @@ record SimState {
 construct SimState.new();
 release SimState as sim-state-free!(s);
 
+fn state-of(c: ref[cpu::Cpu]) -> SimState {
+  bind { var s = invoke SimState.new(); } {
+    set s.lim = c.limits;
+    s;
+  };
+}
+
 fn max2(a: i64, b: i64) -> i64 = if(a > b, a, b);
 fn min2(a: i64, b: i64) -> i64 = if(a < b, a, b);
 fn abs-of(a: i64) -> i64 = max2(a, 0 - a);
@@ -241,18 +263,18 @@ fn reset-state!(s: ref[SimState]) -> void {
   fill!(borrow(s.reg-cls), model::REG-COUNT, -1);
   fill!(borrow(s.reg-copy), model::REG-COUNT, false);
   fill!(borrow(s.reg-narrow), model::REG-COUNT, false);
-  fill!(borrow(s.slot-base), m2::PARAM-BYPASS-SLOTS, -1);
-  fill!(borrow(s.slot-off), m2::PARAM-BYPASS-SLOTS, 0);
-  fill!(borrow(s.slot-load), m2::PARAM-BYPASS-SLOTS, 0);
+  fill!(borrow(s.slot-base), s.lim.bypass-slots, -1);
+  fill!(borrow(s.slot-off), s.lim.bypass-slots, 0);
+  fill!(borrow(s.slot-load), s.lim.bypass-slots, 0);
   set s.part-cycle = 0;
-  fill!(borrow(s.port-taken), m2::PORT-COUNT * PORT-CYCLES, -1);
-  fill!(borrow(s.port-waits), m2::PORT-COUNT, 0);
-  fill!(borrow(s.port-busy), m2::PORT-COUNT, 0);
-  fill!(borrow(s.rob-retire), m2::BUFFER-ROB, 0);
-  fill!(borrow(s.lq-retire), m2::BUFFER-LOAD-QUEUE, 0);
-  fill!(borrow(s.sq-retire), m2::BUFFER-STORE-QUEUE, 0);
+  fill!(borrow(s.port-taken), s.lim.port-count * PORT-CYCLES, -1);
+  fill!(borrow(s.port-waits), s.lim.port-count, 0);
+  fill!(borrow(s.port-busy), s.lim.port-count, 0);
+  fill!(borrow(s.rob-retire), s.lim.rob, 0);
+  fill!(borrow(s.lq-retire), s.lim.load-queue, 0);
+  fill!(borrow(s.sq-retire), s.lim.store-queue, 0);
   clear!(borrow(s.sb));
-  for _ in range(0, m2::BUFFER-STORE-QUEUE) {
+  for _ in range(0, s.lim.store-queue) {
     push!(borrow(s.sb), make StoreEntry { sym = 0; off = 0; size = 0; base = -1; ver = 0; seen-off = 0; found = false; named = false; data-ready = 0; loaded = false; fp = false; seq = 0; group = 0; made = 0; taken = false; });
   };
   set s.rob-pos = 0;
@@ -267,13 +289,21 @@ fn reset-state!(s: ref[SimState]) -> void {
   set s.kept-at = 0;
   set s.wary = false;
   set s.fetch-cycle = 0;
+  set s.fetch-line-now = FETCH-FROM-HERE;
+  set s.fetch-line-used = 0;
+  set s.fetch-landed = false;
+  set s.fetch-count = 0;
+  fill!(borrow(s.int-retire), s.lim.int-registers, 0);
+  fill!(borrow(s.fp-retire), s.lim.fp-registers, 0);
+  set s.int-pos = 0;
+  set s.fp-pos = 0;
   set s.last-retire = 0;
   set s.retire-used = 0;
   set s.last-pc = -1;
 }
 
 fn reset-counters!(s: ref[SimState]) -> void {
-  fill!(borrow(s.port-busy), m2::PORT-COUNT, 0);
+  fill!(borrow(s.port-busy), s.lim.port-count, 0);
   set s.m-uops = 0;
   set s.m-insts = 0;
   set s.m-fused = 0;
@@ -298,7 +328,7 @@ const PORT-CYCLES = 2048;
 fn dispatch-at!(s: ref[SimState], to: i64) -> void {
   when(to > s.dispatch-cycle) {
     for c in range(s.dispatch-cycle, min2(to, s.dispatch-cycle + PORT-CYCLES)) {
-      for p in range(0, m2::PORT-COUNT) {
+      for p in range(0, s.lim.port-count) {
         when(s.port-taken[p * PORT-CYCLES + c % PORT-CYCLES] == c) {
           put(borrow(s.port-waits), p, s.port-waits[p] - 1);
         };
@@ -317,8 +347,8 @@ fn next-group!(s: ref[SimState], at: i64, used: i64) -> void {
 
 # Starts the next group if this one is full: what did not fit is in the next.
 fn when-full!(s: ref[SimState]) -> void {
-  when(s.dispatch-used >= m2::WIDTH-RENAME) {
-    next-group!(s, 0, s.dispatch-used - m2::WIDTH-RENAME);
+  when(s.dispatch-used >= s.lim.rename) {
+    next-group!(s, 0, s.dispatch-used - s.lim.rename);
   };
 }
 
@@ -327,8 +357,52 @@ fn when-full!(s: ref[SimState]) -> void {
 # group has takes a cycle, and one of nine takes nine eighths.
 fn branch-taken!(s: ref[SimState]) -> void {
   when-full!(s);
-  set s.fetch-cycle = s.fetch-cycle + m2::PARAM-TAKEN-BRANCH-APART;
+  set s.fetch-cycle = s.fetch-cycle + s.lim.taken-branch-apart;
+  set s.fetch-line-now = FETCH-FROM-HERE;
   when(s.fetch-cycle > s.dispatch-cycle) { next-group!(s, s.fetch-cycle, 0); };
+}
+
+# That the next instruction fetched is one a branch went to.
+const FETCH-FROM-HERE = -2;
+
+# The instruction at `place` is fetched, for a CPU that has its code by entries of some
+# instructions of a line. Those of the line that a branch went into are `fetch-again`
+# cycles after each other, `fetch-entries` at a time; those of what is after it come as
+# many every cycle, of whatever lines.
+fn fetched!(s: ref[SimState], place: i64) -> void {
+  when(s.lim.fetch-entry > 0) {
+    bind {
+      line = place / s.lim.fetch-line;
+      lands = s.fetch-line-now == FETCH-FROM-HERE;
+      crosses = not(lands) and line != s.fetch-line-now;
+    } {
+      when(lands) { set s.fetch-landed = true; };
+      when(crosses and s.fetch-landed) { set s.fetch-landed = false; set s.fetch-count = 0; };
+      when(lands or crosses) {
+        set s.fetch-line-now = line;
+        set s.fetch-line-used = 0;
+        when(lands) { set s.fetch-count = 0; };
+      };
+      when(s.fetch-line-used % s.lim.fetch-entry == 0) {
+        when(s.fetch-count % s.lim.fetch-entries == 0) {
+          set s.fetch-cycle = s.fetch-cycle + if(s.fetch-landed and s.fetch-count > 0, s.lim.fetch-again, 1);
+        };
+        set s.fetch-count = s.fetch-count + 1;
+      };
+      set s.fetch-line-used = s.fetch-line-used + 1;
+      when(s.fetch-cycle > s.dispatch-cycle + 1 or (s.fetch-cycle > s.dispatch-cycle and s.dispatch-used > 0)) {
+        next-group!(s, s.fetch-cycle, 0);
+      };
+    };
+  };
+}
+
+# Waits for a register to write, which is free again at `free`.
+fn wait-for-register!(s: ref[SimState], free: i64, measure: bool) -> void {
+  when(free > s.dispatch-cycle and not(s.roomy)) {
+    when(measure) { set s.m-stall-rob = s.m-stall-rob + (free - s.dispatch-cycle); };
+    dispatch-at!(s, free);
+  };
 }
 
 fn port-of?(mask: u64, p: i64) -> bool = (mask & (typed[u64](1) << as[u64](p))) != typed[u64](0);
@@ -340,10 +414,10 @@ fn draw-port!(s: ref[SimState], mask: u64, not-this: i64) -> i64 {
     var count = 0;
     var found = not-this;
   } {
-    for p in range(0, m2::PORT-COUNT) { when(port-of?(mask, p) and p != not-this) { set count = count + 1; }; };
+    for p in range(0, s.lim.port-count) { when(port-of?(mask, p) and p != not-this) { set count = count + 1; }; };
     set s.draw = (s.draw * 1103515245 + 12345) & 0x7fffffff;
     bind { var left = (s.draw >> 16) % max2(count, 1); } {
-      for p in range(0, m2::PORT-COUNT) {
+      for p in range(0, s.lim.port-count) {
         when(port-of?(mask, p) and p != not-this) {
           when(left == 0) { set found = p; };
           set left = left - 1;
@@ -354,12 +428,54 @@ fn draw-port!(s: ref[SimState], mask: u64, not-this: i64) -> i64 {
   };
 }
 
+# The first cycle from `from` that a port is free in, and for as many as it is kept.
+fn free-from(s: ref[SimState], port: i64, from: i64, occupancy: i64) -> i64 {
+  bind { var at = from; var free = 0; } {
+    while(free < occupancy) {
+      if(s.port-taken[port * PORT-CYCLES + (at + free) % PORT-CYCLES] == at + free,
+        do { set at = at + free + 1; set free = 0; },
+        set free = free + 1);
+    };
+    at;
+  };
+}
+
+# Of the ports of `mask` the one that is free first, and of those that fewest wait for: for
+# a CPU on which an instruction gets its port when it runs.
+fn first-free-port(s: ref[SimState], mask: u64, from: i64, occupancy: i64) -> i64 {
+  bind { var found = -1; var best = 0; } {
+    for p in range(0, s.lim.port-count) {
+      when(port-of?(mask, p)) {
+        bind { at = free-from(s, p, from, occupancy); } {
+          when(found < 0 or at < best or (at == best and s.port-waits[p] < s.port-waits[found])) {
+            set found = p;
+            set best = at;
+          };
+        };
+      };
+    };
+    found;
+  };
+}
+
+# The port of `mask` that an instruction gets when it is dispatched.
+fn choose-port!(s: ref[SimState], mask: u64) -> i64 {
+  bind { var port = draw-port!(s, mask, -1); } {
+    for _ in range(1, s.lim.port-looks) {
+      bind { other = draw-port!(s, mask, port); } {
+        when(s.port-waits[other] < s.port-waits[port]) { set port = other; };
+      };
+    };
+    port;
+  };
+}
+
 # Gives an instruction that can run at `ready` a port of `mask` and returns the cycle it
 # runs in. It gets its port when it is dispatched, before it is known when it can run:
 # so two that could have run at once may wait for one port while another is idle, and
 # several chains of instructions are slower side by side than any alone. Which port is as
-# if two of them were looked at and the one that fewer wait for were taken: that is what chains
-# of one to six, side by side or not, take on the machine, to a twentieth.
+# if `port-looks` of them were looked at and the one that fewest wait for were taken. With
+# `port-looks` 0 it gets its port when it can run, whichever is free.
 fn schedule-port!(s: ref[SimState], mask: u64, ready: i64, occupancy: i64, measure: bool) -> i64 {
   if(mask == typed[u64](0),
     do {
@@ -367,18 +483,10 @@ fn schedule-port!(s: ref[SimState], mask: u64, ready: i64, occupancy: i64, measu
       ready;
     },
     bind {
-      one = draw-port!(s, mask, -1);
-      other = draw-port!(s, mask, one);
-      port = if(s.port-waits[other] < s.port-waits[one], other, one);
-      var at = max2(ready, s.dispatch-cycle);
-      var free = 0;
+      from = max2(ready, s.dispatch-cycle);
+      port = if(s.lim.port-looks == 0, first-free-port(s, mask, from, occupancy), choose-port!(s, mask));
+      at = free-from(s, port, from, occupancy);
     } {
-      # The first cycles in a row that are free, as many as it keeps the port for.
-      while(free < occupancy) {
-        if(s.port-taken[port * PORT-CYCLES + (at + free) % PORT-CYCLES] == at + free,
-          do { set at = at + free + 1; set free = 0; },
-          set free = free + 1);
-      };
       dispatch-at!(s, at + occupancy - PORT-CYCLES + 1);
       for k in range(0, occupancy) {
         put(borrow(s.port-taken), port * PORT-CYCLES + (at + k) % PORT-CYCLES, at + k);
@@ -398,7 +506,7 @@ fn wait-for-queue!(s: ref[SimState], mask: u64, size: i64, measure: bool) -> voi
   bind { var full = true; } {
     while(full) {
       bind { var waits = 0; } {
-        for p in range(0, m2::PORT-COUNT) {
+        for p in range(0, s.lim.port-count) {
           when(port-of?(mask, p)) { set waits = waits + s.port-waits[p]; };
         };
         set full = waits >= size;
@@ -420,12 +528,12 @@ fn push-retire!(s: ref[SimState], done-cycle: i64, uops: i64) -> i64 {
       set s.retire-used = 0;
     };
     for _ in range(0, uops) {
-      when(s.retire-used >= m2::WIDTH-RETIRE) {
+      when(s.retire-used >= s.lim.retire) {
         set s.last-retire = s.last-retire + 1;
         set s.retire-used = 0;
       };
       put(borrow(s.rob-retire), s.rob-pos, s.last-retire);
-      set s.rob-pos = (s.rob-pos + 1) % m2::BUFFER-ROB;
+      set s.rob-pos = (s.rob-pos + 1) % s.lim.rob;
       set s.retire-used = s.retire-used + 1;
     };
     s.last-retire;
@@ -435,6 +543,10 @@ fn push-retire!(s: ref[SimState], done-cycle: i64, uops: i64) -> i64 {
 fn reg-ready-of(s: ref[SimState], r: i64) -> i64 =
   if(r >= 0 and r < model::REG-COUNT, s.reg-ready[r], 0);
 
+# When register `r` is there for `inst`, which may be sooner than for others.
+fn operand-ready(s: ref[SimState], inst: model::SimInst, r: i64) -> i64 =
+  if(inst.fwd-all and r >= 0 and s.reg-cls[r] == inst.fwd-from, s.reg-ready[r] - inst.fwd-sooner, reg-ready-of(s, r));
+
 # Whether the rename bypass keeps the place `off` past `base`, as it does from the first
 # time a load there gets what a store wrote until other loads have made it forget; and
 # that this is such a load.
@@ -443,8 +555,8 @@ fn keeps-slot!(s: ref[SimState], base: i64, off: i64) -> bool {
     var at = -1;
     var spare = -1;
   } {
-    for i in range(0, m2::PARAM-BYPASS-SLOTS) {
-      bind { live = s.slot-base[i] >= 0 and s.loads - s.slot-load[i] <= m2::PARAM-BYPASS-SLOT-LOADS; } {
+    for i in range(0, s.lim.bypass-slots) {
+      bind { live = s.slot-base[i] >= 0 and s.loads - s.slot-load[i] <= s.lim.bypass-slot-loads; } {
         when(live and s.slot-base[i] == base and s.slot-off[i] == off) { set at = i; };
         when(not(live)) { set spare = i; };
       };
@@ -461,8 +573,8 @@ fn keeps-slot!(s: ref[SimState], base: i64, off: i64) -> bool {
 
 # Whether an instruction reads or writes one integer register at an offset, or its low half.
 fn one-register?(inst: model::SimInst) -> bool =
-  (inst.mem-size == 8 or inst.mem-size == 4) and inst.mem-base >= 0 and inst.mem-off != model::OFF-UNKNOWN
-  and (inst.flags & (m2::F-PAIR | m2::F-FP | m2::F-ATOMIC | m2::F-WRITEBACK-RN)) == typed[u64](0);
+  (inst.mem-size == 8 or inst.mem-size == 4) and (inst.mem-base >= 0 or inst.mem-index >= 0) and inst.mem-off != model::OFF-UNKNOWN
+  and (inst.flags & (cpu::F-PAIR | cpu::F-FP | cpu::F-ATOMIC | cpu::F-WRITEBACK-RN)) == typed[u64](0);
 
 # The bytes of `size` from `off` that are among the `len` from `from`, a bit for each.
 fn bytes-in(off: i64, size: i64, from: i64, length: i64) -> u64 {
@@ -478,6 +590,32 @@ fn bytes-in(off: i64, size: i64, from: i64, length: i64) -> u64 {
   };
 }
 
+# Where an instruction reads or writes memory: `off` past the value numbered `sym`, or a
+# `sym` of 0 if that is not known. A base and an index are together a value of their own.
+record Place {
+  sym: i64;
+  off: i64;
+}
+const NO-BASE = 1099511627776;
+
+fn place-of(s: ref[SimState], inst: model::SimInst) -> Place {
+  bind {
+    base = inst.mem-base;
+    index = inst.mem-index;
+    var out = make Place { sym = 0; off = 0; };
+  } {
+    when(inst.mem-off != model::OFF-UNKNOWN and (index < 0 or inst.mem-scale >= 0)) {
+      set out.sym = if(base >= 0, s.reg-sym[base], NO-BASE);
+      set out.off = if(base >= 0, s.reg-off[base], 0) + inst.mem-off;
+      when(index >= 0) {
+        set out.sym = (out.sym * 1000003 + s.reg-sym[index] * 16 + inst.mem-scale) | 4611686018427387904;
+        set out.off = out.off + (s.reg-off[index] << inst.mem-scale);
+      };
+    };
+    out;
+  };
+}
+
 # A store the rename bypass could find goes into the store buffer at `at`. Of those in one
 # group it has the first ones and the last, and the rest are as other stores.
 fn keeps-store!(s: ref[SimState], at: i64) -> void {
@@ -485,7 +623,7 @@ fn keeps-store!(s: ref[SimState], at: i64) -> void {
     set s.kept-group = s.group;
     set s.kept-count = 0;
   };
-  when(s.kept-count >= m2::PARAM-BYPASS-GROUP-STORES) {
+  when(s.kept-count >= s.lim.bypass-group-stores) {
     bind { var last = s.sb[s.kept-at]; } {
       set last.found = false;
       put(borrow(s.sb), s.kept-at, last);
@@ -501,15 +639,15 @@ fn stale?(s: ref[SimState], inst: model::SimInst) -> bool {
   bind {
     base = inst.mem-base;
     off = s.reg-off[base] + inst.mem-off;
-    var scan = min2(s.sb-count, m2::BUFFER-STORE-QUEUE);
-    var idx = (s.sq-pos - 1 + m2::BUFFER-STORE-QUEUE) % m2::BUFFER-STORE-QUEUE;
+    var scan = min2(s.sb-count, s.lim.store-queue);
+    var idx = (s.sq-pos - 1 + s.lim.store-queue) % s.lim.store-queue;
     var written = false;
     var out = false;
   } {
     while(scan > 0) {
       bind { se = s.sb[idx]; } {
         choose {
-          s.seq - se.seq > m2::PARAM-BYPASS-REACH => do { set scan = 0; };
+          s.seq - se.seq > s.lim.bypass-reach => do { set scan = 0; };
           se.named and se.size == inst.mem-size and se.base == base and se.ver == s.reg-ver[base] and se.seen-off == inst.mem-off => do {
             set out = written and se.found and not(se.taken) and s.group != se.group;
             set scan = 0;
@@ -518,7 +656,7 @@ fn stale?(s: ref[SimState], inst: model::SimInst) -> bool {
           else => do {};
         };
       };
-      set idx = (idx - 1 + m2::BUFFER-STORE-QUEUE) % m2::BUFFER-STORE-QUEUE;
+      set idx = (idx - 1 + s.lim.store-queue) % s.lim.store-queue;
       set scan = scan - 1;
     };
     out;
@@ -531,21 +669,24 @@ fn forward!(s: ref[SimState], inst: model::SimInst, issue: i64, measure: bool) -
   bind {
     var out = make Forwarded { done = 0; free = false; loaded = true; stale = false; };
     base = inst.mem-base;
+    place = place-of(s, inst);
+    by-place = s.lim.bypass-any-base == 1;
   } {
-    when(base >= 0 and inst.mem-off != model::OFF-UNKNOWN) {
+    when(place.sym != 0) {
       bind {
-        sym = s.reg-sym[base];
-        off = s.reg-off[base] + inst.mem-off;
-        var want = bytes-in(off, inst.mem-size, off, inst.mem-size);
-        var scan = min2(s.sb-count, m2::BUFFER-STORE-QUEUE);
-        var idx = (s.sq-pos - 1 + m2::BUFFER-STORE-QUEUE) % m2::BUFFER-STORE-QUEUE;
+        sym = place.sym;
+        off = place.off;
+        all = bytes-in(off, inst.mem-size, off, inst.mem-size);
+        var want = all;
+        var scan = min2(s.sb-count, s.lim.store-queue);
+        var idx = (s.sq-pos - 1 + s.lim.store-queue) % s.lim.store-queue;
         var first = true;
         # Whether the last store to any of it was one that the rename bypass does not see.
         var first-other = false;
         # When the value is there, in hundredths of a cycle.
         var there = 0;
         # A half with its sign in the rest of the register is not what was stored.
-        one = one-register?(inst) and (inst.mem-size == 8 or inst.narrow);
+        one = one-register?(inst) and (inst.mem-size == 8 or inst.narrow or by-place);
       } {
         while(scan > 0 and want != typed[u64](0) and not(out.free)) {
           bind {
@@ -553,28 +694,30 @@ fn forward!(s: ref[SimState], inst: model::SimInst, issue: i64, measure: bool) -
             has = if(se.sym == sym, bytes-in(se.off, se.size, off, inst.mem-size) & want, typed[u64](0));
           } {
             when(has != typed[u64](0)) {
-              if(first and one and se.found and se.size == inst.mem-size and se.base == base and se.ver == s.reg-ver[base] and se.seen-off == inst.mem-off
+              if(first and one and if(by-place, se.named and has == all and se.off == off, se.found and se.size == inst.mem-size and se.base == base and se.ver == s.reg-ver[base] and se.seen-off == inst.mem-off
                  and keeps-slot!(s, base, inst.mem-off) and not(s.wary)
-                 and s.seq - se.seq <= m2::PARAM-BYPASS-REACH
-                 and not(se.taken) and (s.group != se.group or (s.seq == se.seq + 1 and se.made == se.group)),
+                 and s.seq - se.seq <= s.lim.bypass-reach
+                 and not(se.taken) and (s.group != se.group or (s.seq == se.seq + 1 and se.made == se.group))),
                 do {
                   set out.free = true;
-                  set out.done = se.data-ready;
+                  set out.done = se.data-ready + if(by-place and inst.mem-size == 4 and not(inst.narrow), s.lim.bypass-sign, 0);
                   set out.loaded = se.loaded;
                 },
-                when(issue <= se.data-ready) {
+                when(issue <= se.data-ready or s.lim.forward-always == 1) {
                   bind {
+                    fp = if(s.lim.forward-by-load == 1, model::has-flag?(inst.flags, cpu::F-FP), se.fp);
                     wait = choose {
-                      se.fp and se.loaded => m2::PARAM-FORWARD-WAIT-FP-LOADED;
-                      se.fp => m2::PARAM-FORWARD-WAIT-FP;
-                      se.loaded => m2::PARAM-FORWARD-WAIT-LOADED;
-                      else => m2::PARAM-FORWARD-WAIT;
+                      has != all and s.lim.forward-wait-parts > 0 => s.lim.forward-wait-parts;
+                      fp and se.loaded => s.lim.forward-wait-fp-loaded;
+                      fp => s.lim.forward-wait-fp;
+                      se.loaded => s.lim.forward-wait-loaded;
+                      else => s.lim.forward-wait;
                     };
                   } {
-                    set there = max2(there, se.data-ready * 100 + wait);
+                    set there = max2(there, max2(issue, se.data-ready) * 100 + wait);
                   };
                 });
-              when(first) { set first-other = not(se.named and se.size == inst.mem-size and se.base == base and se.ver == s.reg-ver[base] and se.seen-off == inst.mem-off); };
+              when(first and not(by-place)) { set first-other = not(se.named and se.size == inst.mem-size and se.base == base and se.ver == s.reg-ver[base] and se.seen-off == inst.mem-off); };
               when(s.seq == se.seq + 1) {
                 set se.taken = true;
                 put(borrow(s.sb), idx, se);
@@ -583,7 +726,7 @@ fn forward!(s: ref[SimState], inst: model::SimInst, issue: i64, measure: bool) -
               set want = want - has;
             };
           };
-          set idx = (idx - 1 + m2::BUFFER-STORE-QUEUE) % m2::BUFFER-STORE-QUEUE;
+          set idx = (idx - 1 + s.lim.store-queue) % s.lim.store-queue;
           set scan = scan - 1;
         };
         when(not(out.free) and there > 0) {
@@ -626,241 +769,258 @@ fn define!(s: ref[SimState], r: i64, ready: i64, cls: i64, loaded: bool, narrow:
 }
 
 # Simulate one instruction (optionally fused with `fused-br` if `has-fused` is true).
-fn step-inst!(s: ref[SimState], inst: model::SimInst, has-fused: bool, fused-br: model::SimInst, measure: bool) -> void {
+fn step-inst!(s: ref[SimState], inst: model::SimInst, has-fused: bool, fused-br: model::SimInst, fused-ports: u64, measure: bool) -> void {
   bind {
-    uops = if(has-fused, 1, inst.uops);
-    # Two that are run as one were fetched as two.
-    places = if(has-fused, 2, inst.uops);
+    uops = if(has-fused, inst.uops + fused-br.uops - 1, inst.uops);
+    places = if(has-fused, inst.uops + fused-br.uops - s.lim.fuse-saves, inst.uops);
     flags = if(has-fused, inst.flags | fused-br.flags, inst.flags);
-    ports = if(has-fused, m2::class-ports(m2::CLASS-BRANCH-COND), inst.ports);
+    ports = if(has-fused, fused-ports, inst.ports);
     lat = if(has-fused, inst.latency, inst.latency);
     divc = if(has-fused, 0, inst.div-cycles);
-    is-load = model::has-flag?(flags, m2::F-LOAD);
-    is-store = model::has-flag?(flags, m2::F-STORE);
-    is-copy = model::has-flag?(flags, m2::F-MOVE) and not(has-fused) and inst.u0 >= 0;
-    is-move = is-copy and not(s.reg-copy[inst.u0]);
-    queue = if(is-move, m2::Q-NONE, inst.queue);
-    is-zero = model::has-flag?(flags, m2::F-ZERO-IDIOM) and not(has-fused);
-    is-barrier = model::has-flag?(flags, m2::F-BARRIER);
-    is-call = model::has-flag?(flags, m2::F-CALL);
-    is-writeback = model::has-flag?(flags, m2::F-WRITEBACK-RN);
+    is-load = model::has-flag?(flags, cpu::F-LOAD);
+    is-store = model::has-flag?(flags, cpu::F-STORE);
+    is-copy = model::has-flag?(flags, cpu::F-MOVE) and not(has-fused) and inst.u0 >= 0;
+    is-move = is-copy and (s.lim.copy-of-copy == 1 or not(s.reg-copy[inst.u0]));
+    queue = if(is-move, cpu::Q-NONE, inst.queue);
+    is-zero = model::has-flag?(flags, cpu::F-ZERO-IDIOM) and not(has-fused);
+    is-barrier = model::has-flag?(flags, cpu::F-BARRIER);
+    is-call = model::has-flag?(flags, cpu::F-CALL);
+    is-writeback = model::has-flag?(flags, cpu::F-WRITEBACK-RN);
+    # Which registers what it writes first is one of: neither for what rename does by itself.
+    is-fp = (inst.d0 >= model::REG-FP0 and inst.d0 < model::REG-NZCV)
+            or (inst.d0 > model::REG-NZCV and (flags & (cpu::F-FP | cpu::F-SIMD)) != typed[u64](0));
+    takes-fp = inst.d0 >= 0 and is-fp and not(is-move) and not(is-zero) and s.lim.fp-registers > 0;
+    takes-int = inst.d0 >= 0 and not(is-fp) and not(is-move) and not(is-zero) and s.lim.int-registers > 0;
   } {
     when(measure) {
-      set s.m-insts = s.m-insts + if(has-fused, 2, 1);
+      set s.m-insts = s.m-insts + if(inst.first, 1, 0) + if(has-fused and fused-br.first, 1, 0);
       set s.m-uops = s.m-uops + uops;
       when(has-fused) { set s.m-fused = s.m-fused + 1; };
     };
-    when(uops > 0) {
-      # 1. Fetch/Decode/Rename width & ROB/LQ/SQ backpressure
-      when-full!(s);
-      choose {
-        s.roomy => do {};
-        queue == m2::Q-INT => wait-for-queue!(s, m2::GROUP-ALU, m2::BUFFER-INT-QUEUE, measure);
-        queue == m2::Q-FP => wait-for-queue!(s, m2::GROUP-FPU, m2::BUFFER-FP-QUEUE, measure);
-        queue == m2::Q-LSU => wait-for-queue!(s, m2::GROUP-LSU, m2::BUFFER-LSU-QUEUE, measure);
-        else => do {};
+    # 1. Fetch/Decode/Rename width & ROB/LQ/SQ backpressure
+    when(places > 0) { when-full!(s); };
+    choose {
+      s.roomy => do {};
+      queue == cpu::Q-INT => wait-for-queue!(s, s.lim.ports-alu, s.lim.int-queue, measure);
+      queue == cpu::Q-FP => wait-for-queue!(s, s.lim.ports-fpu, s.lim.fp-queue, measure);
+      queue == cpu::Q-LSU => wait-for-queue!(s, s.lim.ports-lsu, s.lim.lsu-queue, measure);
+      else => do {};
+    };
+    # ROB slot availability (FIFO)
+    bind { rob-free = s.rob-retire[s.rob-pos]; } {
+      when(rob-free > s.dispatch-cycle and not(s.roomy)) {
+        when(measure) { set s.m-stall-rob = s.m-stall-rob + (rob-free - s.dispatch-cycle); };
+        dispatch-at!(s, rob-free);
       };
-      # ROB slot availability (FIFO)
-      bind { rob-free = s.rob-retire[s.rob-pos]; } {
-        when(rob-free > s.dispatch-cycle and not(s.roomy)) {
-          when(measure) { set s.m-stall-rob = s.m-stall-rob + (rob-free - s.dispatch-cycle); };
-          dispatch-at!(s, rob-free);
+    };
+    when(is-load) {
+      bind { lq-free = s.lq-retire[s.lq-pos]; } {
+        when(lq-free > s.dispatch-cycle and not(s.roomy)) {
+          when(measure) { set s.m-stall-lq = s.m-stall-lq + (lq-free - s.dispatch-cycle); };
+          dispatch-at!(s, lq-free);
         };
       };
-      when(is-load) {
-        bind { lq-free = s.lq-retire[s.lq-pos]; } {
-          when(lq-free > s.dispatch-cycle and not(s.roomy)) {
-            when(measure) { set s.m-stall-lq = s.m-stall-lq + (lq-free - s.dispatch-cycle); };
-            dispatch-at!(s, lq-free);
-          };
+    };
+    when(is-store) {
+      bind { sq-free = s.sq-retire[s.sq-pos]; } {
+        when(sq-free > s.dispatch-cycle and not(s.roomy)) {
+          when(measure) { set s.m-stall-sq = s.m-stall-sq + (sq-free - s.dispatch-cycle); };
+          dispatch-at!(s, sq-free);
         };
       };
-      when(is-store) {
-        bind { sq-free = s.sq-retire[s.sq-pos]; } {
-          when(sq-free > s.dispatch-cycle and not(s.roomy)) {
-            when(measure) { set s.m-stall-sq = s.m-stall-sq + (sq-free - s.dispatch-cycle); };
-            dispatch-at!(s, sq-free);
-          };
-        };
-      };
-      set s.dispatch-used = s.dispatch-used + places;
-      set s.last-pc = inst.pc;
+    };
+    when(takes-int) { wait-for-register!(s, s.int-retire[s.int-pos], measure); };
+    when(takes-fp) { wait-for-register!(s, s.fp-retire[s.fp-pos], measure); };
+    set s.dispatch-used = s.dispatch-used + places;
+    set s.last-pc = inst.pc;
 
-      # 2. Compute operand readiness
+    # 2. Compute operand readiness
+    bind {
+      var ready = s.dispatch-cycle;
+      # What makes the address. A store runs when that is there, and is done when
+      # what it stores is; anything else waits for both.
+      var base-ready = max2(s.dispatch-cycle, reg-ready-of(s, inst.mem-base));
+      address-ready = max2(base-ready, reg-ready-of(s, inst.mem-index));
+      stores-only = is-store and not(is-load);
+    } {
+      when(not(is-zero)) {
+        set ready = max2(ready, operand-ready(s, inst, inst.u0));
+        set ready = max2(ready, operand-ready(s, inst, inst.u1));
+        set ready = max2(ready, operand-ready(s, inst, inst.u2));
+        set ready = max2(ready, operand-ready(s, inst, inst.u3));
+        set ready = max2(ready, operand-ready(s, inst, inst.u4));
+        when(inst.late-reg >= 0) { set ready = max2(ready, reg-ready-of(s, inst.late-reg) - inst.late-by); };
+        when(inst.fwd-reg >= 0) {
+          set ready = max2(ready, s.reg-ready[inst.fwd-reg] - if(s.reg-cls[inst.fwd-reg] == inst.fwd-from, inst.fwd-sooner, 0));
+        };
+        when(not(stores-only)) { set ready = max2(ready, address-ready); };
+      };
+      when(is-barrier) {
+        set ready = max2(ready, s.last-retire);
+      };
+
+      # 3. Execute: zero-idiom / zero-cycle move / normal port execution
       bind {
-        var ready = s.dispatch-cycle;
-        # What makes the address. A store runs when that is there, and is done when
-        # what it stores is; anything else waits for both.
-        var base-ready = max2(s.dispatch-cycle, reg-ready-of(s, inst.mem-base));
-        address-ready = max2(base-ready, reg-ready-of(s, inst.mem-index));
-        stores-only = is-store and not(is-load);
+        var exec-done = ready;
+        # When what it makes is there, which the rename bypass has before it is done.
+        var value-done = ready;
+        # Whether the store queue hears of the value ahead of time: what a load gives, or
+        # for an integer whatever takes a known time that is long enough.
+        var loaded = is-load or (inst.latency >= s.lim.forward-loaded-latency and inst.div-cycles == 0
+                                 and inst.d0 >= 0 and inst.d0 < model::REG-FP0);
+        var issue = ready;
+        var wb-done = base-ready + 1;
+        var stale = false;
       } {
-        when(not(is-zero)) {
-          set ready = max2(ready, reg-ready-of(s, inst.u0));
-          set ready = max2(ready, reg-ready-of(s, inst.u1));
-          set ready = max2(ready, reg-ready-of(s, inst.u2));
-          set ready = max2(ready, reg-ready-of(s, inst.u3));
-          set ready = max2(ready, reg-ready-of(s, inst.u4));
-          when(inst.fwd-reg >= 0) {
-            set ready = max2(ready, s.reg-ready[inst.fwd-reg] - if(s.reg-cls[inst.fwd-reg] == inst.fwd-from, inst.fwd-sooner, 0));
+        choose {
+          is-zero => do {
+            set exec-done = s.dispatch-cycle;
+            set value-done = exec-done;
+            when(measure) { set s.m-zero-moves = s.m-zero-moves + 1; };
           };
-          when(not(stores-only)) { set ready = max2(ready, address-ready); };
-        };
-        when(is-barrier) {
-          set ready = max2(ready, s.last-retire);
-        };
-
-        # 3. Execute: zero-idiom / zero-cycle move / normal port execution
-        bind {
-          var exec-done = ready;
-          # When what it makes is there, which the rename bypass has before it is done.
-          var value-done = ready;
-          # Whether the store queue hears of the value ahead of time: what a load gives, or
-          # for an integer whatever takes a known time that is long enough.
-          var loaded = is-load or (inst.latency >= m2::PARAM-FORWARD-LOADED-LATENCY and inst.div-cycles == 0
-                                   and inst.d0 >= 0 and inst.d0 < model::REG-FP0);
-          var issue = ready;
-          var wb-done = base-ready + 1;
-          var stale = false;
-        } {
-          choose {
-            is-zero => do {
-              set exec-done = s.dispatch-cycle;
+          is-move => do {
+            # Zero-cycle register move via rename table propagation
+            set exec-done = ready;
+            set value-done = exec-done;
+            set loaded = inst.u0 >= 0 and s.reg-loaded[inst.u0];
+            when(measure) { set s.m-zero-moves = s.m-zero-moves + 1; };
+          };
+          else => do {
+            bind { occ = if(divc > 0, divc, 1); } {
+              set issue = schedule-port!(s, ports, if(stores-only, address-ready, ready), occ, measure);
+              set exec-done = max2(issue, ready) + lat;
               set value-done = exec-done;
-              when(measure) { set s.m-zero-moves = s.m-zero-moves + 1; };
-            };
-            is-move => do {
-              # Zero-cycle register move via rename table propagation
-              set exec-done = ready;
-              set value-done = exec-done;
-              set loaded = inst.u0 >= 0 and s.reg-loaded[inst.u0];
-              when(measure) { set s.m-zero-moves = s.m-zero-moves + 1; };
-            };
-            else => do {
-              bind { occ = if(divc > 0, divc, 1); } {
-                set issue = schedule-port!(s, ports, if(stores-only, address-ready, ready), occ, measure);
-                set exec-done = max2(issue, ready) + lat;
-                set value-done = exec-done;
-                when(measure and ports != typed[u64](0) and (ports & (m2::GROUP-ALUM | m2::GROUP-ALUD)) == ports) {
-                  set s.m-mul-busy = s.m-mul-busy + occ;
-                };
-              };
-              # Extra ALU uop for post/pre-index writeback (address updates in 1 cycle, not load latency!)
-              when(is-writeback) {
-                bind { wb-iss = schedule-port!(s, m2::GROUP-ALU, base-ready, 1, measure); } {
-                  set wb-done = wb-iss + 1;
-                };
-              };
-              when(is-load) {
-                bind { got = forward!(s, inst, issue, measure); } {
-                  if(got.free,
-                    do {
-                      set value-done = max2(s.dispatch-cycle, got.done);
-                      set loaded = got.loaded;
-                    },
-                    when(got.done > exec-done) {
-                      set exec-done = got.done;
-                      set value-done = got.done;
-                    });
-                  set stale = got.stale;
-                };
-                set s.loads = s.loads + 1;
-              };
-              # Record store in symbolic store buffer
-              when(is-store) {
-                when(one-register?(inst)) { keeps-store!(s, s.sq-pos); };
-                bind {
-                  known = inst.mem-base >= 0 and inst.mem-off != model::OFF-UNKNOWN;
-                } {
-                  put(borrow(s.sb), s.sq-pos, make StoreEntry {
-                    sym = if(known, s.reg-sym[inst.mem-base], 0);
-                    off = if(known, s.reg-off[inst.mem-base] + inst.mem-off, 0);
-                    size = inst.mem-size;
-                    base = inst.mem-base;
-                    ver = if(known, s.reg-ver[inst.mem-base], 0);
-                    seen-off = inst.mem-off;
-                    # A half only if the rest of the register it is in is known to be 0.
-                    found = one-register?(inst) and (inst.mem-size == 8 or (inst.u0 >= 0 and s.reg-narrow[inst.u0]));
-                    named = one-register?(inst);
-                    data-ready = ready;
-                    loaded = inst.u0 >= 0 and s.reg-loaded[inst.u0];
-                    fp = model::has-flag?(flags, m2::F-FP);
-                    seq = s.seq;
-                    group = s.group;
-                    made = if(inst.u0 >= 0, s.reg-made[inst.u0], -1);
-                    taken = false;
-                  });
-                  set s.sb-count = s.sb-count + 1;
-                };
+              when(measure and ports != typed[u64](0) and (ports & s.lim.ports-muldiv) == ports) {
+                set s.m-mul-busy = s.m-mul-busy + occ;
               };
             };
-          };
-
-          # 4. Update renamed register readiness & versions
-          # Note: for post/pre-index loads/stores, the base-reg writeback completes in 1 cycle (`wb-done`).
-          for k in range(0, 5) {
-            bind {
-              d = choose { k == 0 => inst.d0; k == 1 => inst.d1; k == 2 => inst.d2; k == 3 => inst.d3; else => inst.d4; };
-              moved = is-writeback and d == inst.mem-base;
-            } {
-              choose {
-                moved => define!(s, d, wb-done, m2::CLASS-INT-ALU, false, false, if(inst.mem-step == model::OFF-UNKNOWN, -1, d), inst.mem-step);
-                else => define!(s, d, value-done, if(is-copy, s.reg-cls[inst.u0], inst.cls), loaded, inst.narrow, if(k == 0, inst.sum-from, -1), inst.sum-add);
+            when(inst.also != typed[u64](0)) {
+              bind { first-port = s.last-port; _ = schedule-port!(s, inst.also, ready, 1, measure); } { set s.last-port = first-port; };
+            };
+            # Extra ALU uop for post/pre-index writeback (address updates in 1 cycle, not load latency!)
+            when(is-writeback) {
+              bind { wb-iss = schedule-port!(s, s.lim.ports-alu, base-ready, 1, measure); } {
+                set wb-done = wb-iss + 1;
               };
             };
-          };
-          when(is-copy and inst.d0 >= 0) { put(borrow(s.reg-copy), inst.d0, true); };
-          # Calls clobber caller-saved x0..x7 / x30 & serialize around call boundary
-          when(is-call) {
-            bind { call-done = exec-done + m2::PARAM-CALL-OVERHEAD; } {
-              define!(s, 0, call-done, inst.cls, false, false, -1, 0);
-              define!(s, 30, call-done, inst.cls, false, false, -1, 0);
-              set exec-done = call-done;
-            };
-          };
-
-          # Record timeline row when capturing a single iteration
-          when(s.record-tl) {
-            push!(borrow(s.tl), make TimelineRow {
-              inst-idx = len(s.tl);
-              pc = inst.pc;
-              cls = inst.cls;
-              uops = uops;
-              latency = lat;
-              d0 = inst.d0;
-              u0 = if(inst.mem-base >= 0, inst.mem-base, inst.u0);
-              u1 = if(inst.mem-base >= 0, if(inst.mem-index >= 0, inst.mem-index, inst.u0), inst.u1);
-              dispatch = s.dispatch-cycle;
-              ready = ready;
-              issue = issue;
-              done = exec-done;
-              port = s.last-port;
-              fused = has-fused;
-              critical = false;
-            });
-          };
-
-          # 5. In-order retire & free LQ/SQ entries
-          bind { ret-cyc = push-retire!(s, exec-done, uops); } {
             when(is-load) {
-              put(borrow(s.lq-retire), s.lq-pos, ret-cyc);
-              set s.lq-pos = (s.lq-pos + 1) % m2::BUFFER-LOAD-QUEUE;
+              bind { got = forward!(s, inst, issue, measure); } {
+                if(got.free,
+                  do {
+                    set value-done = max2(s.dispatch-cycle, got.done);
+                    set loaded = got.loaded;
+                  },
+                  when(got.done > exec-done) {
+                    set exec-done = got.done;
+                    set value-done = got.done;
+                  });
+                set stale = got.stale;
+              };
+              set s.loads = s.loads + 1;
             };
+            # Record store in symbolic store buffer
             when(is-store) {
-              put(borrow(s.sq-retire), s.sq-pos, ret-cyc);
-              set s.sq-pos = (s.sq-pos + 1) % m2::BUFFER-STORE-QUEUE;
+              when(one-register?(inst)) { keeps-store!(s, s.sq-pos); };
+              bind {
+                place = place-of(s, inst);
+                known = inst.mem-base >= 0 and place.sym != 0;
+              } {
+                put(borrow(s.sb), s.sq-pos, make StoreEntry {
+                  sym = place.sym;
+                  off = place.off;
+                  size = inst.mem-size;
+                  base = inst.mem-base;
+                  ver = if(known, s.reg-ver[inst.mem-base], 0);
+                  seen-off = inst.mem-off;
+                  # A half only if the rest of the register it is in is known to be 0.
+                  found = one-register?(inst) and (inst.mem-size == 8 or (inst.u0 >= 0 and s.reg-narrow[inst.u0]));
+                  named = one-register?(inst);
+                  data-ready = ready;
+                  loaded = inst.u0 >= 0 and s.reg-loaded[inst.u0];
+                  fp = model::has-flag?(flags, cpu::F-FP);
+                  seq = s.seq;
+                  group = s.group;
+                  made = if(inst.u0 >= 0, s.reg-made[inst.u0], -1);
+                  taken = false;
+                });
+                set s.sb-count = s.sb-count + 1;
+              };
             };
           };
+        };
 
-          when(measure) {
-            set s.m-groups = s.m-groups + if(is-load or is-store or has-fused or model::has-flag?(flags, m2::F-BRANCH), 100, m2::PARAM-RETIRE-SHARE);
+        # 4. Update renamed register readiness & versions
+        # Note: for post/pre-index loads/stores, the base-reg writeback completes in 1 cycle (`wb-done`).
+        for k in range(0, 5) {
+          bind {
+            d = choose { k == 0 => inst.d0; k == 1 => inst.d1; k == 2 => inst.d2; k == 3 => inst.d3; else => inst.d4; };
+            moved = is-writeback and d == inst.mem-base;
+          } {
+            choose {
+              moved => define!(s, d, wb-done, -1, false, false, if(inst.mem-step == model::OFF-UNKNOWN, -1, d), inst.mem-step);
+              else => define!(s, d, value-done, if(is-copy, s.reg-cls[inst.u0], inst.cls), loaded, inst.narrow, if(k == 0, inst.sum-from, -1), inst.sum-add);
+            };
           };
+        };
+        when(is-copy and inst.d0 >= 0) { put(borrow(s.reg-copy), inst.d0, true); };
+        # Calls clobber caller-saved x0..x7 / x30 & serialize around call boundary
+        when(is-call) {
+          bind { call-done = exec-done + s.lim.call-overhead; } {
+            define!(s, 0, call-done, inst.cls, false, false, -1, 0);
+            define!(s, 30, call-done, inst.cls, false, false, -1, 0);
+            set exec-done = call-done;
+          };
+        };
 
-          # 6. What the rename bypass got wrong is found when the load is done, and what came
-          # after is fetched again.
-          when(stale) {
-            next-group!(s, max2(s.dispatch-cycle + 1, exec-done + m2::PARAM-BRANCH-MISPREDICT), 0);
+        # Record timeline row when capturing a single iteration
+        when(s.record-tl) {
+          push!(borrow(s.tl), make TimelineRow {
+            inst-idx = len(s.tl);
+            pc = inst.pc;
+            cls = inst.cls;
+            uops = uops;
+            latency = lat;
+            d0 = inst.d0;
+            u0 = if(inst.mem-base >= 0, inst.mem-base, inst.u0);
+            u1 = if(inst.mem-base >= 0, if(inst.mem-index >= 0, inst.mem-index, inst.u0), inst.u1);
+            dispatch = s.dispatch-cycle;
+            ready = ready;
+            issue = issue;
+            done = exec-done;
+            port = s.last-port;
+            fused = has-fused;
+            critical = false;
+          });
+        };
+
+        # 5. In-order retire & free LQ/SQ entries
+        bind { ret-cyc = push-retire!(s, exec-done, uops); } {
+          when(takes-int) {
+            put(borrow(s.int-retire), s.int-pos, ret-cyc);
+            set s.int-pos = (s.int-pos + 1) % s.lim.int-registers;
           };
+          when(takes-fp) {
+            put(borrow(s.fp-retire), s.fp-pos, ret-cyc);
+            set s.fp-pos = (s.fp-pos + 1) % s.lim.fp-registers;
+          };
+          when(is-load) {
+            put(borrow(s.lq-retire), s.lq-pos, ret-cyc);
+            set s.lq-pos = (s.lq-pos + 1) % s.lim.load-queue;
+          };
+          when(is-store) {
+            put(borrow(s.sq-retire), s.sq-pos, ret-cyc);
+            set s.sq-pos = (s.sq-pos + 1) % s.lim.store-queue;
+          };
+        };
+
+        when(measure) {
+          set s.m-groups = s.m-groups + if(is-load or is-store or has-fused or model::has-flag?(flags, cpu::F-BRANCH), 100, s.lim.retire-share);
+        };
+
+        # 6. What the rename bypass got wrong is found when the load is done, and what came
+        # after is fetched again.
+        when(stale) {
+          next-group!(s, max2(s.dispatch-cycle + 1, exec-done + s.lim.branch-mispredict), 0);
         };
       };
     };
@@ -868,7 +1028,7 @@ fn step-inst!(s: ref[SimState], inst: model::SimInst, has-fused: bool, fused-br:
 }
 
 # Run one pass of a block sequence through `SimState`.
-fn run-blocks-once!(s: ref[SimState], f: ref[model::SimFunc], trace: ref[list[i64]], taken-end: bool, measure: bool) -> void {
+fn run-blocks-once!(s: ref[SimState], c: ref[cpu::Cpu], f: ref[model::SimFunc], trace: ref[list[i64]], taken-end: bool, measure: bool) -> void {
   for ti in range(0, len(trace)) {
     bind {
       bi = trace[ti];
@@ -880,21 +1040,33 @@ fn run-blocks-once!(s: ref[SimState], f: ref[model::SimFunc], trace: ref[list[i6
           cur = f.insts[idx];
           var fused = false;
         } {
-          when(idx + 1 < blk.end) {
+          when(cur.first) { fetched!(s, f.place + cur.pc); };
+          bind {
+            # The next instruction, past the store that is a part of this one.
+            next = if(idx + 2 < blk.end and not(f.insts[idx + 1].first) and f.insts[idx + 2].first, idx + 2, idx + 1);
+          } {
+            when(next < blk.end) {
             bind {
-              nxt = f.insts[idx + 1];
-              fc = m2::fuse-pair(cur.cls, nxt.cls);
+              nxt = f.insts[next];
+              fc = cpu::fuse-pair(c, cur.cls, nxt.cls);
             } {
               when(fc != 0) {
-                step-inst!(s, cur, true, nxt, measure);
+                step-inst!(s, cur, true, nxt, c.classes[fc].ports, measure);
                 set s.seq = s.seq + 2;
-                set idx = idx + 2;
+                when(next > idx + 1) {
+                  bind { part = f.insts[idx + 1]; } {
+                    step-inst!(s, part, false, part, part.ports, measure);
+                    set s.seq = s.seq + 1;
+                  };
+                };
+                set idx = next + 1;
                 set fused = true;
               };
             };
+            };
           };
           when(not(fused)) {
-            step-inst!(s, cur, false, cur, measure);
+            step-inst!(s, cur, false, cur, cur.ports, measure);
             set s.seq = s.seq + 1;
             set idx = idx + 1;
           };
@@ -914,16 +1086,24 @@ fn run-blocks-once!(s: ref[SimState], f: ref[model::SimFunc], trace: ref[list[i6
   };
 }
 
-fn classify-bottleneck(cycles-x100: i64, uops-x100: i64, stall-rob: i64, waited-reloads: i64,
+# How many ports a group has.
+fn port-count(mask: u64) -> i64 {
+  bind { var n = 0; } {
+    for p in range(0, 64) { when(port-of?(mask, p)) { set n = n + 1; }; };
+    n;
+  };
+}
+
+fn classify-bottleneck(lim: cpu::Limits, cycles-x100: i64, uops-x100: i64, stall-rob: i64, waited-reloads: i64,
                        alu-busy: i64, mul-busy: i64, fp-busy: i64, ld-busy: i64, st-busy: i64, iters: i64) -> i64 {
   bind {
     tot-cyc = max2(1, cycles-x100 * iters / 100);
-    fe-pct = if(cycles-x100 > 0, (uops-x100 * 100) / (cycles-x100 * m2::WIDTH-RENAME), 0);
-    alu-pct = (alu-busy * 100) / (tot-cyc * 6);
-    mul-pct = (mul-busy * 100) / (tot-cyc * 2);
-    fp-pct = (fp-busy * 100) / (tot-cyc * 4);
-    ld-pct = (ld-busy * 100) / (tot-cyc * 3);
-    st-pct = (st-busy * 100) / (tot-cyc * 2);
+    fe-pct = if(cycles-x100 > 0, (uops-x100 * 100) / (cycles-x100 * lim.rename), 0);
+    alu-pct = (alu-busy * 100) / (tot-cyc * port-count(lim.ports-alu));
+    mul-pct = (mul-busy * 100) / (tot-cyc * port-count(lim.ports-muldiv));
+    fp-pct = (fp-busy * 100) / (tot-cyc * port-count(lim.ports-fpu));
+    ld-pct = (ld-busy * 100) / (tot-cyc * port-count(lim.ports-ld));
+    st-pct = (st-busy * 100) / (tot-cyc * port-count(lim.ports-st));
     rob-pct = (stall-rob * 100) / tot-cyc;
   } {
     choose {
@@ -933,7 +1113,7 @@ fn classify-bottleneck(cycles-x100: i64, uops-x100: i64, stall-rob: i64, waited-
       mul-pct >= 75 => BN-PORT-MULDIV;
       alu-pct >= 75 => BN-PORT-ALU;
       fe-pct >= 75 => BN-FRONTEND;
-      (waited-reloads * m2::PARAM-FORWARD-WAIT) / tot-cyc >= 50 => BN-RELOAD;
+      (waited-reloads * lim.forward-wait) / tot-cyc >= 50 => BN-RELOAD;
       rob-pct >= 25 => BN-ROB;
       else => BN-LATENCY;
     };
@@ -953,19 +1133,19 @@ fn collect-metrics(s: ref[SimState], total-cycles: i64, iters: i64) -> TraceMetr
     var st-b = 0;
     var pcopy = copy-list[i64](s.port-busy);
   } {
-    for p in range(0, m2::PORT-COUNT) {
+    for p in range(0, s.lim.port-count) {
       bind {
         bit = typed[u64](1) << as[u64](p);
         b = s.port-busy[p];
       } {
-        when((m2::GROUP-ALU & bit) != typed[u64](0)) { set alu-b = alu-b + b; };
-        when((m2::GROUP-FPU & bit) != typed[u64](0)) { set fp-b = fp-b + b; };
-        when((m2::GROUP-LD & bit) != typed[u64](0)) { set ld-b = ld-b + b; };
-        when((m2::GROUP-ST & bit) != typed[u64](0)) { set st-b = st-b + b; };
+        when((s.lim.ports-alu & bit) != typed[u64](0)) { set alu-b = alu-b + b; };
+        when((s.lim.ports-fpu & bit) != typed[u64](0)) { set fp-b = fp-b + b; };
+        when((s.lim.ports-ld & bit) != typed[u64](0)) { set ld-b = ld-b + b; };
+        when((s.lim.ports-st & bit) != typed[u64](0)) { set st-b = st-b + b; };
       };
     };
     bind {
-      bn = classify-bottleneck(cyc-x100, uops-x100 + (s.m-fused * 100) / iters, s.m-stall-rob + s.m-stall-lq + s.m-stall-sq,
+      bn = classify-bottleneck(s.lim, cyc-x100, uops-x100 + (s.m-fused * 100) / iters, s.m-stall-rob + s.m-stall-lq + s.m-stall-sq,
                                s.m-waited-reloads, alu-b, mul-b, fp-b, ld-b, st-b, iters);
     } {
       make TraceMetrics {
@@ -1002,21 +1182,21 @@ const MEASURED = 64;
 const TIMES = 8;
 
 # How often to go round the loop `trace` before it is as it stays.
-fn warm-up(f: ref[model::SimFunc], trace: ref[list[i64]]) -> i64 {
+fn warm-up(c: ref[cpu::Cpu], f: ref[model::SimFunc], trace: ref[list[i64]]) -> i64 {
   bind { var insts = 0; } {
     for ti in range(0, len(trace)) {
       bind { blk = f.blocks[trace[ti]]; } { set insts = insts + (blk.end - blk.first); };
     };
-    WARM-UP + m2::BUFFER-ROB / max2(insts, 1);
+    WARM-UP + c.limits.rob / max2(insts, 1);
   };
 }
 
 # Simulate a loop trace in steady state. The queues fill behind whatever holds a loop
 # up, so a full one is only to blame if the loop is faster without any being full.
-fn sim-loop-trace(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64) -> TraceMetrics {
-  bind { var res = loop-metrics(f, trace, measure-iters, false); } {
+fn sim-loop-trace(c: ref[cpu::Cpu], f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64) -> TraceMetrics {
+  bind { var res = loop-metrics(c, f, trace, measure-iters, false); } {
     when(res.bottleneck == BN-ROB) {
-      bind { roomy = loop-metrics(f, trace, measure-iters, true); } {
+      bind { roomy = loop-metrics(c, f, trace, measure-iters, true); } {
         when(roomy.cycles-x100 * 10 > res.cycles-x100 * 9) { set res.bottleneck = BN-LATENCY; };
       };
     };
@@ -1026,14 +1206,14 @@ fn sim-loop-trace(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: 
 
 # A loop in which the rename bypass is wrong goes by turns: until it is, and then without it
 # for `bypass-wary` groups.
-fn loop-metrics(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64, roomy: bool) -> TraceMetrics {
-  bind { found = run-loop(f, trace, measure-iters, roomy, false); } {
+fn loop-metrics(c: ref[cpu::Cpu], f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64, roomy: bool) -> TraceMetrics {
+  bind { found = run-loop(c, f, trace, measure-iters, roomy, false); } {
     if(found.wrong-reloads == 0, found,
       bind {
-        var res = run-loop(f, trace, measure-iters, roomy, true);
+        var res = run-loop(c, f, trace, measure-iters, roomy, true);
         # How much is retired in the one and the other, by how often it was wrong.
         before = found.groups-x100;
-        after = found.wrong-reloads * m2::PARAM-BYPASS-WARY * 100;
+        after = found.wrong-reloads * c.limits.bypass-wary * 100;
       } {
         set res.cycles-x100 = max2(1, (found.cycles-x100 * before + res.cycles-x100 * after) / (before + after));
         set res.ipc-x100 = (res.insts-x100 * 100) / res.cycles-x100;
@@ -1043,18 +1223,18 @@ fn loop-metrics(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i6
   };
 }
 
-fn run-loop(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64, roomy: bool, wary: bool) -> TraceMetrics {
-  bind { var s = invoke SimState.new(); } {
+fn run-loop(c: ref[cpu::Cpu], f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64, roomy: bool, wary: bool) -> TraceMetrics {
+  bind { var s = state-of(c); } {
     reset-state!(borrow(s));
     set s.roomy = roomy;
     set s.wary = wary;
-    for _ in range(0, warm-up(f, trace)) {
-      run-blocks-once!(borrow(s), f, trace, true, false);
+    for _ in range(0, warm-up(c, f, trace)) {
+      run-blocks-once!(borrow(s), c, f, trace, true, false);
     };
     bind { start-cyc = s.last-retire; } {
       reset-counters!(borrow(s));
       for _ in range(0, measure-iters) {
-        run-blocks-once!(borrow(s), f, trace, true, true);
+        run-blocks-once!(borrow(s), c, f, trace, true, true);
       };
       bind {
         elapsed = max2(1, s.last-retire - start-cyc);
@@ -1068,16 +1248,16 @@ fn run-loop(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64, r
 }
 
 # Simulate a single acyclic block once (for non-loop blocks).
-fn sim-single-block(f: ref[model::SimFunc], bi: i64) -> TraceMetrics {
+fn sim-single-block(c: ref[cpu::Cpu], f: ref[model::SimFunc], bi: i64) -> TraceMetrics {
   bind {
-    var s = invoke SimState.new();
+    var s = state-of(c);
     var trace = list[i64](bi);
   } {
     reset-counters!(borrow(s));
     bind { var elapsed = 0; } {
       for _ in range(0, TIMES) {
         reset-state!(borrow(s));
-        run-blocks-once!(borrow(s), f, borrow(trace), false, true);
+        run-blocks-once!(borrow(s), c, f, borrow(trace), false, true);
         set elapsed = elapsed + max2(1, s.last-retire);
       };
       bind { res = collect-metrics(borrow(s), elapsed, TIMES); } {
@@ -1090,17 +1270,17 @@ fn sim-single-block(f: ref[model::SimFunc], bi: i64) -> TraceMetrics {
 
 # Capture a steady-state single-iteration instruction timeline + critical-path
 # marks for a loop trace (after `warm-up`).
-fn sim-loop-timeline(f: ref[model::SimFunc], trace: ref[list[i64]]) -> list[TimelineRow] {
-  bind { var s = invoke SimState.new(); } {
+fn sim-loop-timeline(c: ref[cpu::Cpu], f: ref[model::SimFunc], trace: ref[list[i64]]) -> list[TimelineRow] {
+  bind { var s = state-of(c); } {
     reset-state!(borrow(s));
     set s.record-tl = false;
-    for _ in range(0, warm-up(f, trace)) {
-      run-blocks-once!(borrow(s), f, trace, true, false);
+    for _ in range(0, warm-up(c, f, trace)) {
+      run-blocks-once!(borrow(s), c, f, trace, true, false);
     };
     bind { base-cyc = s.dispatch-cycle; } {
       clear!(borrow(s.tl));
       set s.record-tl = true;
-      run-blocks-once!(borrow(s), f, trace, true, true);
+      run-blocks-once!(borrow(s), c, f, trace, true, true);
       set s.record-tl = false;
       # Normalize timestamps relative to base-cyc and mark critical-path instructions
       bind {
@@ -1235,7 +1415,7 @@ fn detect-loop-step(f: ref[model::SimFunc], trace: ref[list[i64]]) -> i64 {
 # Full-function simulation combining steady-state loop simulation, acyclic block
 # simulation, and explicit branch/call/spill accounting.
 # `mispredict-pct`: assumed mispredict rate (0..100) for non-loop, non-cold conditional branches.
-fn sim-func(f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
+fn sim-func(c: ref[cpu::Cpu], f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
   when(len(f.unread) > 0) { panic("a function has words that no encoding the model has matches: nothing can be said of what it costs"); };
   model::analyze-cfg!(f);
   bind {
@@ -1249,6 +1429,7 @@ fn sim-func(f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
     var spill-stores = 0;
     var branch-count = 0;
     var call-count = 0;
+    var inst-count = 0;
     var hottest-cyc = 0;
     var hottest-ipc = 0;
     var hottest-weight = 0;
@@ -1260,11 +1441,12 @@ fn sim-func(f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
       bind { blk = f.blocks[b]; } {
         for idx in range(blk.first, blk.end) {
           bind { inst = f.insts[idx]; } {
-            when((inst.mem-base == model::REG-SP or inst.mem-base == 29) and inst.mem-off != model::OFF-UNKNOWN) {
-              when(model::has-flag?(inst.flags, m2::F-LOAD)) { set spill-loads = spill-loads + 1; };
-              when(model::has-flag?(inst.flags, m2::F-STORE)) { set spill-stores = spill-stores + 1; };
+            when(inst.first) { set inst-count = inst-count + 1; };
+            when((inst.mem-base == model::REG-SP or inst.mem-base == f.frame-reg) and inst.mem-off != model::OFF-UNKNOWN) {
+              when(model::has-flag?(inst.flags, cpu::F-LOAD)) { set spill-loads = spill-loads + 1; };
+              when(model::has-flag?(inst.flags, cpu::F-STORE)) { set spill-stores = spill-stores + 1; };
             };
-            when(model::has-flag?(inst.flags, m2::F-COND-BRANCH)) {
+            when(model::has-flag?(inst.flags, cpu::F-COND-BRANCH)) {
               set branch-count = branch-count + 1;
               # Tiered misprediction cost: skip loop latch backedges and cold-guard branches
               bind {
@@ -1278,14 +1460,14 @@ fn sim-func(f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
                 bw = min2(blk.weight-x100, 1600);
               } {
                 when(not(is-cold-guard) and not(is-backedge)) {
-                  set total-branch = total-branch + (bw * mispredict-pct * m2::PARAM-BRANCH-MISPREDICT) / 100;
+                  set total-branch = total-branch + (bw * mispredict-pct * c.limits.branch-mispredict) / 100;
                 };
               };
             };
-            when(model::has-flag?(inst.flags, m2::F-CALL)) {
+            when(model::has-flag?(inst.flags, cpu::F-CALL)) {
               set call-count = call-count + 1;
               bind { bw = min2(blk.weight-x100, 1600); } {
-                set total-call = total-call + bw * m2::PARAM-CALL-OVERHEAD;
+                set total-call = total-call + bw * c.limits.call-overhead;
               };
             };
           };
@@ -1327,7 +1509,7 @@ fn sim-func(f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
               };
               when(fresh-blocks > 0) {
                 bind {
-                  metrics = sim-loop-trace(f, borrow(trace), MEASURED);
+                  metrics = sim-loop-trace(c, f, borrow(trace), MEASURED);
                   step = detect-loop-step(f, borrow(trace));
                   is-epi = lp.depth == 1 and step == 1 and max-prev-step >= 2;
                   # Smooth, bounded loop trip weights (no cliff on body size!)
@@ -1351,8 +1533,10 @@ fn sim-func(f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
                         blk = f.blocks[bi];
                       } {
                         put(borrow(in-simulated-loop), bi, true);
-                        set l-insts = l-insts + (blk.end - blk.first);
-                        set l-bytes = l-bytes + (blk.end - blk.first) * 4;
+                        for idx in range(blk.first, blk.end) {
+                          set l-insts = l-insts + if(f.insts[idx].first, 1, 0);
+                          set l-bytes = l-bytes + f.insts[idx].bytes;
+                        };
                       };
                     };
                     set total-core = total-core + (metrics.cycles-x100 * hw) / 100;
@@ -1385,7 +1569,7 @@ fn sim-func(f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
     for b in range(0, nb) {
       when(not(in-simulated-loop[b]) and f.blocks[b].end > f.blocks[b].first) {
         bind {
-          metrics = sim-single-block(f, b);
+          metrics = sim-single-block(c, f, b);
           bw = min2(if(f.blocks[b].weight-x100 > 0, f.blocks[b].weight-x100, 100), 200);
         } {
           set total-core = total-core + (metrics.cycles-x100 * bw) / 100;
@@ -1402,7 +1586,7 @@ fn sim-func(f: ref[model::SimFunc], mispredict-pct: i64) -> FuncReport {
     make FuncReport {
       name = f.name;
       code-bytes = f.code-bytes;
-      static-insts = len(f.insts);
+      static-insts = inst-count;
       block-count = nb;
       loop-count = len(loop-reports);
       spill-loads = spill-loads;

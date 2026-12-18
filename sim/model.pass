@@ -1,21 +1,26 @@
 # Canonical machine-level IR for cost-model simulation: blocks, instructions
 # with explicit register/flag/memory metadata, natural-loop detection, and
-# execution-weight estimation. Shared by both the direct Stogir frontend and
-# the AArch64 Mach-O object decoder.
+# execution-weight estimation. What reads machine code makes it (sim/decode-a64.pass,
+# sim/decode-x64.pass), and the direct Stogir frontend.
 library
-use "native-backend.a64.m2" as m2;
+use "native-backend.sim.cpu" as cpu;
 
 # Architectural register indices:
 #   -1      : none / XZR / WZR (no dependency)
-#   0..30   : X0..X30
-#   31      : SP
-#   32..63  : V0..V31
-#   64      : NZCV condition flags
+#   0..30   : X0..X30, or rax to r15 but rsp
+#   31      : SP, or rsp
+#   32..63  : V0..V31, or xmm0 to xmm15
+#   64      : the condition flags; on x86-64 all but the carry
+#   65, 66  : what one part of an instruction makes for another
+#   67      : the carry of x86-64
 const REG-NONE = -1;
 const REG-SP   = 31;
 const REG-FP0  = 32;
 const REG-NZCV = 64;
-const REG-COUNT = 65;
+const REG-PART = 65;
+const REG-PART2 = 66;
+const REG-CARRY = 67;
+const REG-COUNT = 68;
 
 const OFF-UNKNOWN = 2147483647;
 
@@ -25,13 +30,14 @@ const OFF-UNKNOWN = 2147483647;
 # moved by, OFF-UNKNOWN too if that is not known. `sum-from` is the register that d0 is
 # with `sum-add` added to it, if it is such a sum or a copy. `fwd-reg` is a register it
 # reads that is there `fwd-sooner` cycles sooner than its maker's latency says, if the
-# maker is of class `fwd-from`.
+# maker is of class `fwd-from`; with `fwd-all` every one is.
 record SimInst {
   cls: i64;
   flags: u64;
   uops: i64;
   latency: i64;
   ports: u64;
+  also: u64;
   div-cycles: i64;
   queue: i64;
   d0: i64 = -1;
@@ -46,6 +52,8 @@ record SimInst {
   u4: i64 = -1;
   mem-base: i64 = -1;
   mem-index: i64 = -1;
+  # What the index is shifted by, or -1 if that is not known.
+  mem-scale: i64 = -1;
   mem-off: i64 = 2147483647;
   mem-size: i64;
   # Whether it writes the low half of a register, and so leaves 0 in the rest.
@@ -56,13 +64,21 @@ record SimInst {
   fwd-reg: i64 = -1;
   fwd-from: i64 = -1;
   fwd-sooner: i64;
+  fwd-all: bool;
+  # One that it needs `late-by` cycles later than the others.
+  late-reg: i64 = -1;
+  late-by: i64;
   target-block: i64 = -1;
   pc: i64;
+  bytes: i64;
+  # Whether an instruction begins with it: some are several of these.
+  first: bool;
   origin: i64;
   op-id: i64;
 }
 
-# A word that is no instruction the model knows, `pc` bytes into its function.
+# A word, or the first bytes, that is no instruction the model knows, `pc` bytes into its
+# function.
 record Unread {
   pc: i64;
   word: u32;
@@ -88,6 +104,10 @@ record SimLoop {
 
 record SimFunc {
   name: String = "";
+  # Where in its section it is, which is as it is laid out in lines of code.
+  place: i64;
+  # Which register its frame is addressed by, besides the stack pointer, or -1.
+  frame-reg: i64 = -1;
   insts: list[SimInst];
   blocks: list[SimBlock];
   loops: list[SimLoop];
@@ -126,91 +146,42 @@ fn add-use(inst: ref[SimInst], r: i64) -> void {
   };
 }
 
-# A row's register, - (number + 1), as the model numbers them. Register 31 is the
-# stack pointer where `stack` says so, and otherwise zero, which nothing waits for.
-fn reg-of(raw: i64, stack: bool) -> i64 =
-  let r = -1 - raw in if(raw >= 0 or r >= 64 or (r == REG-SP and not(stack)), REG-NONE, r);
-
-# The `k`th register after `r`, in its class: after v31 is v0.
-fn reg-after(r: i64, k: i64) -> i64 =
-  if(r < 0, REG-NONE, if(r >= REG-FP0, REG-FP0 + ((r - REG-FP0 + k) & 31), r + k));
-
-# What the model knows of an instruction, all of it from what m2.uarch and the two
-# `.isa` files say: the one way an instruction is made, whoever has it.
-fn inst-of(row: m2::Row, pc: i64, origin: i64) -> SimInst {
-  bind {
-    op = row.op;
-    cls = m2::row-class(row);
-    flags = m2::class-flags(cls);
-    base-at = m2::base-arg(op);
-    index-at = m2::index-arg(op);
-    fwd-from = m2::forward-from(cls);
-    fwd-at = if(fwd-from >= 0, m2::forward-arg(op), -1);
-    var si = make SimInst {
+# An instruction, or a part of one, of class `cls`, that reads and writes nothing yet.
+fn of-class(c: ref[cpu::Cpu], cls: i64, pc: i64, op: i64) -> SimInst {
+  bind { k = c.classes[cls]; } {
+    make SimInst {
       cls = cls;
-      flags = flags;
-      uops = m2::class-uops(cls);
-      latency = m2::class-latency(cls);
-      ports = m2::class-ports(cls);
-      div-cycles = m2::class-div-cycles(cls);
-      queue = m2::class-queue(cls);
+      flags = k.flags;
+      uops = k.uops;
+      latency = k.latency;
+      ports = k.ports;
+      also = k.also;
+      div-cycles = k.div-cycles;
+      queue = k.queue;
       d0 = -1; d1 = -1; d2 = -1; d3 = -1; d4 = -1;
       u0 = -1; u1 = -1; u2 = -1; u3 = -1; u4 = -1;
       mem-base = -1;
       mem-index = -1;
-      mem-off = if(m2::offset-known?(op), m2::row-offset(row), OFF-UNKNOWN);
-      mem-size = m2::row-bytes(row);
-      narrow = m2::row-narrow?(row);
-      mem-step = if(m2::step-known?(op), m2::row-step(row), OFF-UNKNOWN);
+      mem-scale = -1;
+      mem-off = OFF-UNKNOWN;
+      mem-size = 0;
+      narrow = false;
+      mem-step = 0;
       sum-from = -1;
       sum-add = 0;
       fwd-reg = -1;
-      fwd-from = fwd-from;
-      fwd-sooner = m2::forward-sooner(cls);
+      fwd-from = k.forward-from;
+      fwd-sooner = k.forward-sooner;
+      fwd-all = k.forward-all;
+      late-reg = -1;
+      late-by = k.index-late;
       target-block = -1;
       pc = pc;
-      origin = origin;
+      bytes = 0;
+      first = true;
+      origin = 0;
       op-id = op;
     };
-  } {
-    for i in range(0, 5) {
-      bind { kind = m2::inst-kind(op, i); } {
-        when(kind == m2::K-DEF or kind == m2::K-USE or kind == m2::K-MOD) {
-          bind { r = reg-of(m2::row-arg(row, i), m2::stack-arg?(op, i)); } {
-            choose {
-              i == base-at => do {
-                set si.mem-base = r;
-                when(has-flag?(flags, m2::F-WRITEBACK-RN)) { add-def(borrow(si), r); };
-              };
-              i == index-at => set si.mem-index = r;
-              i == fwd-at => do {
-                when(kind != m2::K-DEF) { set si.fwd-reg = r; };
-                when(kind != m2::K-USE) { add-def(borrow(si), r); };
-              };
-              else => for k in range(0, m2::run-length(op, i)) {
-                when(kind != m2::K-DEF) { add-use(borrow(si), reg-after(r, k)); };
-                when(kind != m2::K-USE) { add-def(borrow(si), reg-after(r, k)); };
-              };
-            };
-            when(i == m2::sum-arg(op)) {
-              set si.sum-from = r;
-              set si.sum-add = m2::row-sum(row);
-            };
-          };
-        };
-      };
-    };
-    when(has-flag?(flags, m2::F-MOVE)) {
-      set si.sum-from = si.u0;
-      set si.sum-add = 0;
-    };
-    when(has-flag?(flags, m2::F-READS-FLAGS)) {
-      if(fwd-at == m2::FLAGS-ARG, set si.fwd-reg = REG-NZCV, add-use(borrow(si), REG-NZCV));
-    };
-    when(has-flag?(flags, m2::F-WRITES-FLAGS)) { add-def(borrow(si), REG-NZCV); };
-    # The link register.
-    when(has-flag?(flags, m2::F-CALL)) { add-def(borrow(si), 30); };
-    si;
   };
 }
 
