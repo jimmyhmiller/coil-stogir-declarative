@@ -1,0 +1,1393 @@
+# Loops done several rounds at a time, a vector of them to a register.
+#
+# A loop that tests at its top, whose rounds can be counted before it starts, and which
+# reads and writes memory one element after another, is given another before it: that goes
+# as many whole groups of rounds as there are, and the loop as it was does the rest. So
+# nothing after the loop need know, and if what is written may be what is read elsewhere,
+# which is asked before either starts, the loop as it was does it all.
+#
+# A group is `abreast` rounds. A value of the loop is as many vectors as hold it once for each
+# round, a byte in one and a double in eight, of as few bits a lane as whoever reads it
+# wants. Everything is gone over twice, by the same code: once to find whether all of it can
+# be done and what it takes, with nothing made, and then to make it.
+pass in unit
+use cfg as cfg
+use loops as loops
+use forward as forward
+use windows as windows
+use facts as facts
+use simd as simd
+import target as isa
+
+tally vectored: Int
+tally not-again: [Node]                  # the loops looked at, and those made here,
+tally of-groups: [Node]                  # and of these those, and those that do what they leave
+state packing: Block                     # the loop in hand,
+state latch: Block                       # where it goes round,
+state abreast: Int                         # and how many rounds at a time
+state making: Bool                       # not only asking
+state failed: Bool                       # it cannot be done
+state cost: Int                          # the instructions of a group
+state plain-cost: Int                    # and of a round as it is
+column plain-seen: Node -> Int           # == `loop-serial`: counted in that
+
+state vecs: [Node]                       # the vectors made, those of a value one after another
+state vecs-from: Int                     # where those of this time over begin
+column vec8: Node -> Int                 # where a value's are, for each size of lane
+column vec16: Node -> Int
+column vec32: Node -> Int
+column vec64: Node -> Int
+
+column goes-seen: Node -> Int            # == `loop-serial`: how much more each round is known,
+column goes-by: Node -> Int              # and is this
+column begun-seen: Node -> Int           # == `loop-serial`: what it is in the first round was made,
+column begun-as: Node -> Node               # and is this
+state spans: [Node]                      # the widenings that are as said only if what they widen does not wrap
+state memory-nodes: [Node]                    # the loads and stores, in the order they happen
+column touched-at: Node -> Int           # for one of those, where in that
+state held: [Node]                       # the loads that read one place, which nothing in the loop writes
+state stay-loads: [Node]                 # and those read before it is known whether the loop may be done so
+state herds: [Node]                      # of the accesses a fixed way apart, the first met,
+state herd-low: [Int]                    # how far from that the least is, and past the greatest
+state herd-high: [Int]
+state herd-writes: [Bool]
+state herd-at: [Node]                    # its address, as the vectors go
+column herd-of: Node -> Int
+column herd-off: Node -> Int
+state sum-phis: [Node]                   # what is added up, or the like:
+state sum-kinds: [Int]                   # by what,
+state sum-class: [Int]                   # in lanes of what size,
+state sum-wrap: [Int]                    # and how the sum is kept to it: 0 not, 1 signed, 2 unsigned
+state sum-now: [Int]                     # its vectors as a group begins, in `vecs`
+column sum-link: Node -> Int             # == `loop-serial`: on the way from one round's to the next's
+column as-choice: Node -> Node           # a phi in the body as a choice by what was tested
+column as-choice-seen: Node -> Int
+state loose: [Node]                      # what was made to say that
+state facts-upto: Int                    # what is known is known of the nodes before this one
+state counts: Node                       # how many rounds there are
+state down: Bool                         # the lanes are in the order of memory, the other way round from the rounds
+state first-group: Node                  # the head of the loop of groups
+state group-index: Node                  # rounds before the group in hand
+state term-node: [Node]                  # an address taken apart: each term,
+state term-times: [Int]                  # how many times it is in it,
+state term-more: Int                     # and the constant
+
+fn no-way() -> Int = 1 << 40
+
+fn class-of(bits: Int) -> Int = if bits <= 8 then 0 else if bits == 16 then 1 else if bits == 32 then 2 else 3
+
+fn many(c: Int) -> Int = (abreast << c) / 16
+
+fn inside?(b: Block) -> Bool = b != none and b.member == loop-serial
+
+# The block a control node is in, by where its chain hangs from.
+fn home(c: Node) -> Block {
+  var x = c
+  while not cfg.head?(x) { x = x.in(0) }
+  x.block-of
+}
+
+fn always?(b: Block) -> Bool = cfg.dominates(b, latch)
+
+fn low-mask(k: Node) -> Int {
+  if not (k is CONST) { return 0 }
+  if k.payload == word(255) { return 8 }
+  if k.payload == word(65535) { return 16 }
+  if k.payload == word(4294967295) { return 32 }
+  0
+}
+
+# ---------------------------------------------------------------- what goes by a step
+
+# Before the loop, or made of what is.
+fn still?(n: Node) -> Bool = loops.steady?(n) and loops.ahead?(n, packing)
+
+fn step-of(p: Node) -> Int {
+  if p.arity != 3 { return no-way() }
+  let next = p.in(2)
+  var add = next
+  if next is AND and low-mask(next.in(1)) != 0 { add = next.in(0) }
+  else if (next is SEXT or next is ZEXT) and next.in(0) is TRUNC { add = next.in(0).in(0) }
+  if not (add is ADD) or add.in(0) != p or not (add.in(1) is CONST) { return no-way() }
+  let bits = add.bits
+  let by = if bits == 64 then int(add.in(1).payload) else int(add.in(1).payload << word(64 - bits)) >> (64 - bits)
+  if by == 0 or by > 65536 or by < -65536 { return no-way() }
+  if add != next { spans.push(next) }
+  by
+}
+
+fn pure?(n: Node) -> Bool =
+  not cfg.control?(n) and not (n is PHI or n is PARAM or n is RESULT or n is CONST) and
+  not (n is UDIV or n is SDIV or n is UREM or n is SREM)
+
+fn goes(n: Node) -> Int {
+  if n.goes-seen == loop-serial { return n.goes-by }
+  n.goes-seen = loop-serial
+  n.goes-by = no-way()
+  let by = work-out(n)
+  n.goes-by = by
+  by
+}
+
+# How much more `n` is in each round than in the one before, as a number of as many bits as
+# it has: 0 if it stays as it is, `no-way()` if that is not known.
+fn work-out(n: Node) -> Int {
+  if still?(n) { return 0 }
+  if n is LOAD { return if held?(n) then 0 else no-way() }
+  if loops.of-loop?(n) { return if n.float or n.bits > 64 then no-way() else step-of(n) }
+  if not pure?(n) { return no-way() }
+  if n.bits <= 64 and not n.float {
+    if n is ADD or n is SUB {
+      let a = goes(n.in(0))
+      let b = goes(n.in(1))
+      if a == no-way() or b == no-way() { return no-way() }
+      let by = if n is ADD then a + b else a - b
+      return if by > 1048576 or by < -1048576 then no-way() else by
+    }
+    if (n is SHL or n is MUL) and n.in(1) is CONST {
+      let a = goes(n.in(0))
+      let k = int(n.in(1).payload)
+      if a == 0 { return 0 }
+      if a == no-way() or k < 0 or k > (if n is SHL then 12 else 4096) { return no-way() }
+      let by = if n is SHL then a << k else a * k
+      return if by > 1048576 or by < -1048576 then no-way() else by
+    }
+    if n is TRUNC or (n is BITCAST and not n.in(0).float) {
+      return goes(n.in(0))
+    }
+    if n is SEXT or n is ZEXT or (n is AND and low-mask(n.in(1)) != 0) {
+      let a = goes(n.in(0))
+      if a != 0 and a != no-way() {
+        if n.bits < 64 or (not (n is AND) and n.in(0).bits < 8) { return no-way() }
+        spans.push(n)
+      }
+      return a
+    }
+  }
+  if all x in inputs(n): goes(x) == 0 { return 0 }
+  no-way()
+}
+
+# A load that reads the same each round: from one place, which nothing in the loop writes.
+# What it reads is read before the loop, so it must be read in the first round whatever
+# is tested, and nothing written before it that might change where that is.
+fn held?(l: Node) -> Bool {
+  if l.payload != 0 or l.bits > 64 or goes(l.in(1)) != 0 or not inside?(home(l)) or not always?(home(l)) { return false }
+  for s in memory-nodes {
+    if s is STORE and not forward.never-met?(s.in(1), l.in(1)) {
+      # (What is written later is asked about before the loop. It may go by what is read here,
+      # so where it is cannot be asked now; one that is always at one place is no part of this.)
+      if s.touched-at < l.touched-at and not forward.kinds-apart?(s, l) { return false }
+    }
+  }
+  held.push(l)
+  true
+}
+
+# `n` in the first round, made before the loop.
+fn at-first(n: Node) -> Node {
+  if still?(n) { return n }
+  if n.begun-seen == loop-serial { return n.begun-as }
+  if cfg.control?(n) { panic("vectors: something read in a loop is wanted before it") }
+  var x = n
+  if loops.of-loop?(n) { x = n.in(1) }
+  else {
+    var new: [Node] = []
+    for i in inputs(n) { new.push(at-first(i)) }
+    x = copy(n)
+    grow-nodes()
+    for k in 0..new.len { set-input(x, k, new[k]) }
+  }
+  n.begun-seen = loop-serial
+  n.begun-as = x
+  x
+}
+
+# ---------------------------------------------------------------- how far apart two addresses are
+
+fn term(n: Node, times: Int) {
+  for i in 0..term-node.len {
+    if term-node[i] == n {
+      term-times[i] = term-times[i] + times
+      return
+    }
+  }
+  term-node.push(n)
+  term-times.push(times)
+}
+
+fn take-apart(n: Node, times: Int, deep: Int) {
+  if n is CONST { term-more = int(word(term-more) + word(times) * n.payload) }
+  else if loops.of-loop?(n) and n.arity == 3 and goes(n) != no-way() { take-apart(n.in(1), times, deep) }
+  else if deep == 0 or n.bits != 64 or n.float or times > 1048576 or times < -1048576 { term(n, times) }
+  else if n is ADD or n is SUB {
+    take-apart(n.in(0), times, deep - 1)
+    take-apart(n.in(1), if n is ADD then times else 0 - times, deep - 1)
+  }
+  else if n is SHL and n.in(1) is CONST and n.in(1).payload < word(13) { take-apart(n.in(0), times << int(n.in(1).payload), deep - 1) }
+  else if n is MUL and n.in(1) is CONST and n.in(1).payload < word(4097) { take-apart(n.in(0), times * int(n.in(1).payload), deep - 1) }
+  else { term(n, times) }
+}
+
+# How far address `b` is past `a` in the first round, and so in every one as they go by as
+# much; `no-way()` if that is not known, or far.
+fn gap(a: Node, b: Node) -> Int {
+  if a == b { return 0 }
+  term-node.clear()
+  term-times.clear()
+  term-more = 0
+  take-apart(b, 1, 8)
+  take-apart(a, -1, 8)
+  for t in term-times { if t != 0 { return no-way() } }
+  if term-more > 1073741824 or term-more < -1073741824 { no-way() } else { term-more }
+}
+
+fn size-of(m: Node) -> Int = if m is STORE then m.in(2).bits / 8 else m.bits / 8
+
+fn touched-class(m: Node) -> Int = class-of(if m is STORE then m.in(2).bits else m.bits)
+
+# Puts the accesses that move into herds; whether the order they happen in within a group
+# keeps to that of the rounds one by one. One that comes later in a round, and meets in it
+# what an earlier one does only some rounds on, would come too late.
+fn gather() -> Bool {
+  for m in memory-nodes {
+    if goes(m.in(1)) != 0 {
+      m.herd-of = -1
+      for g in 0..herds.len {
+        if m.herd-of < 0 and goes(herds[g].in(1)) == goes(m.in(1)) {
+          let d = gap(herds[g].in(1), m.in(1))
+          if d != no-way() {
+            m.herd-of = g
+            m.herd-off = d
+            herd-low[g] = min(herd-low[g], d)
+            herd-high[g] = max(herd-high[g], d + size-of(m))
+            if m is STORE { herd-writes[g] = true }
+          }
+        }
+      }
+      if m.herd-of < 0 {
+        m.herd-of = herds.len
+        m.herd-off = 0
+        herds.push(m)
+        herd-low.push(0)
+        herd-high.push(size-of(m))
+        herd-writes.push(m is STORE)
+      }
+    }
+  }
+  for i in 0..memory-nodes.len {
+    let a = memory-nodes[i]
+    if a.herd-of >= 0 and goes(a.in(1)) != 0 {
+      for j in i + 1..memory-nodes.len {
+        let b = memory-nodes[j]
+        if goes(b.in(1)) != 0 and b.herd-of == a.herd-of and (a is STORE or b is STORE) {
+          let by = goes(a.in(1))
+          let d = if by > 0 then b.herd-off - a.herd-off else a.herd-off - b.herd-off
+          let far = if by > 0 then by else 0 - by
+          if d > 0 and d < (abreast - 1) * far + max(size-of(a), size-of(b)) { return false }
+        }
+      }
+    }
+  }
+  true
+}
+
+# ---------------------------------------------------------------- vectors
+
+fn have(n: Node, c: Int) -> Int = if c == 0 then n.vec8 else if c == 1 then n.vec16 else if c == 2 then n.vec32 else n.vec64
+
+fn known-as(n: Node, c: Int, at: Int) -> Int {
+  if c == 0 { n.vec8 = at } else if c == 1 { n.vec16 = at } else if c == 2 { n.vec32 = at } else { n.vec64 = at }
+  at
+}
+
+# Why a loop is left as it is, for whoever asked to be shown what is done to a function.
+fn because(n: Node, why: Int) {
+  if tracing { print("; vectors: loop {} is left as it is: {}, at {} {}", int(packing.head), why, int(n), if n == none then "" else n.name) }
+}
+
+# What is asked for has no vectors, for the sake of `n`.
+fn give-up(n: Node) -> Int {
+  if not failed { because(n, WHY-VALUE()) }
+  failed = true
+  0
+}
+
+fn WHY-VALUE() -> Int = 1                # a value no vector of which can be made
+fn WHY-PRICE() -> Int = 2                # it would take as long
+fn WHY-ORDER() -> Int = 3                # a later round reads or writes what an earlier one writes
+fn WHY-BODY() -> Int = 4                 # something in it that is no plain access in every round
+fn WHY-TEST() -> Int = 5                 # how often it goes round is not known before
+fn WHY-PHI() -> Int = 6                  # a value brought round that is no counter and no sum
+fn WHY-PLACE() -> Int = 7                # an access that goes by no element at a time
+fn WHY-CHECKS() -> Int = 8               # too much to ask before it
+
+# `many(c)` of vector `v`.
+fn same-all(v: Node, c: Int) -> Int {
+  let at = vecs.len
+  for _ in 0..many(c) { vecs.push(v) }
+  at
+}
+
+fn pay(op: Int, c: Int) -> Bool {
+  let each = simd.price(op, c)
+  if each < 0 { give-up(none) } else { cost = cost + each * many(c) }
+  making and not failed
+}
+
+fn do-one(op: Int, c: Int, x: Int) -> Int {
+  let go = pay(op, c)
+  let at = vecs.len
+  for k in 0..many(c) { vecs.push(if go then simd.one(op, c, vecs[x + k]) else none) }
+  at
+}
+
+fn do-two(op: Int, c: Int, x: Int, y: Int) -> Int {
+  let go = pay(op, c)
+  let at = vecs.len
+  for k in 0..many(c) { vecs.push(if go then simd.two(op, c, vecs[x + k], vecs[y + k]) else none) }
+  at
+}
+
+fn do-shift(op: Int, c: Int, by: Int, x: Int) -> Int {
+  let go = pay(op, c)
+  let at = vecs.len
+  for k in 0..many(c) { vecs.push(if go then simd.shift(op, c, by, vecs[x + k]) else none) }
+  at
+}
+
+fn do-choose(c: Int, m: Int, x: Int, y: Int) -> Int {
+  cost = cost + many(c)
+  let at = vecs.len
+  for k in 0..many(c) { vecs.push(if making then simd.choose(vecs[m + k], vecs[x + k], vecs[y + k]) else none) }
+  at
+}
+
+# Lanes of class `c` made ones of class `to`: wider ones filled by the sign or with zeros,
+# narrower ones the low part.
+fn resize(x: Int, c: Int, to: Int, signed: Bool) -> Int {
+  if failed or c == to { return x }
+  let at = vecs.len
+  if c < to {
+    for k in 0..many(c) {
+      for high in 0..2 { vecs.push(if making then simd.widen(c, signed, high == 1, vecs[x + k]) else none) }
+    }
+    cost = cost + 2 * many(c)
+    return resize(at, c + 1, to, signed)
+  }
+  if many(c) < 2 { return give-up(none) }
+  for k in 0..many(c) / 2 { vecs.push(if making then simd.narrow(c, vecs[x + 2 * k], vecs[x + 2 * k + 1]) else none) }
+  cost = cost + many(c) / 2
+  resize(at, c - 1, to, signed)
+}
+
+# Every lane is `x`, its low bits: a number of any kind, or whether something is so.
+fn spread(x: Node, c: Int) -> Node {
+  var v = x
+  if v.type == ir.T-F64 and c == 3 { return ir.vsplat64!(mut graph, v) }
+  if v.type == ir.T-F32 and c == 2 { return ir.vsplat32!(mut graph, v) }
+  if v.float { panic("vectors: a float in abreast of another size") }
+  if v.type == ir.T-BOOL { v = ir.neg!(mut graph, ir.T-PTR, ir.zext!(mut graph, ir.T-PTR, v)) }
+  else if v.bits < 64 { v = if v is CONST then windows.constant(int(v.payload)) else ir.zext!(mut graph, ir.T-PTR, v) }
+  else if v.type != ir.T-PTR { v = ir.bitcast!(mut graph, ir.T-PTR, v) }
+  if c < 3 {
+    v = ir.and!(mut graph, ir.T-PTR, v, windows.constant((1 << (8 << c)) - 1))
+    let times = if c == 0 then word(0x0101010101010101) else if c == 1 then word(0x0001000100010001) else word(0x0000000100000001)
+    v = ir.mul!(mut graph, ir.T-PTR, v, ir.make-const!(mut graph, ir.T-PTR, times))
+  }
+  ir.vsplat64!(mut graph, ir.bitcast!(mut graph, ir.T-F64, v))
+}
+
+# 0, by, 2 * by, … a lane each, from lane `from` on.
+fn steps(c: Int, by: Int, from: Int) -> Node {
+  let size = 8 << c
+  let each = 64 / size
+  var half: [Node] = []
+  for h in 0..2 {
+    var bits = word(0)
+    for k in 0..each {
+      let x = word((from + h * each + k) * by)
+      bits = bits | ((if size == 64 then x else x & ((word(1) << word(size)) - word(1))) << word(k * size))
+    }
+    half.push(ir.make-const!(mut graph, ir.T-F64, bits))
+  }
+  ir.vpack64!(mut graph, half[0], half[1])
+}
+
+# A counter of the loop as a value: its lanes go on from one group to the next by a sum.
+fn counted(p: Node, c: Int) -> Int {
+  let by = goes(p)
+  cost = cost + many(c)
+  let at = vecs.len
+  if not making {
+    for _ in 0..many(c) { vecs.push(none) }
+    return at
+  }
+  let each = if down then 0 - by else by
+  let start = if down then windows.plus(wide(at-first(p)), by * (abreast - 1)) else wide(at-first(p))
+  let first = simd.two(simd.ADDS(), c, spread(start, c), steps(c, each, 0))
+  let now = ir.phi!(mut graph, ir.T-V128, first-group, 2)
+  let next = simd.two(simd.ADDS(), c, now, spread(windows.constant(by * abreast), c))
+  grow-nodes()
+  set-input(now, 1, first)
+  set-input(now, 2, next)
+  vecs.push(now)
+  for k in 1..many(c) { vecs.push(simd.two(simd.ADDS(), c, now, spread(windows.constant(each * k * (16 >> c)), c))) }
+  at
+}
+
+# A value of at most 64 bits as one of 64, its upper bits anything.
+fn wide(x: Node) -> Node =
+  if x.type == ir.T-PTR then x else if x is CONST then windows.constant(int(x.payload))
+  else if x.bits == 64 then ir.bitcast!(mut graph, ir.T-PTR, x) else ir.zext!(mut graph, ir.T-PTR, x)
+
+# Where part `k` of access `m` is, in the group in hand.
+fn place(m: Node, k: Int) -> Node {
+  let g = m.herd-of
+  let by = goes(m.in(1))
+  let forward-way = by > 0
+  # The herd's address is that of its first access in the lowest of the group's rounds.
+  let part = if forward-way != down then k else many(touched-class(m)) - 1 - k
+  windows.plus(herd-at[g], m.herd-off + part * 16)
+}
+
+# Whether the lanes of `m` as they are in memory are in the order of the others.
+fn turned?(m: Node) -> Bool = (goes(m.in(1)) > 0) == down
+
+# The smallest lanes that hold `n` exactly: as a signed number, or as one that is not.
+# (Nothing has been worked out of a node made since.)
+fn signed-width(n: Node) -> Int = if int(n) < facts-upto then min(n.bits, facts.signed-width(n)) else n.bits
+fn width(n: Node) -> Int = if int(n) < facts-upto then min(n.bits, facts.width(n)) else n.bits
+fn fits-signed(n: Node) -> Int = class-of(round-up(signed-width(n)))
+fn fits(n: Node) -> Int = class-of(round-up(width(n)))
+fn round-up(bits: Int) -> Int = if bits <= 8 then 8 else if bits <= 16 then 16 else if bits <= 32 then 32 else 64
+
+fn compare(n: Node, c: Int) -> Int {
+  let a = n.in(0)
+  let b = n.in(1)
+  if a.float {
+    let w = class-of(a.bits)
+    let op = if n is FEQ or n is FNE then simd.FSAME() else if n is FLT then simd.FABOVE() else simd.FLEAST()
+    let x = vec(a, w)
+    let y = vec(b, w)
+    var m = if n is FEQ or n is FNE then do-two(op, w, x, y) else do-two(op, w, y, x)
+    if n is FNE { m = do-one(simd.NOTS(), w, m) }
+    return resize(m, w, c, true)
+  }
+  if a.type == ir.T-BOOL { return give-up(n) }
+  let signed = max(fits-signed(a), fits-signed(b))
+  let plain = max(fits(a), fits(b))
+  # Of numbers none of which is below zero the two orders are one.
+  let order = n is LT or n is LE
+  let none-below = width(a) < a.bits and width(b) < b.bits
+  let equal = n is EQ or n is NE
+  let as-signed = if equal then signed <= plain else if order then not (none-below and plain < signed) else false
+  let w = if as-signed then signed else plain
+  let x = vec(a, w)
+  let y = vec(b, w)
+  if equal {
+    let m = do-two(simd.SAME(), w, x, y)
+    return resize(if n is NE then do-one(simd.NOTS(), w, m) else m, w, c, true)
+  }
+  let strict = n is LT or n is ULT
+  let op = if strict then (if as-signed then simd.ABOVE() else simd.ABOVEU()) else if as-signed then simd.LEAST() else simd.LEASTU()
+  resize(do-two(op, w, y, x), w, c, true)
+}
+
+fn float-op(n: Node) -> Int {
+  if n is FADD { return simd.FADDS() }
+  if n is FSUB { return simd.FSUBS() }
+  if n is FMUL { return simd.FMULS() }
+  if n is FDIV { return simd.FDIVS() }
+  if n is FMIN { return simd.FMINS() }
+  if n is FMAX { return simd.FMAXS() }
+  if n is FMIN-NUMBER { return simd.FMINNS() }
+  if n is FMAX-NUMBER { return simd.FMAXNS() }
+  if n is FNEG { return simd.FNEGS() }
+  if n is FABS { return simd.FABSS() }
+  if n is FSQRT { return simd.FSQRTS() }
+  if n is ROUND-EVEN { return simd.ROUNDS() }
+  if n is ROUND-UP { return simd.ROUNDS() + 1 }
+  if n is ROUND-DOWN { return simd.ROUNDS() + 2 }
+  if n is ROUND-ZERO { return simd.ROUNDS() + 3 }
+  if n is ROUND-AWAY { return simd.ROUNDS() + 4 }
+  -1
+}
+
+fn float-value(n: Node, c: Int) -> Int {
+  if class-of(n.bits) != c { return give-up(n) }
+  let op = float-op(n)
+  if op >= 0 {
+    let x = vec(n.in(0), c)
+    if n.arity == 1 { return do-one(op, c, x) }
+    return do-two(op, c, x, vec(n.in(1), c))
+  }
+  if n is BITCAST { return vec(n.in(0), c) }
+  if n is FEXT and c == 3 and n.in(0).bits == 32 {
+    let x = vec(n.in(0), 2)
+    let at = vecs.len
+    for k in 0..many(2) {
+      for high in 0..2 { vecs.push(if making then simd.lengthen(high == 1, vecs[x + k]) else none) }
+    }
+    cost = cost + many(3)
+    return at
+  }
+  if n is FTRUNC and c == 2 and n.in(0).bits == 64 {
+    let x = vec(n.in(0), 3)
+    let at = vecs.len
+    for k in 0..many(2) { vecs.push(if making then simd.shorten(vecs[x + 2 * k], vecs[x + 2 * k + 1]) else none) }
+    cost = cost + many(3)
+    return at
+  }
+  if n is SITOF or n is UITOF {
+    let a = n.in(0)
+    let signed = n is SITOF
+    # From lanes of its own size, if it is exact in them.
+    let w = if signed then fits-signed(a) else fits(a)
+    if w > c or a.type == ir.T-BOOL { return give-up(n) }
+    let from = class-of(a.bits)
+    let x = if from >= c then vec(a, c) else resize(vec(a, from), from, c, signed)
+    return do-one(if signed then simd.FROMS() else simd.FROMU(), c, x)
+  }
+  if n is COND { return do-choose(c, vec(n.in(0), c), vec(n.in(1), c), vec(n.in(2), c)) }
+  give-up(n)
+}
+
+# An operation that needs all of its operands' bits, done in lanes that hold them.
+fn extreme(n: Node, c: Int, op: Int, signed: Bool) -> Int {
+  let w = if signed then max(fits-signed(n.in(0)), fits-signed(n.in(1))) else max(fits(n.in(0)), fits(n.in(1)))
+  let x = vec(n.in(0), w)
+  resize(do-two(op, w, x, vec(n.in(1), w)), w, c, signed)
+}
+
+# `n` without what leaves its low bits, those of a lane of class `c`, as they are.
+fn low-of(n: Node, c: Int) -> Node {
+  let lane = 8 << c
+  var x = n
+  var more = true
+  while more {
+    more = not x.float and
+      (((x is SEXT or x is ZEXT) and x.in(0).bits >= lane) or (x is TRUNC and x.bits >= lane) or
+       (x is AND and x.in(1) is CONST and low-mask(x.in(1)) >= lane))
+    if more { x = x.in(0) }
+  }
+  x
+}
+
+# Whether the low bits of `u` are those of the number `x` is in a comparison.
+fn low-same?(u: Node, x: Node, c: Int, signed: Bool) -> Bool {
+  let a = low-of(u, c)
+  a == low-of(x, c) or ((if signed then a is SEXT else a is ZEXT) and a.in(0) == x)
+}
+
+# A choice between a number and its opposite by which of two is the greater: how far they are
+# apart, or how far one is from zero. -1 if `n` is no such choice.
+fn difference(n: Node, c: Int) -> Int {
+  let t = n.in(0)
+  let signed = t is LT or t is LE
+  if not (signed or t is ULT or t is ULE) or t.in(0).float or t.in(0).type == ir.T-BOOL { return -1 }
+  let a = low-of(n.in(1), c)
+  let b = low-of(n.in(2), c)
+  let x = t.in(0)
+  let y = t.in(1)
+  if a is SUB and b is SUB {
+    # x < y: y - x, or else x - y.
+    let w = if signed then max(fits-signed(x), fits-signed(y)) else max(fits(x), fits(y))
+    let op = if signed then simd.SAPART() else simd.UAPART()
+    if simd.price(op, w) < 0 or
+       not (low-same?(a.in(0), y, c, signed) and low-same?(a.in(1), x, c, signed) and
+            low-same?(b.in(0), x, c, signed) and low-same?(b.in(1), y, c, signed)) { return -1 }
+    let v = vec(x, w)
+    return resize(do-two(op, w, v, vec(y, w)), w, c, false)
+  }
+  # x < 0: -x, or else x; 0 < x: x, or else -x.
+  let below = y is CONST and y.payload == word(0) and a is NEG and low-same?(a.in(0), x, c, true) and low-same?(b, x, c, true)
+  let over = x is CONST and x.payload == word(0) and b is NEG and low-same?(b.in(0), y, c, true) and low-same?(a, y, c, true)
+  if not signed or not (below or over) { return -1 }
+  let of = if below then x else y
+  let w = fits-signed(of)
+  if simd.price(simd.ABSS(), w) < 0 { return -1 }
+  resize(do-one(simd.ABSS(), w, vec(of, w)), w, c, false)
+}
+
+fn whole-value(n: Node, c: Int) -> Int {
+  if c > class-of(n.bits) { panic("vectors: more bits asked for than there are") }
+  if n is TRUNC { return if n.bits == 1 then give-up(n) else vec(n.in(0), c) }
+  if n is BITCAST { return if n.in(0).bits == n.bits and c == class-of(n.bits) then vec(n.in(0), c) else if n.in(0).float then give-up(n) else vec(n.in(0), c) }
+  if n is SEXT or n is ZEXT {
+    let a = n.in(0)
+    if a.type == ir.T-BOOL {
+      let one = same-all(if making then spread(windows.constant(1), c) else none, c)
+      return do-two(simd.ANDS(), c, vec(a, c), one)
+    }
+    let from = class-of(a.bits)
+    return if c <= from then vec(a, c) else resize(vec(a, from), from, c, n is SEXT)
+  }
+  if n is AND and n.in(1) is CONST {
+    let all = if c == 3 then word(-1) else (word(1) << word(8 << c)) - word(1)
+    if n.in(1).payload & all == all { return vec(n.in(0), c) }
+  }
+  if n is COND {
+    let d = difference(n, c)
+    return if d >= 0 then d else do-choose(c, vec(n.in(0), c), vec(n.in(1), c), vec(n.in(2), c))
+  }
+  if n is NEG or n is NOT { return do-one(if n is NEG then simd.NEGS() else simd.NOTS(), c, vec(n.in(0), c)) }
+  if n is SHL or n is SHR or n is SAR {
+    if not (n.in(1) is CONST) { return give-up(n) }
+    let k = int(n.in(1).payload & word(n.bits - 1))
+    let a = n.in(0)
+    if n is SHL {
+      if k >= 8 << c { return same-all(if making then spread(windows.constant(0), c) else none, c) }
+      return do-shift(simd.SHLS(), c, k, vec(a, c))
+    }
+    let w = if n is SAR then fits-signed(a) else fits(a)
+    let far = if k >= 8 << w then (if n is SAR then (8 << w) - 1 else -1) else k
+    if far < 0 { return same-all(if making then spread(windows.constant(0), c) else none, c) }
+    return resize(do-shift(if n is SAR then simd.SARS() else simd.SHRS(), w, far, vec(a, w)), w, c, n is SAR)
+  }
+  if n is SMIN { return extreme(n, c, simd.SMINS(), true) }
+  if n is SMAX { return extreme(n, c, simd.SMAXS(), true) }
+  if n is UMIN { return extreme(n, c, simd.UMINS(), false) }
+  if n is UMAX { return extreme(n, c, simd.UMAXS(), false) }
+  let op = if n is ADD then simd.ADDS() else if n is SUB then simd.SUBS() else if n is MUL then simd.MULS()
+    else if n is AND then simd.ANDS() else if n is OR then simd.ORS() else if n is XOR then simd.XORS() else -1
+  if op < 0 { return give-up(n) }
+  let x = vec(n.in(0), c)
+  do-two(op, c, x, vec(n.in(1), c))
+}
+
+fn condition(n: Node, c: Int) -> Int {
+  if n is AND or n is OR or n is XOR {
+    let x = vec(n.in(0), c)
+    return do-two(if n is AND then simd.ANDS() else if n is OR then simd.ORS() else simd.XORS(), c, x, vec(n.in(1), c))
+  }
+  if n is NOT { return do-one(simd.NOTS(), c, vec(n.in(0), c)) }
+  if n is EQ or n is NE or n is LT or n is LE or n is ULT or n is ULE or n is FEQ or n is FNE or n is FLT or n is FLE { return compare(n, c) }
+  give-up(n)
+}
+
+# The vectors of the low bits of `n`, in lanes of class `c`: where they are in `vecs`.
+fn vec(n: Node, c: Int) -> Int {
+  if failed { return 0 }
+  let was = have(n, c)
+  if was >= vecs-from and was < vecs.len { return was }
+  if vecs.len > vecs-from + 1500 or many(c) == 0 { return give-up(n) }
+  if goes(n) == 0 { return known-as(n, c, same-all(if making then spread(at-first(n), c) else none, c)) }
+  if n is PHI {
+    if loops.of-loop?(n) {
+      if goes(n) == no-way() { return give-up(n) }
+      return known-as(n, c, counted(n, c))
+    }
+    let x = choice(n)
+    return if x == none then give-up(n) else known-as(n, c, vec(x, c))
+  }
+  if n.type == ir.T-BOOL { return known-as(n, c, condition(n, c)) }
+  if n is LOAD {
+    let from = class-of(n.bits)
+    if from == c { return give-up(n) }     # (met before it was read)
+    return if from < c then give-up(n) else known-as(n, c, resize(vec(n, from), from, c, false))
+  }
+  if not pure?(n) { return give-up(n) }
+  known-as(n, c, if n.float then float-value(n, c) else whole-value(n, c))
+}
+
+# ---------------------------------------------------------------- ways through the body
+
+fn loosely(n: Node) -> Node {
+  loose.push(n)
+  grow-nodes()
+  n
+}
+
+# What was tested to come from `top` to block `b`: `none` if every way does.
+fn tested(b: Block, top: Block, deep: Int) -> Node {
+  if b == top or deep == 0 { return none }
+  let h = b.head
+  if h is TRUE or h is FALSE {
+    let before = tested(home(h.in(0).in(0)), top, deep - 1)
+    let c = h.in(0).in(1)
+    let here = if h is TRUE then c else loosely(ir.not!(mut graph, ir.T-BOOL, c))
+    return if before == none then here else loosely(ir.and!(mut graph, ir.T-BOOL, before, here))
+  }
+  if b.idom == none { return none }
+  # Where the two ways from one test meet again, or all from its dominator do.
+  if h.arity == 2 and cfg.head?(h.in(0)) and cfg.head?(h.in(1)) and not (h.in(0) is REGION) and not (h.in(1) is REGION) and
+     h.in(0).in(0) == h.in(1).in(0) { return tested(b.idom, top, deep - 1) }
+  var all: Node = none
+  for k in 0..h.arity {
+    let way = tested(home(h.in(k)), b.idom, deep - 1)
+    if way == none { return tested(b.idom, top, deep - 1) }
+    all = if all == none then way else loosely(ir.or!(mut graph, ir.T-BOOL, all, way))
+  }
+  let before = tested(b.idom, top, deep - 1)
+  if before == none { all } else { loosely(ir.and!(mut graph, ir.T-BOOL, before, all)) }
+}
+
+# A phi where ways through the body meet, as a choice by what was tested; or none.
+fn choice(p: Node) -> Node {
+  if p.as-choice-seen == loop-serial { return p.as-choice }
+  p.as-choice-seen = loop-serial
+  p.as-choice = none
+  let r = p.in(0)
+  if not (r is REGION) or not inside?(r.block-of) or r.arity > 4 { return none }
+  let top = r.block-of.idom
+  # The way that takes the most to tell is what is left when it is none of the others.
+  var rest = 0
+  for k in 0..r.arity { if home(r.in(k)).head is REGION { rest = k } }
+  var x = p.in(rest + 1)
+  for k in 0..r.arity {
+    if k != rest {
+      let way = tested(home(r.in(k)), top, 8)
+      if way == none { return none }
+      x = loosely(ir.cond!(mut graph, p.type, way, p.in(k + 1), x))
+    }
+  }
+  p.as-choice = x
+  x
+}
+
+# The blocks of the body in the order they are gone through, and what is in them.
+fn survey(h: Block) -> Bool {
+  var bodies = 0
+  for b in order {
+    if b.member == loop-serial {
+      bodies = bodies + 1
+      var c = cfg.follower(b.head)
+      var count = 0
+      while c != none and cfg.chain?(c) {
+        if not ((c is LOAD or c is STORE) and c.payload == 0) or memory-nodes.len > 24 { return false }
+        if (if c is STORE then c.in(2) else c).bits < 8 or (if c is STORE then c.in(2) else c).bits > 64 { return false }
+        # Only what happens in every round is done for a whole group.
+        if not always?(b) { return false }
+        c.touched-at = memory-nodes.len
+        memory-nodes.push(c)
+        count = count + 1
+        c = cfg.follower(c)
+      }
+      if c != none {
+        if not (c is IF) { return false }
+        if b == h { if b.succs.len != 2 or inside?(b.succs[0]) == inside?(b.succs[1]) { return false } }
+        else if not inside?(b.succs[0]) or not inside?(b.succs[1]) { return false }
+      } else if b == h { return false }
+    }
+  }
+  bodies > 1
+}
+
+# ---------------------------------------------------------------- sums
+
+# What op makes a round's value of `p` from the last one's, all the way from `n` back to it: -1 if
+# there is none, `same` (-2) if `n` is `p`.
+fn linked(n: Node, p: Node, deep: Int) -> Int {
+  if n == p { return -2 }
+  if deep == 0 or n.float or not pure?(n) and not (n is PHI) { return -1 }
+  var kind = -1
+  if n is ADD or n is XOR or n is AND or n is OR or n is SUB or n is SMIN or n is SMAX or n is UMIN or n is UMAX {
+    if n is AND and low-mask(n.in(1)) != 0 {
+      widened(low-mask(n.in(1)), 2)
+      kind = linked(n.in(0), p, deep - 1)
+    }
+    else {
+      let a = reaches?(n.in(0), p, 8)
+      let b = reaches?(n.in(1), p, 8)
+      if a == b or (b and n is SUB) { return -1 }
+      let mine = if n is ADD or n is SUB then simd.ADDS() else if n is XOR then simd.XORS() else if n is AND then simd.ANDS()
+        else if n is OR then simd.ORS() else if n is SMIN then simd.SMINS() else if n is SMAX then simd.SMAXS() else if n is UMIN then simd.UMINS() else simd.UMAXS()
+      kind = linked(if a then n.in(0) else n.in(1), p, deep - 1)
+      if kind == -2 { kind = mine } else if kind != mine { return -1 }
+    }
+  } else if n is TRUNC or n is SEXT or n is ZEXT or n is BITCAST {
+    if n.in(0).float or n.in(0).bits < 8 or n.bits < 8 { return -1 }
+    if n is TRUNC { widened(n.bits, 0) } else if n.bits > n.in(0).bits { widened(n.in(0).bits, if n is SEXT then 1 else 2) }
+    kind = linked(n.in(0), p, deep - 1)
+  } else if n is COND or n is PHI {
+    let x = if n is PHI then choice(n) else n
+    if x == none or not (x is COND) or reaches?(x.in(0), p, 8) { return -1 }
+    let a = linked(x.in(1), p, deep - 1)
+    let b = linked(x.in(2), p, deep - 1)
+    if a == -1 or b == -1 or (a != b and a != -2 and b != -2) { return -1 }
+    kind = if a == -2 then b else a
+    x.sum-link = loop-serial
+  } else { return -1 }
+  n.sum-link = loop-serial
+  kind
+}
+
+fn reaches?(n: Node, p: Node, deep: Int) -> Bool {
+  if n == p { return true }
+  if deep == 0 { return true }
+  if loops.pinned?(n) and not (n is PHI and not loops.of-loop?(n) and inside?(n.in(0).block-of)) { return false }
+  if n is CONST { return false }
+  if loops.steady?(n) { return false }
+  for i in inputs(n) { if not cfg.control?(i) or i is LOAD { if reaches?(i, p, deep - 1) { return true } } }
+  false
+}
+
+# The fewest bits that all who read the sum, in the loop and after it, see of it.
+fn seen-bits(p: Node) -> Int {
+  var bits = 0
+  for u in users(p) {
+    if u.sum-link != loop-serial {
+      bits = max(bits, if u is TRUNC then max(u.bits, 8) else if u is AND and low-mask(u.in(1)) != 0 then low-mask(u.in(1)) else p.bits)
+    }
+  }
+  if bits == 0 then p.bits else bits
+}
+
+state least-bits: Int                        # the fewest bits the way round goes through,
+state narrow-sign: Int                   # and how it is widened again: 0 not, 1 by the sign, 2 with zeros, 3 both
+
+fn widened(bits: Int, sign: Int) {
+  if bits < least-bits {
+    least-bits = bits
+    narrow-sign = 0
+  }
+  if sign != 0 and bits == least-bits { narrow-sign = narrow-sign | sign }
+}
+
+# (Nothing else in the loop may read what is on the way: it has no vectors, so whoever asks
+# for them finds that there is no way.)
+fn summed?(p: Node) -> Bool {
+  if p.arity != 3 or p.float or p.bits < 8 or p.bits > 64 { return false }
+  let next = p.in(2)
+  least-bits = p.bits
+  narrow-sign = 0
+  let kind = linked(next, p, 12)
+  if kind < 0 { return false }
+  var wrap = 0
+  var bits = p.bits
+  if kind <= simd.XORS() {
+    bits = round-up(seen-bits(p))
+    if bits > least-bits {
+      bits = least-bits
+      wrap = narrow-sign
+      let first = p.in(1)
+      let whole = if wrap == 1 then signed-width(first) <= bits else width(first) <= bits
+      if wrap == 0 or wrap == 3 or not (whole or next is SEXT or next is ZEXT or (next is AND and low-mask(next.in(1)) == bits)) { return false }
+    }
+  } else {
+    let signed = kind == simd.SMINS() or kind == simd.SMAXS()
+    bits = 8 << (if signed then fits-signed(p) else fits(p))
+    if bits < p.bits { wrap = if signed then 1 else 2 }
+    if least-bits < bits { return false }
+  }
+  sum-phis.push(p)
+  sum-kinds.push(kind)
+  sum-class.push(class-of(bits))
+  sum-wrap.push(wrap)
+  sum-now.push(0)
+  true
+}
+
+# The sum as it is after the group, made from its vectors `now`.
+fn add-up(n: Node, p: Node, i: Int) -> Int {
+  let c = sum-class[i]
+  if n == p { return sum-now[i] }
+  if n is TRUNC or n is SEXT or n is ZEXT or n is BITCAST or (n is AND and low-mask(n.in(1)) != 0) { return add-up(n.in(0), p, i) }
+  if n is PHI { return add-up(choice(n), p, i) }
+  if n is COND {
+    let x = add-up(n.in(1), p, i)
+    let y = add-up(n.in(2), p, i)
+    return do-choose(c, vec(n.in(0), c), x, y)
+  }
+  let mine = if reaches?(n.in(0), p, 8) then 0 else 1
+  let other = n.in(1 - mine)
+  let x = add-up(n.in(mine), p, i)
+  let kind = sum-kinds[i]
+  # The least and the greatest go by all the bits.
+  if kind == simd.SMINS() or kind == simd.SMAXS() {
+    if fits-signed(other) > c { return give-up(n) }
+  } else if kind == simd.UMINS() or kind == simd.UMAXS() {
+    if fits(other) > c { return give-up(n) }
+  }
+  let t = term-of(other, c, kind == simd.SMINS() or kind == simd.SMAXS())
+  do-two(if n is SUB then simd.SUBS() else kind, c, x, t)
+}
+
+fn term-of(n: Node, c: Int, signed: Bool) -> Int {
+  let from = class-of(n.bits)
+  if n.type != ir.T-BOOL and from < c { return resize(vec(n, from), from, c, signed) }
+  vec(n, c)
+}
+
+# ---------------------------------------------------------------- the loop
+
+# How many rounds the test at the top lets through: a number that for an endless loop, or
+# one that is not entered, is 0.
+fn rounds-of(h: Block) -> Bool {
+  let test = cfg-test(h)
+  let c = test.in(1)
+  let stays = if inside?(h.succs[0]) then h.succs[0].head is TRUE else h.succs[1].head is TRUE
+  if not (c is LT or c is LE or c is ULT or c is ULE or c is EQ or c is NE) or c.in(0).float { return false }
+  let x = c.in(0)
+  let y = c.in(1)
+  if x.bits != 64 and x.bits != 32 { return false }
+  let gx = goes(x)
+  let gy = goes(y)
+  if gx == no-way() or gy == no-way() or (gx == 0) == (gy == 0) { return false }
+  let by = if gy == 0 then gx else gy
+  let far = if by > 0 then by else 0 - by
+  # While what is true?
+  let equal = c is EQ or c is NE
+  if equal and (c is NE) != stays { return false }
+  let signed = c is LT or c is LE
+  # x < y, or x <= y, if it stays; y <= x, or y < x, if it leaves when that is so.
+  let low = if stays then x else y
+  let high = if stays then y else x
+  let strict = equal or (c is LT or c is ULT) == stays
+  if not equal and (if goes(low) != 0 then by < 0 else by > 0) { return false }
+  if not making { return true }
+  var from = at-first(if equal then (if (by > 0) == (gx != 0) then x else y) else low)
+  var to = at-first(if equal then (if (by > 0) == (gx != 0) then y else x) else high)
+  let enter = if equal then none else if signed then (if strict then ir.lt!(mut graph, from, to) else ir.le!(mut graph, from, to))
+    else if strict then ir.ult!(mut graph, from, to) else ir.ule!(mut graph, from, to)
+  if from.bits == 32 {
+    from = if signed then ir.sext!(mut graph, ir.T-PTR, from) else ir.zext!(mut graph, ir.T-PTR, from)
+    to = if signed then ir.sext!(mut graph, ir.T-PTR, to) else ir.zext!(mut graph, ir.T-PTR, to)
+  }
+  from = wide(from)
+  to = wide(to)
+  var n = ir.sub!(mut graph, ir.T-PTR, to, from)
+  if equal and x.bits == 32 { n = ir.and!(mut graph, ir.T-PTR, n, windows.constant(4294967295)) }
+  # Less than a whole step from the end, one more round is begun.
+  if not equal and far > 1 { n = windows.plus(n, if strict then far - 1 else 0) }
+  if far > 1 { n = ir.udiv!(mut graph, ir.T-PTR, n, windows.constant(far)) }
+  if not strict { n = windows.plus(n, 1) }
+  if enter != none { n = ir.cond!(mut graph, ir.T-PTR, enter, n, windows.constant(0)) }
+  counts = n
+  true
+}
+
+fn cfg-test(h: Block) -> Node = h.last
+
+fn count-plain(n: Node) {
+  if n == none or n.plain-seen == loop-serial or n is CONST or loops.pinned?(n) and not (n is LOAD) or loops.steady?(n) { return }
+  n.plain-seen = loop-serial
+  if not (n is TRUNC or n is ZEXT or n is SEXT or n is BITCAST) { plain-cost = plain-cost + 1 }
+  for i in inputs(n) { if i != none { count-plain(i) } }
+}
+
+# One time over the body: the loads, the stores and the sums, with all they are made of.
+fn body() {
+  for m in memory-nodes {
+    if goes(m.in(1)) != 0 and not failed {
+      let c = touched-class(m)
+      cost = cost + many(c) * (if turned?(m) then 3 else 1)
+      if m is LOAD {
+        let at = vecs.len
+        for k in 0..many(c) { vecs.push(if making then load-part(m, c, k) else none) }
+        known-as(m, c, at)
+      } else {
+        let x = vec(m.in(2), c)
+        if making and not failed { for k in 0..many(c) { store-part(m, c, k, vecs[x + k]) } }
+      }
+    }
+  }
+}
+
+state chain: Node                        # the last load or store made
+
+fn load-part(m: Node, c: Int, k: Int) -> Node {
+  chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, place(m, k))
+  if turned?(m) then simd.turned(c, chain) else chain
+}
+
+fn store-part(m: Node, c: Int, k: Int, v: Node) {
+  chain = ir.store-node!(mut graph, word(0), chain, place(m, k), if turned?(m) then simd.turned(c, v) else v)
+}
+
+fn start-of(g: Int) -> Node = windows.plus(at-first(herds[g].in(1)), herd-low[g])
+
+# Where herd `g` begins, at its lowest, and how many bytes it goes over in `n` rounds.
+fn lowest(g: Int, n: Node) -> Node {
+  let by = goes(herds[g].in(1))
+  if by > 0 { return start-of(g) }
+  ir.add!(mut graph, ir.T-PTR, start-of(g), ir.mul!(mut graph, ir.T-PTR, windows.plus(n, -1), windows.constant(by)))
+}
+
+fn reach(g: Int, n: Node) -> Node {
+  let by = goes(herds[g].in(1))
+  let far = if by > 0 then by else 0 - by
+  windows.plus(ir.mul!(mut graph, ir.T-PTR, n, windows.constant(far)), herd-high[g] - herd-low[g] - far)
+}
+
+# The pairs of herds, and of a herd and a held load, that may meet: how many, or if `making` whether none does.
+state all-apart: Node
+state meet-count: Int
+
+fn ask(a: Node, m: Node, b: Node, n: Node, same: Bool) {
+  var ok = windows.apart(a, m, b, n)
+  if same { ok = ir.or!(mut graph, ir.T-BOOL, ir.eq!(mut graph, a, b), ok) }
+  all-apart = if all-apart == none then ok else windows.both(all-apart, ok)
+}
+
+# Whether what changes places, of an access in one herd and one in the other, is a read and a
+# write of another kind before it, which it never reads: so it does not matter where they are.
+fn kinds-keep?(g: Int, f: Int) -> Bool {
+  for i in 0..memory-nodes.len {
+    let a = memory-nodes[i]
+    if goes(a.in(1)) != 0 and (a.herd-of == g or a.herd-of == f) {
+      for j in i + 1..memory-nodes.len {
+        let b = memory-nodes[j]
+        if goes(b.in(1)) != 0 and b.herd-of == g + f - a.herd-of and (a is STORE or b is STORE) {
+          if not (a is LOAD and forward.kinds-apart?(b, a)) { return false }
+        }
+      }
+    }
+  }
+  true
+}
+
+# Whether nothing herd `g` writes is of the kind `l` reads.
+fn kinds-miss?(g: Int, l: Node) -> Bool =
+  all s in memory-nodes: not (s is STORE) or goes(s.in(1)) == 0 or s.herd-of != g or forward.kinds-apart?(s, l)
+
+fn check-apart(n: Node) {
+  all-apart = none
+  meet-count = 0
+  for g in 0..herds.len {
+    for f in g + 1..herds.len {
+      if (herd-writes[g] or herd-writes[f]) and not forward.never-met?(herds[g].in(1), herds[f].in(1)) and not kinds-keep?(g, f) {
+        meet-count = meet-count + 1
+        if making {
+          let size = size-of(herds[g])
+          # All of both at one place: then each round has its own, as it had.
+          let same = goes(herds[g].in(1)) == goes(herds[f].in(1)) and size == size-of(herds[f]) and
+            herd-high[g] - herd-low[g] == size and herd-high[f] - herd-low[f] == size
+          ask(lowest(g, n), reach(g, n), lowest(f, n), reach(f, n), same)
+        }
+      }
+    }
+    if herd-writes[g] {
+      for l in held {
+        if not forward.never-met?(herds[g].in(1), l.in(1)) and not kinds-miss?(g, l) {
+          meet-count = meet-count + 1
+          if making { ask(lowest(g, n), reach(g, n), at-first(l.in(1)), windows.constant(size-of(l)), false) }
+        }
+      }
+    }
+  }
+}
+
+fn both(a: Node, b: Node) -> Node = if a == none then b else if b == none then a else windows.both(a, b)
+
+# That what is widened does not wrap in the `n` rounds gone over.
+fn check-spans(n: Node) -> Node {
+  var ok: Node = none
+  for s in spans {
+    let by = if loops-step(s) != 0 then loops-step(s) else goes(s.in(0))
+    let x = s.in(0)
+    let bits = if s is AND then low-mask(s.in(1)) else x.bits
+    var first = wide(at-first(if loops-step(s) != 0 then phi-of(s) else x))
+    if bits < 64 {
+      if s is SEXT {
+        # Counted from the least there is.
+        first = windows.plus(first, 1 << (bits - 1))
+      }
+      first = ir.and!(mut graph, ir.T-PTR, first, windows.constant((1 << bits) - 1))
+    }
+    let far = ir.mul!(mut graph, ir.T-PTR, n, windows.constant(if by > 0 then by else 0 - by))
+    let fine = if by > 0 then ir.ule!(mut graph, ir.add!(mut graph, ir.T-PTR, first, far), windows.constant(1 << bits)) else ir.ule!(mut graph, far, first)
+    ok = both(ok, fine)
+  }
+  ok
+}
+
+# For a widening that is a counter's own step: the counter, and how far it steps.
+fn phi-of(s: Node) -> Node = first p in users(s): loops.of-loop?(p) and p.arity == 3 and p.in(2) == s and p.goes-seen == loop-serial and p.goes-by != no-way()
+fn loops-step(s: Node) -> Int {
+  let p = phi-of(s)
+  if p == none then 0 else p.goes-by
+}
+
+fn forget() {
+  vecs-from = vecs.len
+  failed = false
+  cost = 0
+}
+
+fn try(n: Int, h: Block) -> Bool {
+  abreast = n
+  herds.clear()
+  herd-low.clear()
+  herd-high.clear()
+  herd-writes.clear()
+  if not gather() {
+    because(none, WHY-ORDER())
+    return false
+  }
+  forget()
+  body()
+  for i in 0..sum-phis.len {
+    if not failed {
+      sum-now[i] = same-all(none, sum-class[i])
+      add-up(sum-phis[i].in(2), sum-phis[i], i)
+    }
+  }
+  # As many to a group as make it worth the while: what a round takes as it is, with the
+  # test and the counters, against what one takes in a group.
+  if failed { return false }
+  if (cost + herds.len + 2) * 5 >= (plain-cost + 2) * abreast * 4 {
+    because(none, WHY-PRICE())
+    return false
+  }
+  true
+}
+
+fn clean() {
+  for i in reverse 0..loose.len { if not loose[i].dead and loose[i].uses == 0 { drop(loose[i]) } }
+  loose.clear()
+}
+
+fn pack(hn: Node) {
+  let h = hn.block-of
+  if h == none or hn.arity != 2 or h.loop-blocks.len > 12 or not loops.one-way-in?(h) or not (h.last is IF) { return }
+  if any b in h.loop-blocks: b != h and b.head is LOOP { return }
+  loops.mark-members(h)
+  loop-node = hn
+  packing = h
+  latch = home(hn.in(1))
+  making = false
+  spans.clear()
+  memory-nodes.clear()
+  held.clear()
+  sum-phis.clear()
+  sum-kinds.clear()
+  sum-class.clear()
+  sum-wrap.clear()
+  sum-now.clear()
+  plain-cost = 0
+  if not survey(h) {
+    because(none, WHY-BODY())
+    return
+  }
+  if not rounds-of(h) {
+    because(h.last, WHY-TEST())
+    return
+  }
+  for p in users(hn) {
+    if p is PHI and goes(p) == no-way() and not summed?(p) {
+      because(p, WHY-PHI())
+      clean()
+      return
+    }
+  }
+  if sum-phis.len > 4 {
+    clean()
+    return
+  }
+  var least = 3
+  var most = 0
+  down = false
+  var any-moves = false
+  for m in memory-nodes {
+    let by = goes(m.in(1))
+    if by == no-way() or (by == 0 and not (m is LOAD)) or (by != 0 and by != size-of(m) and by != 0 - size-of(m)) {
+      because(m, WHY-PLACE())
+      clean()
+      return
+    }
+    if by != 0 {
+      if not any-moves { down = by < 0 }
+      any-moves = true
+      least = min(least, touched-class(m))
+      most = max(most, touched-class(m))
+      plain-cost = plain-cost + 1
+      if m is STORE { count-plain(m.in(2)) }
+    }
+  }
+  for i in 0..sum-phis.len {
+    least = min(least, sum-class[i])
+    most = max(most, sum-class[i])
+    count-plain(sum-phis[i].in(2))
+  }
+  for b in h.loop-blocks { if b != h and b.last is IF {
+    plain-cost = plain-cost + 1
+    count-plain(b.last.in(1))
+  } }
+  # Four vectors of the widest if that is little, or two, but at least one of the narrowest.
+  var n = max(16 >> least, 64 >> most)
+  if plain-cost > 12 { n = max(16 >> least, 32 >> most) }
+  var fine = try(n, h)
+  while not fine and n > 16 >> least {
+    n = n / 2
+    fine = try(n, h)
+  }
+  if fine { check-apart(none) }
+  if fine and meet-count <= 10 and spans.len <= 4 and (any-moves or sum-phis.len > 0) { build(h) }
+  else if fine { because(none, WHY-CHECKS()) }
+  clean()
+}
+
+fn read-held(h: Block, above: Bool) {
+  for l in held {
+    if (home(l) == h) == above {
+      chain = ir.load-node!(mut graph, l.type, word(0), chain, at-first(l.in(1)))
+      grow-nodes()
+      l.begun-seen = loop-serial
+      l.begun-as = chain
+    }
+  }
+}
+
+fn build(h: Block) {
+  let hn = h.head
+  from(h.last)
+  making = true
+  forget()
+  # What is read above the test is read whether or not there is a round, and how many there
+  # are may go by it; the rest of what stays is read once it is known that there is one.
+  chain = hn.in(0)
+  read-held(h, true)
+  rounds-of(h)
+  let n = ir.and!(mut graph, ir.T-PTR, counts, windows.constant(0 - abreast))
+  let enough = ir.ule!(mut graph, windows.constant(abreast), counts)
+  let outer = ir.if!(mut graph, chain, if spans.len == 0 then enough else windows.both(enough, ir.ule!(mut graph, counts, windows.constant(2147483648))))
+  chain = ir.true!(mut graph, outer)
+  grow-nodes()
+  read-held(h, false)
+  check-apart(n)
+  let ok = both(check-spans(n), all-apart)
+  var skip: Node = none
+  if ok != none {
+    let inner = ir.if!(mut graph, chain, ok)
+    skip = ir.false!(mut graph, inner)
+    chain = ir.true!(mut graph, inner)
+  }
+  let head = ir.loop!(mut graph, 2)
+  let before = chain
+  first-group = head
+  group-index = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  grow-nodes()
+  herd-at.clear()
+  for g in 0..herds.len {
+    let by = goes(herds[g].in(1))
+    let at = ir.phi!(mut graph, ir.T-PTR, head, 2)
+    let next = windows.plus(at, by * abreast)
+    let start = windows.plus(at-first(herds[g].in(1)), if by < 0 then by * (abreast - 1) else 0)
+    grow-nodes()
+    set-input(at, 1, start)
+    set-input(at, 2, next)
+    herd-at.push(at)
+  }
+  var sums: [Node] = []
+  for i in 0..sum-phis.len {
+    let c = sum-class[i]
+    let kind = sum-kinds[i]
+    # Each lane starts from what changes nothing, or of a least from what there was.
+    let start = if kind == simd.ANDS() then spread(windows.constant(-1), c)
+      else if kind >= simd.SMINS() then spread(at-first(sum-phis[i]), c) else spread(windows.constant(0), c)
+    sum-now[i] = vecs.len
+    for k in 0..many(c) {
+      let s = ir.phi!(mut graph, ir.T-V128, head, 2)
+      grow-nodes()
+      set-input(s, 1, start)
+      vecs.push(s)
+    }
+  }
+  chain = head
+  body()
+  for i in 0..sum-phis.len {
+    let x = add-up(sum-phis[i].in(2), sum-phis[i], i)
+    grow-nodes()
+    for k in 0..many(sum-class[i]) { set-input(vecs[sum-now[i] + k], 2, vecs[x + k]) }
+    sums.push(sum-result(i, x))
+  }
+  if failed { panic("vectors: what was found possible is not") }
+  let step = windows.plus(group-index, abreast)
+  let more = ir.if!(mut graph, chain, ir.ne!(mut graph, step, n))
+  let tail = ir.region!(mut graph, if skip == none then 2 else 3)
+  let last = if skip == none then 1 else 2
+  grow-nodes()
+  set-input(head, 0, before)
+  set-input(head, 1, ir.true!(mut graph, more))
+  set-input(group-index, 1, windows.constant(0))
+  set-input(group-index, 2, step)
+  set-input(tail, 0, ir.false!(mut graph, outer))
+  if skip != none { set-input(tail, 1, skip) }
+  set-input(tail, last, ir.false!(mut graph, more))
+  var phis: [Node] = []
+  for p in users(hn) { if p is PHI { phis.push(p) } }
+  for p in phis {
+    var after: Node = none
+    for i in 0..sum-phis.len { if sum-phis[i] == p { after = sums[i] } }
+    if after == none {
+      let by = goes(p)
+      var far = ir.mul!(mut graph, ir.T-PTR, n, windows.constant(by))
+      if p.bits < 64 { far = ir.trunc!(mut graph, p.type, far) } else if p.type != ir.T-PTR { far = ir.bitcast!(mut graph, p.type, far) }
+      after = ir.add!(mut graph, p.type, p.in(1), far)
+      let next = p.in(2)
+      if next is AND { after = ir.and!(mut graph, p.type, after, next.in(1)) }
+      else if next is SEXT { after = ir.sext!(mut graph, p.type, ir.trunc!(mut graph, next.in(0).type, after)) }
+      else if next is ZEXT { after = ir.zext!(mut graph, p.type, ir.trunc!(mut graph, next.in(0).type, after)) }
+    }
+    let resume = ir.phi!(mut graph, p.type, tail, last + 1)
+    grow-nodes()
+    for k in 1..last + 1 { set-input(resume, k, p.in(1)) }
+    set-input(resume, last + 1, after)
+    set-input(p, 1, resume)
+  }
+  set-input(hn, 0, tail)
+  not-again.push(head)
+  of-groups.push(head)
+  of-groups.push(hn)
+  from(none)
+  vectored = vectored + 1
+}
+
+# All of sum `i` as one number again, with what it was before the loop.
+fn sum-result(i: Int, x: Int) -> Node {
+  let c = sum-class[i]
+  let kind = sum-kinds[i]
+  let p = sum-phis[i]
+  var count = many(c)
+  var all: [Node] = []
+  for k in 0..count { all.push(vecs[x + k]) }
+  while count > 1 {
+    count = count / 2
+    for k in 0..count { all[k] = simd.two(kind, c, all[k], all[k + count]) }
+  }
+  var r = simd.across(kind, c, all[0])
+  let bits = 8 << c
+  if bits < p.bits or p.bits < 64 { r = ir.trunc!(mut graph, if c == 0 then ir.T-U8 else if c == 1 then ir.T-U16 else if c == 2 then ir.T-U32 else ir.T-PTR, r) }
+  let signed = sum-wrap[i] == 1 or kind == simd.SMINS() or kind == simd.SMAXS()
+  if bits < p.bits {
+    r = if signed then ir.sext!(mut graph, p.type, ir.bitcast!(mut graph, if c == 0 then ir.T-I8 else if c == 1 then ir.T-I16 else ir.T-I32, r)) else ir.zext!(mut graph, p.type, r)
+  } else if r.type != p.type { r = ir.bitcast!(mut graph, p.type, r) }
+  if kind >= simd.SMINS() { return r }
+  let was = p.in(1)
+  let t = if kind == simd.ADDS() then ir.add!(mut graph, p.type, was, r) else if kind == simd.XORS() then ir.xor!(mut graph, p.type, was, r)
+    else if kind == simd.ANDS() then ir.and!(mut graph, p.type, was, r) else ir.or!(mut graph, p.type, was, r)
+  if sum-wrap[i] == 0 or bits >= p.bits { return t }
+  let cut = ir.trunc!(mut graph, if c == 0 then ir.T-I8 else if c == 1 then ir.T-I16 else ir.T-I32, t)
+  if sum-wrap[i] == 1 then ir.sext!(mut graph, p.type, cut) else ir.zext!(mut graph, p.type, cut)
+}
+
+fn again?(h: Node) -> Bool = any n in not-again: n == h
+
+fn any?() -> Bool = vectored > 0
+
+# Whether loop `h` is one of groups, or does what one leaves.
+fn made?(h: Node) -> Bool = any n in of-groups: n == h
+
+# How many loops were given such a one before them.
+fn run() -> Int {
+  let was = vectored
+  facts-upto = Node.count
+  var heads: [Node] = []
+  for b in order { if b.head is LOOP and b.loop-blocks.len > 1 and not again?(b.head) { heads.push(b.head) } }
+  vecs.push(none)
+  # (What is made is in no block, so after one the rest are looked at anew.)
+  for h in heads {
+    if vectored == was {
+      pack(h)
+      not-again.push(h)
+    }
+  }
+  vectored - was
+}
+
+# Whether there is a loop that was not looked at.
+fn wanted?() -> Bool =
+  not debugging and not no-loop-simd and not no-unroll and isa.LITTLE-ENDIAN != 0 and cfg.on?(37) and
+    (any n in Node: n is LOOP and not again?(n))
