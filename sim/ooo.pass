@@ -45,6 +45,9 @@ record StoreEntry {
   ver: i64;
   seen-off: i64;
   found: bool;
+  # Whether it is a kind that can be, though this one may not: another way to write there
+  # leaves the rename bypass with what was stored before.
+  named: bool;
   # When the value stored is made, and whether it is one a load gave, or no integer.
   data-ready: i64;
   loaded: bool;
@@ -64,6 +67,8 @@ record Forwarded {
   done: i64;
   free: bool;
   loaded: bool = true;
+  # The rename bypass gave what was there before the last store, and all after has to go.
+  stale: bool = false;
 }
 
 record TraceMetrics {
@@ -78,6 +83,9 @@ record TraceMetrics {
   stall-sq: i64;
   free-reloads: i64;
   waited-reloads: i64;
+  # That the rename bypass got wrong.
+  wrong-reloads: i64;
+  groups-x100: i64;
   alu-busy: i64;
   mul-busy: i64;
   fp-busy: i64;
@@ -181,6 +189,13 @@ record SimState {
   # How much of the group that is being dispatched there is already, and which it is.
   dispatch-used: i64;
   group: i64;
+  # The group that a store the rename bypass could find was last in, how many of them it
+  # has, and where in the store buffer the last is.
+  kept-group: i64;
+  kept-count: i64;
+  kept-at: i64;
+  # Whether the rename bypass finds nothing, as for a while after it was wrong.
+  wary: bool;
   # The cycle that what is dispatched next was fetched in, were fetch never held up.
   fetch-cycle: i64;
   last-retire: i64;
@@ -196,6 +211,9 @@ record SimState {
   m-stall-sq: i64;
   m-free-reloads: i64;
   m-waited-reloads: i64;
+  m-wrong-reloads: i64;
+  # Groups retired, in hundredths.
+  m-groups: i64;
   m-mul-busy: i64;
   last-port: i64;
   record-tl: bool;
@@ -235,7 +253,7 @@ fn reset-state!(s: ref[SimState]) -> void {
   fill!(borrow(s.sq-retire), m2::BUFFER-STORE-QUEUE, 0);
   clear!(borrow(s.sb));
   for _ in range(0, m2::BUFFER-STORE-QUEUE) {
-    push!(borrow(s.sb), make StoreEntry { sym = 0; off = 0; size = 0; base = -1; ver = 0; seen-off = 0; found = false; data-ready = 0; loaded = false; fp = false; seq = 0; group = 0; made = 0; taken = false; });
+    push!(borrow(s.sb), make StoreEntry { sym = 0; off = 0; size = 0; base = -1; ver = 0; seen-off = 0; found = false; named = false; data-ready = 0; loaded = false; fp = false; seq = 0; group = 0; made = 0; taken = false; });
   };
   set s.rob-pos = 0;
   set s.lq-pos = 0;
@@ -244,6 +262,10 @@ fn reset-state!(s: ref[SimState]) -> void {
   set s.dispatch-cycle = 0;
   set s.dispatch-used = 0;
   set s.group = 0;
+  set s.kept-group = -1;
+  set s.kept-count = 0;
+  set s.kept-at = 0;
+  set s.wary = false;
   set s.fetch-cycle = 0;
   set s.last-retire = 0;
   set s.retire-used = 0;
@@ -261,6 +283,8 @@ fn reset-counters!(s: ref[SimState]) -> void {
   set s.m-stall-sq = 0;
   set s.m-free-reloads = 0;
   set s.m-waited-reloads = 0;
+  set s.m-wrong-reloads = 0;
+  set s.m-groups = 0;
   set s.m-mul-busy = 0;
   set s.last-port = -1;
 }
@@ -454,11 +478,58 @@ fn bytes-in(off: i64, size: i64, from: i64, length: i64) -> u64 {
   };
 }
 
+# A store the rename bypass could find goes into the store buffer at `at`. Of those in one
+# group it has the first ones and the last, and the rest are as other stores.
+fn keeps-store!(s: ref[SimState], at: i64) -> void {
+  when(s.kept-group != s.group) {
+    set s.kept-group = s.group;
+    set s.kept-count = 0;
+  };
+  when(s.kept-count >= m2::PARAM-BYPASS-GROUP-STORES) {
+    bind { var last = s.sb[s.kept-at]; } {
+      set last.found = false;
+      put(borrow(s.sb), s.kept-at, last);
+    };
+  };
+  set s.kept-count = s.kept-count + 1;
+  set s.kept-at = at;
+}
+
+# Whether the rename bypass would give this load what one store wrote, though a later one
+# has written there since in a way that it does not see.
+fn stale?(s: ref[SimState], inst: model::SimInst) -> bool {
+  bind {
+    base = inst.mem-base;
+    off = s.reg-off[base] + inst.mem-off;
+    var scan = min2(s.sb-count, m2::BUFFER-STORE-QUEUE);
+    var idx = (s.sq-pos - 1 + m2::BUFFER-STORE-QUEUE) % m2::BUFFER-STORE-QUEUE;
+    var written = false;
+    var out = false;
+  } {
+    while(scan > 0) {
+      bind { se = s.sb[idx]; } {
+        choose {
+          s.seq - se.seq > m2::PARAM-BYPASS-REACH => do { set scan = 0; };
+          se.named and se.size == inst.mem-size and se.base == base and se.ver == s.reg-ver[base] and se.seen-off == inst.mem-off => do {
+            set out = written and se.found and not(se.taken) and s.group != se.group;
+            set scan = 0;
+          };
+          se.sym == s.reg-sym[base] and bytes-in(se.off, se.size, off, inst.mem-size) != typed[u64](0) => do { set written = true; };
+          else => do {};
+        };
+      };
+      set idx = (idx - 1 + m2::BUFFER-STORE-QUEUE) % m2::BUFFER-STORE-QUEUE;
+      set scan = scan - 1;
+    };
+    out;
+  };
+}
+
 # What a load that runs at `issue` gets from the stores before it: each byte from the
 # last that wrote it, and all of them when the last of those has been made.
 fn forward!(s: ref[SimState], inst: model::SimInst, issue: i64, measure: bool) -> Forwarded {
   bind {
-    var out = make Forwarded { done = 0; free = false; loaded = true; };
+    var out = make Forwarded { done = 0; free = false; loaded = true; stale = false; };
     base = inst.mem-base;
   } {
     when(base >= 0 and inst.mem-off != model::OFF-UNKNOWN) {
@@ -469,6 +540,8 @@ fn forward!(s: ref[SimState], inst: model::SimInst, issue: i64, measure: bool) -
         var scan = min2(s.sb-count, m2::BUFFER-STORE-QUEUE);
         var idx = (s.sq-pos - 1 + m2::BUFFER-STORE-QUEUE) % m2::BUFFER-STORE-QUEUE;
         var first = true;
+        # Whether the last store to any of it was one that the rename bypass does not see.
+        var first-other = false;
         # When the value is there, in hundredths of a cycle.
         var there = 0;
         # A half with its sign in the rest of the register is not what was stored.
@@ -481,7 +554,7 @@ fn forward!(s: ref[SimState], inst: model::SimInst, issue: i64, measure: bool) -
           } {
             when(has != typed[u64](0)) {
               if(first and one and se.found and se.size == inst.mem-size and se.base == base and se.ver == s.reg-ver[base] and se.seen-off == inst.mem-off
-                 and keeps-slot!(s, base, inst.mem-off)
+                 and keeps-slot!(s, base, inst.mem-off) and not(s.wary)
                  and s.seq - se.seq <= m2::PARAM-BYPASS-REACH
                  and not(se.taken) and (s.group != se.group or (s.seq == se.seq + 1 and se.made == se.group)),
                 do {
@@ -501,6 +574,7 @@ fn forward!(s: ref[SimState], inst: model::SimInst, issue: i64, measure: bool) -
                     set there = max2(there, se.data-ready * 100 + wait);
                   };
                 });
+              when(first) { set first-other = not(se.named and se.size == inst.mem-size and se.base == base and se.ver == s.reg-ver[base] and se.seen-off == inst.mem-off); };
               when(s.seq == se.seq + 1) {
                 set se.taken = true;
                 put(borrow(s.sb), idx, se);
@@ -515,6 +589,10 @@ fn forward!(s: ref[SimState], inst: model::SimInst, issue: i64, measure: bool) -
         when(not(out.free) and there > 0) {
           set out.done = (there + s.part-cycle) / 100;
           set s.part-cycle = (there + s.part-cycle) % 100;
+        };
+        when(first-other and one and not(s.wary) and stale?(s, inst) and keeps-slot!(s, base, inst.mem-off)) {
+          set out.stale = true;
+          when(measure) { set s.m-wrong-reloads = s.m-wrong-reloads + 1; };
         };
         when(measure and out.free) { set s.m-free-reloads = s.m-free-reloads + 1; };
         when(measure and not(out.free) and there > 0) { set s.m-waited-reloads = s.m-waited-reloads + 1; };
@@ -643,6 +721,7 @@ fn step-inst!(s: ref[SimState], inst: model::SimInst, has-fused: bool, fused-br:
                                    and inst.d0 >= 0 and inst.d0 < model::REG-FP0);
           var issue = ready;
           var wb-done = base-ready + 1;
+          var stale = false;
         } {
           choose {
             is-zero => do {
@@ -683,11 +762,13 @@ fn step-inst!(s: ref[SimState], inst: model::SimInst, has-fused: bool, fused-br:
                       set exec-done = got.done;
                       set value-done = got.done;
                     });
+                  set stale = got.stale;
                 };
                 set s.loads = s.loads + 1;
               };
               # Record store in symbolic store buffer
               when(is-store) {
+                when(one-register?(inst)) { keeps-store!(s, s.sq-pos); };
                 bind {
                   known = inst.mem-base >= 0 and inst.mem-off != model::OFF-UNKNOWN;
                 } {
@@ -700,6 +781,7 @@ fn step-inst!(s: ref[SimState], inst: model::SimInst, has-fused: bool, fused-br:
                     seen-off = inst.mem-off;
                     # A half only if the rest of the register it is in is known to be 0.
                     found = one-register?(inst) and (inst.mem-size == 8 or (inst.u0 >= 0 and s.reg-narrow[inst.u0]));
+                    named = one-register?(inst);
                     data-ready = ready;
                     loaded = inst.u0 >= 0 and s.reg-loaded[inst.u0];
                     fp = model::has-flag?(flags, m2::F-FP);
@@ -768,6 +850,16 @@ fn step-inst!(s: ref[SimState], inst: model::SimInst, has-fused: bool, fused-br:
               put(borrow(s.sq-retire), s.sq-pos, ret-cyc);
               set s.sq-pos = (s.sq-pos + 1) % m2::BUFFER-STORE-QUEUE;
             };
+          };
+
+          when(measure) {
+            set s.m-groups = s.m-groups + if(is-load or is-store or has-fused or model::has-flag?(flags, m2::F-BRANCH), 100, m2::PARAM-RETIRE-SHARE);
+          };
+
+          # 6. What the rename bypass got wrong is found when the load is done, and what came
+          # after is fetched again.
+          when(stale) {
+            next-group!(s, max2(s.dispatch-cycle + 1, exec-done + m2::PARAM-BRANCH-MISPREDICT), 0);
           };
         };
       };
@@ -888,6 +980,8 @@ fn collect-metrics(s: ref[SimState], total-cycles: i64, iters: i64) -> TraceMetr
         stall-sq = s.m-stall-sq;
         free-reloads = s.m-free-reloads;
         waited-reloads = s.m-waited-reloads;
+        wrong-reloads = s.m-wrong-reloads;
+        groups-x100 = s.m-groups;
         alu-busy = alu-b;
         mul-busy = mul-b;
         fp-busy = fp-b;
@@ -930,10 +1024,30 @@ fn sim-loop-trace(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: 
   };
 }
 
+# A loop in which the rename bypass is wrong goes by turns: until it is, and then without it
+# for `bypass-wary` groups.
 fn loop-metrics(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64, roomy: bool) -> TraceMetrics {
+  bind { found = run-loop(f, trace, measure-iters, roomy, false); } {
+    if(found.wrong-reloads == 0, found,
+      bind {
+        var res = run-loop(f, trace, measure-iters, roomy, true);
+        # How much is retired in the one and the other, by how often it was wrong.
+        before = found.groups-x100;
+        after = found.wrong-reloads * m2::PARAM-BYPASS-WARY * 100;
+      } {
+        set res.cycles-x100 = max2(1, (found.cycles-x100 * before + res.cycles-x100 * after) / (before + after));
+        set res.ipc-x100 = (res.insts-x100 * 100) / res.cycles-x100;
+        set res.wrong-reloads = found.wrong-reloads;
+        res;
+      });
+  };
+}
+
+fn run-loop(f: ref[model::SimFunc], trace: ref[list[i64]], measure-iters: i64, roomy: bool, wary: bool) -> TraceMetrics {
   bind { var s = invoke SimState.new(); } {
     reset-state!(borrow(s));
     set s.roomy = roomy;
+    set s.wary = wary;
     for _ in range(0, warm-up(f, trace)) {
       run-blocks-once!(borrow(s), f, trace, true, false);
     };
