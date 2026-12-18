@@ -1,0 +1,191 @@
+;;; Counts what the machine does while it runs a kernel, by the counters macOS gives:
+;;; cycles, instructions and eight events of the caller's choice.
+;;;
+;;;   sudo counters DIR
+;;;
+;;; Only root may have the counters, and no kernel is run as root. This waits for a
+;;; file DIR/request. For each it forks; the child takes the counters, becomes the user
+;;; who ran sudo, for good, and only then reads the request, loads the library it names
+;;; and runs what is in it. The kernel that faults ends the child and nothing else.
+;;; It ends when there is a file DIR/stop, or after eight hours.
+;;;
+;;; A request is words of 64 bits: how many kernels, how many times round each goes, how
+;;; many rounds of all of them, the eight events with their modes (0x20000: while in user
+;;; mode); then the library's path, and a 0 after it. The library has `k0`, `k1`...,
+;;; each of C's type long(long times, void *memory). The answer, DIR/answer, is for each
+;;; round and each kernel ten words: cycles, instructions and the events.
+(module tests.counters)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "native-backend.rt.clock" :as clock)
+
+(extern c-fork :as "fork" :cc (cc/NativeCc::C) [] (-> i32))
+(extern c-waitpid :as "waitpid" :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(extern c-exit :as "_exit" :cc (cc/NativeCc::C) [i32] (-> void))
+(extern c-access :as "access" :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern c-chdir :as "chdir" :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern c-usleep :as "usleep" :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern c-getenv :as "getenv" :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(extern c-atoi :as "atoi" :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern c-getpid :as "getpid" :cc (cc/NativeCc::C) [] (-> i32))
+(extern c-geteuid :as "geteuid" :cc (cc/NativeCc::C) [] (-> u32))
+(extern c-setuid :as "setuid" :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern c-setgid :as "setgid" :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern c-setgroups :as "setgroups" :cc (cc/NativeCc::C) [i32 (ptr u32)] (-> i32))
+(extern c-sysctl :as "sysctlbyname" :cc (cc/NativeCc::C) [(ptr i8) (ptr u64) (ptr u64) (ptr u64) u64] (-> i32))
+(extern c-creat :as "creat" :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern c-read :as "read" :cc (cc/NativeCc::C) [i32 (ptr u64) i64] (-> i64))
+(extern c-write :as "write" :cc (cc/NativeCc::C) [i32 (ptr u64) i64] (-> i64))
+(extern c-close :as "close" :cc (cc/NativeCc::C) [i32] (-> i32))
+(extern c-unlink :as "unlink" :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(extern c-rename :as "rename" :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
+(extern c-calloc :as "calloc" :cc (cc/NativeCc::C) [i64 i64] (-> (ptr u64)))
+(extern c-aligned :as "aligned_alloc" :cc (cc/NativeCc::C) [i64 i64] (-> (ptr u64)))
+(extern c-memset :as "memset" :cc (cc/NativeCc::C) [(ptr u64) i32 i64] (-> (ptr u64)))
+(extern c-dlopen :as "dlopen" :cc (cc/NativeCc::C) [(ptr i8) i32] (-> (ptr i8)))
+(extern c-dlsym :as "dlsym" :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+(extern c-perror :as "perror" :cc (cc/NativeCc::C) [(ptr i8)] (-> void))
+
+(const WORDS-BEFORE-PATH 11)
+(const EVENTS 8)
+(const COUNTS 10)
+(const REQUEST-BYTES 4096)
+(const MEMORY 1048576)
+; The fixed counters and those that can be set (KPC_CLASS_FIXED, KPC_CLASS_CONFIGURABLE).
+(const FIXED 1)
+(const SETTABLE 2)
+;;; A process that has only begun is put on a slow core, and one that forked may not ask for
+;;; better; it is moved to a fast one when it has been busy. So it is, for so long.
+(const BUSY-NS 200000000)
+
+(defn null-words [] (-> (ptr u64)) (p/cast (ptr u64) 0))
+
+;;; Ends this process, saying what could not be done and why.
+(defn must! [(done bool) (what (ptr i8))] (-> void)
+  (when (not done)
+    (c-perror what)
+    (c-exit (: 1 i32))))
+
+(defn set-number! [(name (ptr i8)) (value i32)] (-> bool)
+  (let [at (c-calloc 1 8)]
+    (p/store! (p/cast (ptr i32) at) value)
+    (= (c-sysctl name (null-words) (null-words) at (: 4 u64)) (: 0 i32))))
+
+;;; The user who ran sudo, for good.
+(defn become-user! [] (-> void)
+  (let [uid (c-getenv c"SUDO_UID")
+        gid (c-getenv c"SUDO_GID")]
+    (when (or (= (p/cast i64 uid) 0) (= (p/cast i64 gid) 0))
+      (c-exit (: 1 i32)))
+    (let [user (cast u32 (c-atoi uid))]
+      (must! (!= user (: 0 u32)) c"counters: the user who ran sudo is root")
+      (must! (= (c-setgroups (: 0 i32) (p/cast (ptr u32) 0)) (: 0 i32)) c"counters: setgroups")
+      (must! (= (c-setgid (cast u32 (c-atoi gid))) (: 0 i32)) c"counters: setgid")
+      (must! (= (c-setuid user) (: 0 i32)) c"counters: setuid")
+      (must! (and (= (c-geteuid) user) (!= (c-setuid (: 0 u32)) (: 0 i32))) c"counters: still root"))))
+
+(defn set-events! [(events (ptr u64))] (-> void)
+  (let [words (c-calloc (+ EVENTS 1) 8)]
+    (p/store! words (cast u64 SETTABLE))
+    (for [i (range 0 EVENTS)]
+      (p/store! (p/index words (+ i 1)) (p/load (p/index events i))))
+    ; macOS 27 refuses the first time a process does this, whatever it asks for.
+    (let [size (cast u64 (* 8 (+ EVENTS 1)))]
+      (c-sysctl c"kpc.config" (null-words) (null-words) words size)
+      (must! (= (c-sysctl c"kpc.config" (null-words) (null-words) words size) (: 0 i32))
+             c"counters: kpc.config (are the events ones that macOS allows?)"))
+    (must! (set-number! c"kpc.counting" (cast i32 (+ FIXED SETTABLE))) c"counters: kpc.counting")
+    (must! (set-number! c"kpc.thread_counting" (cast i32 (+ FIXED SETTABLE))) c"counters: kpc.thread_counting")))
+
+(defn read-counts! [(into (ptr u64)) (size (ptr u64))] (-> void)
+  (p/store! size (cast u64 (* 8 COUNTS)))
+  (must! (= (c-sysctl c"kpc.thread_counters" into size (null-words) (: 0 u64)) (: 0 i32))
+         c"counters: kpc.thread_counters"))
+
+;;; `k` and a number, as C writes it.
+(defn kernel-name [(number i64)] (-> (ptr i8))
+  (let [name (p/cast (ptr i8) (c-calloc 24 1))
+        (mut place) 1]
+    (while (<= (* place 10) number) (set! place (* place 10)))
+    (p/store! name (: 107 i8))
+    (let [(mut at) 1 (mut left) number]
+      (while (> place 0)
+        (p/store! (p/index name at) (cast i8 (+ 48 (/ left place))))
+        (set! left (% left place))
+        (set! place (/ place 10))
+        (set! at (+ at 1))))
+    name))
+
+(defn answer! [] (-> void)
+  (let [request (c-calloc 1 (+ REQUEST-BYTES 8))
+        from (libc/open c"request" (: 0 i32))]
+    (must! (>= from (: 0 i32)) c"counters: request")
+    (let [size (c-read from request REQUEST-BYTES)]
+      (c-close from)
+      (must! (= (c-unlink c"request") (: 0 i32)) c"counters: request cannot be taken away")
+      (must! (> size (* 8 WORDS-BEFORE-PATH)) c"counters: the request is too short")
+      (let [kernels (cast i64 (p/load request))
+            times (cast i64 (p/load (p/index request 1)))
+            rounds (cast i64 (p/load (p/index request 2)))
+            library (c-dlopen (p/cast (ptr i8) (p/index request WORDS-BEFORE-PATH)) (: 2 i32))
+            code (c-calloc kernels 8)
+            answer (c-calloc (* (* kernels rounds) COUNTS) 8)
+            before (c-calloc COUNTS 8)
+            after (c-calloc COUNTS 8)
+            size-at (c-calloc 1 8)
+            memory (c-aligned 16384 MEMORY)]
+        (must! (!= (p/cast i64 library) 0) c"counters: dlopen")
+        (c-memset memory (: 0 i32) MEMORY)
+        (set-events! (p/index request 3))
+        (for [k (range 0 kernels)]
+          (let [entry (c-dlsym library (kernel-name k))]
+            (must! (!= (p/cast i64 entry) 0) c"counters: a kernel is not in the library")
+            (p/store! (p/index code k) (p/cast u64 entry))))
+        (let [first (p/cast (fnptr (cc/NativeCc::C) [i64 (ptr u64)] i64) (p/cast (ptr i8) (p/load code)))
+              start (clock/now)]
+          (while (< (- (clock/now) start) BUSY-NS) (p/call-ptr first times memory)))
+        (for [round (range 0 rounds)]
+          (for [k (range 0 kernels)]
+            (let [kernel (p/cast (fnptr (cc/NativeCc::C) [i64 (ptr u64)] i64) (p/cast (ptr i8) (p/load (p/index code k))))
+                  row (p/index answer (* (+ (* round kernels) k) COUNTS))]
+              ; Once to be predicted and cached, and once to be counted.
+              (p/call-ptr kernel (/ times 4) memory)
+              (read-counts! before size-at)
+              (p/call-ptr kernel times memory)
+              (read-counts! after size-at)
+              (for [c (range 0 COUNTS)]
+                (p/store! (p/index row c) (- (p/load (p/index after c)) (p/load (p/index before c))))))))
+        (let [to (c-creat c"answer.part" (: 420 i32))
+              bytes (* 8 (* (* kernels rounds) COUNTS))]
+          (must! (and (>= to (: 0 i32)) (= (c-write to answer bytes) bytes)) c"counters: answer")
+          (c-close to)
+          (must! (= (c-rename c"answer.part" c"answer") (: 0 i32)) c"counters: answer"))))))
+
+(const NAP 20000)
+(const NAPS 1440000)
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (must! (= argc (: 2 i32)) c"usage: sudo counters DIR")
+  (must! (= (c-geteuid) (: 0 u32)) c"counters: only root may have the counters; run it by sudo")
+  (must! (= (c-chdir (p/load (p/index argv 1))) (: 0 i32)) c"counters: DIR")
+  (let [(mut naps) 0
+        status (p/cast (ptr i32) (c-calloc 1 8))]
+    (while (and (< naps NAPS) (!= (c-access c"stop" (: 0 i32)) (: 0 i32)))
+      (if (= (c-access c"request" (: 0 i32)) (: 0 i32))
+          (let [child (c-fork)]
+            (must! (>= child (: 0 i32)) c"counters: fork")
+            (when (= child (: 0 i32))
+              (must! (set-number! c"kperf.blessed_pid" (c-getpid)) c"counters: kperf.blessed_pid")
+              (become-user!)
+              (answer!)
+              (c-exit (: 0 i32)))
+            (c-waitpid child status (: 0 i32))
+            ; A request that could not be taken away is not tried for ever.
+            (when (= (c-access c"request" (: 0 i32)) (: 0 i32)) (c-usleep (: 1000000 u32))))
+          (c-usleep (cast u32 NAP)))
+      (set! naps (+ naps 1)))
+    ; No one has them now, so who had them before may again.
+    (set-number! c"kpc.thread_counting" (: 0 i32))
+    (set-number! c"kpc.counting" (: 0 i32))
+    (set-number! c"kperf.blessed_pid" (: -1 i32)))
+  0)
