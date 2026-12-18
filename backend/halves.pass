@@ -4,10 +4,24 @@
 # nor cut back, and what reads it again sees one form of it, not two.
 pass in unit
 use cfg as cfg
+use facts as facts
 
 column asked: Node -> Int              # how many of its low bits, at most, can matter to what reads it
+column in-halves: Node -> Bool         # it is to be done on halves
 state asking: [Node]                   # the nodes whose inputs are still to be told
 tally halves: Int
+tally loads-extended: Int
+
+fn compares?(n: Node) -> Bool = n is EQ or n is NE or n is LT or n is LE or n is ULT or n is ULE
+
+# Whether `n` compares words that are each a half extended, all the same way: then the
+# halves compare as the words do.
+state word-signed: Bool                # extended with the sign, at that
+fn halves-compare?(n: Node) -> Bool {
+  if not compares?(n) or n.in(0).float or n.in(0).bits != 64 { return false }
+  word-signed = facts.signed-width(n.in(0)) <= 32 and facts.signed-width(n.in(1)) <= 32
+  word-signed or (facts.width(n.in(0)) <= 32 and facts.width(n.in(1)) <= 32)
+}
 
 # How many low bits of its input at `k` node `n` needs for the ones asked of it.
 fn needs(n: Node, k: Int) -> Int {
@@ -20,6 +34,7 @@ fn needs(n: Node, k: Int) -> Int {
   if n is PHI or (n is COND and k > 0) { return of }
   if n is SHL and n.in(1) is CONST and n.in(1).payload < word(n.bits) and k == 0 { return max(0, of - int(n.in(1).payload)) }
   if n is SHR and n.in(1) is CONST and n.in(1).payload < word(n.bits) and k == 0 { return min(x.bits, of + int(n.in(1).payload)) }
+  if halves-compare?(n) { return 32 }
   x.bits
 }
 
@@ -35,6 +50,8 @@ fn whole-word?(n: Node) -> Bool = not n.float and n.bits == 64
 # Whether `n` can be made of the low halves of what it is made of.
 fn of-halves?(n: Node) -> Bool {
   if n is SHL { return n.in(1) is CONST and n.in(1).payload < word(32) }
+  # Bits taken from within a whole word are.
+  if n is AND and n.in(1) is CONST and (n.in(0) is SHR or n.in(0) is SAR) and n.in(0).in(1) is CONST { return false }
   n is ADD or n is SUB or n is MUL or n is AND or n is OR or n is XOR or n is NEG or n is NOT or n is COND or n is PHI
 }
 
@@ -43,6 +60,16 @@ fn of-halves?(n: Node) -> Bool {
 fn mixed?(n: Node) -> Bool {
   for x in inputs(n) { if x != none and (x is ZEXT or x is SEXT) and x.in(0).bits <= 32 { return true } }
   any u in users(n): u is TRUNC or (u is AND and u.in(1) is CONST and u.in(1).payload == word(4294967295))
+}
+
+fn could-be-half?(n: Node) -> Bool =
+  not n.dead and n.asked > 0 and n.asked <= 32 and whole-word?(n) and of-halves?(n)
+
+fn join-halves(n: Node) {
+  if not n.in-halves {
+    n.in-halves = true
+    asking.push(n)
+  }
 }
 
 fn half(x: Node) -> Node {
@@ -85,6 +112,28 @@ fn halve(n: Node) {
   halves = halves + 1
 }
 
+fn lower-half?(x: Node) -> Bool = not (x is CONST) and x.asked <= 32
+
+# A comparison of halves that were words. With zeros above them they compare as numbers
+# without a sign, whatever the words were compared as.
+fn compare-halves(n: Node) {
+  halves-compare?(n)
+  let signed = word-signed
+  from(n)
+  let a = half(n.in(0))
+  let b = half(n.in(1))
+  let v = if n is EQ then ir.eq!(mut graph, a, b)
+          else if n is NE then ir.ne!(mut graph, a, b)
+          else if n is LT and signed then ir.lt!(mut graph, a, b)
+          else if n is LE and signed then ir.le!(mut graph, a, b)
+          else if n is LT or n is ULT then ir.ult!(mut graph, a, b)
+          else ir.ule!(mut graph, a, b)
+  from(none)
+  grow-nodes()
+  replace-uses(n, v)
+  halves = halves + 1
+}
+
 fn any?() -> Bool = halves > 0
 
 fn run() {
@@ -106,7 +155,60 @@ fn run() {
   }
   asking.clear()
   for n in Node {
-    if not n.dead and n.asked > 0 and n.asked <= 32 and whole-word?(n) and of-halves?(n) and mixed?(n) { asking.push(n) }
+    n.in-halves = false
+    if could-be-half?(n) and mixed?(n) { join-halves(n) }
   }
+  # So is whatever they are made of, and is made of them: between, nothing is extended.
+  at = 0
+  while at < asking.len {
+    let n = asking[at]
+    at = at + 1
+    for x in inputs(n) { if x != none and could-be-half?(x) { join-halves(x) } }
+    for u in users(n) { if could-be-half?(u) { join-halves(u) } }
+  }
+  # What is compared may no longer be what it was above its low half.
+  var compared: [Node] = []
+  for n in Node {
+    if not n.dead and n.uses > 0 and halves-compare?(n) and (lower-half?(n.in(0)) or lower-half?(n.in(1))) { compared.push(n) }
+  }
+  for n in compared { compare-halves(n) }
   for n in asking { halve(n) }
+}
+
+# Whether `x` is to be in a register for `u`, at `k`: not what an address or a sum extends itself.
+fn wanted-whole?(u: Node, k: Int) -> Bool =
+  u is PHI or u is CALL or u is TAILCALL or u is RETURN or u is COND or u is SDIV or u is AND or u is OR or u is XOR or
+  (u is STORE and k == 2)
+
+# A load of which the value extended with its sign is wanted as well as the value itself
+# reads it extended: the value is the low part of that. Not where zeros above it are
+# wanted too, which the load itself gives.
+fn load-extended(l: Node) {
+  let whole = first u in users(l): u is SEXT and u.bits == 64
+  if whole == none or not (any u in users(l): u != whole and not cfg.control?(u)) { return }
+  if any u in users(l): u is ZEXT { return }
+  if not (any e in edges(whole): wanted-whole?(edge-user(e), edge-slot(e))) { return }
+  var slots: [Int] = []
+  var readers: [Node] = []
+  for e in edges(l) {
+    let u = edge-user(e)
+    if u != whole and not (u is REGION or u is LOOP or (edge-slot(e) == 0 and cfg.control?(u))) {
+      readers.push(u)
+      slots.push(edge-slot(e))
+    }
+  }
+  if readers.len == 0 { return }
+  from(l)
+  let low = ir.trunc!(mut graph, l.type, whole)
+  from(none)
+  grow-nodes()
+  for i in 0..readers.len { set-input(readers[i], slots[i], low) }
+  loads-extended = loads-extended + 1
+}
+
+fn extend-loads() {
+  if not cfg.on?(43) or debugging { return }
+  for n in Node {
+    if n is LOAD and not n.dead and not n.float and n.bits >= 8 and n.bits <= 32 and n.payload == 0 { load-extended(n) }
+  }
 }
