@@ -1,0 +1,195 @@
+# Declarative binary profile (.sprof) parser and Mach-O PC -> Function/Block/Loop
+# attribution engine. Connects live macOS Mach samples directly to the AArch64
+# OoO simulator for both compiler tuning and program hotspot analysis.
+library
+use "native-backend.sim.model" as model;
+use "native-backend.sim.ooo" as ooo;
+use "native-backend.sim.decode-a64" as dec;
+
+const SPROF-MAGIC = typed[u64](0x313030464f525053);
+
+record PcHit {
+  func-idx: i64;
+  rel-pc: i64;
+}
+
+record FuncHot {
+  func-idx: i64;
+  str-off: i64;
+  excl: i64;
+  incl: i64;
+}
+
+record ProfileSummary {
+  valid: bool;
+  interval-us: i64;
+  slide: i64;
+  exe-path-off: i64;
+  exe-path-len: i64;
+  total-samples: i64;
+  in-exe-samples: i64;
+  funcs: list[FuncHot];
+  leaf-hits: list[PcHit];
+}
+
+construct ProfileSummary.new();
+release ProfileSummary as profile-summary-free!(p);
+
+fn rd-u64(buf: ref[list[u8]], off: i64) -> u64 =
+  as[u64](dec::u32-le(buf, off)) | (as[u64](dec::u32-le(buf, off + 4)) << typed[u64](32));
+
+# Read just the header metadata of a `.sprof` file (to locate its target executable path).
+fn read-header(buf: ref[list[u8]]) -> ProfileSummary {
+  bind {
+    var out = invoke ProfileSummary.new();
+    n = len(buf);
+  } {
+    when(n >= 32 and rd-u64(buf, 0) == SPROF-MAGIC) {
+      bind {
+        interval = as[i64](rd-u64(buf, 8));
+        slide = as[i64](rd-u64(buf, 16));
+        path-len = as[i64](rd-u64(buf, 24));
+      } {
+        when(path-len >= 0 and 32 + path-len <= n) {
+          set out.valid = true;
+          set out.interval-us = interval;
+          set out.slide = slide;
+          set out.exe-path-off = 32;
+          set out.exe-path-len = path-len;
+        };
+      };
+    };
+    out;
+  };
+}
+
+# Parse all samples from `.sprof` buffer `buf` and attribute exclusive + inclusive
+# hits against the Mach-O symbol table `idx` (sorted by exclusive samples descending).
+fn attribute-profile(buf: ref[list[u8]], idx: ref[dec::MachOIndex]) -> ProfileSummary {
+  bind {
+    var out = read-header(buf);
+    n = len(buf);
+    nf = len(idx.funcs);
+  } {
+    when(out.valid and idx.valid and nf > 0) {
+      bind {
+        pad-len = ((out.exe-path-len + 7) / 8) * 8;
+        var pos = 32 + pad-len;
+        var excl = repeat[i64](nf, 0);
+        var incl = repeat[i64](nf, 0);
+        var seen-gen = repeat[i64](nf, 0);
+        var gen = 0;
+      } {
+        while(pos + 8 <= n) {
+          bind { depth = as[i64](rd-u64(buf, pos)); } {
+            set pos = pos + 8;
+            if(depth > 0 and depth <= 64 and pos + depth * 8 <= n,
+              do {
+                set out.total-samples = out.total-samples + 1;
+                set gen = gen + 1;
+                for d in range(0, depth) {
+                  bind {
+                    pc = as[i64](rd-u64(buf, pos + d * 8));
+                    fi = dec::find-func-at(idx, pc);
+                  } {
+                    when(fi >= 0) {
+                      when(d == 0) {
+                        set out.in-exe-samples = out.in-exe-samples + 1;
+                        put(borrow(excl), fi, excl[fi] + 1);
+                        push!(borrow(out.leaf-hits), make PcHit {
+                          func-idx = fi;
+                          rel-pc = pc - idx.funcs[fi].vm-addr;
+                        });
+                      };
+                      when(seen-gen[fi] != gen) {
+                        put(borrow(seen-gen), fi, gen);
+                        put(borrow(incl), fi, incl[fi] + 1);
+                      };
+                    };
+                  };
+                };
+                set pos = pos + depth * 8;
+              },
+              set pos = n);
+          };
+        };
+        # Collect every function with >= 1 exclusive or inclusive sample
+        for fi in range(0, nf) {
+          when(excl[fi] > 0 or incl[fi] > 0) {
+            push!(borrow(out.funcs), make FuncHot {
+              func-idx = fi;
+              str-off = idx.funcs[fi].str-off;
+              excl = excl[fi];
+              incl = incl[fi];
+            });
+          };
+        };
+        # Sort descending by exclusive samples, tie-break by inclusive samples
+        for i in range(1, len(out.funcs)) {
+          bind {
+            key = out.funcs[i];
+            var j = i - 1;
+          } {
+            while(j >= 0 and (out.funcs[j].excl < key.excl
+                              or (out.funcs[j].excl == key.excl and out.funcs[j].incl < key.incl))) {
+              put(borrow(out.funcs), j + 1, out.funcs[j]);
+              set j = j - 1;
+            };
+            put(borrow(out.funcs), j + 1, key);
+          };
+        };
+      };
+    };
+    out;
+  };
+}
+
+# Attribute leaf PC hits inside function `fn-idx` to each simulated loop in `rep`.
+# Returns a list of length `len(rep.loops)` with exclusive sample counts per loop.
+fn loop-sample-counts(f: ref[model::SimFunc], rep: ref[ooo::FuncReport],
+                      prof: ref[ProfileSummary], fn-idx: i64) -> list[i64] {
+  bind {
+    nl = len(rep.loops);
+    nb = len(f.blocks);
+    var counts = repeat[i64](nl, 0);
+    var blk-to-loop = repeat[i64](nb, -1);
+  } {
+    # Map each block belonging to a natural loop to its LoopReport index
+    for li in range(0, nl) {
+      bind { hdr = rep.loops[li].header; } {
+        for fli in range(0, len(f.loops)) {
+          when(f.loops[fli].header == hdr) {
+            for bi in range(0, len(f.loops[fli].blocks)) {
+              bind { b = f.loops[fli].blocks[bi]; } {
+                when(b >= 0 and b < nb and blk-to-loop[b] < 0) {
+                  put(borrow(blk-to-loop), b, li);
+                };
+              };
+            };
+          };
+        };
+      };
+    };
+    # Match every leaf PC hit in `fn-idx` to its instruction -> block -> loop
+    for hi in range(0, len(prof.leaf-hits)) {
+      bind { hit = prof.leaf-hits[hi]; } {
+        when(hit.func-idx == fn-idx) {
+          bind { widx = hit.rel-pc / 4; } {
+            for b in range(0, nb) {
+              bind { blk = f.blocks[b]; } {
+                when(widx >= blk.first and widx < blk.end) {
+                  bind { li = blk-to-loop[b]; } {
+                    when(li >= 0) {
+                      put(borrow(counts), li, counts[li] + 1);
+                    };
+                  };
+                };
+              };
+            };
+          };
+        };
+      };
+    };
+    counts;
+  };
+}

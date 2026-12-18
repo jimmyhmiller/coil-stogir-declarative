@@ -1,0 +1,433 @@
+# Canonical machine-level IR for cost-model simulation: blocks, instructions
+# with explicit register/flag/memory metadata, natural-loop detection, and
+# execution-weight estimation. Shared by both the direct Stogir frontend and
+# the AArch64 Mach-O object decoder.
+library
+use "native-backend.a64.m2" as m2;
+
+# Architectural register indices:
+#   -1      : none / XZR / WZR (no dependency)
+#   0..30   : X0..X30
+#   31      : SP
+#   32..63  : V0..V31
+#   64      : NZCV condition flags
+const REG-NONE = -1;
+const REG-SP   = 31;
+const REG-FP0  = 32;
+const REG-NZCV = 64;
+const REG-COUNT = 65;
+
+const OFF-UNKNOWN = 2147483647;
+
+record SimInst {
+  cls: i64;
+  flags: u64;
+  uops: i64;
+  latency: i64;
+  ports: u64;
+  div-cycles: i64;
+  queue: i64;
+  d0: i64 = -1;
+  d1: i64 = -1;
+  d2: i64 = -1;
+  u0: i64 = -1;
+  u1: i64 = -1;
+  u2: i64 = -1;
+  u3: i64 = -1;
+  mem-base: i64 = -1;
+  mem-off: i64 = 2147483647;
+  mem-size: i64;
+  imm-val: i64;
+  target-block: i64 = -1;
+  pc: i64;
+  origin: i64;
+  op-id: i64;
+}
+
+record SimBlock {
+  first: i64;
+  end: i64;
+  succ0: i64 = -1;
+  succ1: i64 = -1;
+  loop-depth: i64;
+  loop-head: i64 = -1;
+  cold: bool;
+  weight-x100: i64 = 100;
+}
+
+record SimLoop {
+  header: i64;
+  latch: i64;
+  depth: i64;
+  blocks: list[i64];
+}
+
+record SimFunc {
+  name: String = "";
+  insts: list[SimInst];
+  blocks: list[SimBlock];
+  loops: list[SimLoop];
+  code-bytes: i64;
+  has-cfg-loops: bool;
+}
+
+construct SimFunc.new();
+release SimFunc as sim-func-free!(f);
+
+fn make-inst(cls: i64, pc: i64, op-id: i64, origin: i64) -> SimInst =
+  make SimInst {
+    cls = cls;
+    flags = m2::class-flags(cls);
+    uops = m2::class-uops(cls);
+    latency = m2::class-latency(cls);
+    ports = m2::class-ports(cls);
+    div-cycles = m2::class-div-cycles(cls);
+    queue = m2::class-queue(cls);
+    d0 = -1;
+    d1 = -1;
+    d2 = -1;
+    u0 = -1;
+    u1 = -1;
+    u2 = -1;
+    u3 = -1;
+    mem-base = -1;
+    mem-off = OFF-UNKNOWN;
+    mem-size = 0;
+    imm-val = 0;
+    target-block = -1;
+    pc = pc;
+    origin = origin;
+    op-id = op-id;
+  };
+
+fn add-def(inst: ref[SimInst], r: i64) -> void {
+  when(r >= 0 and r < REG-COUNT) {
+    choose {
+      inst.d0 < 0 => set inst.d0 = r;
+      inst.d1 < 0 => set inst.d1 = r;
+      inst.d2 < 0 => set inst.d2 = r;
+      else => 0;
+    };
+  };
+}
+
+fn add-use(inst: ref[SimInst], r: i64) -> void {
+  when(r >= 0 and r < REG-COUNT) {
+    choose {
+      inst.u0 < 0 => set inst.u0 = r;
+      inst.u1 < 0 => set inst.u1 = r;
+      inst.u2 < 0 => set inst.u2 = r;
+      inst.u3 < 0 => set inst.u3 = r;
+      else => 0;
+    };
+  };
+}
+
+fn has-flag?(flags: u64, bit: u64) -> bool = (flags & bit) != typed[u64](0);
+
+# Detect natural loops via iterative dominance + backedge discovery, and compute
+# static block execution weights when the frontend did not supply loop depths.
+fn analyze-cfg!(f: ref[SimFunc]) -> void {
+  bind {
+    nb = len(f.blocks);
+  } {
+    when(nb == 0) {
+      set f.has-cfg-loops = true;
+    };
+    when(nb > 0) {
+      # Build predecessor lists & compute dominators using Cooper-Harvey-Kennedy
+      # (represented as bitsets for nb <= 256, or simple RPO/idom for any size).
+      bind {
+        var rpo-order = list[i64];
+        var post-num = repeat[i64](nb, -1);
+        var visited = repeat[bool](nb, false);
+        var stack-b = list[i64];
+        var stack-s = list[i64];
+        var tick = 0;
+      } {
+        # Iterative DFS postorder from block 0 FIRST (so block 0 is always rpo-order[0]),
+        # then append any disconnected jump-table components after it.
+        for root in range(0, nb) {
+          when(not(visited[root])) {
+            bind { comp-start = len(rpo-order); } {
+              push!(borrow(stack-b), root);
+              push!(borrow(stack-s), 0);
+              put(borrow(visited), root, true);
+              while(len(stack-b) > 0) {
+                bind {
+                  top = len(stack-b) - 1;
+                  b = stack-b[top];
+                  st = stack-s[top];
+                  blk = f.blocks[b];
+                } {
+                  choose {
+                    st == 0 => do {
+                      put(borrow(stack-s), top, 1);
+                      when(blk.succ0 >= 0 and blk.succ0 < nb and not(visited[blk.succ0])) {
+                        put(borrow(visited), blk.succ0, true);
+                        push!(borrow(stack-b), blk.succ0);
+                        push!(borrow(stack-s), 0);
+                      };
+                    };
+                    st == 1 => do {
+                      put(borrow(stack-s), top, 2);
+                      when(blk.succ1 >= 0 and blk.succ1 < nb and not(visited[blk.succ1])) {
+                        put(borrow(visited), blk.succ1, true);
+                        push!(borrow(stack-b), blk.succ1);
+                        push!(borrow(stack-s), 0);
+                      };
+                    };
+                    else => do {
+                      truncate(borrow(stack-b), top);
+                      truncate(borrow(stack-s), top);
+                      put(borrow(post-num), b, tick);
+                      set tick = tick + 1;
+                      push!(borrow(rpo-order), b);
+                    };
+                  };
+                };
+              };
+              # Reverse THIS component in place so its root is first within [comp-start .. len)
+              bind { comp-len = len(rpo-order) - comp-start; } {
+                for i in range(0, comp-len / 2) {
+                  bind {
+                    a = comp-start + i;
+                    c = comp-start + comp-len - 1 - i;
+                    tmp = rpo-order[a];
+                  } {
+                    put(borrow(rpo-order), a, rpo-order[c]);
+                    put(borrow(rpo-order), c, tmp);
+                  };
+                };
+              };
+            };
+          };
+        };
+        bind { nreach = len(rpo-order); } {
+          # Map block -> rpo index (smaller = earlier)
+          bind {
+            var rpo-idx = repeat[i64](nb, -1);
+            var idom = repeat[i64](nb, -1);
+            var pred-head = repeat[i64](nb, -1);
+            var pred-val = list[i64];
+            var pred-next = list[i64];
+          } {
+            for i in range(0, nreach) {
+              put(borrow(rpo-idx), rpo-order[i], i);
+            };
+            # Build predecessor linked lists for reachable blocks
+            for b in range(0, nb) {
+              when(rpo-idx[b] >= 0) {
+                bind { blk = f.blocks[b]; } {
+                  when(blk.succ0 >= 0 and blk.succ0 < nb and rpo-idx[blk.succ0] >= 0) {
+                    bind { idx = len(pred-val); } {
+                      push!(borrow(pred-val), b);
+                      push!(borrow(pred-next), pred-head[blk.succ0]);
+                      put(borrow(pred-head), blk.succ0, idx);
+                    };
+                  };
+                  when(blk.succ1 >= 0 and blk.succ1 < nb and blk.succ1 != blk.succ0 and rpo-idx[blk.succ1] >= 0) {
+                    bind { idx = len(pred-val); } {
+                      push!(borrow(pred-val), b);
+                      push!(borrow(pred-next), pred-head[blk.succ1]);
+                      put(borrow(pred-head), blk.succ1, idx);
+                    };
+                  };
+                };
+              };
+            };
+            # Cooper-Harvey-Kennedy immediate dominators (attach jump-table roots to entry 0)
+            put(borrow(idom), 0, 0);
+            for ri in range(1, nreach) {
+              bind { b = rpo-order[ri]; } {
+                when(pred-head[b] < 0) { put(borrow(idom), b, 0); };
+              };
+            };
+            bind { var changed = true; var iter = 0; } {
+              while(changed and iter < 64) {
+                set changed = false;
+                set iter = iter + 1;
+                for ri in range(1, nreach) {
+                  bind {
+                    b = rpo-order[ri];
+                    var new-idom = -1;
+                    var pe = pred-head[b];
+                  } {
+                    while(pe >= 0) {
+                      bind { p = pred-val[pe]; } {
+                        when(idom[p] >= 0) {
+                          if(new-idom < 0,
+                             set new-idom = p,
+                             bind { var f1 = p; var f2 = new-idom; var guard = 0; } {
+                               while(f1 != f2 and guard < nb + 2) {
+                                 while(rpo-idx[f1] > rpo-idx[f2] and f1 != idom[f1]) { set f1 = idom[f1]; };
+                                 while(rpo-idx[f2] > rpo-idx[f1] and f2 != idom[f2]) { set f2 = idom[f2]; };
+                                 when(f1 != f2 and rpo-idx[f1] == rpo-idx[f2]) { set f1 = 0; set f2 = 0; };
+                                 when(f1 == idom[f1] and rpo-idx[f1] > rpo-idx[f2]) { set f1 = 0; };
+                                 when(f2 == idom[f2] and rpo-idx[f2] > rpo-idx[f1]) { set f2 = 0; };
+                                 set guard = guard + 1;
+                               };
+                               set new-idom = f1;
+                             });
+                        };
+                        set pe = pred-next[pe];
+                      };
+                    };
+                    when(new-idom >= 0 and idom[b] != new-idom) {
+                      put(borrow(idom), b, new-idom);
+                      set changed = true;
+                    };
+                  };
+                };
+              };
+            };
+            # Discover backedges (u -> h where h dominates u) and collect natural loops
+            clear!(borrow(f.loops));
+            for b in range(0, nb) {
+              when(rpo-idx[b] >= 0) {
+                bind { blk = f.blocks[b]; } {
+                  for si in range(0, 2) {
+                    bind { h = if(si == 0, blk.succ0, blk.succ1); } {
+                      when(h >= 0 and h < nb and rpo-idx[h] >= 0 and rpo-idx[h] <= rpo-idx[b]) {
+                        # Check if h dominates b
+                        bind { var cur = b; var dom = false; var steps = 0; } {
+                          while(cur >= 0 and steps <= nb) {
+                            when(cur == h) { set dom = true; set cur = -1; };
+                            when(cur >= 0) {
+                              if(cur == idom[cur], set cur = -1, set cur = idom[cur]);
+                            };
+                            set steps = steps + 1;
+                          };
+                          when(dom) {
+                            # Collect natural loop body by reverse BFS from b stopping at h
+                            bind {
+                              var in-loop = repeat[bool](nb, false);
+                              var wl = list[i64];
+                              var body = list[i64];
+                            } {
+                              put(borrow(in-loop), h, true);
+                              push!(borrow(body), h);
+                              when(b != h) {
+                                put(borrow(in-loop), b, true);
+                                push!(borrow(wl), b);
+                                push!(borrow(body), b);
+                              };
+                              while(len(wl) > 0) {
+                                bind {
+                                  top = len(wl) - 1;
+                                  x = wl[top];
+                                  var pe = pred-head[x];
+                                } {
+                                  truncate(borrow(wl), top);
+                                  while(pe >= 0) {
+                                    bind { p = pred-val[pe]; } {
+                                      when(not(in-loop[p])) {
+                                        put(borrow(in-loop), p, true);
+                                        push!(borrow(wl), p);
+                                        push!(borrow(body), p);
+                                      };
+                                      set pe = pred-next[pe];
+                                    };
+                                  };
+                                };
+                              };
+                              # Merge into existing loop with same header, or push new loop
+                              bind { var found = -1; } {
+                                for li in range(0, len(f.loops)) {
+                                  when(f.loops[li].header == h) { set found = li; };
+                                };
+                                if(found >= 0,
+                                  bind { var flp = f.loops[found]; } {
+                                    for bi in range(0, len(body)) {
+                                      bind {
+                                        x = body[bi];
+                                        var present = false;
+                                      } {
+                                        for ei in range(0, len(flp.blocks)) {
+                                          when(flp.blocks[ei] == x) { set present = true; };
+                                        };
+                                        when(not(present)) {
+                                          push!(borrow(flp.blocks), x);
+                                        };
+                                      };
+                                    };
+                                    put(borrow(f.loops), found, flp);
+                                  },
+                                  push!(borrow(f.loops), make SimLoop {
+                                    header = h;
+                                    latch = b;
+                                    depth = 1;
+                                    blocks = body;
+                                  }));
+                              };
+                            };
+                          };
+                        };
+                      };
+                    };
+                  };
+                };
+              };
+            };
+            # Compute loop-depth and innermost loop-head per block
+            when(not(f.has-cfg-loops)) {
+              for b in range(0, nb) {
+                bind { var blk = f.blocks[b]; } {
+                  set blk.loop-depth = 0;
+                  set blk.loop-head = -1;
+                  put(borrow(f.blocks), b, blk);
+                };
+              };
+            };
+            for li in range(0, len(f.loops)) {
+              bind {
+                h = f.loops[li].header;
+                sz = len(f.loops[li].blocks);
+              } {
+                for bi in range(0, sz) {
+                  bind {
+                    b = f.loops[li].blocks[bi];
+                    var blk = f.blocks[b];
+                  } {
+                    when(not(f.has-cfg-loops)) {
+                      set blk.loop-depth = blk.loop-depth + 1;
+                    };
+                    when(blk.loop-head < 0) {
+                      set blk.loop-head = h;
+                    };
+                    put(borrow(f.blocks), b, blk);
+                  };
+                };
+              };
+            };
+            # Update each loop's depth from its header's loop-depth
+            for li in range(0, len(f.loops)) {
+              bind {
+                var lp = f.loops[li];
+                h = lp.header;
+              } {
+                set lp.depth = if(f.blocks[h].loop-depth > 0, f.blocks[h].loop-depth, 1);
+                put(borrow(f.loops), li, lp);
+              };
+            };
+            # Compute static execution weights (100 = 1.0x function entry, 10x per loop level, 1 for cold)
+            for b in range(0, nb) {
+              bind {
+                var blk = f.blocks[b];
+                d = blk.loop-depth;
+                var w = 100;
+              } {
+                for _ in range(0, if(d > 4, 4, d)) { set w = w * 10; };
+                when(blk.cold) { set w = 1; };
+                when(rpo-idx[b] < 0) { set w = 0; };
+                set blk.weight-x100 = w;
+                put(borrow(f.blocks), b, blk);
+              };
+            };
+            set f.has-cfg-loops = true;
+          };
+        };
+      };
+    };
+  };
+}

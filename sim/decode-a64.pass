@@ -1,0 +1,958 @@
+# AArch64 32-bit machine-code decoder, CFG/loop builder, and Mach-O 64-bit
+# object file reader. Decodes raw ARM64 instruction streams emitted by Stogir,
+# LLVM, or clang into canonical `model::SimFunc` instances.
+library
+use "native-backend.a64.m2" as m2;
+use "native-backend.sim.model" as model;
+
+fn bits(w: u32, hi: i64, lo: i64) -> i64 =
+  as[i64]((w >> as[u32](lo)) & ((typed[u32](1) << as[u32](hi - lo + 1)) - typed[u32](1)));
+
+fn bit(w: u32, pos: i64) -> i64 = as[i64]((w >> as[u32](pos)) & typed[u32](1));
+
+fn sext(v: i64, width: i64) -> i64 =
+  let sh = 64 - width in (v << sh) >> sh;
+
+fn gpr-or-zr(r: i64) -> i64 = if(r == 31, model::REG-NONE, r);
+fn gpr-or-sp(r: i64) -> i64 = if(r == 31, model::REG-SP, r);
+fn fp-reg(r: i64) -> i64 = model::REG-FP0 + (r & 31);
+
+record DecodedWord {
+  inst: model::SimInst;
+  branch-target-pc: i64 = -1;
+  is-uncond-branch: bool;
+  is-cond-branch: bool;
+  is-terminator: bool;
+}
+
+# Decode a single 32-bit AArch64 instruction at byte offset `pc` into a `DecodedWord`.
+fn decode-word(w: u32, pc: i64) -> DecodedWord {
+  bind {
+    op0 = bits(w, 28, 25);
+    rd = bits(w, 4, 0);
+    rn = bits(w, 9, 5);
+    rm = bits(w, 20, 16);
+    ra = bits(w, 14, 10);
+    var si = model::make-inst(m2::CLASS-INT-ALU, pc, as[i64](w), 0);
+    var target = -1;
+    var uncond = false;
+    var is-cond = false;
+    var term = false;
+  } {
+    choose {
+      # ---- 100x: Data Processing Immediate ----
+      op0 == 8 or op0 == 9 => do {
+        bind { op1 = bits(w, 25, 23); } {
+          choose {
+            # ADR / ADRP
+            op1 == 0 or op1 == 1 => do {
+              set si = model::make-inst(m2::CLASS-INT-CONST, pc, as[i64](w), 0);
+              model::add-def(borrow(si), gpr-or-zr(rd));
+            };
+            # ADD / ADDS / SUB / SUBS immediate
+            op1 == 2 or op1 == 3 => do {
+              bind {
+                s = bit(w, 29);
+                imm12 = bits(w, 21, 10);
+                sh = bits(w, 23, 22);
+              } {
+                choose {
+                  s == 1 => do {
+                    set si = model::make-inst(m2::CLASS-INT-ALU-FLAGS-SP, pc, as[i64](w), 0);
+                    set si.imm-val = if(sh == 1, imm12 << 12, imm12);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-def(borrow(si), model::REG-NZCV);
+                    model::add-use(borrow(si), gpr-or-sp(rn));
+                  };
+                  imm12 == 0 and sh == 0 => do {
+                    set si = model::make-inst(m2::CLASS-INT-MOVE, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-sp(rd));
+                    model::add-use(borrow(si), gpr-or-sp(rn));
+                  };
+                  else => do {
+                    set si = model::make-inst(m2::CLASS-INT-ALU-SP, pc, as[i64](w), 0);
+                    set si.imm-val = if(sh == 1, imm12 << 12, imm12);
+                    model::add-def(borrow(si), gpr-or-sp(rd));
+                    model::add-use(borrow(si), gpr-or-sp(rn));
+                  };
+                };
+              };
+            };
+            # Logical immediate (AND, ORR, EOR, ANDS)
+            op1 == 4 => do {
+              bind { opc = bits(w, 30, 29); } {
+                if(opc == 3,
+                  do {
+                    set si = model::make-inst(m2::CLASS-INT-ALU-FLAGS, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-def(borrow(si), model::REG-NZCV);
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                  },
+                  do {
+                    set si = model::make-inst(m2::CLASS-INT-ALU-SP-RD, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-sp(rd));
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                  });
+              };
+            };
+            # Move wide immediate (MOVN=0, MOVZ=2, MOVK=3)
+            op1 == 5 => do {
+              bind {
+                opc = bits(w, 30, 29);
+                imm16 = bits(w, 20, 5);
+              } {
+                choose {
+                  opc == 2 and imm16 == 0 => do {
+                    set si = model::make-inst(m2::CLASS-INT-ZERO, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                  };
+                  opc == 3 => do {
+                    set si = model::make-inst(m2::CLASS-INT-CONST, pc, as[i64](w), 0);
+                    model::add-use(borrow(si), gpr-or-zr(rd));
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                  };
+                  else => do {
+                    set si = model::make-inst(m2::CLASS-INT-CONST, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                  };
+                };
+              };
+            };
+            # Bitfield (SBFM=0, BFM=1, UBFM=2)
+            op1 == 6 => do {
+              bind { opc = bits(w, 30, 29); } {
+                set si = model::make-inst(m2::CLASS-INT-ALU, pc, as[i64](w), 0);
+                model::add-def(borrow(si), gpr-or-zr(rd));
+                model::add-use(borrow(si), gpr-or-zr(rn));
+                when(opc == 1) { model::add-use(borrow(si), gpr-or-zr(rd)); };
+              };
+            };
+            # Extract (EXTR)
+            else => do {
+              set si = model::make-inst(m2::CLASS-INT-ALU, pc, as[i64](w), 0);
+              model::add-def(borrow(si), gpr-or-zr(rd));
+              model::add-use(borrow(si), gpr-or-zr(rn));
+              model::add-use(borrow(si), gpr-or-zr(rm));
+            };
+          };
+        };
+      };
+
+      # ---- 101x: Branches, Exception, System ----
+      op0 == 10 or op0 == 11 => do {
+        bind {
+          hi3 = bits(w, 31, 29);
+          b25 = bit(w, 25);
+        } {
+          choose {
+            # B.cond (01010100)
+            hi3 == 2 and b25 == 0 => do {
+              set si = model::make-inst(m2::CLASS-BRANCH-COND, pc, as[i64](w), 0);
+              model::add-use(borrow(si), model::REG-NZCV);
+              set target = pc + sext(bits(w, 23, 5), 19) * 4;
+              set is-cond = true;
+              set term = true;
+            };
+            # Unconditional branch immediate B (000101) / BL (100101)
+            (hi3 == 0 or hi3 == 4) and b25 == 1 => do {
+              if(hi3 == 4,
+                do {
+                  set si = model::make-inst(m2::CLASS-CALL, pc, as[i64](w), 0);
+                  model::add-def(borrow(si), 30);
+                },
+                do {
+                  set si = model::make-inst(m2::CLASS-BRANCH, pc, as[i64](w), 0);
+                  set target = pc + sext(bits(w, 25, 0), 26) * 4;
+                  set uncond = true;
+                  set term = true;
+                });
+            };
+            # CBZ / CBNZ (x011010x)
+            (hi3 == 1 or hi3 == 5) and b25 == 0 => do {
+              set si = model::make-inst(m2::CLASS-BRANCH-REG, pc, as[i64](w), 0);
+              model::add-use(borrow(si), gpr-or-zr(rd));
+              set target = pc + sext(bits(w, 23, 5), 19) * 4;
+              set is-cond = true;
+              set term = true;
+            };
+            # TBZ / TBNZ (x011011x)
+            (hi3 == 1 or hi3 == 5) and b25 == 1 => do {
+              set si = model::make-inst(m2::CLASS-BRANCH-REG, pc, as[i64](w), 0);
+              model::add-use(borrow(si), gpr-or-zr(rd));
+              set target = pc + sext(bits(w, 18, 5), 14) * 4;
+              set is-cond = true;
+              set term = true;
+            };
+            # Exception / System / Unconditional branch register (110101xx)
+            hi3 == 6 => do {
+              bind { subop = bits(w, 25, 24); } {
+                choose {
+                  # BR / BLR / RET
+                  subop == 2 => do {
+                    bind { opc = bits(w, 24, 21); } {
+                      choose {
+                        opc == 0 or opc == 8 => do {
+                          set si = model::make-inst(m2::CLASS-BRANCH-INDIRECT, pc, as[i64](w), 0);
+                          model::add-use(borrow(si), gpr-or-zr(rn));
+                          set term = true;
+                        };
+                        opc == 1 or opc == 9 => do {
+                          set si = model::make-inst(m2::CLASS-CALL-INDIRECT, pc, as[i64](w), 0);
+                          model::add-use(borrow(si), gpr-or-zr(rn));
+                          model::add-def(borrow(si), 30);
+                        };
+                        else => do {
+                          set si = model::make-inst(m2::CLASS-RET, pc, as[i64](w), 0);
+                          model::add-use(borrow(si), gpr-or-zr(rn));
+                          set term = true;
+                        };
+                      };
+                    };
+                  };
+                  # System / NOP / Barrier / PAC
+                  subop == 1 => do {
+                    choose {
+                      w == typed[u32](0xd503201f) => set si = model::make-inst(m2::CLASS-NOP, pc, as[i64](w), 0);
+                      (w & typed[u32](0xfffff01f)) == typed[u32](0xd503301f) => set si = model::make-inst(m2::CLASS-MEM-BARRIER, pc, as[i64](w), 0);
+                      else => do {
+                        set si = model::make-inst(m2::CLASS-HINT, pc, as[i64](w), 0);
+                        when(bit(w, 21) == 1) { model::add-def(borrow(si), gpr-or-zr(rd)); };
+                      };
+                    };
+                  };
+                  # Trap (BRK / HLT / UDF)
+                  else => do {
+                    set si = model::make-inst(m2::CLASS-TRAP, pc, as[i64](w), 0);
+                    set term = true;
+                  };
+                };
+              };
+            };
+            else => set si = model::make-inst(m2::CLASS-NOP, pc, as[i64](w), 0);
+          };
+        };
+      };
+
+      # ---- x1x0 (4, 6, 12, 14): Loads and Stores ----
+      op0 == 4 or op0 == 6 or op0 == 12 or op0 == 14 => do {
+        bind {
+          v = bit(w, 26);
+          sz = bits(w, 31, 30);
+          opc = bits(w, 23, 22);
+          b29 = bit(w, 29);
+          b28 = bit(w, 28);
+          b27 = bit(w, 27);
+          b24 = bit(w, 24);
+        } {
+          choose {
+            # Load/Store Pair: bits[29:27] == 0b101 (0x28000000 mask 0x3a000000)
+            b29 == 1 and b27 == 1 and b28 == 0 => do {
+              bind {
+                is-ld = bit(w, 22) == 1;
+                mode = bits(w, 24, 23);
+                wb = mode == 1 or mode == 3;
+                rt2 = bits(w, 14, 10);
+                imm7 = sext(bits(w, 21, 15), 7);
+                scale = if(v == 1, 2 + sz, 2 + bit(w, 31));
+                cls = choose {
+                  is-ld and v == 1 and wb => m2::CLASS-LOAD-FP-PAIR-STEP;
+                  is-ld and v == 1 => m2::CLASS-LOAD-FP-PAIR;
+                  is-ld and wb => m2::CLASS-LOAD-PAIR-STEP;
+                  is-ld => m2::CLASS-LOAD-PAIR;
+                  v == 1 and wb => m2::CLASS-STORE-FP-PAIR-STEP;
+                  v == 1 => m2::CLASS-STORE-FP-PAIR;
+                  wb => m2::CLASS-STORE-PAIR-STEP;
+                  else => m2::CLASS-STORE-PAIR;
+                };
+              } {
+                set si = model::make-inst(cls, pc, as[i64](w), 0);
+                set si.mem-base = gpr-or-sp(rn);
+                set si.mem-off = if(mode == 1, model::OFF-UNKNOWN, imm7 << scale);
+                set si.mem-size = 2 << scale;
+                model::add-use(borrow(si), gpr-or-sp(rn));
+                when(wb) { model::add-def(borrow(si), gpr-or-sp(rn)); };
+                if(is-ld,
+                  do {
+                    model::add-def(borrow(si), if(v == 1, fp-reg(rd), gpr-or-zr(rd)));
+                    model::add-def(borrow(si), if(v == 1, fp-reg(rt2), gpr-or-zr(rt2)));
+                  },
+                  do {
+                    model::add-use(borrow(si), if(v == 1, fp-reg(rd), gpr-or-zr(rd)));
+                    model::add-use(borrow(si), if(v == 1, fp-reg(rt2), gpr-or-zr(rt2)));
+                  });
+              };
+            };
+            # Load/Store Single Register: bits[29:27] == 0b111 (0x38000000 mask 0x3a000000)
+            b29 == 1 and b28 == 1 and b27 == 1 => do {
+              # Check PRFM (v==0, sz==3, opc==2)
+              if(v == 0 and sz == 3 and opc == 2,
+                do {
+                  set si = model::make-inst(m2::CLASS-HINT, pc, as[i64](w), 0);
+                  model::add-use(borrow(si), gpr-or-sp(rn));
+                },
+                bind {
+                  is-ld = if(v == 1, (opc & 1) == 1, opc != 0);
+                  scale = if(v == 1, sz + if(opc >= 2, 4, 0), sz);
+                  is-uimm = b24 == 1;
+                  is-reg = b24 == 0 and bit(w, 21) == 1 and bits(w, 11, 10) == 2;
+                  is-lse = b24 == 0 and bit(w, 21) == 1 and bits(w, 11, 10) == 0;
+                  submode = bits(w, 11, 10);
+                  wb = not(is-uimm) and not(is-reg) and not(is-lse) and (submode == 1 or submode == 3);
+                  cls = choose {
+                    is-lse => m2::CLASS-ATOMIC-RMW;
+                    is-ld and v == 1 and wb => m2::CLASS-LOAD-FP-STEP;
+                    is-ld and v == 1 => m2::CLASS-LOAD-FP;
+                    is-ld and wb => m2::CLASS-LOAD-STEP;
+                    is-ld and is-reg => m2::CLASS-LOAD-IDX;
+                    is-ld => m2::CLASS-LOAD;
+                    v == 1 and wb => m2::CLASS-STORE-FP-STEP;
+                    v == 1 => m2::CLASS-STORE-FP;
+                    wb => m2::CLASS-STORE-STEP;
+                    is-reg => m2::CLASS-STORE-IDX;
+                    else => m2::CLASS-STORE;
+                  };
+                } {
+                  set si = model::make-inst(cls, pc, as[i64](w), 0);
+                  set si.mem-base = gpr-or-sp(rn);
+                  set si.mem-size = 1 << scale;
+                  set si.mem-off = choose {
+                    is-uimm => bits(w, 21, 10) << scale;
+                    not(is-reg) and not(is-lse) and submode != 1 => sext(bits(w, 20, 12), 9);
+                    else => model::OFF-UNKNOWN;
+                  };
+                  model::add-use(borrow(si), gpr-or-sp(rn));
+                  when(is-reg) { model::add-use(borrow(si), gpr-or-zr(rm)); };
+                  when(wb) { model::add-def(borrow(si), gpr-or-sp(rn)); };
+                  choose {
+                    is-lse => do {
+                      model::add-use(borrow(si), gpr-or-zr(rm));
+                      model::add-def(borrow(si), gpr-or-zr(rd));
+                    };
+                    is-ld => model::add-def(borrow(si), if(v == 1, fp-reg(rd), gpr-or-zr(rd)));
+                    else => model::add-use(borrow(si), if(v == 1, fp-reg(rd), gpr-or-zr(rd)));
+                  };
+                });
+            };
+            # Load literal (PC-relative)
+            b29 == 0 and b28 == 1 and b27 == 1 => do {
+              set si = model::make-inst(if(v == 1, m2::CLASS-LOAD-FP, m2::CLASS-LOAD), pc, as[i64](w), 0);
+              set si.mem-size = 8;
+              model::add-def(borrow(si), if(v == 1, fp-reg(rd), gpr-or-zr(rd)));
+            };
+            # Exclusive / ordered atomics
+            else => do {
+              bind { is-ld = bit(w, 22) == 1; } {
+                set si = model::make-inst(if(is-ld, m2::CLASS-ATOMIC-LOAD, m2::CLASS-ATOMIC-STORE), pc, as[i64](w), 0);
+                set si.mem-base = gpr-or-sp(rn);
+                set si.mem-size = 1 << sz;
+                model::add-use(borrow(si), gpr-or-sp(rn));
+                if(is-ld, model::add-def(borrow(si), gpr-or-zr(rd)), model::add-use(borrow(si), gpr-or-zr(rd)));
+              };
+            };
+          };
+        };
+      };
+
+      # ---- x101 (5, 13): Data Processing Register ----
+      op0 == 5 or op0 == 13 => do {
+        bind {
+          op1 = bit(w, 28);
+          op2 = bits(w, 24, 21);
+        } {
+          choose {
+            # Logical shifted register
+            op1 == 0 and (op2 & 8) == 0 => do {
+              bind {
+                opc = bits(w, 30, 29);
+                n = bit(w, 21);
+                imm6 = bits(w, 15, 10);
+              } {
+                choose {
+                  # MOV rd, rm (ORR rd, zr, rm, lsl #0)
+                  opc == 1 and n == 0 and imm6 == 0 and rn == 31 and rd != 31 and rm != 31 => do {
+                    set si = model::make-inst(m2::CLASS-INT-MOVE, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), rd);
+                    model::add-use(borrow(si), rm);
+                  };
+                  # EOR rd, rn, rn (zero idiom)
+                  opc == 2 and n == 0 and imm6 == 0 and rn == rm => do {
+                    set si = model::make-inst(m2::CLASS-INT-ZERO, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                  };
+                  opc == 3 => do {
+                    set si = model::make-inst(if(imm6 == 0, m2::CLASS-INT-ALU-FLAGS, m2::CLASS-INT-CMP-SHIFTED), pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-def(borrow(si), model::REG-NZCV);
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                    model::add-use(borrow(si), gpr-or-zr(rm));
+                  };
+                  else => do {
+                    set si = model::make-inst(if(imm6 == 0, m2::CLASS-INT-ALU, m2::CLASS-INT-ALU-SHIFTED), pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                    model::add-use(borrow(si), gpr-or-zr(rm));
+                  };
+                };
+              };
+            };
+            # Add/Sub shifted or extended register
+            op1 == 0 and (op2 & 8) == 8 => do {
+              bind {
+                s = bit(w, 29);
+                sub = bit(w, 30);
+                is-ext = bit(w, 21) == 1;
+                imm6 = bits(w, 15, 10);
+              } {
+                choose {
+                  s == 0 and sub == 1 and not(is-ext) and imm6 == 0 and rn == rm => do {
+                    set si = model::make-inst(m2::CLASS-INT-ZERO, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                  };
+                  s == 1 => do {
+                    set si = model::make-inst(if(imm6 == 0 and not(is-ext), m2::CLASS-INT-ALU-FLAGS, m2::CLASS-INT-CMP-SHIFTED), pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-def(borrow(si), model::REG-NZCV);
+                    model::add-use(borrow(si), if(is-ext, gpr-or-sp(rn), gpr-or-zr(rn)));
+                    model::add-use(borrow(si), gpr-or-zr(rm));
+                  };
+                  else => do {
+                    set si = model::make-inst(if(imm6 == 0 and not(is-ext), m2::CLASS-INT-ALU, m2::CLASS-INT-ALU-SHIFTED), pc, as[i64](w), 0);
+                    model::add-def(borrow(si), if(is-ext, gpr-or-sp(rd), gpr-or-zr(rd)));
+                    model::add-use(borrow(si), if(is-ext, gpr-or-sp(rn), gpr-or-zr(rn)));
+                    model::add-use(borrow(si), gpr-or-zr(rm));
+                  };
+                };
+              };
+            };
+            # Add/Sub with carry
+            op1 == 1 and op2 == 0 => do {
+              bind { s = bit(w, 29); } {
+                set si = model::make-inst(if(s == 1, m2::CLASS-INT-ADCS, m2::CLASS-INT-ADC), pc, as[i64](w), 0);
+                model::add-def(borrow(si), gpr-or-zr(rd));
+                model::add-use(borrow(si), gpr-or-zr(rn));
+                model::add-use(borrow(si), gpr-or-zr(rm));
+                model::add-use(borrow(si), model::REG-NZCV);
+                when(s == 1) { model::add-def(borrow(si), model::REG-NZCV); };
+              };
+            };
+            # Conditional compare (CCMP/CCMN)
+            op1 == 1 and op2 == 2 => do {
+              set si = model::make-inst(m2::CLASS-INT-CCMP, pc, as[i64](w), 0);
+              model::add-use(borrow(si), gpr-or-zr(rn));
+              when(bit(w, 11) == 0) { model::add-use(borrow(si), gpr-or-zr(rm)); };
+              model::add-use(borrow(si), model::REG-NZCV);
+              model::add-def(borrow(si), model::REG-NZCV);
+            };
+            # Conditional select (CSEL/CSINC/CSINV/CSNEG)
+            op1 == 1 and op2 == 4 => do {
+              set si = model::make-inst(m2::CLASS-INT-CSEL, pc, as[i64](w), 0);
+              model::add-def(borrow(si), gpr-or-zr(rd));
+              model::add-use(borrow(si), gpr-or-zr(rn));
+              model::add-use(borrow(si), gpr-or-zr(rm));
+              model::add-use(borrow(si), model::REG-NZCV);
+            };
+            # Data processing 1-source / 2-source
+            op1 == 1 and op2 == 6 => do {
+              if(bit(w, 30) == 1,
+                do {
+                  set si = model::make-inst(m2::CLASS-INT-BIT, pc, as[i64](w), 0);
+                  model::add-def(borrow(si), gpr-or-zr(rd));
+                  model::add-use(borrow(si), gpr-or-zr(rn));
+                },
+                bind { opc6 = bits(w, 15, 10); } {
+                  bind {
+                    cls = choose {
+                      opc6 == 2 or opc6 == 3 => m2::CLASS-INT-DIV;
+                      opc6 >= 16 and opc6 <= 23 => m2::CLASS-INT-CRC;
+                      else => m2::CLASS-INT-ALU;
+                    };
+                  } {
+                    set si = model::make-inst(cls, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                    model::add-use(borrow(si), gpr-or-zr(rm));
+                  };
+                });
+            };
+            # Data processing 3-source (MUL / MADD / MSUB / SMULL / UMULL / SMULH / UMULH)
+            op1 == 1 and (op2 & 8) == 8 => do {
+              bind { op31 = bits(w, 23, 21); } {
+                choose {
+                  op31 == 2 or op31 == 6 => do {
+                    set si = model::make-inst(m2::CLASS-INT-MULH, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                    model::add-use(borrow(si), gpr-or-zr(rm));
+                  };
+                  ra == 31 => do {
+                    set si = model::make-inst(m2::CLASS-INT-MUL, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                    model::add-use(borrow(si), gpr-or-zr(rm));
+                  };
+                  else => do {
+                    set si = model::make-inst(m2::CLASS-INT-MADD, pc, as[i64](w), 0);
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                    model::add-use(borrow(si), gpr-or-zr(rm));
+                    model::add-use(borrow(si), gpr-or-zr(ra));
+                  };
+                };
+              };
+            };
+            else => do {
+              set si = model::make-inst(m2::CLASS-INT-ALU, pc, as[i64](w), 0);
+              model::add-def(borrow(si), gpr-or-zr(rd));
+              model::add-use(borrow(si), gpr-or-zr(rn));
+            };
+          };
+        };
+      };
+
+      # ---- x111 (7, 15): SIMD & Floating Point ----
+      else => do {
+        bind {
+          b28 = bit(w, 28);
+          b24 = bit(w, 24);
+          b21 = bit(w, 21);
+        } {
+          choose {
+            # Scalar FP (bit28 == 1, bit29 == 0)
+            b28 == 1 and bit(w, 29) == 0 => do {
+              choose {
+                # FMADD / FMSUB / FNMADD / FNMSUB (bit24 == 1)
+                b24 == 1 => do {
+                  set si = model::make-inst(m2::CLASS-FP-FMA, pc, as[i64](w), 0);
+                  model::add-def(borrow(si), fp-reg(rd));
+                  model::add-use(borrow(si), fp-reg(rn));
+                  model::add-use(borrow(si), fp-reg(rm));
+                  model::add-use(borrow(si), fp-reg(ra));
+                };
+                # Conversion between FP and integer (bit21 == 1, bits[15:10] == 0)
+                b21 == 1 and bits(w, 15, 10) == 0 => do {
+                  bind { op-cvt = bits(w, 18, 16); } {
+                    if(op-cvt == 2 or op-cvt == 3 or op-cvt == 7,
+                      # GPR -> FP (SCVTF, UCVTF, FMOV d, x)
+                      do {
+                        set si = model::make-inst(m2::CLASS-GPR-TO-FP, pc, as[i64](w), 0);
+                        model::add-def(borrow(si), fp-reg(rd));
+                        model::add-use(borrow(si), gpr-or-zr(rn));
+                      },
+                      # FP -> GPR (FCVTZS, FCVTZU, FMOV x, d)
+                      do {
+                        set si = model::make-inst(m2::CLASS-FP-TO-GPR, pc, as[i64](w), 0);
+                        model::add-def(borrow(si), gpr-or-zr(rd));
+                        model::add-use(borrow(si), fp-reg(rn));
+                      });
+                  };
+                };
+                # FCSEL (bits[11:10] == 3)
+                b21 == 1 and bits(w, 11, 10) == 3 => do {
+                  set si = model::make-inst(m2::CLASS-FP-CSEL, pc, as[i64](w), 0);
+                  model::add-def(borrow(si), fp-reg(rd));
+                  model::add-use(borrow(si), fp-reg(rn));
+                  model::add-use(borrow(si), fp-reg(rm));
+                  model::add-use(borrow(si), model::REG-NZCV);
+                };
+                # FCMP / FCMPE (bits[13:10] == 8)
+                b21 == 1 and bits(w, 13, 10) == 8 => do {
+                  set si = model::make-inst(m2::CLASS-FP-CMP, pc, as[i64](w), 0);
+                  model::add-use(borrow(si), fp-reg(rn));
+                  when(bit(w, 3) == 0) { model::add-use(borrow(si), fp-reg(rm)); };
+                  model::add-def(borrow(si), model::REG-NZCV);
+                };
+                # FP 2-source (FMUL=0, FDIV=1, FADD=2, FSUB=3, FMAX/FMIN=4..7)
+                b21 == 1 and bits(w, 11, 10) == 2 => do {
+                  bind { opc4 = bits(w, 15, 12); } {
+                    bind {
+                      cls = choose {
+                        opc4 == 0 or opc4 == 8 => m2::CLASS-FP-MUL;
+                        opc4 == 1 => m2::CLASS-FP-DIV;
+                        else => m2::CLASS-FP-ALU;
+                      };
+                    } {
+                      set si = model::make-inst(cls, pc, as[i64](w), 0);
+                      model::add-def(borrow(si), fp-reg(rd));
+                      model::add-use(borrow(si), fp-reg(rn));
+                      model::add-use(borrow(si), fp-reg(rm));
+                    };
+                  };
+                };
+                # FP immediate (FMOV d, #imm)
+                b21 == 1 and bits(w, 12, 10) == 4 => do {
+                  set si = model::make-inst(m2::CLASS-FP-MOVE, pc, as[i64](w), 0);
+                  model::add-def(borrow(si), fp-reg(rd));
+                };
+                # FP 1-source (FMOV, FABS, FNEG, FSQRT, FCVT, FRINT)
+                else => do {
+                  bind { opc6 = bits(w, 20, 15); } {
+                    bind {
+                      cls = choose {
+                        opc6 == 3 => m2::CLASS-FP-SQRT;
+                        opc6 <= 2 => m2::CLASS-FP-MOVE;
+                        else => m2::CLASS-FP-CVT;
+                      };
+                    } {
+                      set si = model::make-inst(cls, pc, as[i64](w), 0);
+                      model::add-def(borrow(si), fp-reg(rd));
+                      model::add-use(borrow(si), fp-reg(rn));
+                    };
+                  };
+                };
+              };
+            };
+            # Advanced SIMD / NEON
+            else => do {
+              bind {
+                opc5 = bits(w, 15, 11);
+                b29 = bit(w, 29);
+                cls = choose {
+                  # VFMLA / VFMUL / VFDIV / VFADD
+                  b21 == 1 and opc5 == 31 => m2::CLASS-SIMD-FP-DIV;
+                  b21 == 1 and (opc5 == 25 or opc5 == 27) => m2::CLASS-SIMD-FP-MUL;
+                  b21 == 1 and opc5 == 26 => m2::CLASS-SIMD-FP-ALU;
+                  # VMUL / VMLA / MULL
+                  b21 == 1 and (opc5 == 19 or opc5 == 18) => m2::CLASS-SIMD-MUL;
+                  # DUP from GPR (01001110000...000011)
+                  b21 == 0 and bits(w, 24, 21) == 0 and bits(w, 15, 10) == 3 => m2::CLASS-GPR-TO-FP;
+                  # UMOV/SMOV to GPR
+                  b21 == 0 and bits(w, 24, 21) == 0 and (bits(w, 15, 10) == 15 or bits(w, 15, 10) == 11) => m2::CLASS-FP-TO-GPR;
+                  else => m2::CLASS-SIMD-ALU;
+                };
+              } {
+                set si = model::make-inst(cls, pc, as[i64](w), 0);
+                choose {
+                  cls == m2::CLASS-GPR-TO-FP => do {
+                    model::add-def(borrow(si), fp-reg(rd));
+                    model::add-use(borrow(si), gpr-or-zr(rn));
+                  };
+                  cls == m2::CLASS-FP-TO-GPR => do {
+                    model::add-def(borrow(si), gpr-or-zr(rd));
+                    model::add-use(borrow(si), fp-reg(rn));
+                  };
+                  else => do {
+                    model::add-def(borrow(si), fp-reg(rd));
+                    model::add-use(borrow(si), fp-reg(rn));
+                    when(b21 == 1) { model::add-use(borrow(si), fp-reg(rm)); };
+                    # Accumulating MLA/FMLA also reads rd
+                    when(cls == m2::CLASS-SIMD-FP-MUL and opc5 == 25) { model::add-use(borrow(si), fp-reg(rd)); };
+                    when(cls == m2::CLASS-SIMD-MUL and opc5 == 18) { model::add-use(borrow(si), fp-reg(rd)); };
+                  };
+                };
+              };
+            };
+          };
+        };
+      };
+    };
+    make DecodedWord {
+      inst = si;
+      branch-target-pc = target;
+      is-uncond-branch = uncond;
+      is-cond-branch = is-cond;
+      is-terminator = term;
+    };
+  };
+}
+
+# Build a `model::SimFunc` (with reconstructed basic blocks & CFG edges) from a
+# flat sequence of 32-bit AArch64 instruction words.
+fn decode-words(name: String, words: ref[list[u32]]) -> model::SimFunc {
+  bind {
+    n = len(words);
+    var f = invoke model::SimFunc.new();
+    var decoded = list[DecodedWord];
+    var is-leader = repeat[bool](if(n > 0, n, 1), false);
+    var word-to-blk = repeat[i64](if(n > 0, n, 1), -1);
+  } {
+    set f.name = name;
+    set f.code-bytes = n * 4;
+    when(n > 0) {
+      put(borrow(is-leader), 0, true);
+      for i in range(0, n) {
+        bind { dw = decode-word(words[i], i * 4); } {
+          push!(borrow(decoded), dw);
+          when(dw.branch-target-pc >= 0 and dw.branch-target-pc < n * 4 and (dw.branch-target-pc % 4) == 0) {
+            put(borrow(is-leader), dw.branch-target-pc / 4, true);
+          };
+          when(dw.is-terminator and i + 1 < n) {
+            put(borrow(is-leader), i + 1, true);
+          };
+        };
+      };
+      # Create SimBlocks at every leader
+      for i in range(0, n) {
+        when(is-leader[i]) {
+          bind { bi = len(f.blocks); } {
+            put(borrow(word-to-blk), i, bi);
+            push!(borrow(f.blocks), make model::SimBlock {
+              first = i;
+              end = i;
+              succ0 = -1;
+              succ1 = -1;
+              loop-depth = 0;
+              loop-head = -1;
+              cold = false;
+              weight-x100 = 100;
+            });
+          };
+        };
+        push!(borrow(f.insts), decoded[i].inst);
+      };
+      # Fill block ends & successor edges
+      bind { nb = len(f.blocks); } {
+        for bi in range(0, nb) {
+          bind {
+            var blk = f.blocks[bi];
+            end-w = if(bi + 1 < nb, f.blocks[bi + 1].first, n);
+            last-w = end-w - 1;
+          } {
+            set blk.end = end-w;
+            when(last-w >= blk.first) {
+              bind {
+                dw = decoded[last-w];
+                t-blk = if(dw.branch-target-pc >= 0 and dw.branch-target-pc < n * 4,
+                           word-to-blk[dw.branch-target-pc / 4], -1);
+                fall = if(bi + 1 < nb, bi + 1, -1);
+              } {
+                choose {
+                  dw.is-uncond-branch => set blk.succ0 = t-blk;
+                  dw.is-cond-branch => do {
+                    set blk.succ0 = fall;
+                    set blk.succ1 = t-blk;
+                  };
+                  dw.is-terminator => do {
+                    # RET / BR / BRK: no direct successor
+                    set blk.succ0 = -1;
+                  };
+                  else => set blk.succ0 = fall;
+                };
+              };
+            };
+            put(borrow(f.blocks), bi, blk);
+          };
+        };
+      };
+    };
+    f;
+  };
+}
+
+# ---- Little-endian readers for Mach-O 64-bit object files ----
+
+fn u16-le(buf: ref[list[u8]], off: i64) -> i64 =
+  as[i64](buf[off]) | (as[i64](buf[off + 1]) << 8);
+
+fn u32-le(buf: ref[list[u8]], off: i64) -> u32 =
+  as[u32](buf[off])
+  | (as[u32](buf[off + 1]) << typed[u32](8))
+  | (as[u32](buf[off + 2]) << typed[u32](16))
+  | (as[u32](buf[off + 3]) << typed[u32](24));
+
+fn u64-le(buf: ref[list[u8]], off: i64) -> i64 =
+  as[i64](u32-le(buf, off)) | (as[i64](u32-le(buf, off + 4)) << 32);
+
+fn is-text-sect?(buf: ref[list[u8]], off: i64) -> bool =
+  buf[off] == typed[u8](95) and buf[off + 1] == typed[u8](95)
+  and buf[off + 2] == typed[u8](116) and buf[off + 3] == typed[u8](101)
+  and buf[off + 4] == typed[u8](120) and buf[off + 5] == typed[u8](116)
+  and buf[off + 6] == typed[u8](0);
+
+record ObjSym {
+  str-off: i64;
+  addr: i64;
+  ext: bool;
+}
+
+record ObjFuncSpan {
+  str-off: i64;
+  vm-addr: i64;
+  byte-off: i64;
+  byte-len: i64;
+}
+
+record MachOIndex {
+  valid: bool;
+  text-off: i64;
+  text-size: i64;
+  text-addr: i64;
+  stroff: i64;
+  strsize: i64;
+  funcs: list[ObjFuncSpan];
+}
+
+construct MachOIndex.new();
+release MachOIndex as macho-index-free!(m);
+
+# Parse a 64-bit ARM64 Mach-O relocatable object (`.o`) byte buffer and index
+# every function in `__TEXT,__text`.
+fn index-macho(buf: ref[list[u8]]) -> MachOIndex {
+  bind {
+    var out = invoke MachOIndex.new();
+    n = len(buf);
+  } {
+    when(n >= 32 and u32-le(buf, 0) == typed[u32](0xfeedfacf)) {
+      bind {
+        ncmds = as[i64](u32-le(buf, 16));
+        var off = 32;
+        var text-sect-idx = -1;
+        var sect-counter = 0;
+        var symoff = 0;
+        var nsyms = 0;
+      } {
+        for _ in range(0, ncmds) {
+          when(off + 8 <= n) {
+            bind {
+              cmd = as[i64](u32-le(buf, off));
+              cmdsize = as[i64](u32-le(buf, off + 4));
+            } {
+              # LC_SEGMENT_64 = 0x19
+              when(cmd == 25 and off + 72 <= n) {
+                bind { nsects = as[i64](u32-le(buf, off + 64)); } {
+                  for s in range(0, nsects) {
+                    bind { soff = off + 72 + s * 80; } {
+                      set sect-counter = sect-counter + 1;
+                      when(soff + 80 <= n and is-text-sect?(buf, soff)) {
+                        set text-sect-idx = sect-counter;
+                        set out.text-addr = u64-le(buf, soff + 32);
+                        set out.text-size = u64-le(buf, soff + 40);
+                        set out.text-off = as[i64](u32-le(buf, soff + 48));
+                      };
+                    };
+                  };
+                };
+              };
+              # LC_SYMTAB = 0x02
+              when(cmd == 2 and off + 24 <= n) {
+                set symoff = as[i64](u32-le(buf, off + 8));
+                set nsyms = as[i64](u32-le(buf, off + 12));
+                set out.stroff = as[i64](u32-le(buf, off + 16));
+                set out.strsize = as[i64](u32-le(buf, off + 20));
+              };
+              set off = off + cmdsize;
+            };
+          };
+        };
+        when(text-sect-idx > 0 and out.text-size > 0 and out.text-off + out.text-size <= n) {
+          set out.valid = true;
+          bind { var syms = list[ObjSym]; } {
+            for i in range(0, nsyms) {
+              bind { eoff = symoff + i * 16; } {
+                when(eoff + 16 <= n) {
+                  bind {
+                    strx = as[i64](u32-le(buf, eoff));
+                    ntype = as[i64](buf[eoff + 4]);
+                    nsect = as[i64](buf[eoff + 5]);
+                    nval = u64-le(buf, eoff + 8);
+                    is-stab = (ntype & 0xe0) != 0;
+                    is-sect = (ntype & 0x0e) == 0x0e;
+                    is-ext = (ntype & 1) != 0;
+                  } {
+                    when(not(is-stab) and is-sect and nsect == text-sect-idx and strx > 0
+                         and nval >= out.text-addr and nval < out.text-addr + out.text-size) {
+                      # Filter out linker temporary labels starting with 'l' or 'L' followed by non-ident or 'ltmp'
+                      bind {
+                        first-ch = if(out.stroff + strx < n, as[i64](buf[out.stroff + strx]), 0);
+                        second-ch = if(out.stroff + strx + 1 < n, as[i64](buf[out.stroff + strx + 1]), 0);
+                        is-ltmp = (first-ch == 108 and second-ch == 116) or (first-ch == 76 and second-ch == 116);
+                      } {
+                        when(not(is-ltmp)) {
+                          push!(borrow(syms), make ObjSym {
+                            str-off = out.stroff + strx;
+                            addr = nval;
+                            ext = is-ext;
+                          });
+                        };
+                      };
+                    };
+                  };
+                };
+              };
+            };
+            # Insertion sort symbols by address (stable, fast for typical .o symbol counts)
+            for i in range(1, len(syms)) {
+              bind {
+                key = syms[i];
+                var j = i - 1;
+              } {
+                while(j >= 0 and syms[j].addr > key.addr) {
+                  put(borrow(syms), j + 1, syms[j]);
+                  set j = j - 1;
+                };
+                put(borrow(syms), j + 1, key);
+              };
+            };
+            # Deduplicate symbols at identical addresses (prefer external symbol)
+            bind { var uniq = list[ObjSym]; } {
+              for i in range(0, len(syms)) {
+                bind { s = syms[i]; } {
+                  if(len(uniq) > 0 and uniq[len(uniq) - 1].addr == s.addr,
+                    when(s.ext and not(uniq[len(uniq) - 1].ext)) {
+                      put(borrow(uniq), len(uniq) - 1, s);
+                    },
+                    push!(borrow(uniq), s));
+                };
+              };
+              # Build function byte spans
+              for i in range(0, len(uniq)) {
+                bind {
+                  s = uniq[i];
+                  rel = s.addr - out.text-addr;
+                  end-rel = if(i + 1 < len(uniq), uniq[i + 1].addr - out.text-addr, out.text-size);
+                } {
+                  when(end-rel > rel) {
+                    push!(borrow(out.funcs), make ObjFuncSpan {
+                      str-off = s.str-off;
+                      vm-addr = s.addr;
+                      byte-off = out.text-off + rel;
+                      byte-len = end-rel - rel;
+                    });
+                  };
+                };
+              };
+            };
+          };
+        };
+      };
+    };
+    out;
+  };
+}
+
+# Binary-search the function span containing unslid virtual address `pc`.
+# Returns function index in `idx.funcs`, or -1 if outside `__text`.
+fn find-func-at(idx: ref[MachOIndex], pc: i64) -> i64 {
+  bind {
+    n = len(idx.funcs);
+    var lo = 0;
+    var hi = n - 1;
+    var found = -1;
+  } {
+    while(lo <= hi and found < 0) {
+      bind {
+        mid = lo + (hi - lo) / 2;
+        sp = idx.funcs[mid];
+      } {
+        choose {
+          pc < sp.vm-addr => set hi = mid - 1;
+          pc >= sp.vm-addr + sp.byte-len => set lo = mid + 1;
+          else => set found = mid;
+        };
+      };
+    };
+    found;
+  };
+}
+
+# Extract instruction words for function span `span` from object buffer `buf`.
+fn extract-words(buf: ref[list[u8]], span: ObjFuncSpan) -> list[u32] {
+  bind {
+    n = span.byte-len / 4;
+    var words = list[u32];
+  } {
+    for i in range(0, n) {
+      push!(borrow(words), u32-le(buf, span.byte-off + i * 4));
+    };
+    words;
+  };
+}

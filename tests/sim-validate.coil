@@ -1,0 +1,367 @@
+;;; Hardware validation & dual-frontend test suite for the AArch64 cost-model simulator.
+;;;
+;;; Validates:
+;;;   1. Direct Stogir frontend (`native-backend.sim-a64`) vs raw-word decoder
+;;;      (`native-backend.sim.decode-a64`) agreement on Stogir-compiled functions.
+;;;   2. Predicted steady-state cycles/iter vs actual Apple M2 Max execution cycles
+;;;      across diverse latency-, port-, memory-, FP/SIMD-, and spill-bound kernels.
+;;;   3. Pairwise A/B ranking accuracy on realistic compiler optimization pairs
+;;;      (single vs dual accumulator, unroll 1x vs 4x, ldr vs ldp, reg vs spill,
+;;;       madd vs mul+add, sdiv vs mul-shift, fp serial vs 4-way FMA, etc.).
+(module tests.sim-validate)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "native-backend.a64.unit" :as st)
+(import "native-backend.a64.plans" :as plans)
+(import "native-backend.a64.target" :as isa)
+(import "native-backend.a64.m2" :as m2)
+(import "native-backend.backend.nodes" :as ir)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.rt.clock" :as clock)
+(import "native-backend.sim.model" :as model)
+(import "native-backend.sim.ooo" :as ooo)
+(import "native-backend.sim.decode-a64" :as dec)
+(import "native-backend.sim-a64" :as sim-a64)
+(import "tests.gen" :as gen)
+
+(extern val-malloc :as "malloc" :cc (cc/NativeCc::C) [i64] (-> (ptr u64)))
+(extern val-free :as "free" :cc (cc/NativeCc::C) [(ptr u64)] (-> void))
+
+(defn call-kernel [(addr u64) (iters i64) (mem (ptr u64))] (-> i64)
+  (primitive/call-ptr
+    (primitive/cast (fnptr (cc/NativeCc::C) [i64 (ptr u64)] i64) (primitive/cast (ptr i8) addr))
+    iters mem))
+
+(defn measure-ns [(code (ArrayList u8)) (iters i64) (mem (ptr u64))] (-> i64)
+  (let [mapped (jit/map-bytes code)
+        addr (primitive/cast u64 (.base mapped))]
+    (call-kernel addr 4000 mem)
+    (let [(mut best) (: 9223372036854775807 i64)]
+      (for [_ (range 0 9)]
+        (let [t0 (clock/now)]
+          (call-kernel addr iters mem)
+          (let [dt (- (clock/now) t0)]
+            (when (< dt best) (set! best dt)))))
+      (jit/release! mapped)
+      best)))
+
+(defn bytes-to-words [(code (ArrayList u8))] (-> (ArrayList u32))
+  (let [(mut words) (ArrayList::new [u32] (malloc-allocator))]
+    (for [i (range 0 (/ (len code) 4))]
+      (push! (mut words)
+             (| (| (cast u32 (get code (* i 4))) (<< (cast u32 (get code (+ (* i 4) 1))) 8))
+                (| (<< (cast u32 (get code (+ (* i 4) 2))) 16) (<< (cast u32 (get code (+ (* i 4) 3))) 24)))))
+    words))
+
+(defn sim-code-loop [(name String) (code (ArrayList u8))] (-> ooo/FuncReport)
+  (let [(mut words) (bytes-to-words code)
+        (mut f) (dec/decode-words name (mut words))
+        rep (ooo/sim-func (mut f) 0)]
+    (model/sim-func-free! (mut f))
+    rep))
+
+(defn emit-pro! [(out (mut (ArrayList u8)))] (-> void)
+  (for [r (range 2 14)]
+    (isa/encode! (mut out) isa/MOVZ 1 r (+ (* r 37) 13) 0 0))
+  (isa/encode! (mut out) isa/MOVZ 1 14 0x3ff5 3 0)
+  (for [v (range 0 12)]
+    (isa/encode! (mut out) isa/FMOV-FROM-GPR 1 v 14 0 0))
+  (do))
+
+(defn emit-epi! [(out (mut (ArrayList u8))) (top i64)] (-> void)
+  (isa/encode! (mut out) isa/SUBS-IMM 1 0 0 1 0)
+  (let [dist (- top (len out))]
+    (isa/encode! (mut out) isa/B-COND isa/NE dist 0 0 0))
+  (isa/encode! (mut out) isa/ORR 1 0 31 2 0)
+  (isa/encode! (mut out) isa/RET 30 0 0 0 0)
+  (do))
+
+;;; ---- Kernel builders (representing real compiler optimization alternatives) ----
+
+;;; 1A: Single-accumulator sum of 4 array loads (serial dep chain on x2)
+(defn k-sum-1acc [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/LDR 4 1 0 0 0)
+      (isa/encode! (mut out) isa/ADD 1 2 2 4 0)
+      (isa/encode! (mut out) isa/LDR 5 1 1 0 0)
+      (isa/encode! (mut out) isa/ADD 1 2 2 5 0)
+      (isa/encode! (mut out) isa/LDR 6 1 2 0 0)
+      (isa/encode! (mut out) isa/ADD 1 2 2 6 0)
+      (isa/encode! (mut out) isa/LDR 7 1 3 0 0)
+      (isa/encode! (mut out) isa/ADD 1 2 2 7 0)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 1B: 4-accumulator tree sum using LDP pairs (breaks serial chain + halves load insts)
+(defn k-sum-4acc-ldp [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/LDP 4 5 1 0 0)
+      (isa/encode! (mut out) isa/LDP 6 7 1 2 0)
+      (isa/encode! (mut out) isa/ADD 1 2 2 4 0)
+      (isa/encode! (mut out) isa/ADD 1 3 3 5 0)
+      (isa/encode! (mut out) isa/ADD 1 8 8 6 0)
+      (isa/encode! (mut out) isa/ADD 1 9 9 7 0)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 2A: Serial multiply-accumulate loop (1 mul chain: 3c/mul * 4 = 12 cy/iter)
+(defn k-mul-serial [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/MADD 1 2 2 3 4)
+      (isa/encode! (mut out) isa/MADD 1 2 2 5 6)
+      (isa/encode! (mut out) isa/MADD 1 2 2 7 8)
+      (isa/encode! (mut out) isa/MADD 1 2 2 9 10)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 2B: 4-way independent multiply chains (throughput-bound, breaks latency chain!)
+(defn k-mul-4way [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/MADD 1 2 2 10 31)
+      (isa/encode! (mut out) isa/MADD 1 3 3 10 31)
+      (isa/encode! (mut out) isa/MADD 1 4 4 10 31)
+      (isa/encode! (mut out) isa/MADD 1 5 5 10 31)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 3A: Register-resident dot loop (no spills)
+(defn k-reg-resident [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/ADD 1 2 2 3 0)
+      (isa/encode! (mut out) isa/EOR 1 3 3 4 0)
+      (isa/encode! (mut out) isa/ADD 1 4 4 5 0)
+      (isa/encode! (mut out) isa/SUB 1 5 5 2 0)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 3B: Spilled version of same loop (str/ldr to stack each iter -> STLF chain!)
+(defn k-spilled [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/STR 2 1 0 0 0)
+      (isa/encode! (mut out) isa/LDR 6 1 0 0 0)
+      (isa/encode! (mut out) isa/ADD 1 2 6 3 0)
+      (isa/encode! (mut out) isa/STR 3 1 1 0 0)
+      (isa/encode! (mut out) isa/LDR 7 1 1 0 0)
+      (isa/encode! (mut out) isa/EOR 1 3 7 4 0)
+      (isa/encode! (mut out) isa/STR 4 1 2 0 0)
+      (isa/encode! (mut out) isa/LDR 8 1 2 0 0)
+      (isa/encode! (mut out) isa/ADD 1 4 8 5 0)
+      (isa/encode! (mut out) isa/SUB 1 5 5 2 0)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 4A: Scalar FP FMA serial chain (4 dependent fmadd -> 16 cy/iter)
+(defn k-fp-serial [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/FMADD 1 0 8 9 0)
+      (isa/encode! (mut out) isa/FMADD 1 0 8 10 0)
+      (isa/encode! (mut out) isa/FMADD 1 0 8 11 0)
+      (isa/encode! (mut out) isa/FMADD 1 0 9 10 0)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 4B: 4-way unrolled independent FP FMA (4 cy/iter -> 4x faster!)
+(defn k-fp-4way [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/FMADD 1 0 8 9 0)
+      (isa/encode! (mut out) isa/FMADD 1 1 8 10 1)
+      (isa/encode! (mut out) isa/FMADD 1 2 8 11 2)
+      (isa/encode! (mut out) isa/FMADD 1 3 9 10 3)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 5A: Division in loop (udiv)
+(defn k-div-loop [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/UDIV 1 2 2 3 0)
+      (isa/encode! (mut out) isa/ADD-IMM 1 2 2 7 0)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 5B: Strength-reduced reciprocal multiply + shift (umulh + lsrv)
+(defn k-mul-shift-loop [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (isa/encode! (mut out) isa/UMULH 2 2 4 0 0)
+      (isa/encode! (mut out) isa/UBFM 1 2 2 3 63)
+      (isa/encode! (mut out) isa/ADD-IMM 1 2 2 7 0)
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 6A: Heavy store-throughput loop (8x STR = 4 cy/iter)
+(defn k-str-8 [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (for [k (range 0 8)]
+        (isa/encode! (mut out) isa/STR (+ 2 k) 1 k 0 0))
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 6B: Paired store loop (4x STP = 2 cy/iter — 2x faster on M2!)
+(defn k-stp-4 [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (for [k (range 0 4)]
+        (isa/encode! (mut out) isa/STP (+ 2 (* k 2)) (+ 3 (* k 2)) 1 (* k 2) 0))
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 7A: Heavy load-throughput loop (12x LDR = 4 cy/iter)
+(defn k-ldr-12 [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (for [k (range 0 12)]
+        (isa/encode! (mut out) isa/LDR (+ 2 (% k 8)) 1 k 0 0))
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 7B: Paired load loop (6x LDP = 2 cy/iter — 2x faster on M2!)
+(defn k-ldp-6 [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (for [k (range 0 6)]
+        (isa/encode! (mut out) isa/LDP (+ 2 (% (* k 2) 8)) (+ 3 (% (* k 2) 8)) 1 (* k 2) 0))
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 8A: Shifted ALU chain (8x add-shifted: 2 cy each = 16 cy)
+(defn k-shifted-chain [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (for [_ (range 0 8)]
+        (isa/encode! (mut out) isa/ADD-SHIFTED 1 2 2 3 2))
+      (emit-epi! (mut out) top))
+    out))
+
+;;; 8B: Plain ALU chain (8x add: 1 cy each = 8 cy)
+(defn k-plain-chain [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (for [_ (range 0 8)]
+        (isa/encode! (mut out) isa/ADD 1 2 2 3 0))
+      (emit-epi! (mut out) top))
+    out))
+
+;;; Reference 1-cycle ADD chain for exact M2 clock calibration
+(defn k-ref-128 [] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-pro! (mut out))
+    (let [top (len out)]
+      (for [_ (range 0 128)]
+        (isa/encode! (mut out) isa/ADD 1 2 2 3 0))
+      (emit-epi! (mut out) top))
+    out))
+
+(defn check-pair [(label String) (code-a (ArrayList u8)) (code-b (ArrayList u8))
+                  (iters i64) (mem (ptr u64)) (ref-ns i64) (ref-ops i64)
+                  (err-sum (mut i64)) (k-count (mut i64)) (pair-ok (mut i64)) (pair-tot (mut i64))] (-> void)
+  (let [rep-a (sim-code-loop "A" code-a)
+        rep-b (sim-code-loop "B" code-b)
+        sim-a (.hottest-loop-cycles-x100 rep-a)
+        sim-b (.hottest-loop-cycles-x100 rep-b)
+        ns-a (measure-ns code-a iters mem)
+        ns-b (measure-ns code-b iters mem)
+        hw-a (/ (* (* ns-a ref-ops) 100) ref-ns)
+        hw-b (/ (* (* ns-b ref-ops) 100) ref-ns)
+        ea (/ (* (if (> sim-a hw-a) (- sim-a hw-a) (- hw-a sim-a)) 100) (if (> hw-a 0) hw-a 1))
+        eb (/ (* (if (> sim-b hw-b) (- sim-b hw-b) (- hw-b sim-b)) 100) (if (> hw-b 0) hw-b 1))
+        sim-b-faster (< sim-b sim-a)
+        hw-b-faster (< hw-b hw-a)
+        agree (= sim-b-faster hw-b-faster)]
+    (set! err-sum (+ (+ err-sum ea) eb))
+    (set! k-count (+ k-count 2))
+    (set! pair-tot (+ pair-tot 1))
+    (when agree (set! pair-ok (+ pair-ok 1)))
+    (println "  {:<26}  A: sim {:>3}.{:02} hw {:>3}.{:02} ({:>2}% err, {:<17}) | B: sim {:>3}.{:02} hw {:>3}.{:02} ({:>2}% err, {:<17})  rank={}"
+             label
+             (/ sim-a 100) (% sim-a 100) (/ hw-a 100) (% hw-a 100) ea (ooo/bottleneck-name (.bottleneck rep-a))
+             (/ sim-b 100) (% sim-b 100) (/ hw-b 100) (% hw-b 100) eb (ooo/bottleneck-name (.bottleneck rep-b))
+             (if agree "OK" "MISMATCH"))))
+
+;;; Test direct Stogir frontend (`sim-a64`) vs `.o`/word decoder on 50 random Stogir-compiled programs!
+(defn test-stogir-direct [(mem (ptr u64))] (-> bool)
+  (let [(mut matched) 0
+        (mut total-sim-ns) 0
+        g0 (gen/program (: 1 u64) ir/T-I64 50 (primitive/cast u64 mem) true 16 false)
+        (mut cx) (st/create g0 (malloc-allocator))]
+    (for [seed (range 1 51)]
+      (let [g (gen/program (cast u64 seed) ir/T-I64 50 (primitive/cast u64 mem) true 16 false)]
+        (set! (.g cx) g)
+        (st/begin! (mut cx))
+        (plans/default (mut cx))
+        (let [t0 (clock/now)
+              rep-direct (sim-a64/simulate-state! (mut cx) "gen" 5)
+              dt (- (clock/now) t0)
+              rep-words (sim-code-loop "gen" (.code cx))]
+          (set! total-sim-ns (+ total-sim-ns dt))
+          (let [d-insts (.static-insts rep-direct)
+                w-insts (.static-insts rep-words)
+                diff (if (> d-insts w-insts) (- d-insts w-insts) (- w-insts d-insts))]
+            (when (and (> (.total-cycles-x100 rep-direct) 0) (> (.total-cycles-x100 rep-words) 0) (<= diff 4))
+              (set! matched (+ matched 1)))))))
+    (println "Direct Stogir frontend vs decoder: {}/50 functions agreed, avg {} us/func"
+             matched (/ total-sim-ns 50000))
+    (>= matched 45)))
+
+(defn main [] (-> i64)
+  (let [mem (val-malloc 8192)]
+    (for [i (range 0 1024)]
+      (primitive/store! (primitive/index mem i) (cast u64 (+ (* i 7) 3))))
+    (println "=== AArch64 Cost Model Simulator: Dual-Frontend & M2 Hardware Validation ===")
+    (println "")
+    (let [direct-ok (test-stogir-direct mem)
+          ITERS 1000000
+          ref-iters 250000
+          ref-ns-raw (measure-ns (k-ref-128) ref-iters mem)
+          ; Scale ref-ns to match ITERS (ref-iters * 128 ops -> 1 cy = ref-ns-raw / (ref-iters * 128))
+          ; For a loop running ITERS times: hw_cyc_x100 = (ns * ref-iters * 128 * 100) / (ref-ns-raw * ITERS)
+          ; Since ITERS = 4 * ref-iters: hw_cyc_x100 = (ns * 32 * 100) / ref-ns-raw
+          ref-ops 32
+          (mut err-sum) 0
+          (mut k-count) 0
+          (mut pair-ok) 0
+          (mut pair-tot) 0]
+      (println "")
+      (println "--- Hardware A/B Optimization Pairs (cycles/iter on Apple M2 Max) ---")
+      (check-pair "1. 1-acc ldr vs 4-acc ldp" (k-sum-1acc)      (k-sum-4acc-ldp)   ITERS mem ref-ns-raw ref-ops (mut err-sum) (mut k-count) (mut pair-ok) (mut pair-tot))
+      (check-pair "2. mul serial vs 4-way"    (k-mul-serial)    (k-mul-4way)       ITERS mem ref-ns-raw ref-ops (mut err-sum) (mut k-count) (mut pair-ok) (mut pair-tot))
+      (check-pair "3. spilled vs reg-res"     (k-spilled)       (k-reg-resident)   ITERS mem ref-ns-raw ref-ops (mut err-sum) (mut k-count) (mut pair-ok) (mut pair-tot))
+      (check-pair "4. fp FMA serial vs 4-way" (k-fp-serial)     (k-fp-4way)        ITERS mem ref-ns-raw ref-ops (mut err-sum) (mut k-count) (mut pair-ok) (mut pair-tot))
+      (check-pair "5. udiv vs umulh+shift"    (k-div-loop)      (k-mul-shift-loop) ITERS mem ref-ns-raw ref-ops (mut err-sum) (mut k-count) (mut pair-ok) (mut pair-tot))
+      (check-pair "6. 8x str vs 4x stp"       (k-str-8)         (k-stp-4)          ITERS mem ref-ns-raw ref-ops (mut err-sum) (mut k-count) (mut pair-ok) (mut pair-tot))
+      (check-pair "7. 12x ldr vs 6x ldp"      (k-ldr-12)        (k-ldp-6)          ITERS mem ref-ns-raw ref-ops (mut err-sum) (mut k-count) (mut pair-ok) (mut pair-tot))
+      (check-pair "8. shifted vs plain add"   (k-shifted-chain) (k-plain-chain)    ITERS mem ref-ns-raw ref-ops (mut err-sum) (mut k-count) (mut pair-ok) (mut pair-tot))
+      (println "")
+      (let [mape (/ err-sum (if (> k-count 0) k-count 1))]
+        (println "Summary: {}/{} A/B pairs ranked identically to M2 hardware ({}%), mean abs cycle error = {}%"
+                 pair-ok pair-tot (/ (* pair-ok 100) pair-tot) mape)
+        (val-free mem)
+        (if (and direct-ok (= pair-ok pair-tot)) 0 1)))))

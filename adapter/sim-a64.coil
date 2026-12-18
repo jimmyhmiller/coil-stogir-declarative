@@ -1,0 +1,236 @@
+;;; Direct Stogir frontend for the AArch64 cost-model simulator.
+;;; Extracts a canonical `SimFunc` straight from `native-backend.a64.unit`'s
+;;; post-emission `State` (zero decode overhead, preserving CFG, loop depths,
+;;; cold markers, and `came-from` IR origins), and provides a one-call
+;;; `simulate-state!` helper.
+(module native-backend.sim-a64)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native-backend.a64.unit" :as st)
+(import "native-backend.a64.target" :as isa)
+(import "native-backend.a64.m2" :as m2)
+(import "native-backend.rt.lists" :as lists)
+(import "native-backend.sim.model" :as model)
+(import "native-backend.sim.ooo" :as ooo)
+
+;;; Decode a signed N-bit immediate stored in low bits of an i64.
+(defn sext-bits [(v i64) (bits i64)] (-> i64)
+  (let [shift (- 64 bits)]
+    (>> (<< v shift) shift)))
+
+;;; Convert a Stogir physical register encoding `-(r + 1)` into the simulator's
+;;; register namespace: 0..30 = x0..x30, 31 = SP (if `allow-sp`), -1 = XZR/none,
+;;; 32..63 = v0..v31.
+(defn decode-reg [(raw i64) (allow-sp bool)] (-> i64)
+  (if (>= raw 0)
+      model/REG-NONE
+      (let [r (- (- 0 raw) 1)]
+        (cond (< r 0) model/REG-NONE
+              (< r 31) r
+              (= r 31) (if allow-sp model/REG-SP model/REG-NONE)
+              (< r 64) r
+              :else model/REG-NONE))))
+
+(defn arg-of [(row st/InstRow) (k i64)] (-> i64)
+  (cond (= k 0) (.a0 row)
+        (= k 1) (.a1 row)
+        (= k 2) (.a2 row)
+        (= k 3) (.a3 row)
+        :else (.a4 row)))
+
+;;; Refine the base scheduling class for instruction-operand special cases on M2:
+;;; - `orr(sf, rd, zr, rm)` -> zero-cycle register move (`CLASS-INT-MOVE`)
+;;; - `add-imm(sf, rd, rn, 0)` -> zero-cycle register move
+;;; - `eor(sf, rd, rn, rn)` / `sub(sf, rd, rn, rn)` / `movz(sf, rd, 0, hw)` -> zero-idiom
+;;; - `madd(sf, rd, rn, rm, zr)` -> 2-pipe `CLASS-INT-MUL` (alias `mul`)
+(defn refine-class [(op i64) (row st/InstRow) (base-cls i64)] (-> i64)
+  (cond
+    ; orr(sf, rd, rn, rm): if rn == zr (raw = -32), it is `mov rd, rm`
+    (and (= op isa/ORR) (= (.a2 row) -32) (!= (.a1 row) -32) (!= (.a3 row) -32))
+      m2/CLASS-INT-MOVE
+    ; add-imm(sf, rd, rn, 0): mov to/from sp
+    (and (= op isa/ADD-IMM) (= (.a3 row) 0))
+      m2/CLASS-INT-MOVE
+    ; eor/sub rd, rn, rn (same register, not zr) -> zero idiom
+    (and (or (= op isa/EOR) (= op isa/SUB)) (= (.a2 row) (.a3 row)) (< (.a2 row) 0))
+      m2/CLASS-INT-ZERO
+    ; movz rd, #0 -> zero idiom
+    (and (= op isa/MOVZ) (= (.a2 row) 0))
+      m2/CLASS-INT-ZERO
+    ; madd(sf, rd, rn, rm, ra): when ra == zr (-32), it is `mul` (2/cycle on M2!)
+    (and (= op isa/MADD) (= (.a4 row) -32))
+      m2/CLASS-INT-MUL
+    :else base-cls))
+
+;;; Populate memory base, byte offset, and access width for exact STLF & spill modeling.
+(defn set-mem-info! [(si (mut model/SimInst)) (op i64) (row st/InstRow)] (-> void)
+  (cond
+    (or (= op isa/LDR) (= op isa/STR) (= op isa/LDR-D) (= op isa/STR-D))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) (* (.a2 row) 8))
+          (set! (.mem-size si) 8))
+    (or (= op isa/LDRW) (= op isa/STRW) (= op isa/LDRSW) (= op isa/LDR-S) (= op isa/STR-S))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) (* (.a2 row) 4))
+          (set! (.mem-size si) 4))
+    (or (= op isa/LDRH) (= op isa/STRH) (= op isa/LDRSH) (= op isa/LDR-H) (= op isa/STR-H))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) (* (.a2 row) 2))
+          (set! (.mem-size si) 2))
+    (or (= op isa/LDRB) (= op isa/STRB) (= op isa/LDRSB))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) (.a2 row))
+          (set! (.mem-size si) 1))
+    (or (= op isa/LDR-Q) (= op isa/STR-Q))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) (* (.a2 row) 16))
+          (set! (.mem-size si) 16))
+    (or (= op isa/LDP) (= op isa/STP) (= op isa/LDP-D) (= op isa/STP-D)
+        (= op isa/STP-DOWN) (= op isa/LDP-UP) (= op isa/STP-D-DOWN) (= op isa/LDP-D-UP))
+      (do (set! (.mem-base si) (decode-reg (.a2 row) true))
+          (set! (.mem-off si) (* (sext-bits (.a3 row) 7) 8))
+          (set! (.mem-size si) 16))
+    (or (= op isa/LDP-W) (= op isa/STP-W) (= op isa/LDP-S) (= op isa/STP-S))
+      (do (set! (.mem-base si) (decode-reg (.a2 row) true))
+          (set! (.mem-off si) (* (sext-bits (.a3 row) 7) 4))
+          (set! (.mem-size si) 8))
+    (or (= op isa/LDP-Q) (= op isa/STP-Q) (= op isa/LDP-Q-STEP) (= op isa/STP-Q-STEP))
+      (do (set! (.mem-base si) (decode-reg (.a2 row) true))
+          (set! (.mem-off si) (* (sext-bits (.a3 row) 7) 16))
+          (set! (.mem-size si) 32))
+    (or (= op isa/LDUR) (= op isa/STUR) (= op isa/LDURS) (= op isa/LDUR-F) (= op isa/STUR-F))
+      (do (set! (.mem-base si) (decode-reg (.a2 row) true))
+          (set! (.mem-off si) (sext-bits (.a3 row) 9))
+          (set! (.mem-size si) (<< 1 (.a0 row))))
+    (or (= op isa/LDUR-Q) (= op isa/STUR-Q))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) (sext-bits (.a2 row) 9))
+          (set! (.mem-size si) 16))
+    (or (= op isa/LOAD-STEP) (= op isa/STORE-STEP) (= op isa/LOAD-F-STEP) (= op isa/STORE-F-STEP))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) model/OFF-UNKNOWN)
+          (set! (.mem-size si) (<< 1 (.a3 row))))
+    (or (= op isa/STR-DOWN) (= op isa/LDR-UP) (= op isa/STR-D-DOWN) (= op isa/LDR-D-UP))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) (sext-bits (.a2 row) 9))
+          (set! (.mem-size si) 8))
+    (or (= op isa/LOAD-INDEXED) (= op isa/STORE-INDEXED) (= op isa/LOAD-INDEXED-SIGNED)
+        (= op isa/LOAD-SXTW) (= op isa/LOAD-UXTW) (= op isa/LOAD-SXTW-SIGNED) (= op isa/LOAD-UXTW-SIGNED)
+        (= op isa/STORE-SXTW) (= op isa/STORE-UXTW) (= op isa/LOAD-INDEXED-F) (= op isa/STORE-INDEXED-F))
+      (do (set! (.mem-base si) (decode-reg (.a2 row) true))
+          (set! (.mem-off si) model/OFF-UNKNOWN)
+          (set! (.mem-size si) (<< 1 (.a0 row))))
+    (or (= op isa/LOAD-INDEXED-Q) (= op isa/STORE-INDEXED-Q))
+      (do (set! (.mem-base si) (decode-reg (.a1 row) true))
+          (set! (.mem-off si) model/OFF-UNKNOWN)
+          (set! (.mem-size si) 16))
+    (or (= op isa/LOAD-ORDERED) (= op isa/STORE-ORDERED) (= op isa/LOAD-EXCLUSIVE)
+        (= op isa/STORE-EXCLUSIVE) (= op isa/SWAP) (= op isa/FETCH) (= op isa/COMPARE-SWAP))
+      (do (set! (.mem-base si) model/REG-NONE)
+          (set! (.mem-off si) model/OFF-UNKNOWN)
+          (set! (.mem-size si) (<< 1 (.a0 row))))
+    :else (do))
+  (do))
+
+;;; Extract a canonical `model/SimFunc` from a post-emission AArch64 `st/State`.
+(defn extract-func [(cx (mut st/State)) (name String)] (-> model/SimFunc)
+  (let [(mut f) (model/SimFunc::new)
+        nblocks (len (.block-rows cx))
+        (mut bid-to-sim) (ArrayList::new [i64] (malloc-allocator))]
+    (set! (.name f) name)
+    (set! (.code-bytes f) (.code-bytes cx))
+    (set! (.has-cfg-loops f) false)
+    (for [_ (range 0 (+ nblocks 1))] (push! (mut bid-to-sim) -1))
+    ; Pass 1: create dense SimBlock entries for laid-out blocks that have code
+    (let [ord (.order cx)]
+      (for [i (range 0 (len ord))]
+        (let [b (cast i64 (get ord i))
+              brow (get (.block-rows cx) b)]
+          (when (= (.onward brow) 0)
+            (let [sidx (len (.blocks f))]
+              (set! (mut bid-to-sim) b sidx)
+              (push! (mut (.blocks f))
+                     (model/SimBlock
+                       :first 0 :end 0 :succ0 -1 :succ1 -1
+                       :loop-depth (.loop-depth brow) :loop-head -1
+                       :cold (.cold brow) :weight-x100 100))))))
+      ; Pass 2: populate instructions and successor edges for each SimBlock
+      (for [i (range 0 (len ord))]
+        (let [b (cast i64 (get ord i))
+              sidx (get bid-to-sim b)]
+          (when (>= sidx 0)
+            (let [brow (get (.block-rows cx) b)
+                  first-i (.final-first brow)
+                  end-i (.final-end brow)
+                  sim-first (len (.insts f))]
+              (for [at (range first-i end-i)]
+                (let [row (get (.inst-rows cx) at)
+                      op (.inst-op row)]
+                  (when (and (> op 0) (!= op isa/REMOVED) (!= op isa/DISTANCE-TO))
+                    (let [base-cls (m2/inst-class op)
+                          cls (refine-class op row base-cls)
+                          (mut si) (model/make-inst cls (.offset row) op (.came-from row))
+                          fl (.flags si)
+                          sp-rn (model/has-flag? fl m2/F-SP-RN)
+                          sp-rd (model/has-flag? fl m2/F-SP-RD)
+                          nops (isa/operand-count op)]
+                      (for [k (range 0 nops)]
+                        (let [kind (isa/operand-kind op k)
+                              raw (arg-of row k)]
+                          (cond (= kind isa/K-DEF)
+                                  (model/add-def (mut si) (decode-reg raw sp-rd))
+                                (= kind isa/K-USE)
+                                  (model/add-use (mut si) (decode-reg raw sp-rn))
+                                (= kind isa/K-MOD)
+                                  (let [r (decode-reg raw (or sp-rn sp-rd))]
+                                    (model/add-use (mut si) r)
+                                    (model/add-def (mut si) r))
+                                :else (do))))
+                      ; Explicit NZCV dependencies
+                      (when (model/has-flag? fl m2/F-READS-FLAGS)
+                        (model/add-use (mut si) model/REG-NZCV))
+                      (when (model/has-flag? fl m2/F-WRITES-FLAGS)
+                        (model/add-def (mut si) model/REG-NZCV))
+                      ; Memory offset & writeback metadata
+                      (when (or (model/has-flag? fl m2/F-LOAD) (model/has-flag? fl m2/F-STORE))
+                        (set-mem-info! (mut si) op row)
+                        (when (and (model/has-flag? fl m2/F-WRITEBACK-RN) (>= (.mem-base si) 0))
+                          (model/add-def (mut si) (.mem-base si))))
+                      ; Record immediate step for induction-counter detection (add/sub/adds/subs-imm)
+                      (when (or (= op isa/ADD-IMM) (= op isa/SUB-IMM) (= op isa/ADDS-IMM) (= op isa/SUBS-IMM))
+                        (set! (.imm-val si) (.a3 row)))
+                      ; Implicit link reg for BL/BLR
+                      (when (model/has-flag? fl m2/F-CALL)
+                        (model/add-def (mut si) 30))
+                      (push! (mut (.insts f)) si)))))
+              (let [sim-end (len (.insts f))
+                    (mut s0) -1
+                    (mut s1) -1
+                    (mut edge) (lists/first (.succs cx) (cast i32 b))]
+                (while (>= edge 0)
+                  (let [(mut target) (cast i64 (lists/at (.succs cx) edge))
+                        (mut hops) 0]
+                    ; Follow onward forwarding blocks to the block that holds code
+                    (while (and (> target 0) (< target nblocks) (!= (.onward (get (.block-rows cx) target)) 0) (< hops 16))
+                      (set! target (cast i64 (.onward (get (.block-rows cx) target))))
+                      (set! hops (+ hops 1)))
+                    (let [ts (if (and (>= target 0) (< target (len bid-to-sim))) (get bid-to-sim target) -1)]
+                      (when (>= ts 0)
+                        (cond (< s0 0) (set! s0 ts)
+                              (and (< s1 0) (!= ts s0)) (set! s1 ts)
+                              :else (do)))))
+                  (set! edge (lists/after (.succs cx) edge)))
+                (let [(mut sb) (get (.blocks f) sidx)]
+                  (set! (.first sb) sim-first)
+                  (set! (.end sb) sim-end)
+                  (set! (.succ0 sb) s0)
+                  (set! (.succ1 sb) s1)
+                  (set! (mut (.blocks f)) sidx sb))))))))
+    f))
+
+;;; Simulate a post-emission AArch64 `st/State` directly.
+(defn simulate-state! [(cx (mut st/State)) (name String) (mispredict-pct i64)] (-> ooo/FuncReport)
+  (let [(mut f) (extract-func (mut cx) name)
+        rep (ooo/sim-func (mut f) mispredict-pct)]
+    (model/sim-func-free! (mut f))
+    rep))

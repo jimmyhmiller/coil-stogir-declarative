@@ -1,0 +1,328 @@
+;;; Hardware calibration probe for AArch64 microarchitecture specs (.uarch).
+;;; Uses native-backend's own AArch64 encoder and in-memory JIT to measure real
+;;; latency, reciprocal throughput, fusion, zero-cycle moves, and store-to-load
+;;; forwarding on the host CPU (no root privileges required).
+(module tests.uarch-probe)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "native-backend.a64.target" :as isa)
+(import "native-backend.a64.m2" :as m2)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.rt.clock" :as clock)
+
+(extern probe-malloc :as "malloc" :cc (cc/NativeCc::C) [i64] (-> (ptr u64)))
+(extern probe-free :as "free" :cc (cc/NativeCc::C) [(ptr u64)] (-> void))
+
+(defn call-kernel [(addr u64) (iters i64) (mem (ptr u64))] (-> i64)
+  (primitive/call-ptr
+    (primitive/cast (fnptr (cc/NativeCc::C) [i64 (ptr u64)] i64) (primitive/cast (ptr i8) addr))
+    iters mem))
+
+(defn measure-ns [(code (ArrayList u8)) (iters i64) (mem (ptr u64))] (-> i64)
+  (let [mapped (jit/map-bytes code)
+        addr (primitive/cast u64 (.base mapped))]
+    (call-kernel addr 4000 mem)
+    (let [(mut best) (: 9223372036854775807 i64)]
+      (for [_ (range 0 9)]
+        (let [t0 (clock/now)]
+          (call-kernel addr iters mem)
+          (let [dt (- (clock/now) t0)]
+            (when (< dt best) (set! best dt)))))
+      (jit/release! mapped)
+      best)))
+
+(defn print-probe [(label String) (measured-x100 i64) (modeled-x100 i64) (unit String)] (-> void)
+  (let [m-int (/ measured-x100 100)
+        m-frac (% measured-x100 100)
+        e-int (/ modeled-x100 100)
+        e-frac (% modeled-x100 100)
+        diff (- measured-x100 modeled-x100)
+        adiff (if (< diff 0) (- 0 diff) diff)
+        tag (if (> adiff 35) "  <-- CHECK" "")]
+    (println "  {:<28} measured {:>3}.{:02}  modeled {:>3}.{:02} {}{}"
+             label m-int m-frac e-int e-frac unit tag)))
+
+;;; Emit prologue: set up non-trivial values for ALU, div, FP, and memory chase.
+(defn emit-prologue! [(out (mut (ArrayList u8)))] (-> void)
+  ; x2..x9 = large odd constants; x10 = 0x123456789abc (dividend), x11 = 0x137 (divisor)
+  (for [r (range 2 10)]
+    (isa/encode! (mut out) isa/MOVZ 1 r (+ (* r 137) 19) 0 0))
+  (isa/encode! (mut out) isa/MOVZ 1 10 0x9abc 0 0)
+  (isa/encode! (mut out) isa/MOVK 1 10 0x5678 1 0)
+  (isa/encode! (mut out) isa/MOVK 1 10 0x1234 2 0)
+  (isa/encode! (mut out) isa/MOVZ 1 11 0x137 0 0)
+  ; v0..v7 = 1.373046875 (0x3ff5f80000000000), v8 = 1.6171875 (0x3ff9e00000000000), v9 = 1.1328125 (0x3ff2200000000000)
+  (isa/encode! (mut out) isa/MOVZ 1 12 0x3ff5 3 0)
+  (isa/encode! (mut out) isa/MOVK 1 12 0xf800 2 0)
+  (for [v (range 0 8)]
+    (isa/encode! (mut out) isa/FMOV-FROM-GPR 1 v 12 0 0))
+  (isa/encode! (mut out) isa/MOVZ 1 13 0x3ff9 3 0)
+  (isa/encode! (mut out) isa/MOVK 1 13 0xe000 2 0)
+  (isa/encode! (mut out) isa/FMOV-FROM-GPR 1 8 13 0 0)
+  (isa/encode! (mut out) isa/MOVZ 1 13 0x3ff2 3 0)
+  (isa/encode! (mut out) isa/MOVK 1 13 0x2000 2 0)
+  (isa/encode! (mut out) isa/FMOV-FROM-GPR 1 9 13 0 0)
+  (isa/encode! (mut out) isa/FMOV-FROM-GPR 1 10 12 0 0)
+  ; x14 = x1 (mem ptr)
+  (isa/encode! (mut out) isa/ORR 1 14 31 1 0)
+  (do))
+
+(defn emit-loop-end! [(out (mut (ArrayList u8))) (loop-start i64)] (-> void)
+  (isa/encode! (mut out) isa/SUBS-IMM 1 0 0 1 0)
+  (let [dist (- loop-start (len out))]
+    (isa/encode! (mut out) isa/B-COND isa/NE dist 0 0 0))
+  (isa/encode! (mut out) isa/ORR 1 0 31 2 0)
+  (isa/encode! (mut out) isa/RET 30 0 0 0 0)
+  (do))
+
+(defn build-lat-alu [(op i64) (unroll i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [_ (range 0 unroll)]
+        (cond (or (= op isa/ADD) (= op isa/SUB) (= op isa/AND) (= op isa/ORR) (= op isa/EOR)
+                  (= op isa/LSLV) (= op isa/LSRV) (= op isa/ASRV) (= op isa/RORV))
+                (isa/encode! (mut out) op 1 2 2 3 0)
+              (or (= op isa/UDIV) (= op isa/SDIV))
+                (isa/encode! (mut out) op 1 10 10 11 0)
+              (or (= op isa/UMULH) (= op isa/SMULH))
+                (isa/encode! (mut out) op 2 2 3 0 0)
+              (= op isa/MADD)
+                (isa/encode! (mut out) op 1 2 2 3 4)
+              (= op isa/MSUB)
+                (isa/encode! (mut out) op 1 2 2 3 31)
+              (= op isa/ADD-SHIFTED)
+                (isa/encode! (mut out) op 1 2 2 3 2)
+              (= op isa/ADD-IMM)
+                (isa/encode! (mut out) op 1 2 2 1 0)
+              (or (= op isa/CLZ) (= op isa/RBIT))
+                (isa/encode! (mut out) op 1 2 2 0 0)
+              (= op isa/CSEL)
+                (isa/encode! (mut out) op 1 2 2 3 isa/NE)
+              (= op isa/CRC32)
+                (isa/encode! (mut out) op 1 2 2 3 3)
+              :else (isa/encode! (mut out) isa/ADD 1 2 2 3 0)))
+      (emit-loop-end! (mut out) top))
+    out))
+
+(defn build-tput-alu [(op i64) (unroll i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [i (range 0 unroll)]
+        (let [rd (+ 2 (% i 8))]
+          (cond (or (= op isa/ADD) (= op isa/SUB) (= op isa/AND) (= op isa/ORR) (= op isa/EOR)
+                    (= op isa/LSLV))
+                  (isa/encode! (mut out) op 1 rd 10 11 0)
+                (or (= op isa/UDIV) (= op isa/SDIV))
+                  (isa/encode! (mut out) op 1 rd 10 11 0)
+                (= op isa/UMULH)
+                  (isa/encode! (mut out) op rd 10 11 0 0)
+                (= op isa/MADD)
+                  (isa/encode! (mut out) op 1 rd 10 11 10)
+                (= op isa/MSUB)
+                  (isa/encode! (mut out) op 1 rd 10 11 31)
+                (= op isa/ADD-SHIFTED)
+                  (isa/encode! (mut out) op 1 rd 10 11 2)
+                (= op isa/CSEL)
+                  (isa/encode! (mut out) op 1 rd 10 11 isa/NE)
+                :else (isa/encode! (mut out) isa/ADD 1 rd 10 11 0))))
+      (emit-loop-end! (mut out) top))
+    out))
+
+(defn build-fp [(op i64) (unroll i64) (dep bool)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [i (range 0 unroll)]
+        (let [rd (if dep (% i 2) (% i 8))
+              rn (if dep (% (+ i 1) 2) 8)
+              rm 9]
+          (cond (or (= op isa/FADD) (= op isa/FSUB) (= op isa/FMUL) (= op isa/FDIV))
+                  (isa/encode! (mut out) op 1 (if dep 0 rd) (if dep 0 rn) rm 0)
+                (= op isa/FMADD)
+                  (isa/encode! (mut out) op 1 (if dep 0 rd) (if dep 0 rn) rm (if dep 0 10))
+                (or (= op isa/FMOV) (= op isa/FABS) (= op isa/FSQRT))
+                  (isa/encode! (mut out) op 1 (if dep 0 rd) (if dep 0 rn) 0 0)
+                (= op isa/VADD)
+                  (isa/encode! (mut out) op 2 (if dep 0 rd) (if dep 0 rn) rm 0)
+                (= op isa/VMUL32)
+                  (isa/encode! (mut out) op (if dep 0 rd) (if dep 0 rn) rm 0 0)
+                (= op isa/VFADD)
+                  (isa/encode! (mut out) op 1 (if dep 0 rd) (if dep 0 rn) rm 0)
+                (= op isa/VFMUL)
+                  (isa/encode! (mut out) op 1 (if dep 0 rd) (if dep 0 rn) rm 0)
+                (= op isa/VFMLA)
+                  (isa/encode! (mut out) op 0 1 (if dep 0 rd) (if dep 0 rn) rm)
+                (= op isa/MOV-VECTOR)
+                  (isa/encode! (mut out) op rd rn 0 0 0)
+                :else (isa/encode! (mut out) isa/FADD 1 0 0 rm 0))))
+      (emit-loop-end! (mut out) top))
+    out))
+
+;;; True pointer-chase ring (64 nodes across L1D) so load value predictor cannot shortcut.
+(defn build-load-lat [(unroll i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [_ (range 0 unroll)]
+        (isa/encode! (mut out) isa/LDR 14 14 0 0 0))
+      (emit-loop-end! (mut out) top))
+    out))
+
+;;; Throughput of loads / stores / pairs
+(defn build-mem-tput [(kind i64) (unroll i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [i (range 0 unroll)]
+        (let [rd (+ 2 (% i 8))
+              off (+ 16 (% i 16))]
+          (cond (= kind 0) (isa/encode! (mut out) isa/LDR rd 1 off 0 0)
+                (= kind 1) (isa/encode! (mut out) isa/LDP rd (+ 2 (% (+ i 1) 8)) 1 (+ 16 (* (% i 8) 2)) 0)
+                (= kind 2) (isa/encode! (mut out) isa/STR rd 1 off 0 0)
+                (= kind 3) (isa/encode! (mut out) isa/STP rd (+ 2 (% (+ i 1) 8)) 1 (+ 16 (* (% i 8) 2)) 0)
+                (= kind 4) (isa/encode! (mut out) isa/LDR-Q (% i 8) 1 (+ 8 (% i 8)) 0 0)
+                :else (isa/encode! (mut out) isa/STR-Q (% i 8) 1 (+ 8 (% i 8)) 0 0))))
+      (emit-loop-end! (mut out) top))
+    out))
+
+;;; Store-to-load forwarding: 0=exact 64->64, 1=aligned 64->32, 2=unaligned straddle (offset +2)
+(defn build-stlf [(mode i64) (unroll i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [_ (range 0 unroll)]
+        (isa/encode! (mut out) isa/STR 2 1 16 0 0)
+        (cond (= mode 0) (isa/encode! (mut out) isa/LDR 2 1 16 0 0)
+              (= mode 1) (isa/encode! (mut out) isa/LDRW 2 1 32 0 0)
+              :else (isa/encode! (mut out) isa/LDUR 3 2 1 130 0)))
+      (emit-loop-end! (mut out) top))
+    out))
+
+;;; Zero-cycle move chain: mov x2, x3; mov x3, x2
+(defn build-mov-lat [(unroll i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [i (range 0 unroll)]
+        (if (= (% i 2) 0)
+            (isa/encode! (mut out) isa/ORR 1 2 31 3 0)
+            (isa/encode! (mut out) isa/ORR 1 3 31 2 0)))
+      (emit-loop-end! (mut out) top))
+    out))
+
+;;; Cross-domain round-trip: fmov d0, x2; fmov x2, d0
+(defn build-xfer-lat [(unroll i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [_ (range 0 unroll)]
+        (isa/encode! (mut out) isa/FMOV-FROM-GPR 1 0 2 0 0)
+        (isa/encode! (mut out) isa/FMOV-TO-GPR 1 2 0 0 0))
+      (emit-loop-end! (mut out) top))
+    out))
+
+;;; Macro-op fusion test: 16x (subs xzr, x2, #0; b.eq +4) vs 16x (b.eq +4 alone)
+(defn build-fusion [(with-cmp bool) (unroll i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (emit-prologue! (mut out))
+    (let [top (len out)]
+      (for [_ (range 0 unroll)]
+        (when with-cmp (isa/encode! (mut out) isa/SUBS-IMM 1 31 2 0 0))
+        (isa/encode! (mut out) isa/B-COND isa/EQ 4 0 0 0))
+      (emit-loop-end! (mut out) top))
+    out))
+
+(defn popcount [(m u64)] (-> i64)
+  (let [(mut x) m (mut n) 0]
+    (while (!= x (: 0 u64))
+      (set! n (+ n (cast i64 (& x (: 1 u64)))))
+      (set! x (>> x 1)))
+    n))
+
+(defn modeled-tput-x100 [(cls i64)] (-> i64)
+  (let [divc (m2/class-div-cycles cls)
+        ports (popcount (m2/class-ports cls))
+        uops (m2/class-uops cls)]
+    (cond (> divc 0) (/ (* divc 100) (if (> ports 0) ports 1))
+          (= ports 0) (/ (* uops 100) m2/WIDTH-RENAME)
+          :else (/ (* uops 100) ports))))
+
+(defn measure-cycles-x100 [(code (ArrayList u8)) (iters i64) (mem (ptr u64)) (ref-ns i64) (ref-ops i64) (ops i64)] (-> i64)
+  (let [ns (measure-ns code iters mem)]
+    (/ (* (* ns ref-ops) 100) (* ref-ns ops))))
+
+(defn main [] (-> i64)
+  (let [mem (probe-malloc 8192)]
+    ; Build a 16-node pointer-chase cycle spaced by 64 bytes (8 u64s) in mem[0..128]
+    ; so L1D hits every time, while defeating simple repeat-value prediction.
+    (for [i (range 0 16)]
+      (let [next-idx (* (% (+ i 5) 16) 8)
+            next-ptr (primitive/cast u64 (primitive/index mem next-idx))]
+        (primitive/store! (primitive/index mem (* i 8)) next-ptr)))
+    (for [i (range 128 1024)]
+      (primitive/store! (primitive/index mem i) (cast u64 (+ i 1))))
+    (let [U 128
+          ITERS 250000
+          ref-code (build-lat-alu isa/ADD U)
+          ref-ns (measure-ns ref-code ITERS mem)
+          ghz-x100 (/ (* (* ITERS U) 100) ref-ns)]
+      (println "=== Apple M2 Hardware Calibration Probe (v2) ===")
+      (println "Reference ADD chain: {} ns for {} ops (~{}.{:02} GHz effective)"
+               ref-ns (* ITERS U) (/ ghz-x100 100) (% ghz-x100 100))
+      (println "m2.uarch: {} classes, {} ports, {} ISA instructions mapped"
+               m2/CLASS-COUNT m2/PORT-COUNT m2/INST-COUNT)
+      (println "")
+      (println "--- Latency (cycles) ---")
+      (print-probe "add (int-alu)"         (measure-cycles-x100 (build-lat-alu isa/ADD U) ITERS mem ref-ns U U)         (* (m2/class-latency (m2/inst-class isa/ADD)) 100) "cy")
+      (print-probe "add-imm"               (measure-cycles-x100 (build-lat-alu isa/ADD-IMM U) ITERS mem ref-ns U U)     (* (m2/class-latency (m2/inst-class isa/ADD-IMM)) 100) "cy")
+      (print-probe "add-shifted"           (measure-cycles-x100 (build-lat-alu isa/ADD-SHIFTED U) ITERS mem ref-ns U U) (* (m2/class-latency (m2/inst-class isa/ADD-SHIFTED)) 100) "cy")
+      (print-probe "lslv"                  (measure-cycles-x100 (build-lat-alu isa/LSLV U) ITERS mem ref-ns U U)        (* (m2/class-latency (m2/inst-class isa/LSLV)) 100) "cy")
+      (print-probe "clz"                   (measure-cycles-x100 (build-lat-alu isa/CLZ U) ITERS mem ref-ns U U)         (* (m2/class-latency (m2/inst-class isa/CLZ)) 100) "cy")
+      (print-probe "csel"                  (measure-cycles-x100 (build-lat-alu isa/CSEL U) ITERS mem ref-ns U U)        (* (m2/class-latency (m2/inst-class isa/CSEL)) 100) "cy")
+      (print-probe "crc32"                 (measure-cycles-x100 (build-lat-alu isa/CRC32 U) ITERS mem ref-ns U U)       (* (m2/class-latency (m2/inst-class isa/CRC32)) 100) "cy")
+      (print-probe "madd (int-mul)"        (measure-cycles-x100 (build-lat-alu isa/MADD U) ITERS mem ref-ns U U)        (* (m2/class-latency (m2/inst-class isa/MADD)) 100) "cy")
+      (print-probe "mul (msub xr,xr,zr)"   (measure-cycles-x100 (build-lat-alu isa/MSUB U) ITERS mem ref-ns U U)        (* (m2/class-latency (m2/inst-class isa/MSUB)) 100) "cy")
+      (print-probe "umulh (int-mulh)"      (measure-cycles-x100 (build-lat-alu isa/UMULH U) ITERS mem ref-ns U U)       (* (m2/class-latency (m2/inst-class isa/UMULH)) 100) "cy")
+      (print-probe "udiv (non-trivial)"    (measure-cycles-x100 (build-lat-alu isa/UDIV 32) ITERS mem ref-ns U 32)      (* (m2/class-latency (m2/inst-class isa/UDIV)) 100) "cy")
+      (print-probe "mov ping-pong (orr)"   (measure-cycles-x100 (build-mov-lat U) ITERS mem ref-ns U U)                 (* (m2/class-latency m2/CLASS-INT-MOVE) 100) "cy")
+      (print-probe "ldr (16-node L1D)"     (measure-cycles-x100 (build-load-lat U) ITERS mem ref-ns U U)                (* (m2/class-latency (m2/inst-class isa/LDR)) 100) "cy")
+      (print-probe "STLF exact 64->64"     (measure-cycles-x100 (build-stlf 0 64) ITERS mem ref-ns U 64)                (* m2/PARAM-STLF-LATENCY 100) "cy")
+      (print-probe "STLF aligned 64->32"   (measure-cycles-x100 (build-stlf 1 64) ITERS mem ref-ns U 64)                (* m2/PARAM-STLF-LATENCY 100) "cy")
+      (print-probe "STLF straddle +2B"     (measure-cycles-x100 (build-stlf 2 64) ITERS mem ref-ns U 64)                (* m2/PARAM-STLF-PARTIAL-PENALTY 100) "cy")
+      (print-probe "fadd (f64)"            (measure-cycles-x100 (build-fp isa/FADD U true) ITERS mem ref-ns U U)        (* (m2/class-latency (m2/inst-class isa/FADD)) 100) "cy")
+      (print-probe "fmul (f64)"            (measure-cycles-x100 (build-fp isa/FMUL U true) ITERS mem ref-ns U U)        (* (m2/class-latency (m2/inst-class isa/FMUL)) 100) "cy")
+      (print-probe "fmadd (f64)"           (measure-cycles-x100 (build-fp isa/FMADD U true) ITERS mem ref-ns U U)       (* (m2/class-latency (m2/inst-class isa/FMADD)) 100) "cy")
+      (print-probe "fdiv (f64 non-triv)"   (measure-cycles-x100 (build-fp isa/FDIV 32 true) ITERS mem ref-ns U 32)       (* (m2/class-latency (m2/inst-class isa/FDIV)) 100) "cy")
+      (print-probe "fsqrt (f64)"           (measure-cycles-x100 (build-fp isa/FSQRT 32 true) ITERS mem ref-ns U 32)      (* (m2/class-latency (m2/inst-class isa/FSQRT)) 100) "cy")
+      (print-probe "vadd (4x32)"           (measure-cycles-x100 (build-fp isa/VADD U true) ITERS mem ref-ns U U)        (* (m2/class-latency (m2/inst-class isa/VADD)) 100) "cy")
+      (print-probe "vmul32"                (measure-cycles-x100 (build-fp isa/VMUL32 U true) ITERS mem ref-ns U U)      (* (m2/class-latency (m2/inst-class isa/VMUL32)) 100) "cy")
+      (print-probe "vfmla (f64)"           (measure-cycles-x100 (build-fp isa/VFMLA U true) ITERS mem ref-ns U U)       (* (m2/class-latency (m2/inst-class isa/VFMLA)) 100) "cy")
+      (print-probe "mov-vector ping-pong"  (measure-cycles-x100 (build-fp isa/MOV-VECTOR U true) ITERS mem ref-ns U U)  (* (m2/class-latency (m2/inst-class isa/MOV-VECTOR)) 100) "cy")
+      (print-probe "gpr<->fp roundtrip"    (measure-cycles-x100 (build-xfer-lat 64) ITERS mem ref-ns U 64)              (* (+ (m2/class-latency m2/CLASS-GPR-TO-FP) (m2/class-latency m2/CLASS-FP-TO-GPR)) 100) "cy")
+      (println "")
+      (println "--- Reciprocal Throughput (cycles/inst) ---")
+      (print-probe "add"                   (measure-cycles-x100 (build-tput-alu isa/ADD U) ITERS mem ref-ns U U)         (modeled-tput-x100 (m2/inst-class isa/ADD)) "cy/op")
+      (print-probe "add-shifted"           (measure-cycles-x100 (build-tput-alu isa/ADD-SHIFTED U) ITERS mem ref-ns U U) (modeled-tput-x100 (m2/inst-class isa/ADD-SHIFTED)) "cy/op")
+      (print-probe "madd"                  (measure-cycles-x100 (build-tput-alu isa/MADD U) ITERS mem ref-ns U U)        (modeled-tput-x100 (m2/inst-class isa/MADD)) "cy/op")
+      (print-probe "mul (msub zr)"         (measure-cycles-x100 (build-tput-alu isa/MSUB U) ITERS mem ref-ns U U)        (modeled-tput-x100 (m2/inst-class isa/MSUB)) "cy/op")
+      (print-probe "umulh"                 (measure-cycles-x100 (build-tput-alu isa/UMULH U) ITERS mem ref-ns U U)       (modeled-tput-x100 (m2/inst-class isa/UMULH)) "cy/op")
+      (print-probe "udiv"                  (measure-cycles-x100 (build-tput-alu isa/UDIV 32) ITERS mem ref-ns U 32)      (modeled-tput-x100 (m2/inst-class isa/UDIV)) "cy/op")
+      (print-probe "fadd"                  (measure-cycles-x100 (build-fp isa/FADD U false) ITERS mem ref-ns U U)        (modeled-tput-x100 (m2/inst-class isa/FADD)) "cy/op")
+      (print-probe "fmadd"                 (measure-cycles-x100 (build-fp isa/FMADD U false) ITERS mem ref-ns U U)       (modeled-tput-x100 (m2/inst-class isa/FMADD)) "cy/op")
+      (print-probe "fdiv (non-triv)"       (measure-cycles-x100 (build-fp isa/FDIV 32 false) ITERS mem ref-ns U 32)      (modeled-tput-x100 (m2/inst-class isa/FDIV)) "cy/op")
+      (print-probe "ldr (64-bit)"          (measure-cycles-x100 (build-mem-tput 0 U) ITERS mem ref-ns U U)               (modeled-tput-x100 (m2/inst-class isa/LDR)) "cy/op")
+      (print-probe "ldp (2x64-bit)"        (measure-cycles-x100 (build-mem-tput 1 U) ITERS mem ref-ns U U)               (modeled-tput-x100 (m2/inst-class isa/LDP)) "cy/op")
+      (print-probe "str (64-bit)"          (measure-cycles-x100 (build-mem-tput 2 U) ITERS mem ref-ns U U)               (modeled-tput-x100 (m2/inst-class isa/STR)) "cy/op")
+      (print-probe "stp (2x64-bit)"        (measure-cycles-x100 (build-mem-tput 3 U) ITERS mem ref-ns U U)               (modeled-tput-x100 (m2/inst-class isa/STP)) "cy/op")
+      (print-probe "ldr-q (128-bit)"       (measure-cycles-x100 (build-mem-tput 4 U) ITERS mem ref-ns U U)               (modeled-tput-x100 (m2/inst-class isa/LDR-Q)) "cy/op")
+      (print-probe "str-q (128-bit)"       (measure-cycles-x100 (build-mem-tput 5 U) ITERS mem ref-ns U U)               (modeled-tput-x100 (m2/inst-class isa/STR-Q)) "cy/op")
+      (println "")
+      (println "--- Fusion (cycles/branch) ---")
+      (print-probe "b.cond alone (not taken)"    (measure-cycles-x100 (build-fusion false 64) ITERS mem ref-ns U 64) 50 "cy/br")
+      (print-probe "subs+b.cond (fused check)"   (measure-cycles-x100 (build-fusion true 64) ITERS mem ref-ns U 64)  50 "cy/pair"))
+    (probe-free mem))
+  0)

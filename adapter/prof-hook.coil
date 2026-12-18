@@ -1,0 +1,243 @@
+;;; Lightweight macOS ARM64 Mach sampling profiler preload library, written in pure Coil.
+;;;
+;;; Loaded into any target binary via DYLD_INSERT_LIBRARIES=libstogir_prof.dylib.
+;;; Controlled via environment variables:
+;;;   STOGIR_PROF_OUT  path to write compact binary .sprof sample stream
+;;;   STOGIR_PROF_US   sampling interval in microseconds (default 250 = 4000 Hz)
+;;;
+;;; Uses macOS Mach thread inspection (exact same kernel mechanism as samply):
+;;;   - task_threads + thread_info(THREAD_BASIC_INFO) to skip idle/waiting threads
+;;;   - thread_suspend + thread_get_state(ARM_THREAD_STATE64) + safe mach_vm_read_overwrite
+;;;     frame-pointer unwinding (up to 8 frames), zero malloc while suspended
+;;;   - _dyld_get_image_vmaddr_slide(0) so all PCs are stored unslid (ASLR-free)
+(module native-backend.prof-hook)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.atomic" :as atomic)
+(import "coil.string" :as str)
+
+(extern p-getenv :as "getenv" :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+(extern p-creat :as "creat" :cc (cc/NativeCc::C) [(ptr i8) i32] (-> i32))
+(extern p-write :as "write" :cc (cc/NativeCc::C) [i32 (ptr u8) i64] (-> i64))
+(extern p-close :as "close" :cc (cc/NativeCc::C) [i32] (-> i32))
+(extern p-usleep :as "usleep" :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern p-mach-abs-time :as "mach_absolute_time" :cc (cc/NativeCc::C) [] (-> u64))
+(extern p-mach-wait-until :as "mach_wait_until" :cc (cc/NativeCc::C) [u64] (-> i32))
+(extern p-mach-timebase :as "mach_timebase_info" :cc (cc/NativeCc::C) [(ptr u32)] (-> i32))
+(extern p-mmap :as "mmap" :cc (cc/NativeCc::C) [(ptr u8) i64 i32 i32 i32 i64] (-> (ptr u8)))
+(extern p-atexit :as "atexit" :cc (cc/NativeCc::C) [(fnptr (cc/NativeCc::C) [] void)] (-> i32))
+(extern p-pthread-create :as "pthread_create" :cc (cc/NativeCc::C)
+        [(ptr u64) (ptr u8) (fnptr (cc/NativeCc::C) [(ptr u8)] (ptr u8)) (ptr u8)] (-> i32))
+(extern p-pthread-join :as "pthread_join" :cc (cc/NativeCc::C) [u64 (ptr (ptr u8))] (-> i32))
+(extern p-mach-task-self :as "mach_task_self" :cc (cc/NativeCc::C) [] (-> u32))
+(extern p-mach-thread-self :as "mach_thread_self" :cc (cc/NativeCc::C) [] (-> u32))
+(extern p-task-threads :as "task_threads" :cc (cc/NativeCc::C) [u32 (ptr (ptr u32)) (ptr u32)] (-> i32))
+(extern p-thread-info :as "thread_info" :cc (cc/NativeCc::C) [u32 i32 (ptr u32) (ptr u32)] (-> i32))
+(extern p-thread-suspend :as "thread_suspend" :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern p-thread-resume :as "thread_resume" :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern p-thread-get-state :as "thread_get_state" :cc (cc/NativeCc::C) [u32 i32 (ptr u64) (ptr u32)] (-> i32))
+(extern p-vm-read :as "mach_vm_read_overwrite" :cc (cc/NativeCc::C) [u32 u64 u64 u64 (ptr u64)] (-> i32))
+(extern p-port-dealloc :as "mach_port_deallocate" :cc (cc/NativeCc::C) [u32 u32] (-> i32))
+(extern p-vm-dealloc :as "vm_deallocate" :cc (cc/NativeCc::C) [u32 u64 u64] (-> i32))
+(extern p-dyld-count :as "_dyld_image_count" :cc (cc/NativeCc::C) [] (-> u32))
+(extern p-dyld-header :as "_dyld_get_image_header" :cc (cc/NativeCc::C) [u32] (-> (ptr u32)))
+(extern p-dyld-slide :as "_dyld_get_image_vmaddr_slide" :cc (cc/NativeCc::C) [u32] (-> i64))
+(extern p-dyld-name :as "_dyld_get_image_name" :cc (cc/NativeCc::C) [u32] (-> (ptr i8)))
+
+;; Static state (allocated once via alloc-static; zero malloc during sampling)
+(defn g-fd [] (-> (ptr i32)) (p/alloc-static i32))
+(defn g-stop [] (-> (ptr i64)) (p/alloc-static i64))
+(defn g-active [] (-> (ptr i64)) (p/alloc-static i64))
+(defn g-interval [] (-> (ptr u32)) (p/alloc-static u32))
+(defn g-slide [] (-> (ptr i64)) (p/alloc-static i64))
+(defn g-thread [] (-> (ptr u64)) (p/alloc-static u64))
+(defn g-buf [] (-> (ptr (ptr u8))) (p/alloc-static (ptr u8)))
+(defn g-used [] (-> (ptr i64)) (p/alloc-static i64))
+
+(const BUF-CAP 262144)
+(const FLUSH-AT 32768)
+(const MAX-DEPTH 8)
+(const SPROF-MAGIC (: 0x313030464f525053 u64)) ; "SPROF001" little-endian
+(const PAC-MASK (: 0x00007fffffffffff u64))
+
+(defn cstr-len [(s (ptr i8))] (-> i64)
+  (let [(mut n) 0]
+    (while (!= (p/load (p/index s n)) (: 0 i8))
+      (set! n (+ n 1)))
+    n))
+
+(defn put-u64-at! [(dst (ptr u8)) (off i64) (v u64)] (-> void)
+  (p/store! (p/cast (ptr u64) (p/index dst off)) v))
+
+(defn flush-buf! [] (-> void)
+  (let [used (p/load (g-used))
+        fd (p/load (g-fd))]
+    (when (and (> used 0) (>= fd 0))
+      (p-write fd (p/load (g-buf)) used)
+      (p/store! (g-used) 0))))
+
+(defn append-u64! [(v u64)] (-> void)
+  (let [used (p/load (g-used))]
+    (when (<= (+ used 8) BUF-CAP)
+      (put-u64-at! (p/load (g-buf)) used v)
+      (p/store! (g-used) (+ used 8)))))
+
+;;; Dedicated Mach sampler thread.
+(defn sampler-main :cc (cc/NativeCc::C) [(arg (ptr u8))] (-> (ptr u8))
+  (let [task (p-mach-task-self)
+        self-tid (p-mach-thread-self)
+        interval (p/load (g-interval))
+        slide (p/load (g-slide))
+        ; Scratch buffers via mmap (never touch target's malloc!)
+        scratch (p-mmap (p/cast (ptr u8) 0) 4096 3 0x1002 -1 0)
+        info-buf (p/cast (ptr u32) scratch)
+        regs-buf (p/cast (ptr u64) (p/index scratch 256))
+        pair-buf (p/cast (ptr u64) (p/index scratch 1024))
+        frames-buf (p/cast (ptr u64) (p/index scratch 1536))
+        tlist-ptr (p/cast (ptr (ptr u32)) (p/index scratch 2048))
+        tcnt-ptr (p/cast (ptr u32) (p/index scratch 2064))
+        icnt-ptr (p/cast (ptr u32) (p/index scratch 2080))
+        rcnt-ptr (p/cast (ptr u32) (p/index scratch 2096))
+        outsz-ptr (p/cast (ptr u64) (p/index scratch 2112))
+        tb-ptr (p/cast (ptr u32) (p/index scratch 2128))]
+    ; Compute Mach ticks per sampling interval (exact samply mach_wait_until pacing)
+    (p-mach-timebase tb-ptr)
+    (let [numer (cast u64 (p/load (p/index tb-ptr 0)))
+          denom (cast u64 (p/load (p/index tb-ptr 1)))
+          ns-per-tick-ok (and (> numer (: 0 u64)) (> denom (: 0 u64)))
+          step-ticks (if ns-per-tick-ok
+                         (/ (* (* (cast u64 interval) (: 1000 u64)) denom) numer)
+                         (* (cast u64 interval) (: 24 u64)))
+          (mut next-t) (+ (p-mach-abs-time) step-ticks)]
+    (while (= (atomic/add (g-stop) 0) 0)
+      (p-mach-wait-until next-t)
+      (let [now-t (p-mach-abs-time)]
+        (set! next-t (if (> (+ next-t step-ticks) now-t) (+ next-t step-ticks) (+ now-t step-ticks))))
+      (when (= (atomic/add (g-stop) 0) 0)
+        (when (= (p-task-threads task tlist-ptr tcnt-ptr) 0)
+          (let [tlist (p/load tlist-ptr)
+                tcnt (cast i64 (p/load tcnt-ptr))]
+            (for [i (range 0 tcnt)]
+              (let [tid (p/load (p/index tlist i))]
+                (when (!= tid self-tid)
+                  (p/store! icnt-ptr (: 10 u32))
+                  (let [ikr (p-thread-info tid 3 info-buf icnt-ptr)
+                        run-state (p/load (p/index info-buf 6))
+                        tflags (p/load (p/index info-buf 7))]
+                    ; Only sample on-CPU running threads (TH_STATE_RUNNING=1, not TH_FLAGS_IDLE=2)
+                    (when (and (= ikr 0) (= run-state (: 1 u32)) (= (& tflags (: 2 u32)) (: 0 u32)))
+                      (when (= (p-thread-suspend tid) 0)
+                        (p/store! rcnt-ptr (: 68 u32))
+                        (let [gkr (p-thread-get-state tid 6 regs-buf rcnt-ptr)
+                              (mut depth) 0]
+                          (when (= gkr 0)
+                            (let [raw-pc (& (p/load (p/index regs-buf 32)) PAC-MASK)
+                                  raw-lr (& (p/load (p/index regs-buf 30)) PAC-MASK)
+                                  (mut cur-fp) (& (p/load (p/index regs-buf 29)) PAC-MASK)]
+                              (when (> raw-pc (cast u64 slide))
+                                (p/store! (p/index frames-buf 0) (- raw-pc (cast u64 slide)))
+                                (set! depth 1)
+                                ; Frame-pointer unwind via safe kernel mach_vm_read_overwrite
+                                (let [(mut step) 0]
+                                  (while (and (< depth MAX-DEPTH) (< step 12)
+                                              (!= cur-fp (: 0 u64)) (= (& cur-fp (: 7 u64)) (: 0 u64)))
+                                    (set! step (+ step 1))
+                                    (p/store! outsz-ptr (: 0 u64))
+                                    (if (and (= (p-vm-read task cur-fp (: 16 u64) (p/cast u64 pair-buf) outsz-ptr) 0)
+                                             (= (p/load outsz-ptr) (: 16 u64)))
+                                        (let [next-fp (& (p/load (p/index pair-buf 0)) PAC-MASK)
+                                              saved-lr (& (p/load (p/index pair-buf 1)) PAC-MASK)]
+                                          (when (> saved-lr (+ (cast u64 slide) (: 4 u64)))
+                                            (p/store! (p/index frames-buf depth) (- (- saved-lr (: 4 u64)) (cast u64 slide)))
+                                            (set! depth (+ depth 1)))
+                                          (if (and (> next-fp cur-fp) (< (- next-fp cur-fp) (: 1048576 u64)))
+                                              (set! cur-fp next-fp)
+                                              (set! cur-fp (: 0 u64))))
+                                        (set! cur-fp (: 0 u64)))))
+                                ; If FP chain had no frames, fall back to LR for immediate caller
+                                (when (and (= depth 1) (> raw-lr (+ (cast u64 slide) (: 4 u64))))
+                                  (p/store! (p/index frames-buf 1) (- (- raw-lr (: 4 u64)) (cast u64 slide)))
+                                  (set! depth 2)))))
+                          (p-thread-resume tid)
+                          (when (> depth 0)
+                            (append-u64! (cast u64 depth))
+                            (for [d (range 0 depth)]
+                              (append-u64! (p/load (p/index frames-buf d))))))))))
+                (p-port-dealloc task tid)))
+            (p-vm-dealloc task (p/cast u64 tlist) (cast u64 (* tcnt 4))))
+          (when (>= (p/load (g-used)) FLUSH-AT)
+            (flush-buf!))))))
+    (flush-buf!)
+    (p/cast (ptr u8) 0)))
+
+(defn parse-env-us [(s (ptr i8))] (-> u32)
+  (if (= (p/cast u64 s) (: 0 u64))
+      (: 250 u32)
+      (match (parse-int (str/from-cstr s))
+        (Some [n] (if (and (>= n 50) (<= n 100000)) (cast u32 n) (: 250 u32)))
+        (None [] (: 250 u32)))))
+
+;;; Exported atexit shutdown hook: stops sampler thread cleanly and flushes all samples.
+(defn prof-fini :cc (cc/NativeCc::C) [] (-> void)
+  (when (= (atomic/cas (g-active) 1 0) 1)
+    (atomic/store (g-stop) 1)
+    (p-pthread-join (p/load (g-thread)) (p/cast (ptr (ptr u8)) 0))
+    (flush-buf!)
+    (let [fd (p/load (g-fd))]
+      (when (>= fd 0)
+        (p-close fd)
+        (p/store! (g-fd) -1))))
+  (do))
+
+;;; Locate the MH_EXECUTE image index in dyld (DYLD_INSERT_LIBRARIES may place
+;;; the preload dylib at index 0, so scan for mach_header_64.filetype == 2).
+(defn find-exec-image [] (-> u32)
+  (let [n (p-dyld-count)
+        (mut found) (: 0 u32)]
+    (for [i (range 0 (cast i64 n))]
+      (let [hdr (p-dyld-header (cast u32 i))]
+        (when (and (!= (p/cast u64 hdr) (: 0 u64))
+                   (= (p/load (p/index hdr 3)) (: 2 u32)))
+          (set! found (cast u32 i)))))
+    found))
+
+;;; Exported dyld initializer (-init _stogir_prof_init).
+(defn prof-init [] (-> void)
+  (let [out-path (p-getenv c"STOGIR_PROF_OUT")]
+    (when (!= (p/cast u64 out-path) (: 0 u64))
+      (let [fd (p-creat out-path 420)]
+        (when (>= fd 0)
+          (let [interval (parse-env-us (p-getenv c"STOGIR_PROF_US"))
+                exec-idx (find-exec-image)
+                slide (p-dyld-slide exec-idx)
+                exe-name (p-dyld-name exec-idx)
+                exe-len (if (!= (p/cast u64 exe-name) (: 0 u64)) (cstr-len exe-name) 0)
+                buf (p-mmap (p/cast (ptr u8) 0) BUF-CAP 3 0x1002 -1 0)]
+            (when (!= (p/cast i64 buf) -1)
+              (p/store! (g-fd) fd)
+              (p/store! (g-interval) interval)
+              (p/store! (g-slide) slide)
+              (p/store! (g-buf) buf)
+              (p/store! (g-used) 0)
+              (atomic/store (g-stop) 0)
+              (atomic/store (g-active) 1)
+              ; Write compact binary header: magic, interval_us, slide, exe_len, exe_bytes (8-byte padded)
+              (append-u64! SPROF-MAGIC)
+              (append-u64! (cast u64 interval))
+              (append-u64! (cast u64 slide))
+              (append-u64! (cast u64 exe-len))
+              (let [pad-len (* (/ (+ exe-len 7) 8) 8)
+                    used (p/load (g-used))]
+                (for [i (range 0 pad-len)]
+                  (let [b (if (< i exe-len) (p/cast u8 (p/load (p/index exe-name i))) (: 0 u8))]
+                    (p/store! (p/index buf (+ used i)) b)))
+                (p/store! (g-used) (+ used pad-len)))
+              (flush-buf!)
+              (p-atexit (fnptr-of prof-fini))
+              (p-pthread-create (g-thread) (p/cast (ptr u8) 0)
+                                (fnptr-of sampler-main)
+                                (p/cast (ptr u8) 0))))))))
+  (do))
+
+(export-c [prof-init :as "stogir_prof_init"])
+(export-c [prof-fini :as "stogir_prof_fini"])

@@ -1,0 +1,360 @@
+;;; The `.uarch` language: a CPU microarchitecture's pipeline widths, buffers,
+;;; execution ports, instruction scheduling classes, macro-op fusion rules, and
+;;; mapping from a target `.isa` to scheduling classes.
+;;;
+;;;   target native-backend.a64.target
+;;;   width fetch = 8
+;;;   buffer rob = 620
+;;;   param l1d-latency = 4
+;;;   ports I0 I1 I2 I3 I4 I5 F0 F1 F2 F3 L0 L1 L2 S0 S1
+;;;   group ALU = I0 I1 I2 I3 I4 I5
+;;;   class int-alu uops 1 latency 1 ports ALU queue int
+;;;   fuse int-alu-flags + branch-cond => branch-cond
+;;;   map int-alu = add sub and orr eor
+;;;
+;;; Every instruction in `target` must be mapped to a scheduling class; missing
+;;; or duplicate mappings are compile-time errors.
+(module lang.uarch)
+(import "coil.meta" :use [expansion-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "lang.text" :as t)
+(import "lang.isa" :as isa)
+(import "lang.project" :as project)
+
+;; Scheduling class flag bit positions (exported as constants in generated modules)
+(const F-READS-FLAGS  (: 1 u64))
+(const F-WRITES-FLAGS (: 2 u64))
+(const F-SP-RN        (: 4 u64))
+(const F-SP-RD        (: 8 u64))
+(const F-WRITEBACK-RN (: 16 u64))
+(const F-LOAD         (: 32 u64))
+(const F-STORE        (: 64 u64))
+(const F-PAIR         (: 128 u64))
+(const F-ATOMIC       (: 256 u64))
+(const F-BRANCH       (: 512 u64))
+(const F-COND-BRANCH  (: 1024 u64))
+(const F-CALL         (: 2048 u64))
+(const F-RET          (: 4096 u64))
+(const F-BARRIER      (: 8192 u64))
+(const F-MOVE         (: 16384 u64))
+(const F-ZERO-IDIOM   (: 32768 u64))
+(const F-FP           (: 65536 u64))
+(const F-SIMD         (: 131072 u64))
+(const F-INDIRECT     (: 262144 u64))
+
+(const Q-NONE 0)
+(const Q-INT  1)
+(const Q-FP   2)
+(const Q-LSU  3)
+
+(defstruct KV [(name String) (value i64)])
+(defstruct PortGroup [(name String) (mask u64)])
+(defstruct SchedClass
+  [(name String) (uops i64) (latency i64) (ports u64) (div-cycles i64)
+   (flags u64) (queue i64)])
+(defstruct Fusion [(first i64) (second i64) (fused i64)])
+
+(defn upper-const [(s String)] (-> String)
+  (t/upper s))
+
+(defn module-name! [(c (mut t/Cur))] (-> String)
+  (let [(mut name) (t/name! (mut c) "a module name")]
+    (while (and (t/at? (mut c) ".") (.glued (t/peek (mut c))))
+      (t/advance! (mut c))
+      (set! name (t/cat3 name "." (t/name! (mut c) "a module name"))))
+    name))
+
+(defn find-port [(ports (ArrayList String)) (name String)] (-> i64)
+  (let [(mut idx) -1]
+    (for [i (range 0 (len ports))]
+      (when (= (get ports i) name) (set! idx i)))
+    idx))
+
+(defn find-group [(groups (ArrayList PortGroup)) (name String)] (-> i64)
+  (let [(mut idx) -1]
+    (for [i (range 0 (len groups))]
+      (when (= (.name (get groups i)) name) (set! idx i)))
+    idx))
+
+(defn find-class [(classes (ArrayList SchedClass)) (name String)] (-> i64)
+  (let [(mut idx) -1]
+    (for [i (range 0 (len classes))]
+      (when (= (.name (get classes i)) name) (set! idx i)))
+    idx))
+
+(defn port-or-group-mask [(c (mut t/Cur)) (tok t/Tok) (ports (ArrayList String))
+                          (groups (ArrayList PortGroup)) (name String)] (-> u64)
+  (cond (= name "NONE") (: 0 u64)
+        :else
+          (let [gi (find-group groups name)]
+            (if (>= gi 0)
+                (.mask (get groups gi))
+                (let [pi (find-port ports name)]
+                  (when (< pi 0)
+                    (t/die (mut c) tok (t/cat2 "unknown port or port group " name)))
+                  (<< (: 1 u64) (cast u64 pi)))))))
+
+(defn module-text [(context Code)] (-> String)
+  (let [p (project/open context)
+        path (t/path-of context)
+        (mut c) (t/cursor (t/source-of context) path)
+        (mut o) (t/out-new)
+        (mut widths) (ArrayList::new [KV] (expansion-allocator))
+        (mut buffers) (ArrayList::new [KV] (expansion-allocator))
+        (mut params) (ArrayList::new [KV] (expansion-allocator))
+        (mut ports) (ArrayList::new [String] (expansion-allocator))
+        (mut groups) (ArrayList::new [PortGroup] (expansion-allocator))
+        (mut classes) (ArrayList::new [SchedClass] (expansion-allocator))
+        (mut fusions) (ArrayList::new [Fusion] (expansion-allocator))
+        (mut isa-file) ""
+        (mut has-target) false
+        (mut inst-map) (ArrayList::new [i64] (expansion-allocator))
+        (mut inst-names) (ArrayList::new [String] (expansion-allocator))]
+    ; Class 0 is reserved for unknown/nop fallback
+    (push! (mut classes)
+           (SchedClass :name "unknown" :uops 1 :latency 1 :ports (: 0 u64) :div-cycles 0 :flags (: 0 u64) :queue Q-INT))
+    (t/expect! (mut c) "target")
+    (let [at (t/peek (mut c))
+          target (module-name! (mut c))
+          file (project/file-of p target (.line at) (.col at))
+          spec (isa/parse (project/read-file file path) file)]
+      (set! isa-file file)
+      (set! has-target true)
+      (t/line! (mut o) (t/cat3 "(depends-on \"" file "\")"))
+      (t/line! (mut o) "(import \"coil.primitive\" :as primitive)")
+      ; inst-map is 1-based matching isa/inst-number (0 unused)
+      (push! (mut inst-map) 0)
+      (push! (mut inst-names) "")
+      (for [inst (.insts spec)]
+        (push! (mut inst-map) -1)
+        (push! (mut inst-names) (.name inst)))
+      (while (not (t/eof? (mut c)))
+        (let [tok (t/advance! (mut c))
+              w (.text tok)]
+          (cond
+            (or (= w "width") (= w "buffer") (= w "param"))
+              (let [k (t/name! (mut c) "a parameter name")]
+                (t/expect! (mut c) "=")
+                (let [v (cast i64 (t/num! (mut c) "an integer value"))]
+                  (cond (= w "width") (push! (mut widths) (KV :name k :value v))
+                        (= w "buffer") (push! (mut buffers) (KV :name k :value v))
+                        :else (push! (mut params) (KV :name k :value v)))))
+            (= w "ports")
+              (while (and (t/at-ident? (mut c)) (not (t/at-line-start? (mut c))))
+                (let [ptok (t/peek (mut c))
+                      pname (t/name! (mut c) "a port name")]
+                  (when (>= (len ports) 64)
+                    (t/die (mut c) ptok "at most 64 execution ports are supported"))
+                  (when (>= (find-port ports pname) 0)
+                    (t/die (mut c) ptok (t/cat2 "duplicate port " pname)))
+                  (push! (mut ports) pname)))
+            (= w "group")
+              (let [gtok (t/peek (mut c))
+                    gname (t/name! (mut c) "a port group name")]
+                (when (>= (find-group groups gname) 0)
+                  (t/die (mut c) gtok (t/cat2 "duplicate port group " gname)))
+                (t/expect! (mut c) "=")
+                (let [(mut mask) (: 0 u64)]
+                  (while (and (t/at-ident? (mut c)) (not (t/at-line-start? (mut c))))
+                    (let [ptok (t/peek (mut c))
+                          pname (t/name! (mut c) "a port or group name")]
+                      (set! mask (| mask (port-or-group-mask (mut c) ptok ports groups pname)))))
+                  (push! (mut groups) (PortGroup :name gname :mask mask))))
+            (= w "class")
+              (let [ctok (t/peek (mut c))
+                    cname (t/name! (mut c) "a scheduling class name")
+                    (mut uops) 1
+                    (mut latency) 1
+                    (mut pmask) (: 0 u64)
+                    (mut divc) 0
+                    (mut flags) (: 0 u64)
+                    (mut queue) Q-INT]
+                (when (>= (find-class classes cname) 0)
+                  (t/die (mut c) ctok (t/cat2 "duplicate scheduling class " cname)))
+                (while (and (t/at-ident? (mut c)) (not (t/at-line-start? (mut c))))
+                  (let [ftok (t/advance! (mut c))
+                        fw (.text ftok)]
+                    (cond
+                      (= fw "uops") (set! uops (cast i64 (t/num! (mut c) "uop count")))
+                      (= fw "latency") (set! latency (cast i64 (t/num! (mut c) "latency")))
+                      (= fw "div-cycles") (set! divc (cast i64 (t/num! (mut c) "non-pipelined busy cycles")))
+                      (= fw "ports")
+                        (let [ptok (t/peek (mut c))
+                              pname (t/name! (mut c) "a port group")]
+                          (set! pmask (| pmask (port-or-group-mask (mut c) ptok ports groups pname))))
+                      (= fw "queue")
+                        (let [qtok (t/peek (mut c))
+                              qname (t/name! (mut c) "a queue name (none, int, fp, lsu)")]
+                          (cond (= qname "none") (set! queue Q-NONE)
+                                (= qname "int") (set! queue Q-INT)
+                                (= qname "fp") (set! queue Q-FP)
+                                (= qname "lsu") (set! queue Q-LSU)
+                                :else (t/die (mut c) qtok (t/cat2 "unknown queue " qname))))
+                      (= fw "flags")
+                        (let [mtok (t/peek (mut c))
+                              mode (t/name! (mut c) "read, write, or rw")]
+                          (cond (= mode "read") (set! flags (| flags F-READS-FLAGS))
+                                (= mode "write") (set! flags (| flags F-WRITES-FLAGS))
+                                (= mode "rw") (set! flags (| flags (| F-READS-FLAGS F-WRITES-FLAGS)))
+                                :else (t/die (mut c) mtok (t/cat2 "expected read, write, or rw, found " mode))))
+                      (= fw "mem")
+                        (let [mtok (t/peek (mut c))
+                              mode (t/name! (mut c) "load, store, pair-load, pair-store, or atomic")]
+                          (cond (= mode "load") (set! flags (| flags F-LOAD))
+                                (= mode "store") (set! flags (| flags F-STORE))
+                                (= mode "pair-load") (set! flags (| flags (| F-LOAD F-PAIR)))
+                                (= mode "pair-store") (set! flags (| flags (| F-STORE F-PAIR)))
+                                (= mode "atomic") (set! flags (| flags (| F-LOAD (| F-STORE F-ATOMIC))))
+                                :else (t/die (mut c) mtok (t/cat2 "unknown mem mode " mode))))
+                      (= fw "sp-rn") (set! flags (| flags F-SP-RN))
+                      (= fw "sp-rd") (set! flags (| flags F-SP-RD))
+                      (= fw "writeback-rn") (set! flags (| flags F-WRITEBACK-RN))
+                      (= fw "branch") (set! flags (| flags F-BRANCH))
+                      (= fw "cond-branch") (set! flags (| flags (| F-BRANCH F-COND-BRANCH)))
+                      (= fw "indirect") (set! flags (| flags F-INDIRECT))
+                      (= fw "call") (set! flags (| flags F-CALL))
+                      (= fw "ret") (set! flags (| flags (| F-RET F-BRANCH)))
+                      (= fw "barrier") (set! flags (| flags F-BARRIER))
+                      (= fw "move") (set! flags (| flags F-MOVE))
+                      (= fw "zero-idiom") (set! flags (| flags F-ZERO-IDIOM))
+                      (= fw "fp") (set! flags (| flags F-FP))
+                      (= fw "simd") (set! flags (| flags F-SIMD))
+                      :else (t/die (mut c) ftok (t/cat2 "unknown class attribute " fw)))))
+                (push! (mut classes)
+                       (SchedClass :name cname :uops uops :latency latency :ports pmask
+                                   :div-cycles divc :flags flags :queue queue)))
+            (= w "fuse")
+              (let [t1 (t/peek (mut c))
+                    n1 (t/name! (mut c) "first class")
+                    c1 (find-class classes n1)]
+                (when (< c1 0) (t/die (mut c) t1 (t/cat2 "unknown scheduling class " n1)))
+                (t/expect! (mut c) "+")
+                (let [t2 (t/peek (mut c))
+                      n2 (t/name! (mut c) "second class")
+                      c2 (find-class classes n2)]
+                  (when (< c2 0) (t/die (mut c) t2 (t/cat2 "unknown scheduling class " n2)))
+                  (t/expect! (mut c) "=>")
+                  (let [t3 (t/peek (mut c))
+                        n3 (t/name! (mut c) "fused class")
+                        c3 (find-class classes n3)]
+                    (when (< c3 0) (t/die (mut c) t3 (t/cat2 "unknown scheduling class " n3)))
+                    (push! (mut fusions) (Fusion :first c1 :second c2 :fused c3)))))
+            (= w "map")
+              (let [ctok (t/peek (mut c))
+                    cname (t/name! (mut c) "a scheduling class")
+                    cid (find-class classes cname)]
+                (when (< cid 0) (t/die (mut c) ctok (t/cat2 "unknown scheduling class " cname)))
+                (t/expect! (mut c) "=")
+                (while (and (t/at-ident? (mut c)) (not (t/at-line-start? (mut c))))
+                  (let [itok (t/peek (mut c))
+                        iname (t/name! (mut c) "an instruction name")
+                        inum (isa/inst-number spec iname)]
+                    (when (= inum 0)
+                      (t/die (mut c) itok (t/cat2 "target ISA has no instruction " iname)))
+                    (when (>= (get inst-map inum) 0)
+                      (t/die (mut c) itok (t/cat2 "instruction already mapped: " iname)))
+                    (set! (mut inst-map) inum cid))))
+            :else (t/die (mut c) tok (t/cat2 "expected width, buffer, param, ports, group, class, fuse, or map, found " w)))))
+      ; Verify every instruction in target ISA is mapped
+      (let [(mut missing) (t/out-new)
+            (mut miss-count) 0]
+        (for [i (range 1 (len inst-map))]
+          (when (< (get inst-map i) 0)
+            (when (> miss-count 0) (t/emit! (mut missing) ", "))
+            (t/emit! (mut missing) (get inst-names i))
+            (set! miss-count (+ miss-count 1))))
+        (when (> miss-count 0)
+          (t/fail-at path 1 1 (t/cat2 "unmapped target instructions: " (t/text-of (mut missing))))))
+      ; Emit flag & queue constants
+      (t/line! (mut o) "(const F-READS-FLAGS  (: 1 u64))")
+      (t/line! (mut o) "(const F-WRITES-FLAGS (: 2 u64))")
+      (t/line! (mut o) "(const F-SP-RN        (: 4 u64))")
+      (t/line! (mut o) "(const F-SP-RD        (: 8 u64))")
+      (t/line! (mut o) "(const F-WRITEBACK-RN (: 16 u64))")
+      (t/line! (mut o) "(const F-LOAD         (: 32 u64))")
+      (t/line! (mut o) "(const F-STORE        (: 64 u64))")
+      (t/line! (mut o) "(const F-PAIR         (: 128 u64))")
+      (t/line! (mut o) "(const F-ATOMIC       (: 256 u64))")
+      (t/line! (mut o) "(const F-BRANCH       (: 512 u64))")
+      (t/line! (mut o) "(const F-COND-BRANCH  (: 1024 u64))")
+      (t/line! (mut o) "(const F-CALL         (: 2048 u64))")
+      (t/line! (mut o) "(const F-RET          (: 4096 u64))")
+      (t/line! (mut o) "(const F-BARRIER      (: 8192 u64))")
+      (t/line! (mut o) "(const F-MOVE         (: 16384 u64))")
+      (t/line! (mut o) "(const F-ZERO-IDIOM   (: 32768 u64))")
+      (t/line! (mut o) "(const F-FP           (: 65536 u64))")
+      (t/line! (mut o) "(const F-SIMD         (: 131072 u64))")
+      (t/line! (mut o) "(const F-INDIRECT     (: 262144 u64))")
+      (t/line! (mut o) "(const Q-NONE 0)")
+      (t/line! (mut o) "(const Q-INT  1)")
+      (t/line! (mut o) "(const Q-FP   2)")
+      (t/line! (mut o) "(const Q-LSU  3)")
+      ; Emit width/buffer/param constants
+      (for [kv widths]
+        (t/line! (mut o) (t/cat4 "(const WIDTH-" (upper-const (.name kv)) " " (t/cat2 (t/int-text (.value kv)) ")"))))
+      (for [kv buffers]
+        (t/line! (mut o) (t/cat4 "(const BUFFER-" (upper-const (.name kv)) " " (t/cat2 (t/int-text (.value kv)) ")"))))
+      (for [kv params]
+        (t/line! (mut o) (t/cat4 "(const PARAM-" (upper-const (.name kv)) " " (t/cat2 (t/int-text (.value kv)) ")"))))
+      ; Emit ports & groups
+      (t/line! (mut o) (t/cat3 "(const PORT-COUNT " (t/int-text (len ports)) ")"))
+      (t/line! (mut o) "(defn port-name [(p i64)] (-> String) (cond")
+      (for [i (range 0 (len ports))]
+        (t/line! (mut o) (t/cat4 "  (= p " (t/int-text i) ") \"" (t/cat2 (get ports i) "\""))))
+      (t/line! (mut o) "  :else \"?\"))")
+      (for [g groups]
+        (t/line! (mut o) (t/cat4 "(const GROUP-" (upper-const (.name g)) " " (t/cat2 (t/u64-text (.mask g)) ")"))))
+      ; Emit scheduling class constants and lookup tables
+      (t/line! (mut o) (t/cat3 "(const CLASS-COUNT " (t/int-text (len classes)) ")"))
+      (for [i (range 0 (len classes))]
+        (let [sc (get classes i)]
+          (t/line! (mut o) (t/cat4 "(const CLASS-" (upper-const (.name sc)) " " (t/cat2 (t/int-text i) ")")))))
+      ; class-name
+      (t/line! (mut o) "(defn class-name [(c i64)] (-> String) (cond")
+      (for [i (range 0 (len classes))]
+        (t/line! (mut o) (t/cat4 "  (= c " (t/int-text i) ") \"" (t/cat2 (.name (get classes i)) "\""))))
+      (t/line! (mut o) "  :else \"unknown\"))")
+      ; class-uops
+      (t/line! (mut o) "(defn class-uops :inline (Always) [(c i64)] (-> i64) (cond")
+      (for [i (range 0 (len classes))]
+        (t/line! (mut o) (t/cat4 "  (= c " (t/int-text i) ") " (t/int-text (.uops (get classes i))))))
+      (t/line! (mut o) "  :else 1))")
+      ; class-latency
+      (t/line! (mut o) "(defn class-latency :inline (Always) [(c i64)] (-> i64) (cond")
+      (for [i (range 0 (len classes))]
+        (t/line! (mut o) (t/cat4 "  (= c " (t/int-text i) ") " (t/int-text (.latency (get classes i))))))
+      (t/line! (mut o) "  :else 1))")
+      ; class-ports
+      (t/line! (mut o) "(defn class-ports :inline (Always) [(c i64)] (-> u64) (cond")
+      (for [i (range 0 (len classes))]
+        (t/line! (mut o) (t/cat4 "  (= c " (t/int-text i) ") " (t/u64-text (.ports (get classes i))))))
+      (t/line! (mut o) "  :else (: 0 u64)))")
+      ; class-div-cycles
+      (t/line! (mut o) "(defn class-div-cycles :inline (Always) [(c i64)] (-> i64) (cond")
+      (for [i (range 0 (len classes))]
+        (when (> (.div-cycles (get classes i)) 0)
+          (t/line! (mut o) (t/cat4 "  (= c " (t/int-text i) ") " (t/int-text (.div-cycles (get classes i)))))))
+      (t/line! (mut o) "  :else 0))")
+      ; class-flags
+      (t/line! (mut o) "(defn class-flags :inline (Always) [(c i64)] (-> u64) (cond")
+      (for [i (range 0 (len classes))]
+        (t/line! (mut o) (t/cat4 "  (= c " (t/int-text i) ") " (t/u64-text (.flags (get classes i))))))
+      (t/line! (mut o) "  :else (: 0 u64)))")
+      ; class-queue
+      (t/line! (mut o) "(defn class-queue :inline (Always) [(c i64)] (-> i64) (cond")
+      (for [i (range 0 (len classes))]
+        (t/line! (mut o) (t/cat4 "  (= c " (t/int-text i) ") " (t/int-text (.queue (get classes i))))))
+      (t/line! (mut o) "  :else 1))")
+      ; fuse-pair
+      (t/line! (mut o) "(defn fuse-pair :inline (Always) [(a i64) (b i64)] (-> i64) (cond")
+      (for [f fusions]
+        (t/line! (mut o) (t/cat4 "  (and (= a " (t/int-text (.first f)) ") (= b "
+                                 (t/cat4 (t/int-text (.second f)) ")) " (t/int-text (.fused f)) ""))))
+      (t/line! (mut o) "  :else 0))")
+      ; inst-class (ISA op number -> scheduling class ID)
+      (t/line! (mut o) (t/cat3 "(const INST-COUNT " (t/int-text (- (len inst-map) 1)) ")"))
+      (t/line! (mut o) "(defn inst-class :inline (Always) [(op i64)] (-> i64) (cond")
+      (for [i (range 1 (len inst-map))]
+        (t/line! (mut o) (t/cat4 "  (= op " (t/int-text i) ") " (t/int-text (get inst-map i)))))
+      (t/line! (mut o) "  :else 0))"))
+    (t/text-of (mut o))))
