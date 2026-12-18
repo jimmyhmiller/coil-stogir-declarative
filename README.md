@@ -17,7 +17,7 @@ In these benchmarks, we generated code 8–10× as fast as LLVM at `-O0`, and ou
 
 The backend describes its internals in small domain-specific languages (DSLs). The files in [`backend/`](backend/), [`targets/a64/`](targets/a64/), [`targets/x64/`](targets/x64/), [`direct/`](direct/), [`cir/`](cir/) and [`native/`](native/) define the IR, optimization rules, pass algorithms, calling conventions, and instruction encodings. Coil readers in [`lang/`](lang/) turn those descriptions into Coil modules as Coil compiles them ([`Coil.toml`](Coil.toml) maps each extension to its reader), and [`rt/`](rt/) provides the runtime they use. [`adapter/`](adapter/) takes Coil’s CIR to the backend.
 
-The backend is developed here. [Coil](https://github.com/jimmyhmiller/coil) runs it as `--backend native`, from a copy in its [`src/native-backend/`](https://github.com/jimmyhmiller/coil/tree/main/src/native-backend). That copy began as this repository (whose history it has up to Coil f4bddde8f) and is older than it; changes made there since have been brought here. [`tools/`](tools/) are the tools that were Coil’s `scripts/native-backend/`. See Coil’s [native backend reference](https://github.com/jimmyhmiller/coil/blob/main/docs/reference/NATIVE_BACKEND.md) for how Coil uses it.
+The backend is developed here. [Coil](https://github.com/jimmyhmiller/coil) runs it as `--backend native`, and takes it as a git dependency pinned to a commit, in its `Coil.toml` and `src/compiler/Coil.toml`. [`tools/`](tools/) are the tools that were Coil’s `scripts/native-backend/`. See Coil’s [native backend reference](https://github.com/jimmyhmiller/coil/blob/main/docs/reference/NATIVE_BACKEND.md) for how Coil uses it.
 
 ## What it supports
 
@@ -109,7 +109,7 @@ Run the suite on AArch64 macOS, x86-64 Linux or AArch64 Linux with a Coil compil
 python3 tools/check.py "$(which coil)"   # --count N: programs each fuzzer runs (6000)
 ```
 
-Coil runs the same tests on its copy with `scripts/tests/native-backend.py`. The other tools in [`tools/`](tools/) run from a Coil checkout.
+Coil runs the same tests on the commit it pins with `scripts/tests/native-backend.py`. The other tools in [`tools/`](tools/) run from a Coil checkout.
 
 ## License and credits
 
