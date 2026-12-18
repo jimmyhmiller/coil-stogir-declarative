@@ -16,6 +16,9 @@ COIL and run:
     under LLVM O1 and native O0;
   - link: an object written by the backend and linked in memory, then linked
     by the system linker into a C program, twice (the second with LINK_BASE=1);
+  - translate: CIR made nodes by a `.translate` into backend/nodes.ir, each
+    node in the order and with the inputs its rules say; and what such a
+    translation cannot say, refused with a located error;
   - variadic, results, passing: calls, several results, arguments;
   - cir-interp, direct: CIR's reference interpreter (made from cir.ops), and
     hand-built functions compiled straight from CIR;
@@ -62,7 +65,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "toy", "variadic", "results", "passing", "updates", "cir-interp", "direct", "optimized", "kept", "loaded", "memory", "narrow", "far", "scale"]
+SINGLES = ["rules", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "direct", "optimized", "kept", "loaded", "memory", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
@@ -127,6 +130,35 @@ def check_library_boundary(coil: str, work: Path) -> None:
     print("ok   declarative boundary: equations accepted; procedural forms, invalid storage and malformed schemas rejected")
 
 
+def check_translate_boundary(coil: str, work: Path) -> None:
+    boundary = work / "translate-boundary"
+    boundary.mkdir()
+    shutil.copy(SOURCES / "tests" / "translate" / "build.pass", boundary / "build.pass")
+    (boundary / "Coil.toml").write_text(
+        '[package]\nname = "translate-boundary"\nsource-roots = ["."]\n'
+        f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, boundary.resolve()))} }}\n'
+        '[modules]\n"translate.build" = "build.pass"\n"translate.rules" = "rules.translate"\n')
+    driver = boundary / "check.coil"
+    driver.write_text('(module boundary.check)\n(import "translate.rules" :as rules)\n')
+    header = ("translate native-backend.cir.ops into native-backend.backend.nodes\n"
+              "through translate.build\noperands read where used\n")
+    cases = [
+        ("rule ADD(x, y) => RETURN(x)", "a rule cannot make a node with a varying number of inputs: RETURN"),
+        ("rule ADD(x, y) => ADD(x)", "ADD takes 2 inputs"),
+        ("rule LOAD(p) => LOAD(p)", "LOAD takes 2 inputs, or 1 past its control, and then its payload"),
+        ("rule ADD(x, y) => EQ:i64(x, y)", "the type of EQ is not a rule's to say"),
+        ("form f(x) => ADD(x, x)\nrule ADD(x, y) => f(x)", "say the type of the result: ADD:TYPE"),
+        ("rule ZEXT(SHL(x, y)) => x", "a rule names no operands of what made its own"),
+    ]
+    for rules, diagnostic in cases:
+        (boundary / "rules.translate").write_text(header + rules + "\n")
+        result = subprocess.run([coil, "check", str(driver)], cwd=boundary,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode == 0 or diagnostic not in result.stdout:
+            fail(f"a translation into nodes was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}")
+    print("ok   translate boundary: what a translation into nodes cannot say is refused")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler")
@@ -142,6 +174,7 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="native-backend-tests."))
     (work / "out").mkdir()
     check_library_boundary(coil, work)
+    check_translate_boundary(coil, work)
 
     def build(name: str, *, backend: str | None = None, level: int = 1) -> Path:
         exe = work / (name if backend is None else f"{name}-{backend}-O{level}")
