@@ -10,15 +10,42 @@
 ;;;   group ALU = I0 I1 I2 I3 I4 I5
 ;;;   class int-alu uops 1 latency 1 ports ALU queue int
 ;;;   fuse int-alu-flags + branch-cond => branch-cond
+;;;   forward int-madd => int-madd.ra after 1
 ;;;   map int-alu = add sub and orr eor
 ;;;
+;;;   also native-backend.a64.others
+;;;   not-read raw simd0
+;;;   alias int-move = orr when rn = zr
+;;;   at rn + imm * 8 bytes 8 = ldr str
+;;;   at rn bytes 1 << size step by = load-step
+;;;   run 2 rt = ld2
+;;;   adds rn - imm = sub-imm
+;;;
 ;;; Every instruction in `target` must be mapped to a scheduling class; missing
-;;; or duplicate mappings are compile-time errors.
+;;; or duplicate mappings are compile-time errors. So are those of `also`, the
+;;; instructions of another file that the target never emits but others' code has.
+;;;
+;;; `forward` is for what one class makes and another reads by the operand: how many
+;;; cycles after it ran it is there for that, when that is not its latency. `flags` is
+;;; such an operand. A class that is a `move` costs nothing unless what it copies is a
+;;; copy, and then what the class says.
+;;;
+;;; A word of machine code is read by the encodings of both files (lang/decode.coil),
+;;; but for those of `not-read`, which say too little of a word to know it by, or
+;;; nothing that another does not. `alias` is the class an instruction has when its
+;;; operands are so, the first that holds. `at` is where an instruction reads or
+;;; writes memory, how many bytes, and what its base is then moved by; every
+;;; instruction of a class that does either must have one. `signed` is a field with
+;;; a sign that its `.isa` holds as bare bits. `near` is an address by the code's
+;;; own, and an offset that is a symbol is one not known. `run 2 rt` is an operand
+;;; that stands for two registers, it and the next. `adds` is a sum of a register
+;;; and a number, which is what an address comes from.
 (module lang.uarch)
 (import "coil.meta" :use [expansion-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "lang.text" :as t)
 (import "lang.isa" :as isa)
+(import "lang.decode" :as decode)
 (import "lang.project" :as project)
 
 ;; Scheduling class flag bit positions (exported as constants in generated modules)
@@ -53,6 +80,96 @@
   [(name String) (uops i64) (latency i64) (ports u64) (div-cycles i64)
    (flags u64) (queue i64)])
 (defstruct Fusion [(first i64) (second i64) (fused i64)])
+;;; What `from` makes is there for `operand` of `to` `after` cycles after it ran.
+(defstruct Forward [(from i64) (to i64) (tok t/Tok) (operand String) (after i64)])
+;;; The operand number of the flags, which is past those that an instruction is written with.
+(const FLAGS-ARG 5)
+
+;;; The instructions of the target and then those of `also`, by number from 1.
+(defstruct Insts [(all (ArrayList isa/Inst)) (specs (ArrayList isa/Spec)) (paths (ArrayList String))])
+
+(defn inst-of [(insts Insts) (name String)] (-> i64)
+  (let [(mut found) 0]
+    (for [i (range 0 (len (.all insts)))]
+      (when (= (.name (get (.all insts) i)) name) (set! found (+ i 1))))
+    found))
+
+;;; A number that an operand gives: the operand (-1: none), the bits that hold it if
+;;; they have a sign of their own, and what it is multiplied by.
+(defstruct Amount [(arg i64) (sign i64) (times i64)])
+(const NO-AMOUNT (Amount :arg -1 :sign 0 :times 0))
+
+;;; Where an instruction's memory is. `known`: the offset is. `bytes` shifted left by
+;;; `size-width` bits of operand `size-arg` from `size-low`, if it is not -1, and `size-plus`.
+(defstruct Access
+  [(given bool) (base i64) (index i64) (known bool) (offset Amount)
+   (bytes i64) (size-arg i64) (size-low i64) (size-width i64) (size-plus Amount) (step Amount)])
+(const NO-ACCESS
+  (Access :given false :base -1 :index -1 :known false :offset NO-AMOUNT
+          :bytes 0 :size-arg -1 :size-low 0 :size-width 0 :size-plus NO-AMOUNT :step NO-AMOUNT))
+
+;;; What is written of an amount, before the instructions it is for are known.
+(defstruct Spelled [(tok t/Tok) (name String) (signed bool) (times i64)])
+
+(defn spelled! [(c (mut t/Cur))] (-> Spelled)
+  (let [signed (t/accept! (mut c) "signed")
+        tok (t/peek (mut c))
+        name (t/name! (mut c) "an operand")
+        times (if (t/accept! (mut c) "*") (cast i64 (t/num! (mut c) "a number")) 1)]
+    (Spelled :tok tok :name name :signed signed :times times)))
+
+(defn operand-of [(c (mut t/Cur)) (tok t/Tok) (inst isa/Inst) (name String)] (-> i64)
+  (let [at (isa/operand-index inst name)]
+    (when (< at 0) (t/die (mut c) tok (t/cat3 (.name inst) " has no operand " name)))
+    at))
+
+(defn register? [(operand isa/Operand)] (-> bool) (!= (.class operand) ""))
+
+(defn amount-of [(c (mut t/Cur)) (said Spelled) (inst isa/Inst)] (-> Amount)
+  (let [arg (operand-of (mut c) (.tok said) inst (.name said))
+        operand (get (.operands inst) arg)]
+    (when (!= (.kind operand) isa/K-IMM)
+      (t/die (mut c) (.tok said) (t/cat3 (.name said) " is not a number in " (.name inst))))
+    (Amount :arg arg :sign (if (.signed said) (.width operand) 0) :times (.times said))))
+
+;;; The instructions a line ends with, by number.
+(defn insts! [(c (mut t/Cur)) (insts Insts)] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] (expansion-allocator))]
+    (while (and (t/at-ident? (mut c)) (not (t/at-line-start? (mut c))))
+      (let [tok (t/peek (mut c))
+            name (t/name! (mut c) "an instruction name")
+            at (inst-of insts name)]
+        (when (= at 0) (t/die (mut c) tok (t/cat2 "no instruction " name)))
+        (push! (mut out) at)))
+    out))
+
+;;; The Coil for whether row `d` of `inst` is as `name = what` says.
+(defn condition-of [(c (mut t/Cur)) (insts Insts) (inst isa/Inst) (tok t/Tok) (name String) (what t/Tok)] (-> String)
+  (let [left (t/cat3 "(.a" (t/int-text (operand-of (mut c) tok inst name)) " d)")
+        other (isa/operand-index inst (.text what))
+        reg (isa/reg-number (get (.specs insts) 0) (.text what))]
+    (t/cat4 "(= " left " "
+            (t/cat2 (cond (= (.kind what) t/T-NUM) (t/int-text (cast i64 (.value what)))
+                          (>= other 0) (t/cat3 "(.a" (t/int-text other) " d)")
+                          (>= reg 0) (t/int-text (- -1 reg))
+                          :else (t/die (mut c) what (t/cat2 "not an operand, a register or a number: " (.text what))))
+                    ")"))))
+
+;;; A table of a number for each instruction, 0 for none, and `name` to look in it.
+(defn table! [(o (mut t/Out)) (name String) (values (ArrayList i64))] (-> void)
+  (t/emit! (mut o) (t/cat3 "(def " name " ["))
+  (for [v values] (t/emit! (mut o) (t/cat2 " " (t/int-text v))))
+  (t/line! (mut o) "])"))
+
+;;; `NAME-ARG`, `NAME-SIGN` and `NAME-TIMES`, which `amount` reads.
+(defn amounts! [(o (mut t/Out)) (name String) (values (ArrayList Amount))] (-> void)
+  (let [(mut args) (ArrayList::new [i64] (expansion-allocator))
+        (mut signs) (ArrayList::new [i64] (expansion-allocator))
+        (mut times) (ArrayList::new [i64] (expansion-allocator))]
+    (for [v values] (push! (mut args) (.arg v)) (push! (mut signs) (.sign v)) (push! (mut times) (.times v)))
+    (table! (mut o) (t/cat2 name "-ARG") args)
+    (table! (mut o) (t/cat2 name "-SIGN") signs)
+    (table! (mut o) (t/cat2 name "-TIMES") times)))
 
 (defn upper-const [(s String)] (-> String)
   (t/upper s))
@@ -106,8 +223,7 @@
         (mut groups) (ArrayList::new [PortGroup] (expansion-allocator))
         (mut classes) (ArrayList::new [SchedClass] (expansion-allocator))
         (mut fusions) (ArrayList::new [Fusion] (expansion-allocator))
-        (mut isa-file) ""
-        (mut has-target) false
+        (mut forwards) (ArrayList::new [Forward] (expansion-allocator))
         (mut inst-map) (ArrayList::new [i64] (expansion-allocator))
         (mut inst-names) (ArrayList::new [String] (expansion-allocator))]
     ; Class 0 is reserved for unknown/nop fallback
@@ -117,17 +233,53 @@
     (let [at (t/peek (mut c))
           target (module-name! (mut c))
           file (project/file-of p target (.line at) (.col at))
-          spec (isa/parse (project/read-file file path) file)]
-      (set! isa-file file)
-      (set! has-target true)
+          (mut insts) (Insts :all (ArrayList::new [isa/Inst] (expansion-allocator))
+                             :specs (ArrayList::new [isa/Spec] (expansion-allocator))
+                             :paths (ArrayList::new [String] (expansion-allocator)))
+          (mut skipped) (ArrayList::new [bool] (expansion-allocator))
+          (mut aliases) (t/out-new)
+          (mut accesses) (ArrayList::new [Access] (expansion-allocator))
+          (mut run-args) (ArrayList::new [i64] (expansion-allocator))
+          (mut run-lengths) (ArrayList::new [i64] (expansion-allocator))
+          (mut sum-froms) (ArrayList::new [i64] (expansion-allocator))
+          (mut sums) (ArrayList::new [Amount] (expansion-allocator))]
+      (push! (mut (.specs insts)) (isa/parse (project/read-file file path) file))
+      (push! (mut (.paths insts)) file)
       (t/line! (mut o) (t/cat3 "(depends-on \"" file "\")"))
       (t/line! (mut o) "(import \"coil.primitive\" :as primitive)")
-      ; inst-map is 1-based matching isa/inst-number (0 unused)
+      (when (t/accept! (mut c) "also")
+        (let [at (t/peek (mut c))
+              other (project/file-of p (module-name! (mut c)) (.line at) (.col at))
+              theirs (isa/parse (project/read-file other path) other)]
+          (t/line! (mut o) (t/cat3 "(depends-on \"" other "\")"))
+          (for [i (range 0 (len (.classes theirs)))]
+            (when (or (>= i (len (.classes (get (.specs insts) 0))))
+                      (!= (.name (get (.classes theirs) i)) (.name (get (.classes (get (.specs insts) 0)) i))))
+              (t/die (mut c) at "its register classes are not the target's")))
+          (push! (mut (.specs insts)) theirs)
+          (push! (mut (.paths insts)) other)))
+      ; Everything by instruction is from 1, as its number is; 0 is none.
       (push! (mut inst-map) 0)
       (push! (mut inst-names) "")
-      (for [inst (.insts spec)]
-        (push! (mut inst-map) -1)
-        (push! (mut inst-names) (.name inst)))
+      (push! (mut skipped) true)
+      (push! (mut accesses) NO-ACCESS)
+      (push! (mut run-args) -1)
+      (push! (mut run-lengths) 1)
+      (push! (mut sum-froms) -1)
+      (push! (mut sums) NO-AMOUNT)
+      (for [spec (.specs insts)]
+        (for [inst (.insts spec)]
+          (when (!= (inst-of insts (.name inst)) 0)
+            (t/fail-at path 1 1 (t/cat2 "both files have an instruction " (.name inst))))
+          (push! (mut (.all insts)) inst)
+          (push! (mut inst-map) -1)
+          (push! (mut inst-names) (.name inst))
+          (push! (mut skipped) false)
+          (push! (mut accesses) NO-ACCESS)
+          (push! (mut run-args) -1)
+          (push! (mut run-lengths) 1)
+          (push! (mut sum-froms) -1)
+          (push! (mut sums) NO-AMOUNT)))
       (while (not (t/eof? (mut c)))
         (let [tok (t/advance! (mut c))
               w (.text tok)]
@@ -239,23 +391,136 @@
                         c3 (find-class classes n3)]
                     (when (< c3 0) (t/die (mut c) t3 (t/cat2 "unknown scheduling class " n3)))
                     (push! (mut fusions) (Fusion :first c1 :second c2 :fused c3)))))
+            (= w "forward")
+              (let [t1 (t/peek (mut c))
+                    n1 (t/name! (mut c) "the class that makes it")
+                    from (find-class classes n1)]
+                (when (< from 0) (t/die (mut c) t1 (t/cat2 "unknown scheduling class " n1)))
+                (t/expect! (mut c) "=>")
+                (let [t2 (t/peek (mut c))
+                      n2 (t/name! (mut c) "the class that reads it")
+                      to (find-class classes n2)]
+                  (when (< to 0) (t/die (mut c) t2 (t/cat2 "unknown scheduling class " n2)))
+                  (for [f forwards]
+                    (when (= (.to f) to) (t/die (mut c) t2 (t/cat2 "said twice what is forwarded to " n2))))
+                  (t/expect! (mut c) ".")
+                  (let [t3 (t/peek (mut c))
+                        operand (t/name! (mut c) "an operand, or flags")]
+                    (t/expect! (mut c) "after")
+                    (push! (mut forwards)
+                           (Forward :from from :to to :tok t3 :operand operand
+                                    :after (cast i64 (t/num! (mut c) "how many cycles")))))))
             (= w "map")
               (let [ctok (t/peek (mut c))
                     cname (t/name! (mut c) "a scheduling class")
                     cid (find-class classes cname)]
                 (when (< cid 0) (t/die (mut c) ctok (t/cat2 "unknown scheduling class " cname)))
                 (t/expect! (mut c) "=")
-                (while (and (t/at-ident? (mut c)) (not (t/at-line-start? (mut c))))
-                  (let [itok (t/peek (mut c))
-                        iname (t/name! (mut c) "an instruction name")
-                        inum (isa/inst-number spec iname)]
-                    (when (= inum 0)
-                      (t/die (mut c) itok (t/cat2 "target ISA has no instruction " iname)))
-                    (when (>= (get inst-map inum) 0)
-                      (t/die (mut c) itok (t/cat2 "instruction already mapped: " iname)))
-                    (set! (mut inst-map) inum cid))))
-            :else (t/die (mut c) tok (t/cat2 "expected width, buffer, param, ports, group, class, fuse, or map, found " w)))))
-      ; Verify every instruction in target ISA is mapped
+                (for [inum (insts! (mut c) insts)]
+                  (when (>= (get inst-map inum) 0)
+                    (t/die (mut c) ctok (t/cat2 "instruction already mapped: " (get inst-names inum))))
+                  (set! (mut inst-map) inum cid)))
+            (= w "not-read")
+              (for [inum (insts! (mut c) insts)] (set! (mut skipped) inum true))
+            ; `alias CLASS = INST.. when OPERAND = WHAT [and OPERAND = WHAT]..`
+            (= w "alias")
+              (let [ctok (t/peek (mut c))
+                    cname (t/name! (mut c) "a scheduling class")
+                    cid (find-class classes cname)
+                    (mut names) (ArrayList::new [i64] (expansion-allocator))
+                    (mut lefts) (ArrayList::new [t/Tok] (expansion-allocator))
+                    (mut rights) (ArrayList::new [t/Tok] (expansion-allocator))
+                    (mut more) true]
+                (when (< cid 0) (t/die (mut c) ctok (t/cat2 "unknown scheduling class " cname)))
+                (t/expect! (mut c) "=")
+                (while (not (t/at? (mut c) "when"))
+                  (let [tok (t/peek (mut c))
+                        name (t/name! (mut c) "an instruction name, or `when`")
+                        at (inst-of insts name)]
+                    (when (= at 0) (t/die (mut c) tok (t/cat2 "no instruction " name)))
+                    (push! (mut names) at)))
+                (t/expect! (mut c) "when")
+                (while more
+                  (push! (mut lefts) (t/advance! (mut c)))
+                  (t/expect! (mut c) "=")
+                  (push! (mut rights) (t/advance! (mut c)))
+                  (set! more (t/accept! (mut c) "and")))
+                (for [at names]
+                  (t/emit! (mut aliases) (t/cat3 "  (and (= (.op d) " (t/int-text at) ")"))
+                  (for [i (range 0 (len lefts))]
+                    (t/emit! (mut aliases)
+                             (t/cat2 " " (condition-of (mut c) insts (get (.all insts) (- at 1)) (get lefts i)
+                                                       (.text (get lefts i)) (get rights i)))))
+                  (t/line! (mut aliases) (t/cat2 ") " (t/int-text cid)))))
+            ; `at BASE [+ OFFSET] bytes N [<< OPERAND[HIGH:LOW] [+ AMOUNT]] [step AMOUNT] = INST..`
+            (= w "at")
+              (let [btok (t/peek (mut c))
+                    base (t/name! (mut c) "a base register's operand, or near")
+                    plus (t/accept! (mut c) "+")
+                    offset (if plus (spelled! (mut c)) (Spelled :tok btok :name "" :signed false :times 0))]
+                (t/expect! (mut c) "bytes")
+                (let [bytes (cast i64 (t/num! (mut c) "how many bytes"))
+                      stok (t/peek (mut c))
+                      shifted (t/accept! (mut c) "<<")
+                      size (if shifted (t/name! (mut c) "the operand that says how many") "")
+                      (mut high) -1
+                      (mut low) 0]
+                  (when (and shifted (t/accept! (mut c) "["))
+                    (set! high (cast i64 (t/num! (mut c) "the highest bit")))
+                    (t/expect! (mut c) ":")
+                    (set! low (cast i64 (t/num! (mut c) "the lowest bit")))
+                    (t/expect! (mut c) "]"))
+                  (let [more (and shifted (t/accept! (mut c) "+"))
+                        plus-size (if more (spelled! (mut c)) offset)
+                        stepped (t/accept! (mut c) "step")
+                        step (if stepped (spelled! (mut c)) offset)]
+                    (t/expect! (mut c) "=")
+                    (for [inum (insts! (mut c) insts)]
+                      (let [inst (get (.all insts) (- inum 1))
+                            base-arg (if (= base "near") -1 (operand-of (mut c) btok inst base))
+                            offset-arg (if plus (operand-of (mut c) (.tok offset) inst (.name offset)) -1)
+                            number (and plus (= (.kind (get (.operands inst) offset-arg)) isa/K-IMM))
+                            size-arg (if shifted (operand-of (mut c) stok inst size) -1)]
+                        (when (.given (get accesses inum))
+                          (t/die (mut c) tok (t/cat2 "said twice where its memory is: " (.name inst))))
+                        (set! (mut accesses) inum
+                              (Access
+                                :given true
+                                :base base-arg
+                                :index (if (and plus (register? (get (.operands inst) offset-arg))) offset-arg -1)
+                                :known (and (>= base-arg 0) (or (not plus) number))
+                                :offset (if number (amount-of (mut c) offset inst) NO-AMOUNT)
+                                :bytes bytes
+                                :size-arg size-arg
+                                :size-low low
+                                :size-width (cond (< size-arg 0) 0
+                                                  (>= high 0) (+ (- high low) 1)
+                                                  :else (.width (get (.operands inst) size-arg)))
+                                :size-plus (if more (amount-of (mut c) plus-size inst) NO-AMOUNT)
+                                :step (if stepped (amount-of (mut c) step inst) NO-AMOUNT))))))))
+            (= w "run")
+              (let [length (cast i64 (t/num! (mut c) "how many registers"))
+                    rtok (t/peek (mut c))
+                    name (t/name! (mut c) "a register's operand")]
+                (t/expect! (mut c) "=")
+                (for [inum (insts! (mut c) insts)]
+                  (set! (mut run-args) inum (operand-of (mut c) rtok (get (.all insts) (- inum 1)) name))
+                  (set! (mut run-lengths) inum length)))
+            (= w "adds")
+              (let [ftok (t/peek (mut c))
+                    from (t/name! (mut c) "a register's operand")
+                    less (t/accept! (mut c) "-")]
+                (unless less (t/expect! (mut c) "+"))
+                (let [said (spelled! (mut c))]
+                  (t/expect! (mut c) "=")
+                  (for [inum (insts! (mut c) insts)]
+                    (let [inst (get (.all insts) (- inum 1))
+                          by (amount-of (mut c) said inst)]
+                      (set! (mut sum-froms) inum (operand-of (mut c) ftok inst from))
+                      (set! (mut sums) inum
+                            (Amount :arg (.arg by) :sign (.sign by) :times (if less (- 0 (.times by)) (.times by))))))))
+            :else (t/die (mut c) tok (t/cat2 "expected width, buffer, param, ports, group, class, fuse, forward, map, not-read, alias, at, run or adds, found " w)))))
+      ; Verify every instruction is mapped, and that where each reads or writes memory is said
       (let [(mut missing) (t/out-new)
             (mut miss-count) 0]
         (for [i (range 1 (len inst-map))]
@@ -264,7 +529,13 @@
             (t/emit! (mut missing) (get inst-names i))
             (set! miss-count (+ miss-count 1))))
         (when (> miss-count 0)
-          (t/fail-at path 1 1 (t/cat2 "unmapped target instructions: " (t/text-of (mut missing))))))
+          (t/fail-at path 1 1 (t/cat2 "unmapped target instructions: " (t/text-of (mut missing)))))
+        (for [i (range 1 (len inst-map))]
+          (let [touches (!= (& (.flags (get classes (get inst-map i))) (| F-LOAD F-STORE)) 0)]
+            (when (and touches (not (.given (get accesses i))))
+              (t/fail-at path 1 1 (t/cat2 "no `at` says where this reads or writes memory: " (get inst-names i))))
+            (when (and (not touches) (.given (get accesses i)))
+              (t/fail-at path 1 1 (t/cat2 "its class neither reads nor writes memory: " (get inst-names i)))))))
       ; Emit flag & queue constants
       (t/line! (mut o) "(const F-READS-FLAGS  (: 1 u64))")
       (t/line! (mut o) "(const F-WRITES-FLAGS (: 2 u64))")
@@ -351,10 +622,125 @@
         (t/line! (mut o) (t/cat4 "  (and (= a " (t/int-text (.first f)) ") (= b "
                                  (t/cat4 (t/int-text (.second f)) ")) " (t/int-text (.fused f)) ""))))
       (t/line! (mut o) "  :else 0))")
+      ; What is forwarded, by the class that reads it.
+      (let [(mut args) (ArrayList::new [i64] (expansion-allocator))]
+        (push! (mut args) -1)
+        (for [i (range 1 (len inst-map))]
+          (let [(mut arg) -1]
+            (for [f forwards]
+              (when (= (.to f) (get inst-map i))
+                (set! arg (if (= (.operand f) "flags")
+                              FLAGS-ARG
+                              (operand-of (mut c) (.tok f) (get (.all insts) (- i 1)) (.operand f))))))
+            (push! (mut args) arg)))
+        (table! (mut o) "FORWARD-ARG" args))
+      (t/line! (mut o) (t/cat3 "(const FLAGS-ARG " (t/int-text FLAGS-ARG) ")"))
+      (t/line! (mut o) ";;; The class whose results are there for an operand of this class sooner or later than")
+      (t/line! (mut o) ";;; for others, or -1; which operand that is, or FLAGS-ARG; and how much sooner.")
+      (t/line! (mut o) "(defn forward-from [(c i64)] (-> i64) (cond")
+      (for [f forwards]
+        (t/line! (mut o) (t/cat4 "  (= c " (t/int-text (.to f)) ") " (t/int-text (.from f)))))
+      (t/line! (mut o) "  :else -1))")
+      (t/line! (mut o) "(defn forward-arg [(op i64)] (-> i64) (get FORWARD-ARG op))")
+      (t/line! (mut o) "(defn forward-sooner [(c i64)] (-> i64) (cond")
+      (for [f forwards]
+        (t/line! (mut o) (t/cat4 "  (= c " (t/int-text (.to f)) ") "
+                                 (t/int-text (- (.latency (get classes (.from f))) (.after f))))))
+      (t/line! (mut o) "  :else 0))")
       ; inst-class (ISA op number -> scheduling class ID)
       (t/line! (mut o) (t/cat3 "(const INST-COUNT " (t/int-text (- (len inst-map) 1)) ")"))
-      (t/line! (mut o) "(defn inst-class :inline (Always) [(op i64)] (-> i64) (cond")
-      (for [i (range 1 (len inst-map))]
-        (t/line! (mut o) (t/cat4 "  (= op " (t/int-text i) ") " (t/int-text (get inst-map i)))))
-      (t/line! (mut o) "  :else 0))"))
+      (table! (mut o) "INST-CLASSES" inst-map)
+      (t/line! (mut o) "(defn inst-class :inline (Always) [(op i64)] (-> i64) (get INST-CLASSES op))")
+      (t/emit! (mut o) "(def INST-NAMES [")
+      (for [name inst-names] (t/emit! (mut o) (t/cat3 " \"" name "\"")))
+      (t/line! (mut o) "])")
+      (t/line! (mut o) "(defn inst-name [(op i64)] (-> String) (get INST-NAMES op))")
+      ; What each of the five operands is.
+      (let [(mut kinds) (ArrayList::new [i64] (expansion-allocator))]
+        (for [_ (range 0 5)] (push! (mut kinds) 0))
+        (for [inst (.all insts)]
+          (for [i (range 0 5)]
+            (push! (mut kinds) (if (< i (len (.operands inst))) (.kind (get (.operands inst) i)) 0))))
+        (table! (mut o) "INST-KINDS" kinds))
+      (t/line! (mut o) "(const K-DEF 1)")
+      (t/line! (mut o) "(const K-USE 2)")
+      (t/line! (mut o) "(const K-MOD 3)")
+      (t/line! (mut o) "(const K-LABEL 5)")
+      (t/line! (mut o) ";;; The operand that is a label, or -1.")
+      (t/line! (mut o) "(defn label-arg [(op i64)] (-> i64) (let [(mut at) -1] (for [i (range 0 5)] (when (= (inst-kind op i) K-LABEL) (set! at i))) at))")
+      (t/line! (mut o) "(defn inst-kind :inline (Always) [(op i64) (i i64)] (-> i64) (get INST-KINDS (+ (* op 5) i)))")
+      (t/emit! (mut o) (decode/module-text (.specs insts) (.paths insts) skipped))
+      (t/line! (mut o) "(defn row-arg [(d Row) (i i64)] (-> i64) (cond (= i 0) (.a0 d) (= i 1) (.a1 d) (= i 2) (.a2 d) (= i 3) (.a3 d) :else (.a4 d)))")
+      (t/line! (mut o) ";;; The class of an instruction with these operands.")
+      (t/line! (mut o) "(defn row-class [(d Row)] (-> i64) (cond")
+      (t/emit! (mut o) (t/text-of (mut aliases)))
+      (t/line! (mut o) "  :else (inst-class (.op d))))")
+      ; Memory, runs of registers and sums, as tables and what reads them.
+      (let [(mut bases) (ArrayList::new [i64] (expansion-allocator))
+            (mut indices) (ArrayList::new [i64] (expansion-allocator))
+            (mut known) (ArrayList::new [i64] (expansion-allocator))
+            (mut offsets) (ArrayList::new [Amount] (expansion-allocator))
+            (mut steps) (ArrayList::new [Amount] (expansion-allocator))
+            (mut pluses) (ArrayList::new [Amount] (expansion-allocator))
+            (mut bytes) (ArrayList::new [i64] (expansion-allocator))
+            (mut size-args) (ArrayList::new [i64] (expansion-allocator))
+            (mut size-lows) (ArrayList::new [i64] (expansion-allocator))
+            (mut size-masks) (ArrayList::new [i64] (expansion-allocator))]
+        (for [a accesses]
+          (push! (mut bases) (.base a))
+          (push! (mut indices) (.index a))
+          (push! (mut known) (if (.known a) 1 0))
+          (push! (mut offsets) (.offset a))
+          (push! (mut steps) (.step a))
+          (push! (mut pluses) (.size-plus a))
+          (push! (mut bytes) (.bytes a))
+          (push! (mut size-args) (.size-arg a))
+          (push! (mut size-lows) (.size-low a))
+          (push! (mut size-masks) (- (<< 1 (.size-width a)) 1)))
+        (table! (mut o) "BASE-ARG" bases)
+        (table! (mut o) "INDEX-ARG" indices)
+        (table! (mut o) "OFFSET-KNOWN" known)
+        (amounts! (mut o) "OFFSET" offsets)
+        (amounts! (mut o) "STEP" steps)
+        (amounts! (mut o) "PLUS" pluses)
+        (table! (mut o) "BYTES" bytes)
+        (table! (mut o) "SIZE-ARG" size-args)
+        (table! (mut o) "SIZE-LOW" size-lows)
+        (table! (mut o) "SIZE-MASK" size-masks))
+      ; Where register 31 is the stack pointer and not zero: a bit for each operand.
+      (let [(mut stacks) (ArrayList::new [i64] (expansion-allocator))]
+        (push! (mut stacks) 0)
+        (for [i (range 1 (len inst-map))]
+          (let [flags (.flags (get classes (get inst-map i)))
+                inst (get (.all insts) (- i 1))
+                rn (isa/operand-index inst "rn")
+                rd (isa/operand-index inst "rd")]
+            (push! (mut stacks)
+                   (| (if (and (!= (& flags F-SP-RN) 0) (>= rn 0)) (<< 1 rn) 0)
+                      (if (and (!= (& flags F-SP-RD) 0) (>= rd 0)) (<< 1 rd) 0)))))
+        (table! (mut o) "STACK-ARGS" stacks))
+      (t/line! (mut o) "(defn stack-arg? :inline (Always) [(op i64) (i i64)] (-> bool) (!= (& (get STACK-ARGS op) (<< 1 i)) 0))")
+      (table! (mut o) "RUN-ARG" run-args)
+      (table! (mut o) "RUN-LENGTH" run-lengths)
+      (table! (mut o) "SUM-FROM" sum-froms)
+      (amounts! (mut o) "SUM" sums)
+      (t/line! (mut o) "(defn amount [(d Row) (arg i64) (sign i64) (times i64)] (-> i64)")
+      (t/line! (mut o) "  (if (< arg 0) 0 (let [v (row-arg d arg) away (- 64 sign)] (* times (if (= sign 0) v (>> (<< v away) away))))))")
+      (t/line! (mut o) ";;; Which operand is the base of the address, or -1; which is added to it, or -1.")
+      (t/line! (mut o) "(defn base-arg :inline (Always) [(op i64)] (-> i64) (get BASE-ARG op))")
+      (t/line! (mut o) "(defn index-arg :inline (Always) [(op i64)] (-> i64) (get INDEX-ARG op))")
+      (t/line! (mut o) ";;; Whether what is added to the base is a number, and the number.")
+      (t/line! (mut o) "(defn offset-known? :inline (Always) [(op i64)] (-> bool) (= (get OFFSET-KNOWN op) 1))")
+      (t/line! (mut o) "(defn row-offset [(d Row)] (-> i64) (amount d (get OFFSET-ARG (.op d)) (get OFFSET-SIGN (.op d)) (get OFFSET-TIMES (.op d))))")
+      (t/line! (mut o) ";;; Whether the base is moved by a number the instruction has, and the number.")
+      (t/line! (mut o) "(defn step-known? :inline (Always) [(op i64)] (-> bool) (>= (get STEP-ARG op) 0))")
+      (t/line! (mut o) "(defn row-step [(d Row)] (-> i64) (amount d (get STEP-ARG (.op d)) (get STEP-SIGN (.op d)) (get STEP-TIMES (.op d))))")
+      (t/line! (mut o) "(defn row-bytes [(d Row)] (-> i64) (let [op (.op d) arg (get SIZE-ARG op)]")
+      (t/line! (mut o) "  (if (< arg 0) (get BYTES op)")
+      (t/line! (mut o) "      (<< (get BYTES op) (+ (& (>> (row-arg d arg) (get SIZE-LOW op)) (get SIZE-MASK op)) (amount d (get PLUS-ARG op) (get PLUS-SIGN op) (get PLUS-TIMES op)))))))")
+      (t/line! (mut o) ";;; How many registers operand `i` stands for.")
+      (t/line! (mut o) "(defn run-length [(op i64) (i i64)] (-> i64) (if (= (get RUN-ARG op) i) (get RUN-LENGTH op) 1))")
+      (t/line! (mut o) ";;; For a sum of a register and a number, which operand the register is, or -1; and the number.")
+      (t/line! (mut o) "(defn sum-arg :inline (Always) [(op i64)] (-> i64) (get SUM-FROM op))")
+      (t/line! (mut o) "(defn row-sum [(d Row)] (-> i64) (amount d (get SUM-ARG (.op d)) (get SUM-SIGN (.op d)) (get SUM-TIMES (.op d))))"))
     (t/text-of (mut o))))

@@ -71,6 +71,9 @@
         (str/format! (mut sb) "{}.{:02}" whole frac))
     (finish! (mut sb))))
 
+;;; Of a count over a loop's measured iterations, how many to one.
+(defn per-iteration [(count i64)] (-> String) (fmt-x100 (/ (* count 100) ooo/MEASURED)))
+
 (defn fmt-pct-x10 [(num i64) (den i64)] (-> String)
   (if (<= den 0)
       " 0.0%"
@@ -116,7 +119,7 @@
         spills (+ (.spill-loads r) (.spill-stores r))
         ipc (.hottest-loop-ipc-x100 r)]
     (cond (> spills (/ (+ (.static-insts r) 3) 4)) "heavy frame spills -> reduce live regs / split cold paths"
-          (= bn ooo/BN-STLF) "STLF partial stall -> match store/load widths & alignment"
+          (= bn ooo/BN-RELOAD) "waits for values just stored -> keep them in registers, or store and load back whole 64-bit registers further apart"
           (= bn ooo/BN-PORT-LOAD) "load ports saturated -> pack loads (ldp/SIMD) or hoist"
           (= bn ooo/BN-PORT-STORE) "store ports saturated -> pair stores (stp/SIMD) or sink"
           (= bn ooo/BN-PORT-FP) "FP/SIMD pipes full -> widen vectors / fuse fmadd"
@@ -152,6 +155,28 @@
                    (.pc r) (m2/class-name (.cls r)) (.uops r) (.latency r)
                    (reg-name (.d0 r)) (reg-name (.u0 r)) (reg-name (.u1 r))
                    (.dispatch r) (.ready r) (.issue r) (.done r) pname tag))))))
+
+;;; A function of an object, read. Each word of it that is no instruction the model
+;;; knows is said and counted in `unread`: what is made of them is for `all-read!`.
+(defn read-function [(bytes (mut (ArrayList u8))) (span dec/ObjFuncSpan) (name String) (unread (mut i64))] (-> model/SimFunc)
+  (let [(mut words) (dec/extract-words (mut bytes) span)
+        f (dec/decode-words name (mut words))]
+    (for [u (.unread f)]
+      (println "sim: {} + {:#x}: {:08x} is no instruction the model knows" name (.pc u) (.word u))
+      (set! unread (+ unread 1)))
+    f))
+
+;;; Stops if any word was not read: a cost that leaves some out is not one.
+(defn all-read! [(path String) (unread i64)] (-> void)
+  (when (> unread 0)
+    (panic "sim: {} words of '{}' cannot be read, so it has no cost. Each needs an encoding in targets/a64/others.isa and a class in targets/a64/m2.uarch" unread path)))
+
+;;; One function, every word of which must be read.
+(defn read-whole-function [(bytes (mut (ArrayList u8))) (span dec/ObjFuncSpan) (name String)] (-> model/SimFunc)
+  (let [(mut unread) 0
+        f (read-function (mut bytes) span name (mut unread))]
+    (all-read! name unread)
+    f))
 
 ;;; ---- Load profile function weights (name -> exclusive samples) ----
 
@@ -222,8 +247,7 @@
                   nm (cstr-from-buf ebytes (.str-off fh))]
               (when (and (contains-substr? nm filter) (or (> (.excl fh) 0) (> (len filter) 0)))
                 (let [span (get (.funcs eidx) (.func-idx fh))
-                      (mut words) (dec/extract-words (mut ebytes) span)
-                      (mut f) (dec/decode-words nm (mut words))
+                      (mut f) (read-whole-function (mut ebytes) span nm)
                       (mut rep) (ooo/sim-func (mut f) mispredict-pct)
                       loop-hits (prof/loop-sample-counts (mut f) (mut rep) (mut ps) (.func-idx fh))
                       spills (+ (.spill-loads rep) (.spill-stores rep))]
@@ -260,11 +284,11 @@
                             (when (or (> lh 0) (> (len filter) 0))
                               (let [lp (get (.loops rep) li)
                                     m (.metrics lp)]
-                                (println "         -> loop #{} (hdr=B{} {} insts): {} of fn ({} hits) | {} cy/iter  IPC={}  stlf={}/{}  [{}]"
+                                (println "         -> loop #{} (hdr=B{} {} insts): {} of fn ({} hits) | {} cy/iter  IPC={}  reloads={}free/{}waited  [{}]"
                                          li (.header lp) (.inst-count lp)
                                          (fmt-pct-x10 lh (if (> (.excl fh) 0) (.excl fh) 1)) lh
                                          (fmt-x100 (.cycles-x100 m)) (fmt-x100 (.ipc-x100 m))
-                                         (.stlf-hits m) (.stlf-partial m)
+                                         (per-iteration (.free-reloads m)) (per-iteration (.waited-reloads m))
                                          (ooo/bottleneck-name (.bottleneck m))))))))
                       (when (and show-timeline (or (<= shown 3) (> (len filter) 0)))
                         (let [hdr-b (if (>= hot-li 0)
@@ -334,6 +358,7 @@
 (defn simulate-object [(path String) (filter String) (mispredict-pct i64)] (-> (ArrayList ooo/FuncReport))
   (let [(mut bytes) (read-file-bytes path)
         (mut idx) (dec/index-macho (mut bytes))
+        (mut unread) 0
         (mut reports) (ArrayList::new [ooo/FuncReport] (malloc-allocator))]
     (unless (.valid idx)
       (panic "sim: '{}' is not a valid 64-bit Mach-O object with __text" path))
@@ -341,11 +366,11 @@
       (let [span (get (.funcs idx) i)
             name (cstr-from-buf bytes (.str-off span))]
         (when (contains-substr? name filter)
-          (let [(mut words) (dec/extract-words (mut bytes) span)
-                (mut f) (dec/decode-words name (mut words))
-                rep (ooo/sim-func (mut f) mispredict-pct)]
-            (model/sim-func-free! (mut f))
-            (push! (mut reports) rep)))))
+          (let [(mut f) (read-function (mut bytes) span name (mut unread))]
+            (when (= (len (.unread f)) 0)
+              (push! (mut reports) (ooo/sim-func (mut f) mispredict-pct)))
+            (model/sim-func-free! (mut f))))))
+    (all-read! path unread)
     (dec/macho-index-free! (mut idx))
     reports))
 
@@ -353,6 +378,7 @@
   (let [t0 (time/Instant::now)
         (mut bytes) (read-file-bytes path)
         (mut idx) (dec/index-macho (mut bytes))
+        (mut unread) 0
         (mut reports) (ArrayList::new [ooo/FuncReport] (malloc-allocator))
         (mut matched-spans) (ArrayList::new [i64] (malloc-allocator))]
     (unless (.valid idx)
@@ -361,12 +387,12 @@
       (let [span (get (.funcs idx) i)
             name (cstr-from-buf bytes (.str-off span))]
         (when (contains-substr? name filter)
-          (let [(mut words) (dec/extract-words (mut bytes) span)
-                (mut f) (dec/decode-words name (mut words))
-                rep (ooo/sim-func (mut f) mispredict-pct)]
-            (model/sim-func-free! (mut f))
-            (push! (mut reports) rep)
-            (push! (mut matched-spans) i)))))
+          (let [(mut f) (read-function (mut bytes) span name (mut unread))]
+            (when (= (len (.unread f)) 0)
+              (push! (mut reports) (ooo/sim-func (mut f) mispredict-pct))
+              (push! (mut matched-spans) i))
+            (model/sim-func-free! (mut f))))))
+    (all-read! path unread)
     (let [ms (/ (time/Duration::as-nanos (time/Instant::elapsed t0)) 1000000)]
       (println "=== AArch64 Cost Model Simulator (Apple M2 Avalanche) ===")
       (println "Object: {}  ({} functions simulated in {} ms, branch mispredict={}%)"
@@ -412,26 +438,25 @@
                     (when (> sc hot-score)
                       (set! hot-score sc)
                       (set! hot-hdr (.header lp)))
-                    (println "    loop #{} (hdr=B{} depth={} step={}{} {} insts {}B): {} cy/iter ({} cy/step)  IPC={}  uops={}  fused={}  zmov={}  stlf={}/{}part  rob-stall={}  [{}]"
+                    (println "    loop #{} (hdr=B{} depth={} step={}{} {} insts {}B): {} cy/iter ({} cy/step)  IPC={}  uops={}  fused={}  zmov={}  reloads={}free/{}waited  rob-stall={}  [{}]"
                              li (.header lp) (.depth lp) (.step lp) (if (.is-epilogue lp) " epilogue" "")
                              (.inst-count lp) (.bytes lp)
                              (fmt-x100 (.cycles-x100 m))
                              (fmt-x100 (/ (.cycles-x100 m) (.step lp)))
                              (fmt-x100 (.ipc-x100 m))
-                             (fmt-x100 (.uops-x100 m)) (.fused m) (.zero-moves m)
-                             (.stlf-hits m) (.stlf-partial m)
-                             (+ (+ (.stall-rob m) (.stall-lq m)) (.stall-sq m))
+                             (fmt-x100 (.uops-x100 m)) (per-iteration (.fused m)) (per-iteration (.zero-moves m))
+                             (per-iteration (.free-reloads m)) (per-iteration (.waited-reloads m))
+                             (per-iteration (+ (+ (.stall-rob m) (.stall-lq m)) (.stall-sq m)))
                              (ooo/bottleneck-name (.bottleneck m)))
                     (print "      ports:")
                     (for [p (range 0 m2/PORT-COUNT)]
                       (let [busy (get (.port-busy m) p)]
                         (when (> busy 0)
-                          (print " {}={}" (m2/port-name p) (fmt-x100 (/ (* busy 100) 16))))))
+                          (print " {}={}" (m2/port-name p) (per-iteration busy)))))
                     (println "")))
                 (when show-timeline
                   (let [span (get (.funcs idx) (get matched-spans i))
-                        (mut words) (dec/extract-words (mut bytes) span)
-                        (mut f) (dec/decode-words (.name r) (mut words))]
+                        (mut f) (read-whole-function (mut bytes) span (.name r))]
                     (model/analyze-cfg! (mut f))
                     (print-timeline (mut f) hot-hdr)
                     (model/sim-func-free! (mut f))))))))

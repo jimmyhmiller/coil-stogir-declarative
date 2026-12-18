@@ -1,0 +1,175 @@
+;;; From the encodings of `.isa` files, the other way: a machine's word to the
+;;; instruction it is and its operands, as a row of the backend's holds them.
+;;;
+;;; Nothing is guessed. A word that no encoding matches is instruction 0, which is
+;;; for whoever asked to stop at. Where several match, the one that says more of the
+;;; word's bits is it; two that say as many, and could both match, stop the build.
+(module lang.decode)
+(import "coil.meta" :use [expansion-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "lang.text" :as t)
+(import "lang.isa" :as isa)
+
+;;; What an encoding says of a word: `value` in the bits of `mask`. `said` is how many
+;;; bits it settles: those, and those of a field that is written a second time.
+(defstruct Pattern [(op i64) (name String) (path String) (line i64) (mask u64) (value u64) (said i64)])
+
+(defn pattern-of [(inst isa/Inst) (op i64) (path String)] (-> Pattern)
+  (let [(mut mask) (: 0 u64)
+        (mut value) (: 0 u64)
+        (mut said) 0]
+    (for [i (range 0 (len (.pieces inst)))]
+      (let [piece (get (.pieces inst) i)
+            width (cast u64 (.width piece))]
+        (for [j (range 0 i)]
+          (let [before (get (.pieces inst) j)]
+            (when (and (!= (.field piece) "") (= (.field piece) (.field before)) (= (.low piece) (.low before)))
+              (set! said (+ said (.width piece))))))
+        (set! mask (<< mask width))
+        (set! value (<< value width))
+        (when (= (.field piece) "")
+          (set! mask (| mask (- (<< (: 1 u64) width) 1)))
+          (set! said (+ said (.width piece)))
+          (for [i (range 0 (len (.bits piece)))]
+            (when (= (get (.bits piece) i) #\1)
+              (set! value (| value (<< (: 1 u64) (cast u64 (- (- (.width piece) 1) i))))))))))
+    (Pattern :op op :name (.name inst) :path path :line (.line inst) :mask mask :value value :said said)))
+
+;;; Patterns in the order they are tried: those that say most of a word first.
+(defn in-order [(patterns (ArrayList Pattern))] (-> (ArrayList Pattern))
+  (let [(mut out) (ArrayList::new [Pattern] (expansion-allocator))]
+    (for [back (range 0 33)]
+      (let [first (len out)]
+        (for [p patterns]
+          (when (= (.said p) (- 32 back))
+            (for [i (range first (len out))]
+              (let [q (get out i)]
+                (when (= (& (& (.mask p) (.mask q)) (^ (.value p) (.value q))) 0)
+                  (t/fail-at (.path p) (.line p) 1
+                             (t/cat4 "a word can be both " (.name q) " and "
+                                     (t/cat2 (.name p) ", whose encodings say as many of its bits"))))))
+            (push! (mut out) p)))))
+    out))
+
+(defn field-text [(shift i64) (width i64)] (-> String)
+  (t/cat4 "(& (>> w " (t/int-text shift) ") " (t/cat2 (t/u64-text (- (<< (: 1 u64) (cast u64 width)) 1)) ")")))
+
+;;; The Coil for operand `name` of the word `w`; what must hold for the word to be
+;;; this instruction at all is added to `same`: a field written twice has one value.
+(defn operand-text [(spec isa/Spec) (inst isa/Inst) (operand isa/Operand) (same (mut t/Out))] (-> String)
+  (let [(mut sum) ""
+        (mut shift) (.word spec)
+        (mut taken) (: 0 u64)
+        (mut top) 0]
+    (for [piece (.pieces inst)]
+      (set! shift (- shift (.width piece)))
+      (when (= (.field piece) (.name operand))
+        (let [part (t/cat4 "(<< " (field-text shift (.width piece)) " " (t/cat2 (t/int-text (.low piece)) ")"))
+              bits (<< (- (<< (: 1 u64) (cast u64 (.width piece))) 1) (cast u64 (.low piece)))]
+          (if (!= (& taken bits) 0)
+              (t/emit! (mut same) (t/cat4 " (= " part " " (t/cat4 "(& (| (: 0 u64)" sum ") "
+                                                                   (t/cat2 (t/u64-text bits) "))"))))
+              (do (set! sum (t/cat3 sum " " part))
+                  (set! taken (| taken bits))
+                  (when (> (+ (.low piece) (.width piece)) top) (set! top (+ (.low piece) (.width piece)))))))))
+    (let [value (t/cat3 "(primitive/cast i64 (| (: 0 u64) (: 0 u64)" sum "))")
+          kind (.kind operand)]
+      (cond
+        (or (= kind isa/K-DEF) (= kind isa/K-USE) (= kind isa/K-MOD))
+          (t/cat4 "(- " (t/int-text (- -1 (* 32 (isa/class-index spec (.class operand))))) " " (t/cat2 value ")"))
+        (and (.signed operand) (> top 0))
+          (let [away (t/int-text (- 64 top))]
+            (t/cat4 "(>> (<< " value " " (t/cat4 away ") " away ")")))
+        :else value))))
+
+(defn row-text [(spec isa/Spec) (inst isa/Inst) (op i64)] (-> String)
+  (let [(mut same) (t/out-new)
+        (mut row) (t/out-new)]
+    (t/emit! (mut row) (t/cat2 "(Row :op " (t/int-text op)))
+    (for [i (range 0 5)]
+      (t/emit! (mut row)
+               (t/cat4 " :a" (t/int-text i) " "
+                       (if (< i (len (.operands inst)))
+                           (operand-text spec inst (get (.operands inst) i) (mut same))
+                           "0"))))
+    (t/emit! (mut row) ")")
+    (let [must (t/text-of (mut same))]
+      (if (= must "")
+          (t/text-of (mut row))
+          (t/cat4 "(if (and true" must ") " (t/cat2 (t/text-of (mut row)) " NO-ROW)"))))))
+
+;;; How many bits operand `i` has, how many of the lowest are always zero, and whether
+;;; the highest is a sign: of none for an operand the instruction has not.
+(defn shape-of [(spec isa/Spec) (inst isa/Inst) (i i64)] (-> Shape)
+  (if (>= i (len (.operands inst)))
+      (Shape :bits 0 :zeros 0 :signed false)
+      (let [operand (get (.operands inst) i)
+            kind (.kind operand)]
+        (cond (= kind isa/K-IMM) (Shape :bits (.width operand) :zeros 0 :signed (.signed operand))
+              (= kind isa/K-LABEL) (Shape :bits (isa/label-bits spec inst) :zeros (isa/untaken-bits inst (.name operand)) :signed true)
+              (= kind isa/K-SYMBOL) (Shape :bits 0 :zeros 0 :signed false)
+              :else (Shape :bits 5 :zeros 0 :signed false)))))
+(defstruct Shape [(bits i64) (zeros i64) (signed bool)])
+
+;;; Tables of those, and what reads them.
+(defn shapes! [(o (mut t/Out)) (specs (ArrayList isa/Spec))] (-> void)
+  (do
+    (t/emit! (mut o) "(def SHAPES [0 0 0 0 0")
+    (for [spec specs]
+      (for [inst (.insts spec)]
+        (for [i (range 0 5)]
+          (let [shape (shape-of spec inst i)]
+            (t/emit! (mut o) (t/cat2 " " (t/int-text (+ (.bits shape) (+ (* 64 (.zeros shape)) (if (.signed shape) 4096 0))))))))))
+    (t/line! (mut o) "])")
+    (t/line! (mut o) ";;; How many bits operand `i` of an instruction has, how many of the lowest are always")
+    (t/line! (mut o) ";;; zero, and whether the highest is a sign.")
+    (t/line! (mut o) "(defn arg-bits [(op i64) (i i64)] (-> i64) (& (get SHAPES (+ (* op 5) i)) 63))")
+    (t/line! (mut o) "(defn arg-zeros [(op i64) (i i64)] (-> i64) (& (>> (get SHAPES (+ (* op 5) i)) 6) 63))")
+    (t/line! (mut o) "(defn arg-signed? [(op i64) (i i64)] (-> bool) (>= (get SHAPES (+ (* op 5) i)) 4096))")))
+
+;;; The module's text for the instructions of `specs`, numbered on from one to the
+;;; next; `paths`, their files. `skipped`: those, by number, that a word is never read as.
+(defn module-text [(specs (ArrayList isa/Spec)) (paths (ArrayList String)) (skipped (ArrayList bool))] (-> String)
+  (let [(mut o) (t/out-new)
+        (mut patterns) (ArrayList::new [Pattern] (expansion-allocator))
+        (mut op) 0]
+    (t/line! (mut o) ";;; An instruction and its operands; a register is - (its number + 1).")
+    (t/line! (mut o) "(defstruct Row [(op i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)])")
+    (t/line! (mut o) "(const NO-ROW (Row :op 0 :a0 0 :a1 0 :a2 0 :a3 0 :a4 0))")
+    (t/line! (mut o) "(defn operands-of [(op i64) (w u64)] (-> Row)")
+    (t/line! (mut o) "  (match op")
+    (for [file (range 0 (len specs))]
+      (let [spec (get specs file)
+            path (get paths file)]
+        (for [inst (.insts spec)]
+          (set! op (+ op 1))
+          (unless (get skipped op)
+            (when (!= (isa/word-count spec inst) 1)
+              (t/fail-at path (.line inst) 1 (t/cat2 "no one word can be read as " (.name inst))))
+            (push! (mut patterns) (pattern-of inst op path))
+            (t/line! (mut o) (t/cat4 "    (" (t/int-text op) " " (t/cat2 (row-text spec inst op) ")")))))))
+    (t/line! (mut o) "    (_ NO-ROW)))")
+    (shapes! (mut o) specs)
+    (let [tried (in-order patterns)]
+      (t/emit! (mut o) "(def DECODE-MASKS [")
+      (for [p tried] (t/emit! (mut o) (t/cat2 " " (t/u64-text (.mask p)))))
+      (t/line! (mut o) "])")
+      (t/emit! (mut o) "(def DECODE-VALUES [")
+      (for [p tried] (t/emit! (mut o) (t/cat2 " " (t/u64-text (.value p)))))
+      (t/line! (mut o) "])")
+      (t/emit! (mut o) "(def DECODE-OPS [")
+      (for [p tried] (t/emit! (mut o) (t/cat2 " " (t/int-text (.op p)))))
+      (t/line! (mut o) "])")
+      (t/emit! (mut o) "(def READ-AS [false")
+      (for [i (range 1 (+ op 1))] (t/emit! (mut o) (if (get skipped i) " false" " true")))
+      (t/line! (mut o) "])")
+      (t/line! (mut o) ";;; Whether a word is ever read as instruction `op`.")
+      (t/line! (mut o) "(defn read-as? [(op i64)] (-> bool) (get READ-AS op))")
+      (t/line! (mut o) ";;; The instruction a word is. Its `op` is 0 if no encoding here is the word's.")
+      (t/line! (mut o) "(defn decode [(word u32)] (-> Row)")
+      (t/line! (mut o) "  (let [w (primitive/cast u64 word) (mut at) 0 (mut row) NO-ROW]")
+      (t/line! (mut o) (t/cat3 "    (while (and (< at " (t/int-text (len tried)) ") (= (.op row) 0))"))
+      (t/line! (mut o) "      (when (= (& w (get DECODE-MASKS at)) (get DECODE-VALUES at)) (set! row (operands-of (get DECODE-OPS at) w)))")
+      (t/line! (mut o) "      (set! at (+ at 1)))")
+      (t/line! (mut o) "    row))"))
+    (t/text-of (mut o))))

@@ -206,7 +206,11 @@ def check_simulator(coil: str) -> None:
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode != 0:
         fail(f"the simulator does not compile:\n{result.stdout[-3000:]}")
-    print("ok   simulator: every AArch64 instruction has a cost")
+    result = subprocess.run([coil, "run", "read-back.coil"], cwd=SOURCES / "tests",
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode != 0:
+        fail(f"the simulator reads instructions as others:\n{result.stdout[-3000:]}")
+    print("ok   simulator: every AArch64 instruction has a cost, and is read as what it was written as")
 
 
 def main() -> int:
