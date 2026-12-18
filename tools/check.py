@@ -19,6 +19,9 @@ COIL and run:
   - translate: CIR made nodes by a `.translate` into backend/nodes.ir, each
     node in the order and with the inputs its rules say; and what such a
     translation cannot say, refused with a located error;
+  - machine: an `.abi`, `.layout` or `.isa` that leaves out where a result is
+    written, whose definitions an image goes by, what a name begins with or what
+    is between functions, refused with a located error;
   - variadic, results, passing: calls, several results, arguments;
   - cir-interp, direct: CIR's reference interpreter (made from cir.ops), and
     hand-built functions compiled straight from CIR;
@@ -159,6 +162,43 @@ def check_translate_boundary(coil: str, work: Path) -> None:
     print("ok   translate boundary: what a translation into nodes cannot say is refused")
 
 
+def check_machine_boundary(coil: str, work: Path) -> None:
+    boundary = work / "machine-boundary"
+    boundary.mkdir()
+    (boundary / "Coil.toml").write_text(
+        '[package]\nname = "machine-boundary"\nsource-roots = ["."]\n'
+        f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, boundary.resolve()))} }}\n'
+        '[modules]\n"boundary.abi" = "rules.abi"\n"boundary.isa" = "rules.isa"\n"boundary.layout" = "rules.layout"\n')
+    driver = boundary / "check.coil"
+    cases = [
+        ("x64/x64.abi", "", "", None),
+        ("x64/x64.abi", "indirect-result argument returned\n", "", "say how a function is told where to write its result"),
+        ("x64/x64.abi", "argument returned", "nowhere", "the target has no register nowhere"),
+        ("a64/macho.layout", "", "", None),
+        ("a64/macho.layout", "exports final\n", "", "say what becomes of exported definitions"),
+        ("a64/macho.layout", "exports final", "exports sometimes", "exports are final or interposable"),
+        ("a64/macho.layout", 'prefix "_"\n', "", "say what a symbol's name has before it"),
+        ("a64/a64.isa", "", "", None),
+        ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
+        ("a64/a64.isa", "fill 0\n", "fill 256\n", "what is between functions is one byte"),
+    ]
+    for description, said, instead, diagnostic in cases:
+        source = (SOURCES / "targets" / description).read_text()
+        if said and source.count(said) != 1:
+            fail(f"targets/{description} does not say {said!r} once")
+        kind = description.rsplit(".", 1)[1]
+        (boundary / f"rules.{kind}").write_text(source.replace(said, instead) if said else source)
+        driver.write_text(f'(module boundary.check)\n(import "boundary.{kind}" :as facts)\n')
+        result = subprocess.run([coil, "check", str(driver)], cwd=boundary,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if diagnostic is None:
+            if result.returncode != 0:
+                fail(f"a copy of targets/{description} was rejected:\n{result.stdout[-3000:]}")
+        elif result.returncode == 0 or diagnostic not in result.stdout:
+            fail(f"a machine's description was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}")
+    print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler")
@@ -175,6 +215,7 @@ def main() -> int:
     (work / "out").mkdir()
     check_library_boundary(coil, work)
     check_translate_boundary(coil, work)
+    check_machine_boundary(coil, work)
 
     def build(name: str, *, backend: str | None = None, level: int = 1) -> Path:
         exe = work / (name if backend is None else f"{name}-{backend}-O{level}")
