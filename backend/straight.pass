@@ -1,0 +1,503 @@
+# Neighbours in memory written from like work, done as lanes of one vector.
+#
+# Where neighbouring words are written one after another, and what is written to each is made
+# the same way of neighbouring words, of one value for all, or of constants, all of it is done
+# at once: one read, one instruction for each step, and one write. What is made together is a
+# group: a node for each lane. A group is looked at once, for itself and then for each of its
+# operands, and first only asked what it takes; what it saves is the nodes nobody else wants.
+#
+# What a machine can do to a vector, and what that takes, is in its simd.pass, as for the loops
+# done several rounds at a time (vectors.pass).
+pass in unit
+use cfg as cfg
+use forward as forward
+use windows as windows
+use vectors as vectors
+use simd as simd
+import target as isa
+
+tally straightened: Int
+column line-of: Node -> Int              # of an access: which chain of them it is in, from 1,
+column line-at: Node -> Int              # and where in it
+state lines: Int
+state line: [Node]                       # the chain in hand, the first first
+
+state each-lane: [Node]                      # the lanes of all groups, those of one after another
+state g-from: [Int]                      # for each group where its lanes begin,
+state g-many: [Int]                      # how many there are,
+state g-class: [Int]                     # and of what size they are (simd.pass)
+state g-does: [Int]                      # what it is, as below,
+state g-op: [Int]                        # the operation, or by how much it shifts,
+state g-x: [Int]                         # and the groups it is made of
+state g-y: [Int]
+state g-made: [Node]                     # its vector, once made
+column led-by: Node -> Int               # 1 + the last group this is the first lane of
+state groups-from: Int                    # the groups from here on are only asked after
+state failing: Bool
+state taken-up: Int                      # what the vectors take, in halves of an instruction
+column not-wanted: Node -> Int                # == `tries`: nobody wants it once this is done
+column wanted-as-is: Node -> Int                # == `tries`: wanted as it is
+state tries: Int
+
+fn DOES-SAME() -> Int = 1                # one value in every lane
+fn DOES-PACK() -> Int = 2                # made of what is there one by one
+fn DOES-LOAD() -> Int = 3
+fn DOES-ONE() -> Int = 4
+fn DOES-TWO() -> Int = 5
+fn DOES-SHIFT() -> Int = 6
+
+fn DOES-CONSTS() -> Int = 7              # a constant in each
+
+fn DEEPEST() -> Int = 12
+fn MOST-GROUPS() -> Int = 64
+fn FARTHEST() -> Int = 64                # an access moves past no more than so many
+
+fn access?(n: Node) -> Bool = (n is LOAD or n is STORE) and n.payload == 0
+fn value-of(m: Node) -> Node = if m is STORE then m.in(2) else m
+fn size-in(m: Node) -> Int = value-of(m).bits / 8
+fn fused?(n: Node) -> Bool =
+  contract and n is FMUL and n.uses == 1 and (any u in users(n): u is FADD or u is FSUB)
+
+# ---------------------------------------------------------------- what may change places
+
+# Whether store `s` and a later access `m` may.
+fn swap?(s: Node, m: Node) -> Bool =
+  forward.apart?(s.in(1), size-in(s), m.in(1), value-of(m)) or (m is LOAD and forward.kinds-apart?(s, m))
+
+# Whether the accesses `g-from[g]` on, of one chain, may all be read where the first of them is,
+# or else where the last is.
+fn upwards?(from: Int, many: Int, to: Node) -> Bool {
+  for i in 0..many {
+    var c = each-lane[from + i]
+    let l = c
+    while c != to {
+      c = c.in(0)
+      if c is STORE and not swap?(c, l) { return false }
+    }
+  }
+  true
+}
+
+fn downwards?(from: Int, many: Int, last: Node) -> Bool {
+  var c = last
+  let first = earliest(from, many)
+  while c != first {
+    c = c.in(0)
+    if c is STORE {
+      for i in 0..many {
+        let l = each-lane[from + i]
+        if l.line-at < c.line-at and not forward.apart?(c.in(1), size-in(c), l.in(1), l) { return false }
+      }
+    }
+  }
+  true
+}
+
+fn earliest(from: Int, many: Int) -> Node {
+  var first = each-lane[from]
+  for i in 1..many { if each-lane[from + i].line-at < first.line-at { first = each-lane[from + i] } }
+  first
+}
+
+fn latest(from: Int, many: Int) -> Node {
+  var last = each-lane[from]
+  for i in 1..many { if each-lane[from + i].line-at > last.line-at { last = each-lane[from + i] } }
+  last
+}
+
+fn next-to?(a: Node, b: Node, by: Int) -> Bool =
+  forward.base(a) == forward.base(b) and forward.offset(b) - forward.offset(a) == by
+
+fn together?(from: Int, many: Int) -> Bool {
+  let l = each-lane[from]
+  if not access?(l) or l.line-of == 0 { return false }
+  for i in 1..many {
+    let m = each-lane[from + i]
+    if not access?(m) or m.type != l.type or m.line-of != l.line-of or not next-to?(l.in(1), m.in(1), i * size-in(l)) { return false }
+  }
+  let first = earliest(from, many)
+  let last = latest(from, many)
+  last.line-at - first.line-at <= FARTHEST() and (upwards?(from, many, first) or downwards?(from, many, last))
+}
+
+# ---------------------------------------------------------------- groups
+
+# What lane `n` is, seen as a number of so many bits.
+fn lane-of(n: Node, c: Int) -> Node = if n.float then n else vectors.low-of(n, c)
+
+fn holds?(n: Node, c: Int) -> Bool = if n.float then n.bits == 8 << c else (n.bits >= 8 << c and n.bits <= 64)
+
+fn operation(n: Node) -> Int {
+  if n.float { return vectors.float-op(n) }
+  if n is ADD { return simd.ADDS() }
+  if n is SUB { return simd.SUBS() }
+  if n is MUL { return simd.MULS() }
+  if n is AND { return simd.ANDS() }
+  if n is OR { return simd.ORS() }
+  if n is XOR { return simd.XORS() }
+  -1
+}
+
+fn either-way?(n: Node) -> Bool = n is FADD or n is FMUL or n is ADD or n is MUL or n is AND or n is OR or n is XOR
+
+# How well `b` goes in lane `i` beside `a` in lane 0.
+fn suits(a: Node, b: Node, i: Int) -> Int {
+  if a == b { return 3 }
+  if a.op != b.op or a.type != b.type { return 0 }
+  if a is LOAD { return if next-to?(a.in(1), b.in(1), i * size-in(a)) then 4 else 1 }
+  2
+}
+
+fn new-group(many: Int, c: Int, does: Int, op: Int) -> Int {
+  let g = g-from.len
+  g-from.push(each-lane.len - many)
+  g-many.push(many)
+  g-class.push(c)
+  g-does.push(does)
+  g-op.push(op)
+  g-x.push(-1)
+  g-y.push(-1)
+  g-made.push(none)
+  each-lane[each-lane.len - many].led-by = g + 1
+  g
+}
+
+fn equal?(a: Int, b: Int, many: Int) -> Bool {
+  for i in 0..many { if each-lane[a + i] != each-lane[b + i] { return false } }
+  true
+}
+
+fn same?(from: Int, many: Int) -> Bool {
+  for i in 1..many { if each-lane[from + i] != each-lane[from] { return false } }
+  true
+}
+
+fn alike?(from: Int, many: Int) -> Bool {
+  let n = each-lane[from]
+  for i in 1..many {
+    let m = each-lane[from + i]
+    if m.op != n.op or m.type != n.type or m.payload != n.payload or m.arity != n.arity { return false }
+  }
+  true
+}
+
+fn fused-all?(from: Int, many: Int) -> Bool {
+  for i in 0..many { if not fused?(each-lane[from + i]) { return false } }
+  true
+}
+
+fn shifts-alike?(from: Int, many: Int, c: Int) -> Bool {
+  let by = each-lane[from].in(1)
+  if not (by is CONST) or by.payload >= word(8 << c) { return false }
+  for i in 1..many { if each-lane[from + i].in(1) != by { return false } }
+  true
+}
+
+# Whether the operands of `b`, in lane `i`, go better with those of `a` the other way round.
+fn crossed?(a: Node, b: Node, i: Int) -> Bool =
+  either-way?(a) and a != b and
+    suits(a.in(0), b.in(0), i) + suits(a.in(1), b.in(1), i) < suits(a.in(0), b.in(1), i) + suits(a.in(1), b.in(0), i)
+
+fn takes(halves: Int) { taken-up = taken-up + halves }
+
+fn fails() -> Int {
+  failing = true
+  0
+}
+
+# The group of the last `many` lanes noted, of size `c`.
+fn group(many: Int, c: Int, deep: Int, for-product: Bool) -> Int {
+  if failing { return 0 }
+  let from = each-lane.len - many
+  for i in 0..many {
+    if not holds?(each-lane[from + i], c) { return fails() }
+    each-lane[from + i] = lane-of(each-lane[from + i], c)
+  }
+  let n = each-lane[from]
+  let known = n.led-by - 1
+  if known >= 0 and known < g-from.len and (known >= groups-from or g-made[known] != none) and g-many[known] == many and g-class[known] == c and equal?(g-from[known], from, many) { return known }
+  if g-from.len - groups-from >= MOST-GROUPS() { return fails() }
+  if same?(from, many) {
+    takes(if for-product and n.float and not (n is CONST) then 0 else if n.float or n is CONST then 2 else 4)
+    return new-group(many, c, DOES-SAME(), 0)
+  }
+  if (all i in 0..many: each-lane[from + i] is CONST) {
+    takes(4)
+    return new-group(many, c, DOES-CONSTS(), 0)
+  }
+  if n is LOAD and n.bits == 8 << c and together?(from, many) {
+    takes(1)
+    return new-group(many, c, DOES-LOAD(), 0)
+  }
+  if deep > 0 and alike?(from, many) {
+    let op = operation(n)
+    if op >= 0 and simd.price(op, c) >= 0 {
+      let g = new-group(many, c, if n.arity == 1 then DOES-ONE() else DOES-TWO(), op)
+      let all-fused = fused-all?(from, many)
+      takes(if all-fused then 0 else 2 * simd.price(op, c))
+      for i in 0..many { each-lane.push(each-lane[from + i].in(if crossed?(n, each-lane[from + i], i) then 1 else 0)) }
+      let x = group(many, c, deep - 1, n is FMUL)
+      if failing { return 0 }
+      g-x[g] = x
+      if n.arity == 2 {
+        for i in 0..many { each-lane.push(each-lane[from + i].in(if crossed?(n, each-lane[from + i], i) then 0 else 1)) }
+        let y = group(many, c, deep - 1, n is FMUL)
+        if failing { return 0 }
+        g-y[g] = y
+      }
+      return g
+    }
+    if (n is SHL or n is SHR or n is SAR) and shifts-alike?(from, many, c) and (n is SHL or n.bits == 8 << c) {
+      let op = if n is SHL then simd.SHLS() else if n is SHR then simd.SHRS() else simd.SARS()
+      if simd.price(op, c) < 0 { return fails() }
+      let g = new-group(many, c, DOES-SHIFT(), op)
+      takes(2)
+      for i in 0..many { each-lane.push(each-lane[from + i].in(0)) }
+      let x = group(many, c, deep - 1, false)
+      if failing { return 0 }
+      g-x[g] = x
+      return g
+    }
+    if (n is SITOF) and n.in(0).bits == 8 << c and n.in(0).type != ir.T-BOOL {
+      let g = new-group(many, c, DOES-ONE(), simd.FROMS())
+      takes(2)
+      for i in 0..many { each-lane.push(each-lane[from + i].in(0)) }
+      let x = group(many, c, deep - 1, false)
+      if failing { return 0 }
+      g-x[g] = x
+      return g
+    }
+  }
+  # One by one.
+  if many == 2 and c == 3 { takes(if n.float then 2 else 6) }
+  else if many == 2 and c == 2 and n.float { takes(6) }
+  else { return fails() }
+  new-group(many, c, DOES-PACK(), 0)
+}
+
+# ---------------------------------------------------------------- what it saves
+
+fn costs(n: Node) -> Int =
+  if n is CONST or fused?(n) then 0
+  else if n is LOAD or n is STORE then (if size-in(n) >= 4 then 1 else 2)
+  else if n is FDIV or n is FSQRT then 4 else 2
+
+# Whether nobody wants `n` but who is going.
+fn leaves?(n: Node, deep: Int) -> Bool {
+  if n.wanted-as-is == tries { return false }
+  var seen = 0
+  for e in edges(n) {
+    let u = edge-user(e)
+    seen = seen + 1
+    if seen > 12 { return false }
+    if n is LOAD and edge-slot(e) == 0 and cfg.control?(u) { }
+    else if u.not-wanted == tries { }
+    else if deep > 0 and (u is TRUNC or u is SEXT or u is ZEXT or u is AND) and leaves?(u, deep - 1) { }
+    else { return false }
+  }
+  true
+}
+
+fn saves() -> Int {
+  var saved = 0
+  for g in groups-from..g-from.len {
+    if g-does[g] == DOES-SAME() or g-does[g] == DOES-PACK() {
+      for i in 0..g-many[g] { each-lane[g-from[g] + i].wanted-as-is = tries }
+    }
+  }
+  var more = true
+  while more {
+    more = false
+    for g in groups-from..g-from.len {
+      for i in 0..g-many[g] {
+        let n = each-lane[g-from[g] + i]
+        if n.not-wanted != tries and leaves?(n, 2) {
+          n.not-wanted = tries
+          saved = saved + costs(n)
+          more = true
+        }
+      }
+    }
+  }
+  saved
+}
+
+# ---------------------------------------------------------------- making it
+
+fn bits-in(n: Node, c: Int) -> Word = if c == 3 then n.payload else n.payload & ((word(1) << word(8 << c)) - word(1))
+
+fn eight-bytes(from: Int, many: Int, c: Int, at: Int) -> Node {
+  var k = word(0)
+  let each = 8 >> c
+  for i in 0..each { k = k | (bits-in(each-lane[from + (at + i) % many], c) << word(i * (8 << c))) }
+  ir.make-const!(mut graph, ir.T-F64, k)
+}
+
+fn make(g: Int) -> Node {
+  if g-made[g] != none { return g-made[g] }
+  let from = g-from[g]
+  let many = g-many[g]
+  let c = g-class[g]
+  let does = g-does[g]
+  let n = each-lane[from]
+  var v: Node = none
+  if does == DOES-SAME() {
+    v = if n is CONST then ir.vsplat64!(mut graph, eight-bytes(from, 1, c, 0)) else vectors.spread(n, c)
+  } else if does == DOES-CONSTS() {
+    v = ir.vpack64!(mut graph, eight-bytes(from, many, c, 0), eight-bytes(from, many, c, if many << c == 16 then 8 >> c else 0))
+  } else if does == DOES-LOAD() {
+    let first = earliest(from, many)
+    let at = if upwards?(from, many, first) then first else latest(from, many)
+    let l = ir.load-node!(mut graph, if many << c == 16 then ir.T-V128 else ir.T-F64, word(0), at.in(0), n.in(1))
+    grow-nodes()
+    set-input(at, 0, l)
+    v = if many << c == 16 then l else ir.vany64!(mut graph, l)
+  } else if does == DOES-PACK() {
+    let a = n
+    let b = each-lane[from + 1]
+    v = if c == 2 then ir.vziplo32!(mut graph, ir.vsplat32!(mut graph, a), ir.vsplat32!(mut graph, b))
+        else ir.vpack64!(mut graph, as-float(a), as-float(b))
+  } else if does == DOES-ONE() { v = simd.one(g-op[g], c, make(g-x[g])) }
+  else if does == DOES-TWO() {
+    let x = make(g-x[g])
+    v = simd.two(g-op[g], c, x, make(g-y[g]))
+  } else { v = simd.shift(g-op[g], c, int(n.in(1).payload), make(g-x[g])) }
+  grow-nodes()
+  g-made[g] = v
+  v
+}
+
+fn as-float(n: Node) -> Node = if n.float then n else ir.bitcast!(mut graph, ir.T-F64, n)
+
+# ---------------------------------------------------------------- writes of neighbours
+
+state in-a-row: [Node]                     # writes of one neighbour after another, the lowest first
+
+# The write of what lies `by` bytes after what `s` writes.
+fn beyond(s: Node, by: Int) -> Node {
+  for far in 1..(FARTHEST() + 1) {
+    let a = s.line-at + far
+    let b = s.line-at - far
+    if a < line.len and goes-with?(s, line[a], by) { return line[a] }
+    if b >= 0 and goes-with?(s, line[b], by) { return line[b] }
+  }
+  none
+}
+
+fn goes-with?(s: Node, t: Node, by: Int) -> Bool =
+  not t.dead and t is STORE and t.in(2).type == s.in(2).type and next-to?(s.in(1), t.in(1), by)
+
+# Whether the writes `at` on, so many, may all wait for the last of them.
+fn sinks?(at: Int, many: Int, last: Node) -> Bool {
+  for i in 0..many {
+    let s = in-a-row[at + i]
+    if last.line-at - s.line-at > FARTHEST() or kind-of(s) != kind-of(last) { return false }
+    var c = last
+    while c != s {
+      if not (any k in 0..many: in-a-row[at + k] == c) and not swap?(s, c) { return false }
+      c = c.in(0)
+    }
+  }
+  true
+}
+
+# Why some are left: 1 they cannot be written together, 2 they are not made alike, 3 it would
+# take as long.
+fn not-done(at: Int, many: Int, why: Int) -> Bool {
+  if tracing { print("; straight: {} writes from {} are left as they are: {}", many, int(in-a-row[at]), why) }
+  false
+}
+
+fn attempt(at: Int, many: Int, c: Int) -> Bool {
+  var last = in-a-row[at]
+  for i in 1..many { if in-a-row[at + i].line-at > last.line-at { last = in-a-row[at + i] } }
+  if not sinks?(at, many, last) { return not-done(at, many, 1) }
+  tries = tries + 1
+  failing = false
+  taken-up = 1
+  groups-from = g-from.len
+  for i in 0..many {
+    in-a-row[at + i].not-wanted = tries
+    each-lane.push(in-a-row[at + i].in(2))
+  }
+  let g = group(many, c, DEEPEST(), false)
+  if failing { return not-done(at, many, 2) }
+  if saves() + many * costs(last) - taken-up < 2 { return not-done(at, many, 3) }
+  from(last)
+  let v = make(g)
+  let to = in-a-row[at].in(1)
+  set-input(last, 1, to)
+  set-input(last, 2, if many << c == 16 then v else ir.bitcast!(mut graph, ir.T-F64, ir.vlow64!(mut graph, v)))
+  grow-nodes()
+  for i in 0..many { if in-a-row[at + i] != last { forward.unwrite(in-a-row[at + i]) } }
+  from(none)
+  straightened = straightened + 1
+  true
+}
+
+fn runs(s: Node) {
+  let size = size-in(s)
+  let c = vectors.class-of(8 * size)
+  if beyond(s, 0 - size) != none { return }
+  in-a-row.clear()
+  var t = s
+  while t != none and in-a-row.len < 256 {
+    in-a-row.push(t)
+    t = beyond(t, size)
+  }
+  var at = 0
+  while at < in-a-row.len {
+    var by = 1
+    for half in 0..2 {
+      let many = (16 >> half) >> c
+      if by == 1 and many > 1 and at + many <= in-a-row.len and attempt(at, many, c) { by = many }
+    }
+    at = at + by
+  }
+}
+
+# The accesses up to `last`, one after another.
+fn take-line(last: Node) {
+  lines = lines + 1
+  line.clear()
+  g-from.clear()
+  g-many.clear()
+  g-class.clear()
+  g-does.clear()
+  g-op.clear()
+  g-x.clear()
+  g-y.clear()
+  g-made.clear()
+  each-lane.clear()
+  groups-from = 0
+  var back: [Node] = []
+  var writes = 0
+  var c = last
+  while access?(c) {
+    back.push(c)
+    if c is STORE { writes = writes + 1 }
+    c = c.in(0)
+  }
+  if writes < 2 { return }
+  for i in 0..back.len {
+    let m = back[back.len - 1 - i]
+    m.line-of = lines
+    m.line-at = i
+    line.push(m)
+  }
+  for i in 0..line.len {
+    let s = line[i]
+    if not s.dead and s is STORE and size-in(s) <= 8 and s.in(2).type != ir.T-BOOL { runs(s) }
+  }
+}
+
+fn any?() -> Bool = straightened > 0
+
+fn run() {
+  if debugging or not simd.ready?() or isa.LITTLE-ENDIAN == 0 or not cfg.on?(37) { return }
+  let upto = Node.count
+  for i in 0..upto {
+    let n: Node = id(i)
+    if not n.dead and access?(n) and n is STORE and (all u in users(n): not (access?(u) and u.in(0) == n)) { take-line(n) }
+  }
+}
