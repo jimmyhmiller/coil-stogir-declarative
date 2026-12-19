@@ -42,6 +42,7 @@ column vec64: Node -> Int
 
 column goes-seen: Node -> Int            # == `loop-serial`: how much more each round is known,
 column goes-by: Node -> Int              # and is this
+state amid: Bool                         # groups are begun from where the loop was left, not before it
 tally begins: Int                       # how many times something was about to begin
 column begun-seen: Node -> Int           # == `begins`: what it is in the first round was made,
 column begun-as: Node -> Node               # and is this
@@ -70,10 +71,14 @@ column bringing: Node -> Int                # == `loop-serial`: one of those, wh
 column as-choice: Node -> Node           # a phi in the body as a choice by what was tested
 column as-choice-seen: Node -> Int
 state loose: [Node]                      # what was made to say that
+state searching: Bool                    # the loop may be left from its middle (searches.pass):
+state exits: [Node]                      # the ways it is, in their order,
+state late-loads: Bool                   # and whether anything is read after one of those
 state facts-upto: Int                    # what is known is known of the nodes before this one
 state counts: Node                       # how many rounds there are
 state down: Bool                         # the lanes are in the order of memory, the other way round from the rounds
-state first-group: Node                  # the head of the loop of groups
+state first-group: Node                  # the head of the loop of groups; none where one group is done alone
+state rounds-past: Node                  # rounds done before the first group, none if there are none
 state group-index: Node                  # rounds before the group in hand
 state term-node: [Node]                  # an address taken apart: each term,
 state term-times: [Int]                  # how many times it is in it,
@@ -251,7 +256,7 @@ fn at-first(n: Node) -> Node {
   if n.begun-seen == begins { return n.begun-as }
   if cfg.control?(n) { panic("vectors: something read in a loop is wanted before it") }
   var x = n
-  if loops.of-loop?(n) { x = n.in(1) }
+  if loops.of-loop?(n) { x = if amid then n else n.in(1) }
   else {
     var new: [Node] = []
     for i in inputs(n) { new.push(at-first(i)) }
@@ -492,13 +497,17 @@ fn counted(p: Node, c: Int) -> Int {
     return at
   }
   let each = if down then 0 - by else by
-  let start = if down then windows.plus(wide(at-first(p)), by * (abreast - 1)) else wide(at-first(p))
-  let first = simd.two(simd.ADDS(), c, spread(start, c), steps(c, each, 0))
-  let now = ir.phi!(mut graph, ir.T-V128, first-group, 2)
-  let next = simd.two(simd.ADDS(), c, now, spread(windows.constant(by * abreast), c))
-  grow-nodes()
-  set-input(now, 1, first)
-  set-input(now, 2, next)
+  var start = if down then windows.plus(wide(at-first(p)), by * (abreast - 1)) else wide(at-first(p))
+  if rounds-past != none { start = ir.add!(mut graph, ir.T-PTR, start, ir.mul!(mut graph, ir.T-PTR, rounds-past, windows.constant(by))) }
+  var now = simd.two(simd.ADDS(), c, spread(start, c), steps(c, each, 0))
+  if first-group != none {
+    let first = now
+    now = ir.phi!(mut graph, ir.T-V128, first-group, 2)
+    let next = simd.two(simd.ADDS(), c, now, spread(windows.constant(by * abreast), c))
+    grow-nodes()
+    set-input(now, 1, first)
+    set-input(now, 2, next)
+  }
   vecs.push(now)
   for k in 1..many(c) { vecs.push(simd.two(simd.ADDS(), c, now, spread(windows.constant(each * k * (16 >> c)), c))) }
   at
@@ -907,6 +916,7 @@ fn survey(h: Block, whole: Bool) -> Bool {
         if (if c is STORE then c.in(2) else c).bits < 8 or (if c is STORE then c.in(2) else c).bits > 64 { return false }
         # Only what happens in every round is done for a whole group.
         if whole and not always?(b) { return false }
+        if exits.len > 0 { late-loads = true }
         c.touched-at = memory-nodes.len
         memory-nodes.push(c)
         count = count + 1
@@ -915,7 +925,10 @@ fn survey(h: Block, whole: Bool) -> Bool {
       if c != none {
         if not (c is IF) { return false }
         if b == h { if b.succs.len != 2 or inside?(b.succs[0]) == inside?(b.succs[1]) { return false } }
-        else if not inside?(b.succs[0]) or not inside?(b.succs[1]) { return false }
+        else if not inside?(b.succs[0]) or not inside?(b.succs[1]) {
+          if not searching or b.succs.len != 2 or inside?(b.succs[0]) == inside?(b.succs[1]) or not always?(b) { return false }
+          exits.push(if inside?(b.succs[0]) then b.succs[1].head else b.succs[0].head)
+        }
       } else if b == h { return false }
     }
   }
@@ -1566,6 +1579,8 @@ fn take-up(hn: Node, whole: Bool, steps: Bool) -> Bool {
   begins = begins + 1
   spans.clear()
   ones.clear()
+  exits.clear()
+  late-loads = false
   supposing = steps
   memory-nodes.clear()
   held.clear()
@@ -1733,6 +1748,13 @@ fn enter(h: Block, least: Int, size: Int) -> Node {
   n
 }
 
+# What is as it was `at-first` is from here on looked for again, but for what was read.
+fn begin-anew() {
+  let was = begins
+  begins = begins + 1
+  for l in held { if l.begun-seen == was { l.begun-seen = begins } }
+}
+
 # How many of the rounds there are whole groups of `size` do.
 fn in-groups(size: Int) -> Node = ir.and!(mut graph, ir.T-PTR, counts, windows.constant(0 - size))
 
@@ -1811,7 +1833,7 @@ fn after(p: Node, n: Node) -> Node {
   for i in 0..bringers.len { if bringers[i] == p { return lefts[i] } }
   var far = ir.mul!(mut graph, ir.T-PTR, n, windows.constant(goes(p)))
   if p.bits < 64 { far = ir.trunc!(mut graph, p.type, far) } else if p.type != ir.T-PTR { far = ir.bitcast!(mut graph, p.type, far) }
-  let x = ir.add!(mut graph, p.type, p.in(1), far)
+  let x = ir.add!(mut graph, p.type, if amid then p else p.in(1), far)
   let next = p.in(2)
   if next is AND { ir.and!(mut graph, p.type, x, next.in(1)) }
   else if next is SEXT { ir.sext!(mut graph, p.type, ir.trunc!(mut graph, next.in(0).type, x)) }
@@ -1870,9 +1892,7 @@ fn build(h: Block) {
     set-input(done, 2, n)
     counts = ir.sub!(mut graph, ir.T-PTR, counts, done)
     # What is left begins anew, but for what was read before any of it.
-    let was = begins
-    begins = begins + 1
-    for l in held { if l.begun-seen == was { l.begun-seen = begins } }
+    begin-anew()
     abreast = small
     forget()
     let some = ir.if!(mut graph, between, ir.ule!(mut graph, windows.constant(abreast), counts))
@@ -1924,12 +1944,19 @@ fn any?() -> Bool = vectored > 0
 # Whether loop `h` is one of groups, or does what one leaves.
 fn made?(h: Node) -> Bool = any n in of-groups: n == h
 
+fn leaves-early?(h: Block) -> Bool {
+  searching = true
+  let yes = take-up(h.head, true, false) and exits.len > 0
+  searching = false
+  yes
+}
+
 # Whether there is a loop that may be one to do so, as far as is seen without the facts.
 fn likely?() -> Bool {
   hopeful.clear()
   for b in order {
     if b.head is LOOP and b.loop-blocks.len > 1 and not again?(b.head) {
-      if take-up(b.head, false, true) { hopeful.push(b.head) } else { not-again.push(b.head) }
+      if take-up(b.head, false, true) or leaves-early?(b) { hopeful.push(b.head) } else { not-again.push(b.head) }
     }
   }
   hopeful.len > 0
