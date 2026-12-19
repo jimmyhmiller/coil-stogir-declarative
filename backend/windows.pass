@@ -286,3 +286,158 @@ fn filter(h: Node) {
   from(none)
   filtered = filtered + 1
 }
+
+# A fixed row of independent sliding dot products. A prior pass may
+# already carry some partial sums in phis, leaving the others in memory.
+# Validate the entire chain before keeping all the sums in registers.
+state lag-stores: [Node]
+state lag-previous: [Node]
+state lag-sums: [Node]
+state lag-updates: [Node]
+tally correlations: Int
+
+fn sample?(read: Node, index: Node, off: Int) -> Bool {
+  if not (read is LOAD and read.type == ir.T-F32 and read.payload == 0) { return false }
+  if near-element(read.in(1), index) != off { return false }
+  if window-source == none { window-source = element-base }
+  window-source == element-base
+}
+
+fn dot-store?(store: Node, h: Node, index: Node, lag: Int) -> Bool {
+  let sum = store.in(2)
+  if not (sum is FADD and sum.type == ir.T-F64) { return false }
+  let prod = sum.in(0)
+  let prev = sum.in(1)
+  if not (prod is FMUL and prod.in(0) is FEXT and prod.in(1) is FEXT) { return false }
+  let x = prod.in(0).in(0)
+  let y = prod.in(1).in(0)
+  if not sample?(x, index, 0) or not sample?(y, index, 0 - lag * 4) { return false }
+  var control = store.in(0)
+  if prev is PHI and prev.in(0) == h and prev.arity == 3 and prev.in(2) == sum {
+    lag-previous.push(prev)
+  } else if prev is LOAD and prev.payload == 0 and prev.in(1) == store.in(1) and prev == control {
+    control = prev.in(0)
+    lag-previous.push(none)
+  } else { return false }
+  let before = if lag == 0 then h else lag-stores[lag-stores.len - lag]
+  control == y and (x == y or y.in(0) == x) and x.in(0) == before
+}
+
+fn correlate(h: Node) {
+  if h.arity != 2 or not (h.in(1) is TRUE and h.in(1).in(0) is IF) { return }
+  let branch = h.in(1).in(0)
+  let test = branch.in(1)
+  if not (branch.in(0) is STORE and (test is LT or test is ULT)) { return }
+  let limit = test.in(1)
+  let step = test.in(0)
+  if not (step is ADD and step.in(1) is CONST and step.in(1).payload == 1) or not uniform?(limit, 3) { return }
+  let index = step.in(0)
+  if not (index is PHI and index.type == ir.T-PTR and index.in(0) == h and index.arity == 3 and
+          index.in(1) is CONST and index.in(1).payload <= word(256) and index.in(2) == step) { return }
+  lag-stores.clear()
+  lag-previous.clear()
+  lag-sums.clear()
+  lag-updates.clear()
+  window-source = none
+  var c = branch.in(0)
+  while c != h {
+    if not (c is STORE and c.payload == 0 and c.in(2) is FADD) or lag-stores.len == 16 { return }
+    lag-stores.push(c)
+    c = c.in(0)
+    for i in 0..3 { if c is LOAD { c = c.in(0) } }
+  }
+  let size = lag-stores.len
+  if size < 4 or size % 2 != 0 { return }
+  let out = lag-stores[size - 1].in(1)
+  let base = forward.base(out)
+  let initial = forward.offset(out)
+  if not fixed?(base) or initial < -4096 or initial > 4096 { return }
+  var uses = 2
+  for i in 0..size {
+    let s = lag-stores[size - i - 1]
+    if forward.base(s.in(1)) != base or forward.offset(s.in(1)) != initial + 8 * i { return }
+    if not dot-store?(s, h, index, i) { return }
+    if lag-previous[i] != none { uses = uses + 1 }
+  }
+  if h.uses != uses { return }
+
+  # The fast loop processes all but the last sample. The original
+  # loop still defines every live-out, even when a sum escapes.
+  from(branch.in(0))
+  let first = int(index.in(1).payload)
+  let stop = plus(limit, -1)
+  let length = ir.ule!(mut graph, plus(limit, 0 - first - 2), constant(2147483645 - first))
+  let begin = plus(window-source, (first - size + 1) * 4)
+  let src = plus(window-source, first * 4)
+  let end = ir.add!(mut graph, ir.T-PTR, window-source, ir.shl!(mut graph, ir.T-PTR, stop, constant(2)))
+  let disjoint = apart(out, constant(8 * size), begin, ir.sub!(mut graph, ir.T-PTR, end, begin))
+  let guard = ir.if!(mut graph, h.in(0), both(length, disjoint))
+  let start = ir.true!(mut graph, guard)
+  let skip = ir.false!(mut graph, guard)
+  var entry = start
+  let head = ir.loop!(mut graph, 2)
+  let ptr = ir.phi!(mut graph, ir.T-PTR, head, 2)
+  var starts: [Node] = []
+  for i in 0..size {
+    if lag-previous[i] == none {
+      entry = ir.load-node!(mut graph, ir.T-F64, word(0), entry, plus(out, i * 8))
+      starts.push(entry)
+    } else { starts.push(lag-previous[i].in(1)) }
+  }
+  # Adjacent lags visit adjacent floats in descending order. Keep
+  # the lanes reversed throughout. Each sum still sees every product
+  # in precisely its original order, with no horizontal reassociation.
+  for i in 0..(size / 2) {
+    let init = ir.vpack64!(mut graph, starts[2 * i + 1], starts[2 * i])
+    let sum = ir.phi!(mut graph, ir.T-V128, head, 2)
+    grow-nodes()
+    set-input(sum, 1, init)
+    lag-sums.push(sum)
+  }
+  var control = ir.load-node!(mut graph, ir.T-F32, word(0), head, ptr)
+  let current = ir.vsplat64!(mut graph, ir.fext!(mut graph, ir.T-F64, control))
+  for i in 0..lag-sums.len {
+    control = ir.load-node!(mut graph, ir.T-F64, word(0), control, plus(ptr, -4 - 8 * i))
+    let prod = ir.vfmul64!(mut graph, current, ir.vfext2!(mut graph, control))
+    let updated = ir.vfadd64!(mut graph, prod, lag-sums[i])
+    lag-updates.push(updated)
+    grow-nodes()
+    set-input(lag-sums[i], 2, updated)
+  }
+  let next = plus(ptr, 4)
+  let back = ir.if!(mut graph, control, ir.ne!(mut graph, next, end))
+  let again = ir.true!(mut graph, back)
+  var done = ir.false!(mut graph, back)
+  for i in 0..lag-sums.len {
+    let value = ir.vswap64!(mut graph, lag-updates[i])
+    done = ir.store-node!(mut graph, word(0), done, plus(out, 16 * i), value)
+  }
+  let tail = ir.region!(mut graph, 2)
+  let resume = ir.phi!(mut graph, ir.T-PTR, tail, 2)
+  grow-nodes()
+  set-input(head, 0, entry)
+  set-input(head, 1, again)
+  set-input(ptr, 1, src)
+  set-input(ptr, 2, next)
+  set-input(tail, 0, skip)
+  set-input(tail, 1, done)
+  set-input(resume, 1, index.in(1))
+  set-input(resume, 2, stop)
+  set-input(h, 0, tail)
+  set-input(index, 1, resume)
+  for i in 0..size {
+    let old = lag-previous[i]
+    if old != none {
+      let v = lag-updates[i / 2]
+      let bits = if i % 2 == 0 then ir.vhigh64!(mut graph, v) else ir.vlow64!(mut graph, v)
+      let result = ir.bitcast!(mut graph, ir.T-F64, bits)
+      let join = ir.phi!(mut graph, ir.T-F64, tail, 2)
+      grow-nodes()
+      set-input(join, 1, old.in(1))
+      set-input(join, 2, result)
+      set-input(old, 1, join)
+    }
+  }
+  from(none)
+  correlations = correlations + 1
+}
