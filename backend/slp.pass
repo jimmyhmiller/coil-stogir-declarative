@@ -7,12 +7,10 @@ use cfg as cfg
 use forward as forward
 use windows as windows
 use reductions as reductions
-use elementwise as elementwise
 use vectors as vectors
 
 tally pairs: Int
 tally packed-local: Bool
-tally sums-packed: Int
 tally headers: [Node]
 setting no-loop-simd: Bool
 setting no-slp: Bool
@@ -157,159 +155,9 @@ fn run() {
   }
 }
 
-# Sum a stream of zero-extended 32-bit loads into a 64-bit accumulator.
-# The original loop runs for the final partial or full group, so no change
-# to its exit or to the zero-trip case is needed.
 fn step?(x: Node, loop: Node, by: Int) -> Bool =
   x is PHI and x.arity == 3 and x.in(0) == loop and x.type == ir.T-PTR and
   x.in(2) is ADD and x.in(2).in(0) == x and x.in(2).in(1) is CONST and x.in(2).in(1).payload == word(by)
-
-# A loop unrolled four at a time commonly feeds its rounded bound
-# into a phi at the start of its scalar tail. Avoid adding another
-# vector loop for the remaining zero to three iterations.
-fn remainder?(start: Node, limit: Node) -> Bool {
-  if not (start is PHI) { return false }
-  for i in 1..start.arity {
-    let x = start.in(i)
-    if x is AND and x.in(0) == limit and x.in(1) is CONST and x.in(1).payload == word(0 - 4) { return true }
-  }
-  false
-}
-
-# Strength reduction may have turned i < n into a pointer end test
-# after an entry check of 0 < n. Require the exact original base and
-# scale, so a different initial index or comparison cannot be mistaken
-# for a count of words.
-fn indexed?(lo: Node, hi: Node, end: Node, base: Node) -> Bool {
-  if not (lo is CONST and lo.payload == 0 and end is NE) { return false }
-  let stop = end.in(1)
-  if not (stop is ADD and stop.in(0) == base) { return false }
-  let offset = stop.in(1)
-  offset is SHL and offset.in(0) == hi and offset.in(1) is CONST and offset.in(1).payload == 2
-}
-
-fn stream(h: Node) {
-  if h.arity != 2 or (h.uses != 4 and h.uses != 3) or not (h.in(0) is TRUE) or not (h.in(1) is TRUE) { return }
-  let first = h.in(0).in(0)
-  let last = h.in(1).in(0)
-  if not (first is IF) or not (last is IF) { return }
-  let begin = first.in(1)
-  let end = last.in(1)
-  # The first test must check the starting value against the same
-  # bound that the back edge checks after the step.
-  if not (end is NE or end is ULT) or not (end.in(0) is ADD) { return }
-  # The entry test 0 < n can already have become n != 0. It
-  # distinguishes a countdown only if the latch also tests against
-  # zero. A pointer latch instead tests against base + (n << 2).
-  let nonzero = begin is NE and begin.in(1) is CONST and begin.in(1).payload == 0
-  let down = nonzero and end is NE and end.in(1) == begin.in(1)
-  if not (begin is ULT or down or nonzero) { return }
-  let lo = if nonzero and not down then begin.in(1) else begin.in(0)
-  let hi = if nonzero and not down then begin.in(0) else begin.in(1)
-  let tested = end.in(0).in(0)
-  if not step?(tested, h, if down then 0 - 1 else if h.uses == 3 then 4 else 1) { return }
-  let indexed = h.uses == 3 and indexed?(lo, hi, end, tested.in(1))
-  if not indexed {
-    if not down and not (end is ULT) { return }
-    if hi != end.in(1) or tested.in(1) != lo { return }
-  }
-  if hi.type != ir.T-PTR or tested.in(2) != end.in(0) { return }
-  let read = last.in(0)
-  if not plain?(read) or read.in(0) != h or read.type != ir.T-U32 or read.uses != 2 { return }
-  let base = read.in(1)
-  if not step?(base, h, 4) { return }
-  let bytes = tested == base
-  if bytes and h.uses != 3 { return }
-  if not bytes and h.uses != 4 { return }
-  let first-value = if indexed then tested.in(1) else lo
-  let limit = if indexed then end.in(1) else hi
-  if not down and not bytes and remainder?(first-value, limit) { return }
-  if first-value is CONST and limit is CONST {
-    let span = if down then first-value.payload else limit.payload - first-value.payload
-    if span <= word(if bytes then 16 else 4) { return }
-  }
-  var acc: Node = none
-  for x in users(h) { if x is PHI and x != base and x != tested { acc = x } }
-  if acc == none or acc.type != ir.T-PTR or acc.arity != 3 or not (acc.in(2) is ADD) { return }
-  let sum = acc.in(2)
-  let term = if sum.in(0) == acc then sum.in(1) else if sum.in(1) == acc then sum.in(0) else none
-  if term == none or not (term is ZEXT and term.in(0) == read) { return }
-  from(read)
-  let p = base.in(1)
-  let start = acc.in(1)
-  # The entry guard proves a positive distance. Use the same units
-  # as the comparison, including for end pointers between elements.
-  let zero = ir.make-const!(mut graph, ir.T-PTR, word(0))
-  let starts-zero = first-value is CONST and first-value.payload == 0
-  let distance = if down then first-value else if starts-zero then limit
-                 else ir.sub!(mut graph, ir.T-PTR, limit, first-value)
-  # With native pairwise widening, four independent accumulators
-  # cover a cache line. SSE2 can load two words directly into the
-  # low half of each vector, avoiding a copy and a high-half shuffle.
-  # Leave at least one scalar trip for the final test and decrement.
-  let wide = isa.SIMD-PAIRS != 0
-  let pairs = not wide and isa.PACKED-DOUBLES != 0
-  let group = if wide then 64 else if pairs then 32 else 16
-  let m = ir.sub!(mut graph, ir.T-PTR, distance, ir.make-const!(mut graph, ir.T-PTR, word(1)))
-  let mask = ir.make-const!(mut graph, ir.T-PTR, word(if bytes then 0 - group else 0 - group / 4))
-  let count = ir.and!(mut graph, ir.T-PTR, m, mask)
-  let advance = if bytes then count else ir.shl!(mut graph, ir.T-PTR, count, ir.make-const!(mut graph, ir.T-PTR, word(2)))
-  let stop = ir.add!(mut graph, ir.T-PTR, p, advance)
-  let resume = if bytes then stop else if down then ir.sub!(mut graph, ir.T-PTR, first-value, count)
-               else if starts-zero then count else ir.add!(mut graph, ir.T-PTR, first-value, count)
-  let guard = ir.if!(mut graph, h.in(0), ir.ne!(mut graph, count, zero))
-  let head = ir.loop!(mut graph, 2)
-  let ptr = ir.phi!(mut graph, ir.T-PTR, head, 2)
-  let clear = ir.make-const!(mut graph, ir.T-V128, word(0))
-  var reads = head
-  var sums: [Node] = []
-  var updates: [Node] = []
-  for i in 0..(if wide or pairs then 4 else 2) {
-    let acc = ir.phi!(mut graph, ir.T-V128, head, 2)
-    sums.push(acc)
-    if i == 0 or wide or pairs {
-      let stride = if pairs then 8 else 16
-      let addr = if i == 0 then ptr else ir.add!(mut graph, ir.T-PTR, ptr, ir.make-const!(mut graph, ir.T-PTR, word(stride * i)))
-      reads = ir.load-node!(mut graph, if pairs then ir.T-F64 else ir.T-V128, word(0), reads, addr)
-    }
-    let term = if wide then ir.vpairsum32!(mut graph, reads)
-               else if pairs then ir.vziplo32!(mut graph, ir.vsplat64!(mut graph, reads), clear)
-               else if i == 0 then ir.vziplo32!(mut graph, reads, clear) else ir.vziphi32!(mut graph, reads, clear)
-    updates.push(ir.vadd64!(mut graph, acc, term))
-  }
-  let next = ir.add!(mut graph, ir.T-PTR, ptr, ir.make-const!(mut graph, ir.T-PTR, word(group)))
-  let test = ir.if!(mut graph, reads, ir.ne!(mut graph, next, stop))
-  let first-pair = ir.vadd64!(mut graph, updates[0], updates[1])
-  let packed = if wide or pairs then ir.vadd64!(mut graph, first-pair, ir.vadd64!(mut graph, updates[2], updates[3])) else first-pair
-  let low = ir.bitcast!(mut graph, ir.T-PTR, ir.vlow64!(mut graph, packed))
-  let high = ir.bitcast!(mut graph, ir.T-PTR, ir.vhigh64!(mut graph, packed))
-  let total = ir.add!(mut graph, ir.T-PTR, start, ir.add!(mut graph, ir.T-PTR, low, high))
-  let tail = ir.region!(mut graph, 2)
-  let value = ir.phi!(mut graph, ir.T-PTR, tail, 2)
-  let enter = ir.true!(mut graph, guard)
-  let skip = ir.false!(mut graph, guard)
-  let again = ir.true!(mut graph, test)
-  let done = ir.false!(mut graph, test)
-  grow-nodes()
-  set-input(head, 0, enter)
-  set-input(head, 1, again)
-  set-input(ptr, 1, p)
-  set-input(ptr, 2, next)
-  for i in 0..sums.len {
-    set-input(sums[i], 1, clear)
-    set-input(sums[i], 2, updates[i])
-  }
-  set-input(tail, 0, skip)
-  set-input(tail, 1, done)
-  set-input(value, 1, start)
-  set-input(value, 2, total)
-  set-input(h, 0, tail)
-  if not bytes { set-input(tested, 1, resume) }
-  set-input(base, 1, stop)
-  set-input(acc, 1, value)
-  from(none)
-  sums-packed = sums-packed + 1
-}
 
 # In a single block whose only effects are the load and store, any
 # other load and any phi outside the header are invariant. Follow
@@ -726,10 +574,7 @@ fn sums() {
       if not no-loop-simd and not h.dead {
         saturating(h)
         windows.filter(h)
-        windows.correlate(h)
         reductions.run(h)
-        elementwise.run(h)
-        stream(h)
       }
     }
   }
