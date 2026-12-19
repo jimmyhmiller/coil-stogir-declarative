@@ -178,6 +178,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("x64/x64.abi", "", "", None),
         ("x64/x64.abi", "indirect-result argument returned\n", "", "say how a function is told where to write its result"),
         ("x64/x64.abi", "argument returned", "nowhere", "the target has no register nowhere"),
+        ("x64/x64.abi", "unkept r12 r13 r14 r15 rdi rsi\n", "", "say where a function that keeps no registers has its integer arguments"),
         ("a64/macho.layout", "", "", None),
         ("a64/macho.layout", "exports final\n", "", "say what becomes of exported definitions"),
         ("a64/macho.layout", "exports final", "exports sometimes", "exports are final or interposable"),
