@@ -1,0 +1,248 @@
+;;; Call and branch profiles. Symbol and value numbers are meaningful only
+;;; within an exact pre-optimization unit. Never persist process addresses.
+(module native-backend.policy-profile)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.primitive" :as prim)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :as str)
+(import "coil.fs" :as fs)
+(import "coil.math" :use [max])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.asm" :as asm)
+(import "native.buf" :as buf)
+(import "native-backend.policy-read" :as read)
+(import "native-backend.rt.policy" :as p)
+
+(const DIRECT 1)
+(const INDIRECT 2)
+(const BRANCH 3)
+(const HEADER "stogir-profile 1")
+(const MAX-COUNT 92233720368547758)
+
+(defstruct Target [(symbol i64) (count i64)])
+(defstruct Site
+  [(key i64) (kind i64) (total i64) (yes i64)
+   (by-name (HashMap i64 i64)) (targets (ArrayList Target))])
+(defstruct Unit [(index (HashMap i64 (ptr Site))) (sites (ArrayList (ptr Site)))])
+(defstruct Database
+  [(a (dyn Allocator)) (units (HashMap i64 (ptr Unit))) (paths (ArrayList String))
+   (rows i64)])
+
+(defn database [(a (dyn Allocator))] (-> Database)
+  (Database :a a :units (HashMap::new [i64 (ptr Unit)] a) :paths (ArrayList::new [String] a) :rows 0))
+
+(defn find-unit [(db (ptr Database)) (id i64)] (-> (ptr Unit))
+  (match (get (.units db) id)
+    (None [] (prim/cast (ptr Unit) 0))
+    (Some [u] u)))
+
+(defn find-site [(u (ptr Unit)) (key i64)] (-> (ptr Site))
+  (if (= (prim/cast u64 u) 0) (prim/cast (ptr Site) 0)
+      (match (get (.index u) key)
+        (None [] (prim/cast (ptr Site) 0))
+        (Some [s] s))))
+
+(defn site-key [(caller i64) (value i64)] (-> i64)
+  (| (<< caller 32) value))
+
+(defn site! [(db (ptr Database)) (id i64) (key i64) (kind i64)] (-> (ptr Site))
+  (let [a (.a db)
+        u (match (get (.units db) id)
+            (Some [old] old)
+            (None []
+              (let [new (box! a Unit (Unit :index (HashMap::new [i64 (ptr Site)] a)
+                                          :sites (ArrayList::new [(ptr Site)] a)))]
+                (insert! (mut (.units db)) id new)
+                new)))]
+    (match (get (.index u) key)
+      (Some [s] s)
+      (None []
+        (let [s (box! a Site (Site :key key :kind kind :total 0 :yes 0
+                                    :by-name (HashMap::new [i64 i64] a)
+                                    :targets (ArrayList::new [Target] a)))]
+          (insert! (mut (.index u)) key s)
+          (push! (mut (.sites u)) s)
+          s)))))
+
+;;; A record is unit, caller, value, kind, outcome, count. Zero denotes a
+;;; non-local or unknown callback. It contributes to the denominator only.
+(defn record! [(db (ptr Database)) (row (slice i64))] (-> String)
+  (let [id (get row 0) caller (get row 1) v (get row 2) kind (get row 3)
+        outcome (get row 4) n (get row 5)]
+    (cond
+      (or (= id 0) (> caller 0x3fffffff) (> v 0xffffffff) (< kind DIRECT) (> kind BRANCH)
+          (> outcome 0x40000000) (and (= kind DIRECT) (!= outcome 0))
+          (and (= kind BRANCH) (> outcome 1)) (= n 0)) "invalid site, kind, outcome or count"
+      (>= (.rows db) 2000000) "too many profile records"
+      :else
+        (let [s (site! db id (site-key caller v) kind)]
+          (cond
+            (!= (.kind s) kind) "conflicting site kinds"
+            (> n (- MAX-COUNT (.total s))) "profile count overflow"
+            :else
+              (do
+                (set! (.rows db) (+ (.rows db) 1))
+                (set! (.total s) (+ (.total s) n))
+                (when (and (= kind BRANCH) (= outcome 1)) (set! (.yes s) (+ (.yes s) n)))
+                (when (and (= kind INDIRECT) (> outcome 0))
+                  (let [symbol (- outcome 1)]
+                    (match (get (.by-name s) symbol)
+                      (Some [index]
+                        (let [entry (elem (mut (.targets s)) index)]
+                          (set! (.count entry) (+ (.count entry) n))))
+                      (None []
+                        (do (insert! (mut (.by-name s)) symbol (len (.targets s)))
+                            (push! (mut (.targets s)) (Target :symbol symbol :count n)))))))
+                ""))))))
+
+(defn parse! [(db (ptr Database)) (path String) (text String)] (-> String)
+  (block :done
+    (let [a (.a db) (mut line) 0 (mut finished) false (mut rows) 0
+          (mut values) (ArrayList::new [i64] a)]
+      (for [raw (split text "\n")]
+        (set! line (+ line 1))
+        (let [body (trim raw)]
+          (cond
+            (= line 1)
+              (unless (= body HEADER)
+                (return-from :done (str/format a "{}: expected '{}' header" path HEADER)))
+            (= body "") (do)
+            finished (return-from :done (str/format a "{}:{}: data after profile footer" path line))
+            (starts-with? body "end ")
+              (do (unless (= (read/natural (sub body 4 (len body))) rows)
+                    (return-from :done (str/format a "{}:{}: incorrect profile record count" path line)))
+                  (set! finished true))
+            :else
+              (do
+                (clear! (mut values))
+                (for [word (split body " ")]
+                  (let [n (read/natural word)]
+                    (when (or (< n 0) (>= (len values) 6))
+                      (return-from :done (str/format a "{}:{}: invalid profile record" path line)))
+                    (push! (mut values) n)))
+                (when (!= (len values) 6)
+                  (return-from :done (str/format a "{}:{}: incomplete profile record" path line)))
+                (let [why (record! db (slice values))]
+                  (when (!= why "") (return-from :done (str/format a "{}:{}: {}" path line why))))
+                (set! rows (+ rows 1))))))
+      (unless finished (return-from :done (str/format a "{}: incomplete profile, missing footer" path)))
+      (push! (mut (.paths db)) path)
+      "")))
+
+(defn read! [(db (ptr Database)) (file String)] (-> String)
+  (match (fs/read-text (.a db) file)
+    (Err [_] (str/format (.a db) "cannot read profile '{}'" file))
+    (Ok [text] (parse! db file text))))
+
+;;; A structural fingerprint, independent of addresses, thread order and
+;;; optimization choices made after lowering. Include the calling convention,
+;;; local symbol identities, control edges, operand order and ABI flags.
+(defn mix [(h u64) (x i64)] (-> u64)
+  (prim/imul (prim/ixor h (prim/cast u64 x)) 0x100000001b3))
+
+(defn string-hash [(seed u64) (text String)] (-> u64)
+  (let [(mut h) (mix seed (len text))]
+    (for [b (bytes text)] (set! h (mix h (cast i64 b))))
+    (load h)))
+
+(defn identity [(arch String) (ta (ptr asm/Asm)) (level i32)
+                (functions (ArrayList (ptr cir/Func))) (order (ArrayList u32))] (-> i64)
+  (let [(mut h) (string-hash (: 0xcbf29ce484222325 u64) arch)]
+    (set! h (mix h (p/truth (.aapcs64 ta))))
+    (set! h (mix h (cast i64 level)))
+    (set! h (mix h (cast i64 (asm/sym-count ta))))
+    (for [i (range 0 (cast i64 (asm/sym-count ta)))]
+      (let [s (asm/sym-at ta (cast u32 i))]
+        (set! h (string-hash h (.name s)))
+        (set! h (mix h (cast i64 (.binding s))))
+        (set! h (mix h (p/truth (.interposable s))))
+        (set! h (mix h (p/truth (.replaceable s))))))
+    (for [id order]
+      (let [sym (cast i64 id) f (get functions sym)]
+        (set! h (mix h sym))
+        (set! h (mix h (len (.values f))))
+        (for [x (.values f)]
+          (set! h (mix h (cast i64 (.op x))))
+          (set! h (mix h (cast i64 (.ty x))))
+          (set! h (mix h (cast i64 (.flags x))))
+          (set! h (mix h (cast i64 (.aux x))))
+          (set! h (mix h (cast i64 (.nops x))))
+          (set! h (mix h (cast i64 (.opb x))))
+          (set! h (mix h (.imm x)))
+          (set! h (mix h (.imm2 x))))
+        (for [v (.insts f)] (set! h (mix h (cast i64 v))))
+        (for [v (.operands f)] (set! h (mix h (cast i64 v))))
+        (for [v (.argflags f)] (set! h (mix h (cast i64 v))))
+        (for [v (.arg-flags f)] (set! h (mix h (cast i64 v))))
+        (for [v (.params f)] (set! h (mix h (cast i64 v))))
+        (for [v (.edge-args f)] (set! h (mix h (cast i64 v))))
+        (for [v (.case-values f)] (set! h (mix h (prim/cast i64 v))))
+        (for [v (.bytes f)] (set! h (mix h (cast i64 v))))
+        (for [e (.edges f)]
+          (set! h (mix h (cast i64 (.from e))))
+          (set! h (mix h (cast i64 (.to e))))
+          (set! h (mix h (cast i64 (.arg-count e)))))))
+    (max 1 (cast i64 (& h (: 0x7fffffffffffffff u64))))))
+
+(defn site-kind [(x (ptr cir/Value))] (-> i64)
+  (let [op (cast i64 (.op x))]
+    (cond (= op cop/OP-CONDBR) BRANCH
+          (= op cop/OP-CALL) (if (< (.imm x) 0) INDIRECT DIRECT)
+          :else 0)))
+
+(defn defined? [(functions (ArrayList (ptr cir/Func))) (sym i64)] (-> bool)
+  (and (>= sym 0) (< sym (len functions)) (!= (prim/cast u64 (get functions sym)) 0)))
+
+(defn validate [(unit (ptr Unit)) (functions (ArrayList (ptr cir/Func)))] (-> String)
+  (block :done
+    (for [s (.sites unit)]
+      (let [sym (>> (.key s) 32) v (& (.key s) 0xffffffff)]
+        (unless (and (defined? functions sym)
+                     (< v (len (.values (get functions sym))))
+                     (= (.kind s) (site-kind (cir/val (get functions sym) (cast u32 v)))))
+          (return-from :done "profile site does not match this translation unit"))
+        (for [t (.targets s)]
+          (unless (defined? functions (.symbol t))
+            (return-from :done "profile target does not name a function in this unit")))))
+    ""))
+
+;;; Training instrumentation uses ordinary CIR call ABI words. Descriptors
+;;; contain only emitted local functions, so the profile cannot keep a dead
+;;; definition alive or create an unresolved reference to an inline-only body.
+(defstruct Training [(unit i64) (record u32) (descriptor u32) (path String)])
+(const RECORD "__stogir_record_v1")
+(const DESCRIPTOR "__stogir_unit_v1")
+
+(defn training! [(ta (ptr asm/Asm)) (unit i64) (path String)] (-> Training)
+  (Training :unit unit :record (asm/sym-add-undef! ta RECORD (: 1 u8))
+            :descriptor (asm/sym-add-undef! ta DESCRIPTOR (: 0 u8)) :path path))
+
+(defn local? [(ta (ptr asm/Asm)) (id i64)] (-> bool)
+  (and (>= id 0) (< id (cast i64 (asm/sym-count ta)))
+       (let [s (asm/sym-at ta (cast u32 id))]
+         (and (= (.binding s) (: 0 u8)) (not (.interposable s)) (not (.replaceable s))))))
+
+(defn descriptor! [(ta (ptr asm/Asm)) (t Training) (functions (ArrayList (ptr cir/Func)))
+                   (a (dyn Allocator))] (-> void)
+  (let [(mut syms) (ArrayList::new [u32] a)
+        (mut data) (buf/Buf::new)]
+    (for [i (range 0 (len functions))]
+      (when (and (defined? functions i) (local? ta i)
+                 (= (.sect (asm/sym-at ta (cast u32 i))) asm/SEC-TEXT)
+                 (> (.size (asm/sym-at ta (cast u32 i))) 0))
+        (push! (mut syms) (cast u32 i))))
+    (buf/emit64! (mut data) (cast u64 (.unit t)))
+    (buf/emit64! (mut data) (cast u64 (len syms)))
+    (for [id syms]
+      (buf/emit64! (mut data) (cast u64 id))
+      (buf/emit64! (mut data) (: 0 u64)))
+    (for [b (bytes (.path t))] (buf/emit8! (mut data) b))
+    (buf/emit8! (mut data) (: 0 u8))
+    (let [section asm/SEC-DATA-CONST off (asm/sect-append! ta section (.data data) (.len data) 8)]
+      (asm/sym-def! ta (.descriptor t) section off (.len data))
+      (for [i (range 0 (len syms))]
+        (asm/reloc! ta section (+ off (+ 24 (* i 16))) (get syms i) asm/R-ABS64 0)))
+    (buf/buf-free! (mut data))
+    (free! (mut syms))))
