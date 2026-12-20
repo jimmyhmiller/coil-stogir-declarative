@@ -281,6 +281,10 @@ must support the instructions and memory/table widths present in the file.
 | `bulk-memory`, `nontrapping-fptoint`, `sign-ext` | Available by default. Disabling selects equivalent loops, range checks or shifts. |
 | `atomics` | Off by default. Enable for shared memory. Shared object linking requires bulk memory. Alternatively promise private memory with `.single-thread = true`, which permits private lowering. |
 
+With `-bulk-memory` the copy and fill loops check the full ranges before
+writing, including the starting address of an empty range. The check
+uses the current page count, so memory growth takes effect immediately.
+
 O0 keeps distinct locals. O1 reuses typed locals and fuses adjacent
 stores and reads into `local.tee`. Short whole-word by-value arguments use
 overlap-safe loads and stores. O2 and O3 also fold scalar expressions,
