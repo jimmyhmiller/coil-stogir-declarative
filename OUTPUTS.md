@@ -321,6 +321,9 @@ loads and stores. O2 and O3 also fold scalar expressions, eliminate
 dead computations, emit single-use trees on the operand stack and inline
 small scalar functions. The budget includes nested callees, with a depth
 limit of three at O2 and four at O3. O3 also accepts larger bodies.
+An expanded scalar function can make a conditional choice between two
+values supplied to a common return block. A typed Wasm `if` evaluates
+only the chosen arm, including any potentially trapping loads.
 In private memory, passing a pointer twice can expose identical loads
 inside the same expanded basic block. Reuse requires the same address
 local, extension, offset, type and load width, with no intervening store,

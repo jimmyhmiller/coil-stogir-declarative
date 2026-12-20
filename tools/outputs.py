@@ -425,6 +425,13 @@ def leaves():
                 predicate = wat.split("  (func $predicate ", 1)[1].split("\n  )", 1)[0]
                 require("i64.gt_s" in predicate and "extend" not in predicate and "i64.and" not in predicate,
                         "expanded comparison should stay in i32 through a boolean test")
+            for mode in range(4):
+                body = wat.split("  (func $guard_" + str(mode) + " ", 1)[1].split("\n  )", 1)[0]
+                if level >= 2 and mode != 3:
+                    ty = "i32" if mode == 2 else "i64"
+                    require(f"if (result {ty})" in body, f"missing conditional expansion {mode} O{level}")
+                else:
+                    require(f"call $choose_{mode}" in body, f"unexpected conditional expansion {mode} O{level}")
             for name in ("read", "twice", "offsets", "product", "difference", "assemble"):
                 require((f"call ${name}" in wat) == (level < 2), f"{name} expansion missed O{level}")
             require("call $write" in wat and "call $compare" in wat, "byval storage lost its identity")
