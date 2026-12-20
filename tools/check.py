@@ -44,6 +44,8 @@ COIL and run:
   - memory: ordering across barriers and temporary records selected by a branch;
   - pressure: test overlapping integer, floating-point and matrix operations
     with register limits and check that both targets benefit from retries;
+  - scheduled-notes: variable ranges must follow the reordered stores,
+    and adding them must leave the machine code unchanged;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
   - scale: quadruple the number of incoming branches or copies of one local
@@ -85,7 +87,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "choices", "pressure", "narrow", "far", "scale"]
+SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
