@@ -52,7 +52,7 @@
 ;;; CIR permits a word access of any size from one through eight bytes.
 ;;; Both native object targets are little-endian and their machine loads
 ;;; and stores use powers of two. Never round up an access to a packed
-;;; field. Keep the original value number, including for phi users.
+;;; field. Keep the original value number, including for edge arguments.
 (defn packed? [(f (ptr cir/Func)) (v i64)] (-> bool)
   (and (or (= (view/op f v) op/LOAD) (= (view/op f v) op/STORE))
        (let [n (& (view/imm2 f v) 255)] (!= (& n (- n 1)) 0))))
@@ -102,15 +102,36 @@
     (for [p (.params (.signature s))]
       (when (or (narrow? (.flags p)) (!= (& (.flags p) cir/AF-SRET) 0)) (return-from :found true)))
     (let [f (.body s)]
-      (for [v (range 0 (view/value-count f))]
-        (when (packed? f v) (return-from :found true))
-        (when (or (= (view/op f v) op/CALL) (= (view/op f v) op/TAILCALL))
-          (when (and (= (view/op f v) op/TAILCALL) (not (.tail-hint (mod/call-abi m s v))))
-            (return-from :found true))
-          (when (narrow? (.result-flags (mod/call-abi m s v))) (return-from :found true))
-          (for [i (range 0 (view/nops f v))]
-            (when (narrow? (view/operand-flags f v i)) (return-from :found true))))))
+      (for [k (range 0 (len (.insts f)))]
+        (let [v (view/inst f k)]
+          (when (packed? f v) (return-from :found true))
+          (when (or (= (view/op f v) op/CALL) (= (view/op f v) op/TAILCALL))
+            (when (and (= (view/op f v) op/TAILCALL) (not (.tail-hint (mod/call-abi m s v))))
+              (return-from :found true))
+            (when (narrow? (.result-flags (mod/call-abi m s v))) (return-from :found true))
+            (for [i (range 0 (view/nops f v))]
+              (when (narrow? (view/operand-flags f v i)) (return-from :found true)))))))
     false))
+
+;;; Rewrite only placed value operands. A pass can leave an unplaced
+;;; Value with an obsolete operand range or a retired callee number.
+(defn replace-inputs! [(e (ptr cir/Edits)) (v i64) (map (slice u32)) (own i64)] (-> void)
+  (let [f (.f e)]
+    (for [i (range 0 (view/nops f v))]
+      (let [k (+ (cast i64 (.opb (view/value f v))) i)
+            old (view/operand f v i) new (get map old)
+            x (if (= new (: 0 u32)) old (cast i64 new))]
+        (when (!= new (: 0 u32)) (set! (mut (.operands f)) k new))
+        (when (and (= (view/op f v) op/RET) (narrow? own))
+          (set! (mut (.operands f)) k (extend-result! e v x own)))))
+    ; A call result may be passed on either of two edges to the same
+    ; block. Its extension must reach every live argument position.
+    (for [t (range 0 (view/targets f v))]
+      (let [edge (cir/edge f (view/target-edge f v t))]
+        (for [i (range 0 (cast i64 (.arg-count edge)))]
+          (let [k (+ (cast i64 (.arg-begin edge)) i)
+                new (get map (view/target-arg f v t i))]
+            (when (!= new (: 0 u32)) (set! (mut (.edge-args f)) k new))))))))
 
 (defn adapt! [(m (ptr Module)) (s (ptr mod/Symbol)) (f (ptr cir/Func))] (-> void)
   (let [(mut edits) (cir/edits-new) e (cast (ptr cir/Edits) (mut edits))
@@ -125,32 +146,27 @@
         (when (narrow? flags)
           (let [attr (if (mod/signed? flags) cir/AF-SEXT cir/AF-ZEXT)]
             (set! (mut (.arg-flags f)) k (cast u32 (| flags attr)))))))
+    (for [b (range 0 (view/block-count f))]
+      (for [k (range (view/block-first f b) (view/block-end f b))]
+        (let [v (view/inst f k) o (view/op f v)]
+          (when (or (= o op/CALL) (= o op/TAILCALL))
+            (let [site (mod/call-abi m s v) flags (.result-flags site)]
+              (when (and (= o op/TAILCALL) (not (.tail-hint site)))
+                (let [action (view/value f v)]
+                  (set! (.imm2 action) (| (.imm2 action) graph/CALL-LAST))))
+              ; Unreachable, unterminated blocks can end in a call without
+              ; any following instruction or reachable result use.
+              (when (and (= o op/CALL) (narrow? flags) (< (+ k 1) (view/block-end f b)))
+                (set! (mut replacements) v (extend-result! e (view/inst f (+ k 1)) v flags))))
+            (for [i (range 0 (view/nops f v))]
+              (let [flags (view/operand-flags f v i)]
+                (when (and (narrow? flags) (mod/signed? flags))
+                  (set! (mut (.argflags f)) (+ (cast i64 (.opb (view/value f v))) i)
+                        (cast u32 (| flags cir/AF-SIGNED))))))))))
     (for [k (range 0 (len (.insts f)))]
-      (let [v (view/inst f k) o (view/op f v)]
-        (when (or (= o op/CALL) (= o op/TAILCALL))
-          (let [site (mod/call-abi m s v) flags (.result-flags site)]
-            (when (and (= o op/TAILCALL) (not (.tail-hint site)))
-              (let [action (view/value f v)]
-                (set! (.imm2 action) (| (.imm2 action) graph/CALL-LAST))))
-            (when (and (= o op/CALL) (narrow? flags))
-              (set! (mut replacements) v (extend-result! e (view/inst f (+ k 1)) v flags))))
-          (for [i (range 0 (view/nops f v))]
-            (let [flags (view/operand-flags f v i)]
-              (when (and (narrow? flags) (mod/signed? flags))
-                (set! (mut (.argflags f)) (+ (cast i64 (.opb (view/value f v))) i)
-                      (cast u32 (| flags cir/AF-SIGNED)))))))))
-    ; Rewrite only original value operands. Leave successor labels, phi
-    ; predecessor IDs and the new instructions' inputs alone.
-    (for [v (range 0 n)]
-      (for [i (range 0 (view/nops f v))]
-        (let [k (+ (cast i64 (.opb (view/value f v))) i)
-              old (view/operand f v i) new (if (< old n) (get replacements old) (: 0 u32))
-              x (if (= new (: 0 u32)) old (cast i64 new))]
-          (when (!= new (: 0 u32)) (set! (mut (.operands f)) k new))
-          (when (and (= (view/op f v) op/RET) (narrow? own))
-            (set! (mut (.operands f)) k (extend-result! e v x own))))))
-    (for [v (range 0 n)]
-      (when (packed? f v) (packed! e v)))
+      (let [v (view/inst f k)]
+        (replace-inputs! e v (slice replacements) own)
+        (when (packed? f v) (packed! e v))))
     (cir/place! e)))
 
 (defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (x64 bool)] (-> void)
