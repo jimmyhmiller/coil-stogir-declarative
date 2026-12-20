@@ -34,6 +34,25 @@ fn loop_with_back_edge() -> cir::Result<()> {
 }
 
 #[test]
+fn exact_accesses() -> cir::Result<()> {
+    let (mut f, [p, value]) = Builder::new("field", [I64, I64], I64)?;
+    f.store(p, value, 4)?;
+    f.access(7, 13, 0, 4, 3)?;
+    let v = f.load(I64, p, 4)?;
+    f.access(7, 13, 0, 4, 3)?;
+    f.ret(v)?;
+    let body = f.finish()?;
+    assert_eq!(body.to_cir().matches("access=(7, 13, 0, 4, 3)").count(), 2);
+    assert!(body.to_scir().contains(":access [7 13 0 4 3]"));
+    assert!(!body.compile()?.is_empty());
+
+    let (mut bad, [p]) = Builder::new("wrong", [I64], I64)?;
+    bad.load(I64, p, 4)?;
+    error(bad.access(7, 13, 0, 8, 3), "invalid memory access");
+    Ok(())
+}
+
+#[test]
 fn narrow_values_on_edges() -> cir::Result<()> {
     let (mut f, [x]) = Builder::new("wrap", [I64], I64)?;
     let (end, [value]) = f.block([I16])?;

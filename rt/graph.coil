@@ -108,6 +108,10 @@
 ;;; signature moves only those IDs. Def-use chains stay valid.
 (defstruct BlockSignature [(head i32) (base i64) (width i64) (stride i64)])
 
+;;; A producer's exact access class in one module. A graph-internal ID
+;;; is a one-based index into a table of these, never an alias result.
+(defstruct Access [(domain u32) (group u32) (path u32) (bytes u32) (grants u32)])
+
 ;;; The lists over nodes and over edges are longer than the graph: `count`
 ;;; nodes and `edge-count` edges are in use, and the rest is room to grow into,
 ;;; so that making a node is a few stores.
@@ -159,6 +163,10 @@
    ; The kind of what a load or store finds where it touches memory, 0 for anything: what
    ; was written as one kind is not read as another. Nodes past the end are of kind 0.
    (kinds (ArrayList u8))
+   ; Empty unless a producer gave a directional access certificate.
+   (accesses (ArrayList Access))
+   (access-slots (ArrayList u32))
+   (access-at (ArrayList u32))
    ; Which nodes the builder made for what it was told is seldom reached (see
    ; `cold-from!`); empty if it was told of nothing.
    (colds (ArrayList bool))
@@ -228,6 +236,9 @@
                   :literals (primitive/cast (ptr Literals) 0)
                   :origins (ArrayList::new [u32] a)
                   :kinds (ArrayList::new [u8] a)
+                  :accesses (ArrayList::new [Access] a)
+                  :access-slots (ArrayList::new [u32] a)
+                  :access-at (ArrayList::new [u32] a)
                   :colds (ArrayList::new [bool] a)
                   :said (said/none a)
                   :from 0
@@ -296,6 +307,9 @@
   (free! (mut (.quiet g)))
   (free! (mut (.origins g)))
   (free! (mut (.kinds g)))
+  (free! (mut (.accesses g)))
+  (free! (mut (.access-slots g)))
+  (free! (mut (.access-at g)))
   (free! (mut (.colds g)))
   (said/release! (mut (.said g)))
   (free! (mut (.addresses g)))
@@ -345,6 +359,9 @@
   (forget-promises! (mut g))
   (clear! (mut (.origins g)))
   (clear! (mut (.kinds g)))
+  (clear! (mut (.accesses g)))
+  (clear! (mut (.access-slots g)))
+  (clear! (mut (.access-at g)))
   (clear! (mut (.colds g)))
   (said/empty! (mut (.said g)))
   (clear! (mut (.marks g)))
@@ -831,6 +848,7 @@
       (set! (mut (.origins g)) (cast i64 c) (cast u32 place)))
     (when (cold? g n) (cold! (mut g) c))
     (keeps! (mut g) c (kept g n))
+    (set-access! (mut g) c (access-id g n))
     c))
 
 (defn copy! [(g (mut Graph)) (n i32)] (-> i32)
@@ -859,6 +877,57 @@
   (when (!= kind (kept g n))
     (while (<= (len (.kinds g)) (cast i64 n)) (push! (mut (.kinds g)) (: 0 u8)))
     (set! (mut (.kinds g)) (cast i64 n) (cast u8 kind))))
+
+;;; Resolve a module name once on admission to a graph, including
+;;; inlining. Copies within that graph share the resolved ID. Merging
+;;; or resizing memory operations must drop the original certificate.
+(defn access-id [(g Graph) (n i32)] (-> i64)
+  (if (< (cast i64 n) (len (.access-at g))) (cast i64 (get (.access-at g) (cast i64 n))) 0))
+
+(defn set-access! [(g (mut Graph)) (n i32) (id i64)] (-> void)
+  (when (or (!= id 0) (< (cast i64 n) (len (.access-at g))))
+    (let [need (- (+ (cast i64 n) 1) (len (.access-at g)))]
+      (when (> need 0) (extend-zeroed! (mut (.access-at g)) need))
+      (set! (mut (.access-at g)) (cast i64 n) (cast u32 id)))))
+
+(defn access-slot [(g Graph) (x Access)] (-> i64)
+  (let [mask (- (len (.access-slots g)) 1)
+        h (mix (mix (cast u64 (.domain x)) (cast u64 (.group x))) (cast u64 (.path x)))
+        (mut pos) (cast i64 (& h (cast u64 mask)))]
+    (block :found
+      (while (!= (get (.access-slots g) pos) 0)
+        (let [a (get (.accesses g) (- (cast i64 (get (.access-slots g) pos)) 1))]
+          (when (and (= (.domain a) (.domain x)) (= (.group a) (.group x)) (= (.path a) (.path x))
+                     (= (.bytes a) (.bytes x)) (= (.grants a) (.grants x)))
+            (return-from :found (load pos))))
+        (set! pos (& (+ pos 1) mask)))
+      (load pos))))
+
+(defn intern-access! [(g (mut Graph)) (n i32) (x Access)] (-> void)
+  (when (>= (* 2 (len (.accesses g))) (len (.access-slots g)))
+    (let [size (max 16 (* 2 (len (.access-slots g))))]
+      (clear! (mut (.access-slots g)))
+      (extend-zeroed! (mut (.access-slots g)) size)
+      (for [i (range 0 (len (.accesses g)))]
+        (let [pos (access-slot g (get (.accesses g) i))]
+          (set! (mut (.access-slots g)) pos (cast u32 (+ i 1)))))))
+  (let [pos (access-slot g x)]
+    (when (= (get (.access-slots g) pos) 0)
+      (push! (mut (.accesses g)) x)
+      (set! (mut (.access-slots g)) pos (cast u32 (len (.accesses g)))))
+    (set-access! (mut g) n (cast i64 (get (.access-slots g) pos)))))
+
+(defn copy-access! [(to (mut Graph)) (n i32) (from Graph) (x i32)] (-> void)
+  (let [id (access-id from x)]
+    (when (!= id 0) (intern-access! (mut to) n (get (.accesses from) (- id 1))))))
+
+;;; A certified writer cannot supply a certified reader from another
+;;; partition of the same domain. Only this direction is authorized.
+(defn cannot-supply? [(g Graph) (store i64) (reader i64)] (-> bool)
+  (and (!= store 0) (!= reader 0)
+       (let [s (get (.accesses g) (- store 1)) l (get (.accesses g) (- reader 1))]
+         (and (!= (& (.grants s) (: 2 u32)) 0) (!= (& (.grants l) (: 1 u32)) 0)
+              (= (.domain s) (.domain l)) (!= (.group s) (.group l))))))
 
 ;;; What is known of the routine a symbol is, beyond that it can be called:
 ;;; that it only reads the memory it is given and answers (READS); or that it

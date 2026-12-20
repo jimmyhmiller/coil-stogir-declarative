@@ -338,6 +338,20 @@ impl Builder {
         self.0.check()
     }
 
+    /// Certify the preceding ordinary load or store. Bit 0 covers reads,
+    /// bit 1 writes. See clients/README.md for the producer's obligations.
+    pub fn access(
+        &mut self,
+        domain: u32,
+        group: u32,
+        path: u32,
+        bytes: u32,
+        grants: u32,
+    ) -> Result<()> {
+        unsafe { ffi::cir_raw_access(self.0.ptr(), domain, group, path, bytes, grants) };
+        self.0.check()
+    }
+
     pub fn br(&mut self, dest: impl Into<Edge>) -> Result<()> {
         self.branch(Opcode::Br, NO_VALUE, &dest.into(), &[])
     }

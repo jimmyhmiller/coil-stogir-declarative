@@ -88,6 +88,13 @@ static inline CirValue cir_param(CirBuilder *f, CirBlock b, CirType ty) { return
 static inline void cir_at(CirBuilder *f, CirBlock b) { cir_raw_at(f, b); }
 static inline void cir_cold(CirBuilder *f, CirBlock b) { cir_raw_cold(f, b); }
 
+/* Certify the preceding ordinary load or store. Bit 0 covers reads,
+ * bit 1 writes. See clients/README.md for the producer's obligations. */
+static inline void cir_access(CirBuilder *f, uint32_t domain, uint32_t group, uint32_t path,
+                              uint32_t bytes, uint32_t grants) {
+    cir_raw_access(f, domain, group, path, bytes, grants);
+}
+
 /* Edge arguments live until the branch call returns. Use cir_to for no arguments. */
 static inline CirEdge cir_edge(CirBlock b, const CirValue *args, size_t n) {
     return (CirEdge){b, (CirValue *)args, (int64_t)n, 0};

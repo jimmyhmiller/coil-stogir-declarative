@@ -138,6 +138,21 @@ For more examples see the [C tests](../tests/cir-clients.c) and
 [Rust tests](rust/tests/builder.rs). They include loops, switches,
 several results, indirect calls and debugger metadata.
 
+## Memory certificates
+
+After an ordinary load or store call
+`cir_access(f, domain, group, path, bytes, grants)` in C or
+`f.access(domain, group, path, bytes, grants)?` in Rust. This attaches to
+the preceding instruction, including a store with no value handle.
+
+Use this only when you can guarantee the [access
+contract](../cir/README.md#optional-memory-certificates) for the whole
+module. A writer with grant bit 1 cannot supply any part of a reader
+with grant bit 0 in a different group of the same domain. Specify 1
+for reading, 2 for writing, or 3 for both. Omit it if uncertain.
+The builder checks placement, size and bounds. It cannot verify the
+source language's alias rules.
+
 ## Lifetimes and errors
 
 - A builder copies names and borrows input buffers just for the call.
