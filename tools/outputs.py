@@ -363,6 +363,12 @@ def target_models():
         ("aarch64-unknown-darwin", "darwinpcs", 8, "Mach-O arm64"),
         ("aarch64-apple-linux-gnu", "aapcs64", 8, "elf64-littleaarch64"),
         ("x86_64-unknown-linux-gnux32", "x32", 4, "elf32-x86-64"),
+        ("x86_64-unknown-linux-gnux32-elf", "x32", 4, "elf32-x86-64"),
+        ("x86_64-linux-muslx32-elf", "x32", 4, "elf32-x86-64"),
+        ("x86_64-windows-msvc-coff", "win64", 8, "COFF-x86-64"),
+        ("aarch64-windows-gnu-coff", "winarm64", 8, "COFF-ARM64"),
+        ("arm64_32-apple-watchos7", "darwinpcs", 4, "Mach-O arm64 (ILP32)"),
+        ("arm64e-apple-ios16", "darwinpcs", 8, "Mach-O arm64"),
     ):
         out = run(Path.cwd() / "output", triple, "auto", 0, "object", "model.o")
         require(f"backend=llvm abi={abi} pointer={size} " in out, f"{triple} selected {out}")

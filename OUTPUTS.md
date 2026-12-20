@@ -101,7 +101,12 @@ the request, `.backend` names the selected writer and `.llvm-major` is zero
 on the two in-process non-LLVM routes. `target/os-of` classifies the OS
 field of both `arch-vendor-os-env` and short `arch-os-env` triples. For
 example `aarch64-w64-mingw32` uses `winarm64` and `aarch64-apple-linux-gnu`
-uses `aapcs64`. A vendor by itself does not select a calling convention.
+uses `aapcs64`. Explicit object formats preserve the ABI, including
+`x86_64-linux-gnux32-elf` (`x32`, four-byte pointers) and
+`aarch64-windows-gnu-coff` (`winarm64`). Read the resolved pointer width
+even on a 64-bit architecture. Both Apple arm64e and arm64_32 use
+`darwinpcs`, with different pointer sizes. The generic `target-c` value
+means the producer must supply the platform's C argument classification.
 
 | Requested backend | Targets and selection | Output |
 | --- | --- | --- |
