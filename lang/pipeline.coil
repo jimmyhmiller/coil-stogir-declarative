@@ -1,6 +1,6 @@
 ;;; The `.pipeline` language: which steps make a compile, as named plans.
 ;;;
-;;;   plan quick   { cfg.build  schedule.build  select.run  alloc.run  emit.run }
+;;;   plan quick   { cfg.build  schedule.build  select.run  alloc.prepare  alloc.run  emit.run }
 ;;;   plan default { until-stable { simplify.run }  quick }
 ;;;
 ;;; A step is a function of a pass, a rewrite or another plan. `until-stable`
@@ -11,6 +11,18 @@
 ;;; group of steps with `when pass.predicate { ... }`. A plan is one function of the compile's
 ;;; state; nothing else is shared, so plans may run on as many threads as there
 ;;; are states.
+;;;
+;;; A late step can use an observation from the first run to try a second
+;;; order once. For example, after selection and liveness the native plan has
+;;;
+;;;   retry when pressure.candidate? { alloc.run emit.run }
+;;;     on emit.feedback with alloc.reorder minimize emit.price
+;;;
+;;; These steps and their hooks must leave the input graph unchanged. Only
+;;; the pass storage is private. With a positive or negative nonzero Int
+;;; observation the response gets the saved inputs and that Int. If it
+;;; returns true the group runs again. Lower cost wins and ties keep the
+;;; first result. No response is made to a zero observation.
 ;;;
 ;;; Each plan is also `NAME-timed`, which adds the nanoseconds each of its steps
 ;;; took to a list of totals, and `NAME-STEPS` names those steps. Time the
@@ -31,7 +43,7 @@
               (project project/Project)
               (names (ArrayList String))
               ; Whether every step of the list read last reports its changes.
-              (reports bool)])
+              (reports bool) (retries bool)])
 
 ;;; The steps repeated until none of them changes anything. `quiet*` counts the
 ;;; steps in a row that found nothing to change.
@@ -49,6 +61,93 @@
     (t/emit! (mut o) "))")
     (t/text-of (mut o))))
 
+(defstruct Step [(label String) (result String) (ready String) (call String)])
+
+;;; Resolve the pass, including columns used indirectly through other passes.
+;;; Only the response to feedback takes an argument, the observation itself.
+(defn step [(p (mut P)) (tok t/Tok) (feedback bool)] (-> Step)
+  (t/expect! (mut (.c p)) ".")
+  (let [name (.text tok)
+        function (t/name! (mut (.c p)) "a function")
+        label (t/cat3 name "." function)
+        (mut module) ""
+        (mut result) ""]
+    (for [f (.funcs (.d p))]
+      (when (and (= (.name f) function) (t/ends-with (.module f) (t/cat2 "." name)))
+        (when (if feedback
+                  (or (!= (len (.params f)) 1) (!= (.type (get (.params f) 0)) "Int"))
+                  (!= (len (.params f)) 0))
+          (t/die (mut (.c p)) tok (t/cat2 label (if feedback " must take one Int" " must take no arguments"))))
+        (set! module (.module f))
+        (set! result (.result f))))
+    (when (= module "") (t/die (mut (.c p)) tok (t/cat2 "no step " label)))
+    (when (< (t/index-of (.modules p) module) 0)
+      (push! (mut (.modules p)) module)
+      (push! (mut (.uses p)) (if (pass/ops-mode? (.d p)) (pass/no-columns)
+                                 (pass/columns-used (.project p) (.d p) module (mut (.known p))))))
+    (let [i (t/index-of (.modules p) module)
+          uses (get (.uses p) i)]
+      (Step :label label :result result
+            :ready (if (pass/no-columns? uses) "" (t/cat3 " (st/need! (mut cx) " (pass/columns-text uses) ")"))
+            :call (t/cat4 "(" (t/cat3 "m" (t/int-text i) "/")
+                          (if (pass/pass-module? (.d p) module) (pass/local-name function) function)
+                          (if feedback " (mut cx) observation*)" " (mut cx))"))))))
+
+(defn hook [(p (mut P)) (word String) (type String) (feedback bool)] (-> String)
+  (t/expect! (mut (.c p)) word)
+  (let [tok (t/advance! (mut (.c p)))
+        s (step (mut p) tok feedback)]
+    (when (!= (.result s) type)
+      (t/die (mut (.c p)) tok (t/cat3 (.label s) " must return " type)))
+    (t/cat4 "(do" (.ready s) (.call s) ")")))
+
+;;; A single retry of late passes on an immutable graph. Preserve their
+;;; private inputs only when eligible. The observation is zero for no work.
+;;; The response may decline, e.g. if no different order is legal. Keep all
+;;; rows, lists, counters and output of one run together, including on ties.
+;;; The timed plan uses the same slots for both executions.
+(defn retry [(p (mut P)) (timed bool)] (-> String)
+  ; The unit owns direct list fields. A list header inside a copied
+  ; element or record would still point at the first run's buffer.
+  (unless (.retries p)
+    (for [r (.records (.d p))]
+      (for [f (.fields r)]
+        (when (pass/list-type? (.type f))
+          (t/die (mut (.c p)) (t/peek (mut (.c p))) "retry requires records of plain values"))))
+    (for [f (.cells (.d p))]
+      (when (and (pass/list-type? (.type f)) (pass/list-type? (pass/element-type (.type f))))
+        (t/die (mut (.c p)) (t/peek (mut (.c p))) "retry requires lists of plain values"))))
+  (set! (.retries p) true)
+  (let [eligible (hook (mut p) "when" "Bool" false)
+        body (do (t/expect! (mut (.c p)) "{") (steps (mut p) false timed))
+        observation (hook (mut p) "on" "Int" false)
+        respond (hook (mut p) "with" "Bool" true)
+        score (hook (mut p) "minimize" "Int" false)
+        (mut o) (t/out-new)]
+    (t/line! (mut o) (t/cat3 " (let [retry* " eligible " (mut keep*) false"))
+    (t/line! (mut o) "        other* (if retry* (save! (mut cx)) (primitive/cast (ptr st/State) 0))]")
+    (t/line! (mut o) body)
+    (t/line! (mut o) (t/cat3 "   (when retry* (let [observation* " observation "]"))
+    (t/line! (mut o) (t/cat3 "     (when (!= observation* 0) (let [first* " score "]"))
+    (t/line! (mut o) (t/cat2 "       (let [cx other*] (when " respond))
+    (t/line! (mut o) body)
+    (t/line! (mut o) (t/cat3 "         (set! keep* (< " score " first*))))))"))
+    (t/line! (mut o) "     (finish! (mut cx) other* keep*))))")
+    (t/text-of (mut o))))
+
+(defn retry-support! [(o (mut t/Out)) (d pass/Decls)] (-> void)
+  (t/line! (mut o) "(import \"coil.alloc\" :as alloc)")
+  (t/line! (mut o) "(import \"coil.mem\" :as mem)")
+  (t/line! (mut o) "(import \"native-backend.rt.lists\" :as lists)")
+  (t/line! (mut o) "(defn save! [(source (mut st/State))] (-> (ptr st/State))")
+  (t/line! (mut o) "  (let [cx (alloc/unwrap-ptr [st/State] (alloc/create [st/State] (.alc source)))]")
+  (t/line! (mut o) "    (mem/copy [st/State] cx source 1)")
+  (pass/owned-lists! (mut o) d "lists/detach!" "lists/detach-keys!")
+  (t/line! (mut o) "    cx))")
+  (t/line! (mut o) "(defn finish! [(cx (mut st/State)) (other (ptr st/State)) (keep bool)] (-> void)")
+  (t/line! (mut o) "  (if keep (do (st/release! (mut cx)) (mem/copy [st/State] cx other 1) (do)) (st/release! other))")
+  (t/line! (mut o) "  (alloc/destroy [st/State] (.alc cx) other) (do))"))
+
 ;;; The steps up to `}`, as Coil, one text for each. `counted` wraps each step
 ;;; so that what it changed is added to `changed*`.
 (defn step-list [(p (mut P)) (counted bool) (timed bool)] (-> (ArrayList String))
@@ -59,11 +158,14 @@
             tok (t/advance! (mut (.c p)))
             name (.text tok)
             plan (t/index-of (.plans p) name)
-            (mut label) name
-            (mut ready) ""]
-        (when (and guard (or (= name "until-stable") (= name "start-over") (>= plan 0)))
+            (mut label) name]
+        (when (and guard (or (= name "retry") (= name "until-stable") (= name "start-over") (>= plan 0)))
           (t/die (mut (.c p)) tok "a guard must be a boolean pass function"))
         (cond
+          (= name "retry")
+            (do (when (or counted (pass/ops-mode? (.d p)))
+                  (t/die (mut (.c p)) tok "retry requires a graph plan outside a fixed point"))
+                (push! (mut list) (retry (mut p) timed)))
           (= name "until-stable")
             (do (t/expect! (mut (.c p)) "{")
                 (push! (mut list) (until-stable (mut p) timed)))
@@ -80,40 +182,20 @@
                   (set! (.c p) resume))
                 (push! (mut list) (t/cat3 " (" name " (mut cx))")))
           :else
-            ; `module.function`, where the module is named by its last part.
-            (let [(mut module) ""]
-              (t/expect! (mut (.c p)) ".")
-              (let [function (t/name! (mut (.c p)) "a function")
-                    (mut result) ""]
-                (set! label (t/cat3 name "." function))
-                (for [f (.funcs (.d p))]
-                  (when (and (= (.name f) function) (t/ends-with (.module f) (t/cat2 "." name)))
-                    (set! module (.module f))
-                    (set! result (.result f))))
-                (when (= module "")
-                  (t/die (mut (.c p)) tok (t/cat4 "no step " name "." function)))
-                (when (< (t/index-of (.modules p) module) 0)
-                  (push! (mut (.modules p)) module)
-                  (push! (mut (.uses p))
-                         (if (pass/ops-mode? (.d p)) (pass/no-columns)
-                             (pass/columns-used (.project p) (.d p) module (mut (.known p))))))
-                  (when (and (not guard) (= result "Int")) (set! reporting (+ reporting 1)))
-                  (let [call (t/cat4 "(" (t/cat3 "m" (t/int-text (t/index-of (.modules p) module)) "/")
-                                   (if (pass/pass-module? (.d p) module) (pass/local-name function) function)
-                                   " (mut cx))")
-                        uses (get (.uses p) (t/index-of (.modules p) module))]
-                  (unless (pass/no-columns? uses) (set! ready (t/cat3 " (st/need! (mut cx) " (pass/columns-text uses) ")")))
-                  (push! (mut list)
-                         (t/cat2 ready (cond
-                           guard
-                             (do (when (!= result "Bool") (t/die (mut (.c p)) tok "a guard must return Bool"))
-                                 (t/expect! (mut (.c p)) "{")
-                                 (let [group (steps (mut p) true timed)]
-                                   (t/cat4 " (when " call
-                                           (if counted group (t/cat3 " (let [(mut changed*) 0]" group ")")) ")")))
-                           (and counted (= result "Int")) (t/cat3 " (set! changed* (+ changed* " call "))")
-                           :else (t/cat2 " " call))))))))
-        (when (and timed (not guard) (< plan 0) (!= name "until-stable"))
+            (let [s (step (mut p) tok false) result (.result s) call (.call s)]
+              (set! label (.label s))
+              (when (and (not guard) (= result "Int")) (set! reporting (+ reporting 1)))
+              (push! (mut list)
+                     (t/cat2 (.ready s) (cond
+                       guard
+                         (do (when (!= result "Bool") (t/die (mut (.c p)) tok "a guard must return Bool"))
+                             (t/expect! (mut (.c p)) "{")
+                             (let [group (steps (mut p) true timed)]
+                               (t/cat4 " (when " call
+                                       (if counted group (t/cat3 " (let [(mut changed*) 0]" group ")")) ")")))
+                       (and counted (= result "Int")) (t/cat3 " (set! changed* (+ changed* " call "))")
+                       :else (t/cat2 " " call))))))
+        (when (and timed (not guard) (< plan 0) (!= name "until-stable") (!= name "retry"))
           (let [i (- (len list) 1)
                 slot (t/int-text (len (.names p)))]
             (push! (mut (.names p)) label)
@@ -175,7 +257,7 @@
                      :known (ArrayList::new [pass/Named] (expansion-allocator))
                      :project project
                      :names (ArrayList::new [String] (expansion-allocator))
-                     :reports false)
+                     :reports false :retries false)
           (mut body) (t/out-new)
           (mut o) (t/out-new)]
       (while (not (t/eof? (mut (.c p))))
@@ -203,8 +285,10 @@
       (t/line! (mut o) (t/cat3 "(import \"" unit "\" :as st)"))
       (t/line! (mut o) "(import \"coil.arraylist\" :use [ArrayList])")
       (t/line! (mut o) "(import \"native-backend.rt.clock\" :as clock)")
+      (when (or (.retries p) (!= adapter ""))
+        (t/line! (mut o) "(import \"coil.primitive\" :as primitive)"))
+      (when (.retries p) (retry-support! (mut o) d))
       (unless (= adapter "")
-        (t/line! (mut o) "(import \"coil.primitive\" :as primitive)")
         (t/line! (mut o) (t/cat3 "(import \"" (.func-module (.ops d)) "\" :as irf)"))
         (t/line! (mut o) (t/cat3 "(import \"" adapter "\" :as prep)")))
       (unless (pass/ops-mode? d) (t/line! (mut o) (t/cat3 "(import \"" (.nodes-module d) "\" :as ir)")))
