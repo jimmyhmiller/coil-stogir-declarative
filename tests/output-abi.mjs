@@ -50,6 +50,9 @@ if (mode === 'linked') {
     for (let i = 0; i < 3; i++) assert.equal(memory().getBigInt64(192 + 8*i, true), x + BigInt(i + 1));
     assert.equal(e.consume_big(p), x * 3n + 6n);
     assert.deepEqual(e.make_pair(x, 37n), [x + 37n, x - 37n]);
+    e.make_c_pair(p, x, 37n);
+    assert.equal(memory().getBigInt64(192, true), x + 37n);
+    assert.equal(memory().getBigInt64(200, true), x - 37n);
     assert.equal(e.unpack(x), x * 2n);
     memory().setBigInt64(192, x, true);
     assert.equal(e.mixed_args(p, x), 2n * x + 6n);

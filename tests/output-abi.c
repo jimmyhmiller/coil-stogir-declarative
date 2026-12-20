@@ -35,7 +35,7 @@ extern word widen_byte(word);
 extern word round_trip(word);
 extern struct Big make_big(word);
 extern word consume_big(struct Big);
-extern struct Pair make_pair(word, word);
+extern struct Pair make_c_pair(word, word);
 extern word unpack(word);
 extern word mixed_args(const word *, word);
 extern word invoke(Callback, word);
@@ -51,12 +51,8 @@ int check_abi(void) {
         struct Big b = make_big(x);
         if (b.a != x + 1 || b.b != x + 2 || b.c != x + 3) return 5;
         if (consume_big(b) != x * 3 + 6 || b.a != x + 1) return 6;
-#if !defined(__wasm__)
-        /* The independent Wasm C ABI uses sret for a pair. The raw
-           multivalue result is checked from JS. */
-        struct Pair pair = make_pair(x, 37);
+        struct Pair pair = make_c_pair(x, 37);
         if (pair.a != x + 37 || pair.b != x - 37) return 7;
-#endif
         if (unpack(x) != 2 * x) return 8;
         if (mixed_args(&x, x) != 2 * x + 6) return 9;
         if (invoke(triple, x) != 3 * x + 7) return 10;

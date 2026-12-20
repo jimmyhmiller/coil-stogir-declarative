@@ -162,8 +162,31 @@ def cross():
     ok("arm64 Mach-O and x86-64 COFF O0/O2 linked libraries")
 
 
+def windows():
+    """Use a real Win64 entry point and the compiler-rt stack probe."""
+    runner = os.environ.get("WINE") or shutil.which("wine64") or "wine"
+    if archive := os.environ.get("WIN64_BUILTINS"):
+        runtime = Path(archive)
+        require(runtime.is_absolute() and runtime.is_file(), "set WIN64_BUILTINS to an absolute .lib path")
+    else:
+        runtime = Path("compiler_rt.lib")
+        Path("builtins.zig").touch()
+        run(os.environ.get("ZIG", "zig"), "build-lib", "-target", "x86_64-windows-msvc", "-OReleaseSmall",
+            "-fcompiler-rt", f"-femit-bin={runtime}", "builtins.zig")
+    target = "x86_64-pc-windows-msvc"
+    for case in ("main", "abi", "control"):
+        run("clang", "-target", target, "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+            "-c", TESTS / f"output-{case}.c", "-o", "caller.obj")
+        for level in LEVELS:
+            client(case, target, "auto", level, "object", "windows.obj")
+            run("lld-link", "/nodefaultlib", "/entry:main", "/subsystem:console", "/out:program.exe",
+                "caller.obj", "windows.obj", runtime)
+            run(runner, "./program.exe")
+    ok(f"{target} LLVM O0/O2 caller, callee, callbacks and tail calls executed under Wine")
+
+
 def linked(arch, obj, module, *flags):
-    run("wasm-ld", "-m" + arch, "--no-entry", *flags, obj, "-o", module)
+    run("wasm-ld", "-m" + arch, "--no-entry", "--fatal-warnings", *flags, obj, "-o", module)
     validate(module)
     return module
 
@@ -297,6 +320,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--count", type=int, default=6000)
+    parser.add_argument("--wine", action="store_true", help="also run the C tests under Wine with Zig or WIN64_BUILTINS")
     args = parser.parse_args()
     require(args.count > 0, "--count must be positive")
     tools()
@@ -315,6 +339,8 @@ def main():
             host()
             if not DARWIN:
                 cross()
+            if args.wine:
+                windows()
             for arch in ("wasm32", "wasm64"):
                 for level in LEVELS:
                     wasm_system(arch, level)
