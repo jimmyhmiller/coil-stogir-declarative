@@ -1,0 +1,493 @@
+;;; Check the module at the boundary where the symbol table, target and
+;;; finished CIR are all known. Never index a secondary column on the
+;;; strength of an unverified operand or follow an unverified edge chain.
+(module native-backend.verify)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :use [format])
+(import "coil.primitive" :as primitive)
+(import "coil.scratch" :use [ScratchArena])
+(import "native-backend.rt.scratch" :as scratch)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.output-ops" :as policy)
+(import "native-backend.output-flow" :as flow)
+(import "native-backend.module" :as mod :use [Module Symbol Parameter Signature])
+(import "native-backend.output-target" :as target :use [Target])
+(import "native-backend.view" :as view)
+
+(defn contains-id? [(n i64) (v i64)] (-> bool) (and (>= v 0) (< v n)))
+(defn alignment? [(n i64)] (-> bool) (and (> n 0) (= (& n (- n 1)) 0) (<= n 536870912)))
+(defn size? [(n i64)] (-> bool) (or (= n 1) (= n 2) (= n 4) (= n 8)))
+(defn value? [(ty i64)] (-> bool) (and (>= ty op/T-I64) (<= ty op/T-REF)))
+
+(defn matches? [(code u8) (ty i64) (result i64) (first i64)] (-> bool)
+  (cond (= code #\o) (= ty op/T-VOID)
+        (= code #\i) (= ty op/T-I64)
+        (= code #\w) (= ty op/T-I128)
+        (= code #\n) (or (= ty op/T-I64) (= ty op/T-I128))
+        (= code #\p) (= ty op/T-F32)
+        (= code #\d) (= ty op/T-F64)
+        (= code #\f) (or (= ty op/T-F32) (= ty op/T-F64))
+        (= code #\v) (= ty op/T-V128)
+        (= code #\a) (value? ty)
+        (= code #\z) (or (value? ty) (= ty op/T-VOID))
+        (= code #\m) (and (value? ty) (!= ty op/T-REF))
+        (= code #\s) (= ty result)
+        (= code #\b) (= ty first)
+        :else false))
+
+(defn type-error [(t Target) (ty i64)] (-> String)
+  (let [features (.features (.options t))]
+    (cond (and (!= ty op/T-VOID) (not (value? ty))) "unknown CIR type"
+          (and (= ty op/T-REF) (not (target/wasm? (.arch t)))) "externref requires WebAssembly"
+          (and (= ty op/T-REF) (not (target/enabled? features "reference-types" true)))
+            "externref requires +reference-types"
+          (and (= ty op/T-V128) (target/wasm? (.arch t))
+               (not (target/enabled? features "simd128" (= (.backend t) "wasm"))))
+            "v128 requires +simd128"
+          :else "")))
+
+;;; A target-specific instruction may have a perfectly good encoding on
+;;; one route only. This check never changes the selected route.
+(defn capability [(t Target) (opcode i64)] (-> String)
+  (if (= (op/name opcode) "") "unknown CIR opcode"
+      (let [requires (policy/requires opcode) b (.backend t) arch (.arch t)
+            opts (.options t) features (.features opts) native (= b "native")]
+        (cond
+          (= requires "reserved") "reserved CIR opcode without a lane width or lane number in cir.ops"
+          (= requires "machine") "machine bytes require a producer-specific ISA and relocation contract"
+          (= requires "invoke") "requires a native exception personality and landing-pad table"
+          (= requires "shim") "pinned register calls require a machine-specific adapter"
+          (and (= requires "arm") (not (and native (= arch "aarch64"))))
+            "requires the native AArch64 instruction set"
+          (and (= requires "x86") (not (and native (= arch "x86_64"))))
+            "requires the native x86-64 instruction set"
+          (and (= requires "thread") (target/wasm? arch)) "requires a platform thread pointer"
+          (and (= opcode op/TLSADDR) (or native (not (contains? (.triple opts) "-linux"))))
+            "initial-exec TLS requires an ELF TLS object writer"
+          (and (= opcode op/GUARDADDR) (not native)) "requires a native frame with a reserved guard word"
+          (and (= opcode op/FRAMEADDR) (target/wasm? arch)) "WebAssembly has no addressable call frame"
+          (and (= requires "atomics") (target/wasm? arch)
+               (not (target/enabled? features "atomics" false)))
+            "WebAssembly atomics require +atomics and shared memory"
+          :else ""))))
+
+(defn abi-error [(t Target) (ty i64) (flags i64) (result bool)] (-> String)
+  (let [bad (type-error t ty)]
+    (cond (!= bad "") bad
+          (not (value? ty)) "void is not a parameter or result"
+          (and (mod/byval? flags) (or result (!= ty op/T-I64) (= (>> flags 12) 0)))
+            "byval requires a word address and a nonzero copy size"
+          (mod/byval? flags) ""
+          (and (!= ty op/T-I64) (or (mod/address? flags) (< (mod/width flags) 8)))
+            "a pointer or a narrow C value must be an I64"
+          (and (!= (& flags cir/AF-SEXT) 0) (!= (& flags cir/AF-ZEXT) 0))
+            "both sign and zero extension requested"
+          (and (mod/address? flags) (< (mod/width flags) 8))
+            "an address cannot also be a narrow C integer"
+          (and result (!= (& flags (| cir/AF-SRET cir/AF-VARIADIC)) 0))
+            "an sret pointer or variadic value is an argument"
+          (and (!= (& flags mod/RESULT-BIT) 0) (or (not result) (!= ty op/T-I64)))
+            "a one-bit result requires a word"
+          (and (!= (& flags mod/NONNULL-RESULT) 0) (not (mod/address? flags)))
+            "nonnull requires a pointer result"
+          (and (!= (.backend t) "native") (!= (& flags (| cir/AF-SHOWN cir/AF-STACKED)) 0))
+            "fixed stack slots require the native backend"
+          (and (= (.backend t) "native") (!= (& flags cir/AF-SHOWN) 0) (< (.level (.options t)) 2))
+            "shown frame values require native -O2"
+          :else "")))
+
+(defn result-limit [(t Target) (words i64) (floats i64) (count i64)] (-> String)
+  (cond (> count 255) "CIR calls allow at most 255 results"
+        (and (= (.backend t) "native")
+             (or (> words (if (= (.arch t) "x86_64") 3 2)) (> floats 4)))
+          "more results than the native calling convention has registers"
+        (and (= (.backend t) "wasm") (> (+ words floats) 1)
+             (not (target/enabled? (.features (.options t)) "multivalue" true)))
+          "multiple results require +multivalue"
+        :else ""))
+
+(defn convention-error [(t Target) (cc String)] (-> String)
+  (cond (or (= cc "") (= cc "C")) ""
+        (and (= (.backend t) "llvm") (or (= cc "Fast") (= cc "Cold") (= cc "Tail")
+                                          (= cc "SwiftTail") (= cc "PreserveNone"))) ""
+        (and (= (.backend t) "wasm") (= cc "Tail")) ""
+        :else "calling convention unavailable for the chosen backend"))
+
+(defn signature-error [(t Target) (s (ptr Symbol))] (-> String)
+  (block :check
+    (let [sig (.signature s) params (.params sig) results (.results sig)
+          bad (convention-error t (.convention sig))
+          (mut words) 0 (mut floats) 0 (mut remaining) 0]
+      (when (!= bad "") (return-from :check bad))
+      (when (and (.variadic sig) (not (.imported s)))
+        (return-from :check "CIR supports variadic calls, but has no va_start operation for a variadic definition"))
+      (when (and (.variadic sig) (!= (.convention sig) "C"))
+        (return-from :check "variadic calls require the C calling convention"))
+      (when (and (.returns-twice sig) (target/wasm? (.arch t)))
+        (return-from :check "WebAssembly cannot resume a returned call"))
+      (for [i (range 0 (len params))]
+        (let [p (get params i) flags (.flags p) bad (abi-error t (.ty p) flags false)
+              count (if (mod/byval? flags) 0 (& (>> flags 16) 255))]
+          (when (!= bad "") (return-from :check bad))
+          (when (and (!= (& flags cir/AF-SRET) 0) (or (!= i 0) (!= (len results) 0)))
+            (return-from :check "sret must be first and replace the returned value"))
+          (when (or (> (+ i count) (- (len params) 1))
+                    (and (> remaining 0) (!= count (- remaining 1))))
+            (return-from :check "malformed aggregate parameter group"))
+          (set! remaining count)))
+      (when (and (!= (len results) 1) (!= (.result-flags sig) 0))
+        (return-from :check "result flags require a single result"))
+      (for [ty results]
+        (let [bad (abi-error t ty (.result-flags sig) true)]
+          (when (!= bad "") (return-from :check bad)))
+        (if (op/type-float? ty) (set! floats (+ floats 1)) (set! words (+ words (if (= ty op/T-I128) 2 1)))))
+      (result-limit t words floats (len results)))))
+
+(defn valid-symbol? [(m (ptr Module)) (id i64)] (-> bool)
+  (and (contains-id? (len (.symbols m)) id) (!= (.kind (mod/symbol m id)) mod/UNDEFINED)))
+
+(defn symbol-error [(m (ptr Module)) (s (ptr Symbol))] (-> String)
+  (block :check
+    (let [t (.target m) b (.backend t) kind (.kind s)]
+      (cond
+        (or (= (.name s) "") (contains? (.name s) "\0")) "symbol needs a nonempty name without NUL"
+        (not (contains-id? 4 (.binding s))) "unknown symbol linkage"
+        (and (.imported s) (!= (.binding s) mod/GLOBAL)) "imports require global linkage"
+        (and (.tls s) (!= b "llvm")) "thread-local symbols require a TLS-capable object writer"
+        (and (!= (.section s) "") (!= b "llvm")) "custom sections require LLVM"
+        (= kind mod/ALIAS)
+          (let [id (mod/target-id m (.alias s))]
+            (cond (not (valid-symbol? m id)) "alias refers to an undefined symbol"
+                  (= (.kind (mod/symbol m id)) mod/ALIAS) "alias cycle"
+                  (.imported (mod/symbol m id)) "alias target must be defined here"
+                  :else ""))
+        (= kind mod/FUNCTION) (signature-error t s)
+        (= kind mod/DATA)
+          (let [(mut end) 0]
+            (when (and (.imported s) (= b "wasm") (= (.output (.options t)) "wasm"))
+              (return-from :check "imported data needs a relocatable object and a linker"))
+            (unless (alignment? (.alignment s)) (return-from :check "invalid data alignment"))
+            (for [r (.references s)]
+              (unless (valid-symbol? m (.target r)) (return-from :check "undefined data reference"))
+              (when (or (< (.offset r) end) (> (.offset r) (- (len (.bytes s)) (.pointer-bytes t))))
+                (return-from :check "overlapping, unordered or out-of-range address field"))
+              (set! end (+ (.offset r) (.pointer-bytes t))))
+            "")
+        :else "symbol was reserved but never defined or imported"))))
+
+(defn same-abi? [(flags i64) (formal i64)] (-> bool)
+  (cond (or (mod/byval? flags) (mod/byval? formal)) (= flags formal)
+        (or (mod/address? flags) (mod/address? formal))
+          (and (mod/address? flags) (mod/address? formal) (= (& flags cir/AF-SRET) (& formal cir/AF-SRET)))
+        :else (and (= (mod/width flags) (mod/width formal))
+                   (or (= (mod/width flags) 8) (= (mod/signed? flags) (mod/signed? formal)))
+                   (= (& flags 0xff0000) (& formal 0xff0000)))))
+
+(defn call-error [(m (ptr Module)) (s (ptr Symbol)) (v i64)] (-> String)
+  (block :check
+    (let [f (.body s) t (.target m) id (view/imm f v) direct (>= id 0)
+          first (if direct 0 1) count (- (view/nops f v) first)
+          results (view/aux f v) tail (= (view/op f v) op/TAILCALL)
+          (mut words) 0 (mut floats) 0 (mut vars) false]
+      (when (and direct (not (valid-symbol? m id))) (return-from :check "undefined callee symbol"))
+      (when (or (< id -1) (< count 0)
+                (and (not direct) (!= (view/ty f (view/operand f v 0)) op/T-I64)))
+        (return-from :check "expected an indirect callee address"))
+      (when (!= (& (view/imm2 f v) (primitive/inot 24)) 0)
+        (return-from :check "call uses a machine-specific action or exception registers"))
+      (when (or (> (+ v results) (view/value-count f)) (!= (= results 0) (= (view/ty f v) op/T-VOID)))
+        (return-from :check "invalid call result range"))
+      (let [callee (if direct (mod/symbol m (mod/target-id m id)) s)
+            sig (.signature callee) args (.params sig) returns (.results sig)
+            own (.results (.signature s)) abi (mod/call-abi m s v)
+            bad (convention-error t (.convention abi))]
+        (when (!= bad "") (return-from :check bad))
+        (when direct
+          (unless (= (.kind callee) mod/FUNCTION) (return-from :check "call target is data"))
+          (when (or (!= results (len returns)) (< count (len args))
+                    (and (not (.variadic sig)) (!= count (len args))))
+            (return-from :check "call arity differs from the declaration"))
+          (unless (and (= (.result-flags abi) (.result-flags sig))
+                       (= (.convention abi) (.convention sig))
+                       (= (.variadic abi) (.variadic sig)))
+            (return-from :check "call ABI differs from the declaration")))
+        (when (and tail (!= results (len own))) (return-from :check "tail call result count differs from the caller"))
+        (when (and (!= results 1) (!= (.result-flags abi) 0))
+          (return-from :check "call result flags require one result"))
+        (for [k (range 0 results)]
+          (let [r (+ v k) ty (view/ty f r) bad (abi-error t ty (.result-flags abi) true)]
+            (when (!= bad "") (return-from :check bad))
+            (when (and (> k 0) (or (!= (view/op f r) op/CALLRES)
+                                   (!= (cast i64 (.block (view/value f r))) v)
+                                   (!= (view/imm f r) (- k 1))))
+              (return-from :check "missing or misnumbered CALLRES"))
+            (when (and direct (!= ty (get returns k))) (return-from :check "call result type differs from the declaration"))
+            (when (and tail (!= ty (get own k))) (return-from :check "tail call result type differs from the caller"))
+            (if (op/type-float? ty) (set! floats (+ floats 1)) (set! words (+ words (if (= ty op/T-I128) 2 1))))))
+        (for [k (range 0 count)]
+          (let [i (+ first k) ty (view/ty f (view/operand f v i)) flags (view/operand-flags f v i)
+                variadic (!= (& flags cir/AF-VARIADIC) 0)
+                bad (abi-error t ty flags false)]
+            (when (!= bad "") (return-from :check bad))
+            (when (and vars (not variadic)) (return-from :check "fixed argument follows a variadic one"))
+            (when variadic (set! vars true))
+            (when (and direct (!= variadic (>= k (len args))))
+              (return-from :check "variadic boundary differs from the declaration"))
+            (when (and direct (not variadic))
+              (let [p (get args k)]
+                (unless (and (= ty (.ty p)) (same-abi? flags (.flags p)))
+                  (return-from :check "call argument type or ABI differs from the declaration"))))
+            (when (and (not (mod/byval? flags)) (>= (+ k (& (>> flags 16) 255)) count))
+              (return-from :check "aggregate extends past the last argument"))))
+        (when (and tail (not (.tail-hint abi)))
+          (when (or vars (.variadic abi) (.returns-twice f))
+            (return-from :check "cannot transfer the frame in a variadic or returns-twice tail call"))
+          (when (!= (.result-flags abi) (.result-flags (.signature s)))
+            (return-from :check "tail call result ABI differs from the caller"))
+          (when (and (target/wasm? (.arch t))
+                     (not (target/enabled? (.features (.options t)) "tail-call" (= (.backend t) "wasm"))))
+            (return-from :check "an explicit WebAssembly tail call requires +tail-call")))
+        (result-limit t words floats results)))))
+
+(defn memory-error [(ty i64) (bytes i64) (signed bool)] (-> String)
+  (cond (= ty op/T-I64) (if (and (> bytes 0) (<= bytes 8)) "" "word memory size must be 1 to 8 bytes")
+        (or signed (!= (* bytes 8) (op/type-bits ty))) "memory width differs from the CIR type"
+        :else ""))
+
+(defn immediate-error [(a (dyn Allocator)) (m (ptr Module)) (s (ptr Symbol)) (v i64)] (-> String)
+  (block :check
+    (let [f (.body s) op (view/op f v) ty (view/ty f v) x (view/imm f v) y (view/imm2 f v)
+          n (view/nops f v) first (if (> n 0) (view/ty f (view/operand f v 0)) op/T-VOID)]
+      (cond
+        (and (= op op/CONST) (= ty op/T-REF) (or (!= x 0) (!= y 0))) "only null is a reference constant"
+        (or (= op op/SYM) (= op op/TLSADDR))
+          (cond (not (valid-symbol? m x)) "unknown symbol reference"
+                (and (= op op/TLSADDR) (not (.tls (mod/symbol m x)))) "TLSADDR requires thread-local data"
+                (and (= op op/SYM) (.tls (mod/symbol m x))) "use TLSADDR for thread-local storage"
+                (and (= (.backend (.target m)) "wasm") (!= y 0)
+                     (= (.kind (mod/symbol m (mod/target-id m x))) mod/FUNCTION))
+                  "a Wasm function table index has no byte addend"
+                :else "")
+        (and (= op op/ALLOCA) (or (< x 1) (not (alignment? y)))) "invalid alloca size or alignment"
+        (and (= op op/DYNALLOCA) (not (or (= x 0) (alignment? x)))) "invalid dynamic stack alignment"
+        (and (or (= op op/MEMCPY) (= op op/MEMZERO)) (< x 0)) "negative memory extent"
+        (= op op/LOAD) (if (or (< y 0) (> y 511)) "invalid load shape" (memory-error ty (& y 255) (> y 255)))
+        (= op op/STORE) (memory-error (view/ty f (view/operand f v 1)) y false)
+        (and (= op op/ICMP) (not (contains-id? 10 x))) "unknown integer comparison"
+        (and (= op op/FCMP) (not (contains-id? 16 x))) "unknown float comparison"
+        (and (= op op/FRINT) (not (contains-id? 5 x))) "unknown rounding mode"
+        (and (or (= op op/FPTOSI) (= op op/FPTOUI)) (!= x 32) (!= x 64)) "expected 32 or 64 result bits"
+        (and (= op op/BITCAST) (!= (op/type-bits first) (op/type-bits ty))
+             (not (or (and (= first op/T-F32) (= ty op/T-I64)) (and (= first op/T-I64) (= ty op/T-F32)))))
+          "BITCAST widths must match except for a single in a word"
+        (and (or (= op op/SEXT) (= op op/ZEXT) (= op op/CLZ) (= op op/CTZ) (= op op/POPCNT)
+                 (= op op/BITREV) (= op op/ROTL) (= op op/ROTR) (= op op/ADDO) (= op op/SUBO) (= op op/MULO))
+             (or (< x 1) (> x 64))) "bit width must be 1 to 64"
+        (and (= op op/BSWAP) (or (<= x 0) (> x 64) (!= (& x 7) 0))) "byte reversal needs a whole number of bytes"
+        (and (or (= op op/ATOMIC-LOAD) (= op op/ATOMIC-STORE) (= op op/CMPXCHG) (= op op/ATOMIC-RMW))
+             (not (size? y))) "atomic size must be 1, 2, 4 or 8"
+        (and (= op op/ATOMIC-RMW) (or (not (contains-id? 128 x)) (> (& x 15) 9))) "invalid atomic update or order"
+        (and (or (= op op/ATOMIC-LOAD) (= op op/ATOMIC-STORE) (= op op/CMPXCHG) (= op op/FENCE))
+             (not (contains-id? 8 x))) "invalid atomic ordering"
+        (or (= op op/CALL) (= op op/TAILCALL)) (call-error m s v)
+        (= op op/RET)
+          (let [results (.results (.signature s))]
+            (when (!= (len results) n) (return-from :check "return count differs from the function signature"))
+            (for [k (range 0 n)]
+              (unless (= (view/ty f (view/operand f v k)) (get results k))
+                (return-from :check "return type differs from the function signature")))
+            "")
+        (= op op/SWITCH)
+          (let [count (view/case-count f v) (mut seen) (HashMap::new [u64 bool] a)]
+            (when (or (< x 0) (> x (- (len (.case-values f)) count)))
+              (return-from :check "invalid switch case range"))
+            (for [k (range 0 count)]
+              (match (insert! (mut seen) (view/case-value f v k) true)
+                (Some [_] (return-from :check "duplicate switch case"))
+                (None [] (do))))
+            "")
+        :else ""))))
+
+(defn terminator? [(opcode i64)] (-> bool)
+  (let [role (op/role opcode)]
+    (and (>= role op/ROLE-TAILCALL) (<= role op/ROLE-TRAP))))
+
+(defn instruction-error [(a (dyn Allocator)) (m (ptr Module)) (s (ptr Symbol)) (v i64)] (-> String)
+  (block :check
+    (let [f (.body s) code (view/op f v) ty (view/ty f v)
+          n (view/nops f v) targets (view/targets f v)
+          start (cast i64 (.opb (view/value f v)))
+          required (op/arity code) problem (capability (.target m) code)]
+      (when (!= problem "") (return-from :check problem))
+      (let [pattern (policy/shape code) bad (type-error (.target m) ty) (mut first) op/T-VOID]
+        (when (!= bad "") (return-from :check bad))
+        (when (or (< targets 0) (> (+ start n targets) (len (.operands f))))
+          (return-from :check "invalid operand range"))
+        (unless (matches? (byte-at pattern 0) ty ty first) (return-from :check "invalid result type"))
+        (when (and (!= code op/PHI) (>= required 0) (!= n required))
+          (return-from :check "wrong number of operands"))
+        (unless (cond (= code op/BR) (= targets 1)
+                      (= code op/CONDBR) (= targets 2)
+                      (= code op/SWITCH) (> targets 0)
+                      (= code op/PHI) (and (> n 0) (= n targets))
+                      :else (= targets 0))
+          (return-from :check "wrong number of block operands"))
+        (for [i (range 0 n)]
+          (let [x (view/operand f v i)]
+            (unless (contains-id? (view/value-count f) x) (return-from :check "operand outside value table"))
+            (let [xt (view/ty f x)]
+              (when (= i 0) (set! first xt))
+              (unless (and (value? xt)
+                           (cond (= code op/PHI) (= xt ty)
+                                 (< required 0) true
+                                 :else (matches? (byte-at pattern (+ i 1)) xt ty first)))
+                (return-from :check "operand type does not match the operation")))))
+        (for [i (range 0 targets)]
+          (unless (contains-id? (view/block-count f) (view/target f v i))
+            (return-from :check "target outside block table")))
+        (immediate-error a m s v)))))
+
+(defn edge [(from i64) (to i64)] (-> i64) (| (<< from 32) to))
+
+;;; OWNER is block + 1, -1 for globally available values, 0 for an
+;;; unplaced instruction. POS is the instruction index + 1 (zero for phi).
+(defn body-error [(a (dyn Allocator)) (m (ptr Module)) (s (ptr Symbol))] (-> String)
+  (block :check
+    (let [f (.body s)]
+      (when (= (cast i64 f) 0) (return-from :check "missing function body"))
+      (let [n (view/value-count f) blocks (view/block-count f) params (.params (.signature s))
+            (mut owner) (ArrayList::new [i64] a) (mut pos) (ArrayList::new [i64] a)
+            (mut edges) (HashMap::new [i64 i64] a)
+            (mut used) (ArrayList::new [bool] a)]
+        (when (= blocks 0) (return-from :check "missing entry block"))
+        (unless (and (= (len (.args f)) (len params)) (= (len (.arg-flags f)) (len params))
+                     (= (len (.arg-sret f)) (len params)) (= (len (.operands f)) (len (.argflags f)))
+                     (= (len (.locs f)) n))
+          (return-from :check "inconsistent CIR column lengths"))
+        (extend-zeroed! (mut owner) n)
+        (extend-zeroed! (mut pos) n)
+        (extend-zeroed! (mut used) (len (.insts f)))
+        (for [i (range 0 (len params))]
+          (let [v (view/arg f i) p (get params i)]
+            (unless (and (< v n) (= (view/op f v) op/ARG) (= (view/imm f v) i)
+                         (= (view/ty f v) (.ty p))
+                         (= (| (view/arg-flags f i) (if (get (.arg-sret f) i) cir/AF-SRET 0)) (.flags p)))
+              (return-from :check "argument disagrees with the function signature"))
+            (set! (mut owner) v -1)))
+        (for [v (.allocas f)]
+          (let [k (cast i64 v)]
+            (unless (and (< k n) (= (view/op f k) op/ALLOCA) (= (get owner k) 0))
+              (return-from :check "invalid stack slot"))
+            (set! (mut owner) k -1)))
+        (for [v (range 0 n)]
+          (when (or (= (view/op f v) op/CONST) (= (view/op f v) op/SYM)) (set! (mut owner) v -1)))
+        (for [b (range 0 blocks)]
+          (let [lo (view/block-first f b) hi (view/block-end f b) term (view/term f b)
+                bb (cir/blk f (cast u32 b)) phis (view/phi-count f b)]
+            (when (or (> lo hi) (> hi (len (.insts f)))
+                      (> (+ (cast i64 (.phi-begin bb)) phis) (len (.phis f))))
+              (return-from :check "invalid block extent"))
+            (when (and (= b 0) (> phis 0)) (return-from :check "entry phis have no initial value"))
+            (for [i (range 0 phis)]
+              (let [v (view/phi f b i)]
+                (unless (and (< v n) (= (view/op f v) op/PHI) (= (get owner v) 0))
+                  (return-from :check "invalid or duplicate phi"))
+                (set! (mut owner) v (+ b 1))))
+            (when (and (>= term 0) (or (= lo hi) (!= (view/inst f (- hi 1)) term)))
+              (return-from :check "terminator must be the last instruction"))
+            (for [k (range lo hi)]
+              (let [v (view/inst f k)]
+                (unless (and (< v n) (= (get owner v) 0) (not (get used k)))
+                  (return-from :check "invalid, overlapping or duplicate instruction"))
+                (when (or (= (view/op f v) op/PHI) (and (>= (op/role (view/op f v)) op/ROLE-CONST)
+                                                         (<= (op/role (view/op f v)) op/ROLE-RESULT)))
+                  (return-from :check "non-instruction in block"))
+                (unless (= (terminator? (view/op f v)) (= v term))
+                  (return-from :check "misplaced block terminator"))
+                (set! (mut used) k true)
+                (set! (mut owner) v (+ 1 b))
+                (set! (mut pos) v (+ 1 k))
+                (when (= (view/op f v) op/CALL)
+                  (for [j (range 1 (view/aux f v))]
+                    (let [r (+ v j)]
+                      (when (or (>= r n) (!= (get owner r) 0)) (return-from :check "invalid call result range"))
+                      (set! (mut owner) r (+ b 1))
+                      (set! (mut pos) r (+ k 1)))))))))
+        (for [exists used] (unless exists (return-from :check "instruction outside every block")))
+        (for [v (range 0 n)]
+          (when (!= (get owner v) 0)
+            (let [bad (instruction-error a m s v)]
+              (when (!= bad "") (return-from :check (format (.a m) "value {} ({}): {}" v (op/name (view/op f v)) bad))))))
+        ; Compare successor lists with the distinct predecessors, including
+        ; duplicate switch destinations. Consume each edge exactly once.
+        (let [(mut count) 0]
+          (for [b (range 0 blocks)]
+            (let [term (view/term f b)]
+              (when (>= term 0)
+                (for [i (range 0 (view/targets f term))]
+                  (match (insert! (mut edges) (edge b (view/target f term i)) -1)
+                    (None [] (set! count (+ count 1))) (Some [_] (do)))))))
+          (for [b (range 0 blocks)]
+            (let [bb (cir/blk f (cast u32 b)) (mut e) (.pred-first bb) (mut preds) 0]
+              (while (!= e (cir/none))
+                (when (>= (cast i64 e) (len (.edges f))) (return-from :check "invalid predecessor index"))
+                (let [item (get (.edges f) (cast i64 e)) from (cast i64 (.from item))]
+                  (unless (< from blocks) (return-from :check "invalid predecessor"))
+                  (match (insert! (mut edges) (edge from b) 0)
+                    (Some [old] (when (!= old -1) (return-from :check "duplicate or cyclic predecessor")))
+                    (None [] (return-from :check "predecessor has no branch to this block")))
+                  (set! count (- count 1))
+                  (set! preds (+ preds 1))
+                  (set! e (.next item))))
+              (unless (= preds (cast i64 (.npred bb))) (return-from :check "wrong predecessor count"))
+              (for [i (range 0 (view/phi-count f b))]
+                (let [v (view/phi f b i)]
+                  (unless (= (view/nops f v) preds) (return-from :check "phi needs one value for each predecessor"))
+                  (for [k (range 0 preds)]
+                    (match (insert! (mut edges) (edge (view/target f v k) b) (+ i 1))
+                      (Some [old] (when (!= old i) (return-from :check "duplicate phi edge")))
+                      (None [] (return-from :check "phi input is not a predecessor"))))))))
+          (unless (= count 0) (return-from :check "missing predecessor")))
+        (let [(mut analysis) (flow/analyze f) g (cast (ptr flow/Analysis) (mut analysis))]
+          (defer (flow/release! g))
+          (flow/flow-dominators! g)
+          (for [b (range 0 blocks)]
+            (when (and (flow/reachable? g b) (< (view/term f b) 0))
+              (return-from :check "reachable block is not terminated")))
+          (for [v (range 0 n)]
+            (when (> (get owner v) 0)
+              (let [phi (= (view/op f v) op/PHI)]
+                (for [k (range 0 (view/nops f v))]
+                  (let [x (view/operand f v k) def (get owner x)
+                        b (if phi (view/target f v k) (- (get owner v) 1))]
+                    (when (or (= def 0)
+                              (and (> def 0) (flow/reachable? g b)
+                                   (if (= (- def 1) b)
+                                       (and (not phi) (>= (get pos x) (get pos v)))
+                                       (not (flow/dominates? g (- def 1) b)))))
+                      (return-from :check (format (.a m) "value {} does not dominate operand {} of {}" x k v)))))))))
+        ""))))
+
+;;; The empty string means success. Scratch is bounded by the largest body.
+(defn validate [(m (ptr Module))] (-> String)
+  (block :check
+    (when (!= (.error m) "") (return-from :check (.error m)))
+    (let [a (.a m) t (.target m) issue (target/diagnose a (.options t))
+          work (scratch/open)]
+      (defer (scratch/close! work))
+      (when (!= issue "") (return-from :check issue))
+      (unless (and (= (.backend t) (target/backend-for (.options t)))
+                   (or (= (.pointer-bytes t) 4) (= (.pointer-bytes t) 8)))
+        (return-from :check "unresolved backend or unsupported pointer representation"))
+      (for [s (.symbols m)]
+        (let [bad (symbol-error m s)]
+          (when (!= bad "") (return-from :check (format a "{}: {}" (.name s) bad)))))
+      (for [s (.symbols m)]
+        (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
+          (ScratchArena::recycle! work)
+          (let [bad (body-error (scratch/allocator work) m s)]
+            (when (!= bad "") (return-from :check (format a "{}: {}" (.name s) bad))))))
+      "")))

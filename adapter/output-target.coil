@@ -1,0 +1,152 @@
+;;; Selection happens before the producer lays out a single byte. No body,
+;;; optimization decision or code generation error can change that choice.
+(module native-backend.output-target)
+(import "coil.alloc" :use [Allocator])
+(import "coil.string" :use [format])
+
+;;; "auto", "native", "llvm" or "wasm". "object" is relocatable on every
+;;; route, "wasm" is an entire module, "llvm-ir" is verified textual IR.
+(defstruct Options
+  [(triple String) (backend String) (output String) (level i64)
+   (cpu String) (features String)
+   ; Optional installation containing opt and llc. Empty uses PATH.
+   (llvm-bin String) (relocation String)
+   ; Wasm linear memory, in bytes. A zero maximum means the index limit.
+   (stack-size i64) (data-base i64) (memory-max i64)
+   (export-memory bool) (export-stack bool) (export-table bool)])
+
+(defn options [(triple String)] (-> Options)
+  (Options :triple triple :backend "auto" :output "object" :level 0
+           :cpu "" :features "" :llvm-bin "" :relocation "default"
+           :stack-size 1048576 :data-base 1024 :memory-max 0
+           :export-memory true :export-stack true :export-table false))
+
+(defstruct Target
+  [(options Options) (backend String) (arch String) (abi String)
+   (layout String) (pointer-bytes i64) (pointer-align i64)
+   (little-endian bool) (llvm-major i64)])
+
+(defn arch-of [(triple String)] (-> String)
+  (block :arch
+    (for [s (split triple "-")] (return-from :arch (if (= s "arm64") "aarch64" s)))
+    ""))
+
+(defn wasm? [(arch String)] (-> bool) (or (= arch "wasm32") (= arch "wasm64")))
+
+;;; Only the ABIs our object writers and call lowering implement. In
+;;; particular x32 uses the x86_64 ISA with 32-bit pointers.
+(defn native? [(triple String)] (-> bool)
+  (or (and (starts-with? triple "x86_64-")
+           (or (ends-with? triple "-linux")
+               (ends-with? triple "-linux-gnu")
+               (ends-with? triple "-linux-musl")))
+      (and (= (arch-of triple) "aarch64")
+           (or (starts-with? triple "arm64-apple-macos")
+               (starts-with? triple "aarch64-apple-macos")
+               (starts-with? triple "arm64-apple-darwin")
+               (starts-with? triple "aarch64-apple-darwin")))))
+
+(defn enabled? [(features String) (name String) (default bool)] (-> bool)
+  (let [(mut enabled) default]
+    (for [s (split features ",")]
+      (when (and (> (len s) 1) (= (sub s 1 (len s)) name))
+        (set! enabled (= (byte-at s 0) #\+))))
+    enabled))
+
+(defn safe-name? [(s String)] (-> bool)
+  (block :ok
+    (for [c (cast (slice u8) s)]
+      (unless (or (and (>= c #\a) (<= c #\z)) (and (>= c #\A) (<= c #\Z))
+                  (and (>= c #\0) (<= c #\9)) (= c #\-) (= c #\_) (= c #\.) (= c #\+))
+        (return-from :ok false)))
+    (and (> (len s) 0) (!= (byte-at s 0) #\-))))
+
+(defn backend-for [(o Options)] (-> String)
+  (cond (!= (.backend o) "auto") (.backend o)
+        (= (.output o) "llvm-ir") "llvm"
+        (wasm? (arch-of (.triple o))) "wasm"
+        (native? (.triple o)) "native"
+        :else "llvm"))
+
+(defn abi-for [(triple String)] (-> String)
+  (let [arch (arch-of triple)]
+    (cond (wasm? arch) "wasm"
+          (and (= arch "x86_64") (or (contains? triple "windows") (contains? triple "mingw"))) "win64"
+          (= arch "x86_64") "sysv64"
+          (and (= arch "aarch64") (contains? triple "-apple-")) "darwinpcs"
+          (and (= arch "aarch64") (not (contains? triple "windows"))) "aapcs64"
+          :else "target-c")))
+
+;;; Validate choices without probing the toolchain. Also used when the
+;;; calling compiler supplies the LLVM machine's layout in process.
+(defn diagnose [(a (dyn Allocator)) (o Options)] (-> String)
+  (block :check
+    (let [b (backend-for o) t (.triple o) arch (arch-of t) out (.output o)]
+      (cond
+        (not (safe-name? t)) (return-from :check (format a "invalid target triple '{}'" t))
+        (not (or (= b "native") (= b "llvm") (= b "wasm")))
+          (return-from :check (format a "unknown backend '{}'" b))
+        (or (< (.level o) 0) (> (.level o) 3))
+          (return-from :check "optimization level must be 0, 1, 2 or 3")
+        (and (= b "native") (not (native? t)))
+          (return-from :check (format a "native has no calling convention and object writer for {}" t))
+        (and (= b "wasm") (not (wasm? arch)))
+          (return-from :check (format a "direct WebAssembly requires wasm32 or wasm64, got {}" t))
+        (not (or (= out "object") (and (= b "wasm") (= out "wasm"))
+                 (and (= b "llvm") (= out "llvm-ir"))))
+          (return-from :check (format a "backend '{}' cannot emit '{}'" b out))
+        (not (or (= (.relocation o) "default")
+                 (and (= b "llvm") (or (= (.relocation o) "pic") (= (.relocation o) "static")))))
+          (return-from :check (format a "unsupported relocation model '{}' for {}" (.relocation o) b))
+        (and (!= (.cpu o) "") (or (!= b "llvm") (not (safe-name? (.cpu o)))))
+          (return-from :check (format a "unsupported CPU '{}' for {}" (.cpu o) b)))
+      (when (!= (.features o) "")
+        (for [f (split (.features o) ",")]
+          (unless (and (> (len f) 1) (or (= (byte-at f 0) #\+) (= (byte-at f 0) #\-))
+                       (safe-name? (sub f 1 (len f))))
+            (return-from :check (format a "invalid feature '{}', expected +name or -name" f)))
+          (let [name (sub f 1 (len f))]
+            (when (and (= b "wasm")
+                       (not (or (= name "simd128") (= name "bulk-memory") (= name "atomics")
+                                (= name "reference-types") (= name "tail-call") (= name "multivalue")
+                                (= name "nontrapping-fptoint") (= name "memory64"))))
+              (return-from :check (format a "unknown WebAssembly feature '{}'" f)))
+            (when (and (= b "native")
+                       (not (if (= arch "x86_64") (= name "lzcnt") (= name "lse"))))
+              (return-from :check (format a "native {} does not accept feature '{}'" arch f))))))
+      (when (= b "wasm")
+        (when (!= (enabled? (.features o) "memory64" (= arch "wasm64")) (= arch "wasm64"))
+          (return-from :check (format a "memory64 setting conflicts with {}" arch)))
+        (when (or (< (.stack-size o) 16) (!= (& (.stack-size o) 15) 0)
+                  (< (.data-base o) 1) (< (.memory-max o) 0) (!= (& (.memory-max o) 65535) 0))
+          (return-from :check "Wasm needs a positive data base, a 16-byte aligned stack and a page-aligned maximum")))
+      "")))
+
+;;; The default address space has 64-bit pointers unless p or p0 says
+;;; otherwise. A target may have other address spaces of any size.
+(defn describe [(o Options) (layout String) (major i64)] (-> Target)
+  (let [(mut bytes) 8 (mut align) 8]
+    (for [part (split layout "-")]
+      (when (or (starts-with? part "p:") (starts-with? part "p0:"))
+        (let [(mut i) 0]
+          (for [field (split part ":")]
+            (when (or (= i 1) (= i 2))
+              (match (parse-int field)
+                (Some [n] (if (= i 1) (set! bytes (/ n 8)) (set! align (/ n 8))))
+                (None [] (set! bytes 0))))
+            (set! i (+ i 1))))))
+    (Target :options o :backend (backend-for o) :arch (arch-of (.triple o)) :abi (abi-for (.triple o))
+            :layout layout :pointer-bytes bytes :pointer-align align
+            :little-endian (starts-with? layout "e") :llvm-major major)))
+
+(defn built-in-layout [(arch String)] (-> String)
+  (cond (= arch "wasm32") "e-m:e-p:32:32-i64:64-i128:128-n32:64-S128"
+        (= arch "wasm64") "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+        (= arch "aarch64") "e-m:o-i64:64-i128:128-n32:64-S128-Fn32"
+        :else "e-m:e-i64:64-i128:128-f80:128-n8:16:32:64-S128"))
+
+;;; For in-process LLVM clients which already created a target machine.
+(defn llvm-target [(triple String) (layout String) (major i64)] (-> Target)
+  (let [(mut opts) (options triple)]
+    (set! (.backend opts) "llvm")
+    (describe opts layout major)))
