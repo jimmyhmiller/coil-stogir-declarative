@@ -16,8 +16,8 @@
 (import "native-backend.wasm-plan" :as plan :use [Plan])
 
 (defstruct Slot
-  [(low i64) (high i64) (home i64) (last i64) (uses i64) (next i64)
-   (literal bool) (number i64) (expr bool) (depth i64)])
+  [(low i64) (high i64) (from-i32 i64) (home i64) (last i64) (uses i64) (next i64)
+   (literal bool) (dead bool) (number i64) (expr bool) (depth i64)])
 
 (defstruct Body
   [(a (dyn Allocator)) (p (ptr Plan)) (f (ptr cir/Func)) (s (ptr Symbol))
@@ -157,33 +157,101 @@
         (= (view/op f v) op/CALL) (view/aux f v)
         (= (view/ty f v) op/T-VOID) 0 :else 1))
 
+(defn constant! [(s (ptr Slot)) (x i64)] (-> void)
+  (set! (.literal s) true)
+  (set! (.number s) x))
+
+(defn bits [(c (ptr Body)) (v i64) (i i64)] (-> u64)
+  (if (< i (view/nops (.f c) v))
+      (prim/cast u64 (.number (slot c (view/operand (.f c) v i))))
+      (: 0 u64)))
+
+;;; Operands of an ordinary instruction precede it in reverse postorder.
+;;; Only fold integer words. Floating-point status and NaN payloads, wide
+;;; values, and symbolic addresses all stay with the target.
+(defn fold! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) s (slot c v) o (view/op f v) n (view/nops f v)]
+    (when (and (= (view/ty f v) op/T-I64) (> n 0) (<= n 3))
+      (cond (= o op/ISCONST)
+              (constant! s (if (.literal (slot c (view/operand f v 0))) 1 0))
+            (and (= o op/SELECT) (.literal (slot c (view/operand f v 0))))
+              (let [chosen (slot c (view/operand f v (if (= (bits c v 0) 0) 2 1)))]
+                (when (.literal chosen) (constant! s (.number chosen))))
+            :else
+              (let [(mut ready) true]
+                (for [i (range 0 n)]
+                  (let [x (view/operand f v i)]
+                    (unless (and (.literal (slot c x)) (= (view/ty f x) op/T-I64)) (set! ready false))))
+                (when ready
+                  (match (op/scalar-value f v (bits c v 0) (bits c v 1) (bits c v 2))
+                    (Some [x] (constant! s (prim/cast i64 x)))
+                    (None [] (do)))))))))
+
+(defn mark! [(c (ptr Body)) (work (mut (ArrayList i64))) (v i64)] (-> void)
+  (let [s (slot c v)]
+    (when (.dead s)
+      (set! (.dead s) false)
+      (unless (.literal s) (push! (mut work) v)))))
+
+;;; Mark backwards from all effects and terminators, including every load
+;;; (which can trap). Follow incoming arguments only for live parameters,
+;;; so cycles of unused loop-carried values disappear together.
+(defn simplify! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
+  (let [f (.f c) (mut work) (ArrayList::new [i64] (.a c))]
+    (for [i (range 0 (flow/count-blocks g))]
+      (let [b (flow/block-at g i)]
+        (when (> b 0)
+          (for [k (range 0 (view/param-count f b))]
+            (set! (.dead (slot c (view/block-param f b k))) true)))
+        (for [k (range (view/block-first f b) (view/block-end f b))]
+          (let [v (view/inst f k)]
+            (if (= (op/role (view/op f v)) op/ROLE-VALUE)
+                (do (fold! c v) (set! (.dead (slot c v)) true))
+                (push! (mut work) v))))))
+    (while (> (len work) 0)
+      (let [v (get work (- (len work) 1))]
+        (pop! (mut work))
+        (if (= (view/op f v) op/BLOCK-PARAM)
+            (let [(mut e) (.pred-first (cir/blk f (.block (view/value f v))))
+                  index (cast u32 (view/imm f v))]
+              (while (!= e (cir/none))
+                (let [edge (cir/edge f e)]
+                  (when (flow/reachable? g (cast i64 (.from edge)))
+                    (mark! c (mut work) (cast i64 (cir/edge-arg f e index))))
+                  (set! e (.next edge)))))
+            (for [i (range 0 (view/nops f v))]
+              (mark! c (mut work) (view/operand f v i))))))))
+
 (defn scan! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
   (let [f (.f c) p (.p c)]
     (extend-zeroed! (mut (.slots c)) (view/value-count f))
     (extend-zeroed! (mut (.ends c)) (+ 1 (len (.insts f))))
     (for [v (range 0 (view/value-count f))]
-      (when (= (view/op f v) op/CONST)
-        (set! (.literal (slot c v)) true)
-        (set! (.number (slot c v)) (view/imm f v))))
+      (when (= (view/op f v) op/CONST) (constant! (slot c v) (view/imm f v))))
+    (when (>= (.level p) 2) (simplify! c g))
     (for [i (range 0 (flow/count-blocks g))]
       (let [b (flow/block-at g i)]
         (for [k (range 0 (view/param-count f b))]
-          (plan/note! p (view/ty f (view/block-param f b k))))
-        ; An argument must survive up to its branch, including alternate
-        ; destinations and loop backedges. Do not sink it into a single arm.
+          (let [v (view/block-param f b k)]
+            (unless (.dead (slot c v)) (plan/note! p (view/ty f v)))))
+        ; Keep an argument live through the branch, including alternate
+        ; destinations and loop backedges. A dead parameter needs no move.
         (let [term (view/term f b)]
           (for [j (range 0 (view/targets f term))]
-            (for [k (range 0 (view/target-arg-count f term j))]
-              (let [s (slot c (view/target-arg f term j k))]
-                (set! (.uses s) (+ (.uses s) 1))
-                (set! (.last s) -1)))))
+            (let [to (view/target f term j)]
+              (for [k (range 0 (view/target-arg-count f term j))]
+                (unless (.dead (slot c (view/block-param f to k)))
+                  (let [s (slot c (view/target-arg f term j k))]
+                    (set! (.uses s) (+ (.uses s) 1))
+                    (set! (.last s) -1)))))))
         (for [k (range (view/block-first f b) (view/block-end f b))]
-          (let [v (view/inst f k) o (view/op f v)]
-            (when (or (= o op/DYNALLOCA) (= o op/STACKRESTORE)) (set! (.dynamic c) true))
-            (for [j (range 0 (outputs f v))]
-              (set! (.home (slot c (+ v j))) (+ b 1))
-              (plan/note! p (view/ty f (+ v j))))
-            (uses! c v b (+ k 1))))))))
+          (let [v (view/inst f k) o (view/op f v) s (slot c v)]
+            (unless (or (.dead s) (.literal s))
+              (when (or (= o op/DYNALLOCA) (= o op/STACKRESTORE)) (set! (.dynamic c) true))
+              (for [j (range 0 (outputs f v))]
+                (set! (.home (slot c (+ v j))) (+ b 1))
+                (plan/note! p (view/ty f (+ v j))))
+              (uses! c v b (+ k 1)))))))))
 
 ;;; Walk each block backwards. When a definition is sunk to the point of
 ;;; use, extend the lifetimes of its inputs to that same point. Limit the
@@ -193,7 +261,7 @@
     (while (> k (view/block-first f b))
       (set! k (- k 1))
       (let [v (view/inst f k) s (slot c v)]
-        (when (and (= (.uses s) 1) (> (.last s) 0) (< (.depth s) 48) (simple? f v))
+        (when (and (not (.literal s)) (= (.uses s) 1) (> (.last s) 0) (< (.depth s) 48) (simple? f v))
           (set! (.expr s) true)
           (for [i (range 0 (view/nops f v))]
             (let [x (slot c (view/operand f v i))]
@@ -202,7 +270,7 @@
 
 (defn assign! [(c (ptr Body)) (v i64) (position i64)] (-> void)
   (let [ty (view/ty (.f c) v) s (slot c v) last (if (= (.last s) 0) position (.last s))]
-    (unless (or (.expr s) (.literal s))
+    (unless (or (.expr s) (.literal s) (.dead s))
       (set! (.low s) (take! c (plan/wasm-type ty)))
       (when (= ty op/T-I128) (set! (.high s) (take! c w/I64)))
       (when (and (> (.level (.p c)) 0) (> last 0) (> position 0))
@@ -223,7 +291,15 @@
       (set! (.parameters c) (+ (.parameters c) (plan/parts (.ty param)))))
     (for [k (range 0 (view/arg-count f))]
       (let [v (view/arg f k) s (slot c v) ty (view/ty f v) flags (.flags (get (.params sig) k))]
-        (set! (.low s) (if (= (plan/abi-type (.p c) ty flags) w/I32) (local! c w/I64) i))
+        ; Read a wasm32 address straight from the parameter. Extend to
+        ; a CIR word only if a consumer actually needs the high bits.
+        (set! (.low s) i)
+        (when (= (plan/abi-type (.p c) ty flags) w/I32)
+          (cond (and (> (.level (.p c)) 0) (or (mod/address? flags) (= (mod/width flags) 4))
+                     (= (& flags mod/RESULT-BIT) 0))
+                  (set! (.from-i32 s) (if (and (not (mod/address? flags)) (mod/signed? flags)) 0xac 0xad))
+                (or (= (.level (.p c)) 0) (> (.uses s) 0))
+                  (set! (.low s) (local! c w/I64))))
         (when (= ty op/T-I128) (set! (.high s) (+ i 1)))
         (set! i (+ i (plan/parts ty)))))))
 
