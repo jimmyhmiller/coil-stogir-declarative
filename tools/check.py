@@ -42,8 +42,8 @@ COIL and run:
   - optimized: hand-built functions through the optimizer (level 2), each run
     and, on AArch64, its code checked for what the optimizer must leave out;
   - memory: ordering across barriers and temporary records selected by a branch;
-  - pressure: schedule and allocate overlapping integer and matrix operations,
-    including trials with the set of available SIMD registers restricted;
+  - pressure: test overlapping integer, floating-point and matrix operations
+    with register limits and check that both targets benefit from retries;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
   - scale: quadruple the number of incoming branches or copies of one local
