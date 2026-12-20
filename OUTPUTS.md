@@ -197,6 +197,15 @@ return-position calls with matching prototypes and no escaping frame to
 `musttail`. Ordinary pointer arguments are eligible, even at `-O0`. Hidden
 result pointers and by-value storage need separate ABI handling.
 
+Both Wasm emitters use a loop for a self transfer that only forwards
+read-only incoming by-value copies. The updated arguments cross their
+usual ABI boundaries in parallel. Each copy must remain private and
+have sufficient size and alignment. Caller-provided by-value parameters
+must point to distinct, complete private copies outside the callee's
+stack area, including when called from a host. A required transfer that
+would leave copies in released stack space fails validation. An optional
+call that needs new copies keeps its call frame until the callee returns.
+
 ## LLVM
 
 The [shared printer](adapter/llvm.coil) lowers CIR directly. The optional

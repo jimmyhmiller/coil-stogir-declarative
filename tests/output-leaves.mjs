@@ -8,6 +8,8 @@ const widths = [1, 8, 8, 16, 16, 32, 32];
 const env = Object.fromEntries(widths.map((_, i) => [`receive_${i}`, x => Number(BigInt.asIntN(32, x))]));
 for (const path of paths) {
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path), { env });
+    // With stack-first linking the stack can occupy the entire initial memory.
+    e.memory.grow(addr(1));
     for (const x of [0n, 1n, 2n, -1n, -2n, 256n, 0x8000n, 0x80010081n, 0xffff_ffff_0000_0000n]) {
         const arg = BigInt.asIntN(64, x);
         assert.equal(e.predicate(arg), arg > 0n ? 100n : arg, path);
