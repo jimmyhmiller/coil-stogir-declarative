@@ -363,9 +363,13 @@ def leaves():
         for level in range(4):
             client("leaves", arch, "wasm", level, "wasm", "leaves.wasm")
             client("leaves", arch, "wasm", level, "object", "leaves.o")
-            linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all", "replace.o")
+            linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all", "--allow-undefined", "replace.o")
             node("leaves", arch, "leaves.wasm", "leaves-linked.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
+            if level >= 2:
+                predicate = wat.split("  (func $predicate ", 1)[1].split("\n  )", 1)[0]
+                require("i64.gt_s" in predicate and "extend" not in predicate and "i64.and" not in predicate,
+                        "expanded comparison should stay in i32 through a boolean test")
             for name in ("read", "twice", "offsets", "product", "difference", "assemble"):
                 require((f"call ${name}" in wat) == (level < 2), f"{name} expansion missed O{level}")
             require("call $write" in wat and "call $compare" in wat, "byval storage lost its identity")

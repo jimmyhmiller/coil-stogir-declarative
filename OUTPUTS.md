@@ -282,7 +282,9 @@ writing, including the starting address of an empty range. The check
 uses the current page count, so memory growth takes effect immediately.
 
 O0 keeps distinct locals. O1 reuses typed locals and fuses adjacent
-stores and reads into `local.tee`. In private memory, copies and fills
+stores and reads into `local.tee`. Narrow results stay in i32 locals until
+a full CIR word is needed. Host returns are truncated at the call
+boundary, including one-bit results. In private memory, copies and fills
 of 1 to 32 known bytes, including by-value arguments, use overlap-safe
 loads and stores. O2 and O3 also fold scalar expressions, eliminate
 dead computations, emit single-use trees on the operand stack and inline
