@@ -108,9 +108,11 @@ Quote unusual global names as `@"a b"`. Quoted strings support `\\`, `\"`,
 | `tailcall @other(%a) -> i64` | `(tailcall @other a -> i64)` |
 | `ret %a, %b` | `(ret a b)` |
 
-An inline integer is an `i64` word. Decimal and hexadecimal literals can
-specify all 64 bits. A negative literal must fit in a signed word. Use
-`const` for a different type, a named constant or a high word. Floating
+An inline integer defaults to an `i64` word. In a narrow integer operation
+it takes the width of a matching operand or an explicit result type.
+On an edge it takes the width of the destination block parameter.
+Decimal and hexadecimal literals can specify all 64 bits. A negative literal
+must fit in a signed word. Use `const` for a named constant or a high word. Floating
 constants are their bit patterns. A bare symbol as a value denotes its
 address. `@17` refers to an existing symbol table slot. `@"17"` is a named
 symbol. The reader reserves numeric slots before interning names.
@@ -120,6 +122,36 @@ from an operand. State the type on the binding when needed. For calls,
 state the return types after `->` or type every binding. A call with
 neither has no results. A tail call can use the enclosing function's
 result signature. `!N` on a call argument preserves its ABI flags.
+
+### Integer widths
+
+Use `i1`, `i8`, `i16` and `i32` for signless values in a function, including
+block parameters. The type fixes the number of bits kept after **each**
+operation. For example, `@increment` returns 0 for 255 and 1 for 256.
+
+```cir
+fn @increment(%x: i64) -> i64 {
+entry:
+    %byte: i8 = trunc %x
+    %sum = add %byte, 1
+    %r = zext %sum [bits=8]
+    ret %r
+}
+```
+
+Constants and arithmetic wrap modulo the type's range. The `fits` promise
+is unavailable on narrow arithmetic. Shift counts are `i64` words reduced
+modulo the width. Signed comparisons, signed division, signed remainder,
+arithmetic shifts and `sext` interpret the high bit as a sign. Comparisons
+produce `i64` zero or one. Both `i1` and `i64` can control `condbr` and `select`.
+
+`trunc` keeps the low bits of a wider source up to `i64`. Extend a narrow
+source with `sext` or `zext`, specifying its exact width in `bits`. The
+destination defaults to `i64` and may be a wider narrow type. Use `lo`
+or a word extension to cross the `i128` boundary. Function signatures,
+calls and memory operations keep their existing types and ABI flags.
+Truncate loaded words and arguments and extend values before stores,
+calls and returns. A store still writes the specified byte count.
 
 The semantic checks cover the declared operation constraints, SSA,
 control flow and returns. A well-formed function may still require a

@@ -230,6 +230,8 @@ record Func {
   bytes: list[u8];
   code-fixes: list[CodeFix];
   cur: u32 = none();
+  # Fast path for clients whose integer values are already whole words.
+  has-narrow: bool = false;
   has-calls: bool = false;
   # Optional block coverage callback, symbol plus one. The producer
   # supplies the entry call after preserving all incoming parameters.
@@ -360,7 +362,15 @@ fn block-count(f: ref[Func]) -> u32 = u32-of(len(f.blocks));
 
 fn operand(f: ref[Func], v: ref[Value], i: u32) -> u32 = (f.operands)[i64-of((v.opb + i))];
 
-insert push-value!(f: ref[Func], op: i64, ty: i64, imm: i64, imm2: i64) -> u32 {
+fn narrow?(ty: i64) -> bool = ty >= T-I1 and ty <= T-I32;
+
+scatter note-narrow!(f: ref[Func]) inline { field f.has-narrow = true; }
+rewrite push-value!(f: ref[Func], op: i64, ty: i64, imm: i64, imm2: i64) -> u32 inline {
+  apply note-narrow!(f) when narrow?(ty) or op == OP-TRUNC;
+  create v = append-value!(f, op, ty, imm, imm2);
+  result = v;
+}
+insert append-value!(f: ref[Func], op: i64, ty: i64, imm: i64, imm2: i64) -> u32 {
   column f.values = make-value(op, ty, imm, imm2, u32-of(len(f.operands)));
   column f.fwd = none();
   column f.locs = f.cur-loc;
@@ -392,7 +402,9 @@ insert push-operand!(f: ref[Func], x: u32, flags: u32) -> void {
 }
 
 # ---- values without instructions ----
-fn const!(f: ref[Func], ty: i64, lo: u64, hi: u64) -> u32 = push-value!(f, OP-CONST, ty, as[i64](lo), as[i64](hi));
+fn const!(f: ref[Func], ty: i64, lo: u64, hi: u64) -> u32 =
+  push-value!(f, OP-CONST, ty, as[i64](if(narrow?(ty), lo & ((typed[u64](1) << as[u64](type-bits(ty))) - typed[u64](1)), lo)),
+              if(narrow?(ty), 0, as[i64](hi)));
 
 intern iconst!(f: ref[Func], v: i64) -> u32 {
   values = f.small-consts;
@@ -904,7 +916,8 @@ insert append-abi!(f: ref[Func], sret: bool, flags: u32) -> void inline {
   column f.arg-flags = flags;
 }
 rewrite explicit-param!(f: ref[Func], block: u32, ty: i64, sret: bool, flags: u32) -> u32 {
-  apply panic("invalid block parameter type") when ty <= T-VOID or ty > T-REF;
+  apply panic("invalid block parameter type") when ty <= T-VOID or (ty > T-REF and not(narrow?(ty)));
+  apply panic("extend narrow integers at the ABI boundary") when block == typed[u32](0) and narrow?(ty);
   create p = if(block == typed[u32](0) and len(f.blocks) == 0, initial-param!(f, ty), declare-param!(f, block, ty));
   apply append-abi!(f, sret, flags) when block == typed[u32](0);
   result = p;
@@ -975,7 +988,7 @@ follow resolve(f: ref[Func], v0: u32) -> u32 {
 }
 
 rewrite undef!(f: ref[Func], ty: i64) -> u32 else create iconst!(f, 0) {
-  require ty == T-I128 or ty == T-F32 or ty == T-F64 or ty == T-V128 or ty == T-REF;
+  require ty != T-I64;
   create v = const!(f, ty, typed[u64](0), typed[u64](0));
   result = v;
 }
@@ -1072,7 +1085,7 @@ scatter seal-block!(f: ref[Func], block: u32) inline {
 }
 
 # Instructions with no effect besides their result.
-fn pure-op?(op: i64) -> bool = (((op >= OP-ADD) and (op <= OP-ASHR)) or ((op >= OP-ROTL) and (op <= OP-SELECT)) or ((op >= OP-ADDO) and (op <= OP-BITREV)) or ((op >= OP-FADD) and (op <= OP-COPY)) or (op == OP-PTRADD) or (op == OP-ADDI));
+fn pure-op?(op: i64) -> bool = (((op >= OP-ADD) and (op <= OP-ASHR)) or ((op >= OP-ROTL) and (op <= OP-SELECT)) or ((op >= OP-ADDO) and (op <= OP-TRUNC)) or ((op >= OP-FADD) and (op <= OP-COPY)) or (op == OP-PTRADD) or (op == OP-ADDI));
 
 # Remove pure instructions whose results are unused (address arithmetic the
 # access folded, results lowering computed and dropped), and with them uses
@@ -1472,9 +1485,46 @@ rewrite check-ssa!(f: ref[Func]) -> InvalidUse {
 rewrite require-ssa!(f: ref[Func], bad: InvalidUse) -> void {
   apply panic("{}: value %v{} does not dominate this use at %v{} in b{}", f.name, bad.value, bad.inst, bad.block) when bad.inst != none();
 }
+# Narrow values are internal to the function. In addition to the
+# per-operand constraints in cir.ops, validate the direction of each
+# conversion. Text and foreign builders use the same check as native
+# producers and can return a located error before finishing the function.
+fn operand-type(f: ref[Func], x: ref[Value], k: i64) -> i64 =
+  if(k < i64-of(x.nops), as[i64]((val(f, operand(f, x, u32-of(k)))).ty), T-VOID);
+
+fn valid-widths?(f: ref[Func], v: u32) -> bool =
+  let x = val(f, v), op = as[i64](x.op), ty = as[i64](x.ty), n = i64-of(x.nops),
+      a = operand-type(f, x, 0), b = operand-type(f, x, 1) in
+  choose {
+    op == OP-TRUNC => n == 1 and narrow?(ty) and (narrow?(a) or a == T-I64) and type-bits(ty) < type-bits(a);
+    not(narrow?(ty)) and not(any i in range(0, n): narrow?(operand-type(f, x, i))) => true;
+    op == OP-SEXT or op == OP-ZEXT =>
+      n == 1 and narrow?(a) and (ty == T-I64 or narrow?(ty)) and x.imm == type-bits(a) and x.imm < type-bits(ty);
+    op == OP-ADD or op == OP-SUB or op == OP-MUL => n == 2 and ty == a and a == b and x.imm == 0;
+    op == OP-AND or op == OP-OR or op == OP-XOR or op == OP-SDIV or op == OP-UDIV or op == OP-SREM or op == OP-UREM =>
+      n == 2 and ty == a and a == b;
+    op == OP-NEG or op == OP-NOT or op == OP-COPY => n == 1 and ty == a;
+    op == OP-SHL or op == OP-LSHR or op == OP-ASHR => n == 2 and ty == a and b == T-I64;
+    op == OP-ICMP => n == 2 and ty == T-I64 and a == b and x.imm >= P-EQ and x.imm <= P-UGE;
+    op == OP-SELECT => n == 3 and (a == T-I64 or a == T-I1) and ty == b and b == operand-type(f, x, 2);
+    op == OP-CONDBR => n == 1 and a == T-I1 and ty == T-VOID;
+    op == OP-CONST => n == 0 and x.imm2 == 0 and (as[u64](x.imm) >> as[u64](type-bits(ty))) == typed[u64](0);
+    op == OP-BLOCK-PARAM => n == 0;
+    else => false;
+  };
+
+rewrite check-width!(f: ref[Func], v: u32) -> void inline {
+  apply panic("{}: invalid narrow integer operation at %v{}", f.name, v) when not(valid-widths?(f, v));
+}
+sweep check-widths!(f: ref[Func]) {
+  rows { from v in f.insts; yield = v; }
+  apply = check-width!(f, row);
+}
+
 rewrite verify!(f: ref[Func]) -> void {
   create bad = check-ssa!(f);
   apply require-ssa!(f, bad);
+  apply check-widths!(f) when f.has-narrow;
 }
 
 # The text reader supplies every argument explicitly. Preserve even
@@ -1482,6 +1532,7 @@ rewrite verify!(f: ref[Func]) -> void {
 rewrite try-finish-explicit!(f: ref[Func]) -> InvalidUse {
   apply seal-all-blocks!(f);
   create bad = check-ssa!(f);
+  apply check-widths!(f) when bad.inst == none() and f.has-narrow;
   apply pack-params!(f) when bad.inst == none();
   apply cache-runtime-calls!(f) when bad.inst == none();
   result = bad;

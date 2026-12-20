@@ -23,6 +23,7 @@
   (let [r (.r s) f (.f s) signature (= (src/tag r id) "function")]
     (for [at (src/children r (src/find r id "params"))]
       (let [ty (src/value-type r (+ at 2))]
+        (when (and signature (cir/narrow? ty)) (src/error! r at "extend narrow integers at the ABI boundary"))
         (when (and (= b 0) (not signature)) (src/error! r at "entry parameters belong in the function signature"))
         (when (and (not signature) (>= (src/find r at "attrs") 0))
           (src/error! r at "block parameters do not have ABI flags"))
@@ -30,7 +31,7 @@
           (let [v (if signature (fields/argument! r f at ty) (cir/block-param! f (cast u32 b) ty))]
             (cfg/define! s (+ at 1) v b)))))))
 
-(defn value! [(s (ptr cfg/State)) (id i64) (b i64) (flags bool)] (-> u32)
+(defn value! [(s (ptr cfg/State)) (id i64) (b i64) (flags bool) (hint i64)] (-> u32)
   (let [r (.r s) f (.f s) at (+ id 1) tag (src/tag r at)]
     (when (and (not flags) (> (src/count r id) 1))
       (src/error! r id "only a call argument may carry ABI flags"))
@@ -41,7 +42,9 @@
             (let [saved (.cur-loc f)]
               (cir/set-loc! f 0)
               (let [v (if (= tag "number")
-                           (cir/iconst! f (src/number r at))
+                           (if (cir/narrow? hint)
+                               (cir/const! f hint (cast u64 (src/number r at)) 0)
+                               (cir/iconst! f (src/number r at)))
                            (cir/sym! f (cast u32 (src/symbol r at)) 0))]
                 (cir/set-loc! f saved)
                 v)))))
@@ -49,7 +52,26 @@
 (defstruct Operands
   [(values (ArrayList u32)) (flags (ArrayList u32)) (symbol u32) (callee u32)])
 
-(defn operands! [(s (ptr cfg/State)) (b i64) (id i64) (op i64)] (-> Operands)
+;;; A literal can take the type of a matching operand on either side.
+;;; Looking ahead must not record a second SSA use of a name.
+(defn literal-type [(s (ptr cfg/State)) (spec schema/Operation) (args (ArrayList i64))
+                    (values (ArrayList u32)) (defs (ArrayList i64)) (i i64) (arity i64)] (-> i64)
+  (let [r (.r s) first (.first-operand spec) like (.like (get schema/OPERANDS (+ first i)))]
+    (block :found
+      (when (>= like 0) (return-from :found (build/ty (.f s) (get values like))))
+      (for [j (range (+ i 1) arity)]
+        (when (= (.like (get schema/OPERANDS (+ first j))) i)
+          (let [at (+ (get args j) 1)]
+            (when (= (src/tag r at) "name")
+              (match (get (.values s) (src/token r at))
+                (Some [d] (return-from :found (build/ty (.f s) (.value d))))
+                (None [] (do)))))))
+      (when (and (= (.like spec) i) (= (len defs) 1))
+        (let [ann (src/find r (get defs 0) "type")]
+          (when (>= ann 0) (return-from :found (src/value-type r ann)))))
+      ops/T-I64)))
+
+(defn operands! [(s (ptr cfg/State)) (b i64) (id i64) (op i64) (defs (ArrayList i64))] (-> Operands)
   (let [r (.r s) a (.a r) f (.f s) spec (get schema/OPERATIONS op)
         role (ops/role op) call (forms/call? role)
         args (src/children r (src/find r id "args"))
@@ -70,7 +92,7 @@
                   (= (src/tag r (+ callee 1)) "symbol")
                     (set! (.symbol out) (cast u32 (src/symbol r (+ callee 1))))
                   (= (src/tag r (+ callee 1)) "name")
-                    (let [v (value! s callee b false)]
+                    (let [v (value! s callee b false ops/T-I64)]
                       (when (and (not (src/failed? r)) (!= (build/ty f v) ops/T-I64))
                         (src/error! r at "indirect callee must be i64"))
                       (set! (.callee out) v))
@@ -82,8 +104,13 @@
                               (if (= arity 1) "operand" "operands") (- last first))))
     (for [i (range first last)]
       (when (src/failed? r) (break))
-      (let [at (get args i) v (value! s at b call)]
+      (let [at (get args i)
+            hint (if (and (>= arity 0) (= (src/tag r (+ at 1)) "number"))
+                     (literal-type s spec args (.values out) defs i arity) ops/T-I64)
+            v (value! s at b call hint)]
         (when (src/failed? r) (break))
+        (when (and call (cir/narrow? (build/ty f v)))
+          (src/error! r at "extend narrow integers at the ABI boundary"))
         (when (>= arity 0)
           (let [error (build/operand-error a f op (.values out) v)]
             (when (!= error "") (src/error! r at error))))
@@ -119,7 +146,7 @@
       (let [edge (elem (mut (.edges bb)) i) target (cast u32 (.to edge)) (mut k) (: 0 u32)]
         (for [id (src/children r (.at edge))]
           (when (= (src/tag r id) "value")
-            (let [v (value! s id b false) expected (build/ty f (cir/block-param f target k))]
+            (let [expected (build/ty f (cir/block-param f target k)) v (value! s id b false expected)]
               (when (src/failed? r) (break))
               (when (!= (build/ty f v) expected)
                 (src/error! r id (str/format (.a r) "argument {} of block '{}' must be {}" (+ k 1)
@@ -183,6 +210,8 @@
           (let [ann (src/find r binding "type")]
             (if (< ann 0) (src/error! r binding "specify the call's result types")
                 (push! (mut result) (src/value-type r ann))))))
+      (for [ty result]
+        (when (cir/narrow? ty) (src/error! r id "extend narrow integers at the ABI boundary")))
       (when tail (check-return! s id result))
       (when (and (not tail) (!= (len defs) (len result)))
         (src/error! r id "call result count does not match its bindings"))
@@ -209,7 +238,7 @@
       (when (src/failed? r) (return-from :stop (do)))
       (let [defs (src/children r (src/find r id "defs"))
             x (fields/read-fields r id op)
-            args (operands! s b id op)]
+            args (operands! s b id op defs)]
         (when (src/failed? r) (return-from :stop (do)))
         (when (= role ops/ROLE-RETURN)
           (let [(mut result) (ArrayList::new [i64] (.a r))]
@@ -227,6 +256,8 @@
                            (branch! s b role args)
                            (build/ordinary! f op result (.slots x) (.values args)))))]
           (when (src/failed? r) (return-from :stop (do)))
+          (let [error (build/width-error f v)]
+            (when (!= error "") (src/error! r at error) (return-from :stop (do))))
           (when (> (.ref x) 0)
             (push! (mut (.references s)) (cfg/Reference :at (.ref x) :inst v)))
           (when (.volatile x) (cir/mark-volatile! f v))
@@ -242,6 +273,8 @@
       ; original producer. Retain its hint without undoing the inference.
       (set! (.escape-hint (.fun s)) (.frame-escapes f))
       (set! (.returns (.fun s)) (src/types r (src/find r id "returns")))
+      (for [ty (.returns (.fun s))]
+        (when (cir/narrow? ty) (src/error! r (src/find r id "returns") "extend narrow integers at the ABI boundary")))
       (for [node (src/children r id)]
         (when (= (src/tag r node) "block") (cfg/add-block! s node)))
       (when (src/failed? r) (return-from :stop (do)))

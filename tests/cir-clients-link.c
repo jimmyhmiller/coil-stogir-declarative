@@ -4,6 +4,7 @@
 int64_t max_signed(int64_t, int64_t);
 int64_t sum_to(int64_t);
 int64_t choose(int64_t);
+int64_t subwords(int64_t, int64_t);
 int64_t swap_byte(int8_t *, int64_t);
 int64_t bump(int64_t x) { return x + 1; }
 
@@ -13,6 +14,8 @@ int main(void) {
         for (int j = 0; j < 7; ++j) {
             int64_t a = xs[i], b = xs[j];
             assert(max_signed(a, b) == (a > b ? a : b));
+            uint8_t sum = (uint8_t)a + (uint8_t)b;
+            assert(subwords(a, b) == ((sum & 1) ? (uint16_t)(int8_t)sum : 2));
         }
     }
     for (int64_t i = -10; i < 100; ++i) {

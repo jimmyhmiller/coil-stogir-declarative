@@ -1,6 +1,6 @@
 use cir::{
     AddOptions, AtomicRmw, AtomicRmwOptions, Builder, CallOptions, Fixup, FunctionOptions, Icmp,
-    LoadOptions, Shim, StoreOptions, SymOptions, F32, F64, I128, I64, REF, VOID,
+    LoadOptions, Shim, StoreOptions, SymOptions, F32, F64, I1, I128, I16, I32, I64, I8, REF, VOID,
 };
 
 #[test]
@@ -30,6 +30,31 @@ fn loop_with_back_edge() -> cir::Result<()> {
     assert!(!object.is_empty());
     assert_eq!(object, function.compile()?);
     assert_eq!(text, function.to_string());
+    Ok(())
+}
+
+#[test]
+fn narrow_values_on_edges() -> cir::Result<()> {
+    let (mut f, [x]) = Builder::new("wrap", [I64], I64)?;
+    let (end, [value]) = f.block([I16])?;
+    let byte = f.trunc(I8, x)?;
+    let one = f.constant(I8, 1, 0)?;
+    let sum = f.add(byte, one)?;
+    let signed = f.sext_as(I16, sum, 8)?;
+    let unsigned = f.zext_as(I16, sum, 8)?;
+    let flag = f.trunc(I1, byte)?;
+    f.condbr(flag, end.with([signed]), end.with([unsigned]))?;
+    f.at(end)?;
+    let half = f.zext_as(I32, value, 16)?;
+    let result = f.zext(half, 32)?;
+    f.ret(result)?;
+    let function = f.finish()?;
+    let text = function.to_cir();
+    assert!(text.contains(": i8 = trunc"));
+    assert!(text.contains(": i1 = trunc"));
+    assert!(text.contains(": i32 = zext"));
+    assert!(!function.compile()?.is_empty());
+    assert_eq!(text, function.to_cir());
     Ok(())
 }
 
@@ -238,6 +263,13 @@ fn stale_and_foreign_handles() -> cir::Result<()> {
 fn typed_diagnostics_and_terminators() -> cir::Result<()> {
     error(Builder::new("a\0b", [], VOID), "NUL");
     error(Builder::new("bad", [VOID], VOID), "non-void");
+    error(Builder::new("bad", [I1], VOID), "ABI boundary");
+    let (mut f, [x]) = Builder::new("bad", [I64], I64)?;
+    let byte = f.trunc(I8, x)?;
+    error(f.trunc(I16, byte), "narrower");
+    let (mut f, [x]) = Builder::new("bad", [I64], I64)?;
+    let byte = f.trunc(I8, x)?;
+    error(f.sext(byte, 32), "source width");
     let (mut f, [x, y]) = Builder::new("bad", [I64, F32], I64)?;
     error(f.add(x, y), "does not accept f32");
     error(f.ret(x), "does not accept f32");
