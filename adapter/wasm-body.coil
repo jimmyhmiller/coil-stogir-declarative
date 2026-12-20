@@ -1,0 +1,278 @@
+;;; Locals and function layout. CIR integers, including pointers, are full
+;;; words inside a function. Truncate at the Wasm memory, table and ABI
+;;; boundaries. I128 lives in two i64s, least significant word first.
+(module native-backend.wasm-body)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as prim)
+(import "coil.string" :use [format])
+(import "native.buf" :as buf :use [Buf])
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.output-flow" :as flow)
+(import "native-backend.module" :as mod :use [Symbol])
+(import "native-backend.view" :as view)
+(import "native-backend.wasm-binary" :as w :use [Fix])
+(import "native-backend.wasm-plan" :as plan :use [Plan])
+
+(defstruct Slot
+  [(low i64) (high i64) (home i64) (last i64) (uses i64) (next i64)
+   (literal bool) (number i64) (expr bool) (depth i64)])
+
+(defstruct Body
+  [(a (dyn Allocator)) (p (ptr Plan)) (f (ptr cir/Func)) (s (ptr Symbol))
+   (b (ptr Buf)) (fixes (ArrayList Fix)) (slots (ArrayList Slot))
+   (parameters i64) (locals (ArrayList i64)) (temps (ArrayList i64))
+   (heads (ArrayList i64)) (links (ArrayList i64)) (ends (ArrayList i64))
+   (base i64) (saved i64) (frame-size i64) (alignment i64) (dynamic bool)
+   (pc i64) (pending i64) (position i64) (after i64)
+   (math-base i64) (math-size i64)])
+
+(defn slot :inline (Always) [(c (ptr Body)) (v i64)] (-> (ptr Slot))
+  (prim/index (data (slice (.slots c))) v))
+
+(defn local! [(c (ptr Body)) (ty i64)] (-> i64)
+  (let [i (len (.locals c))]
+    (push! (mut (.locals c)) ty)
+    (push! (mut (.links c)) 0)
+    (+ (.parameters c) i)))
+
+;;; Temporaries are private to the emission of one CIR operation. They are
+;;; allocated on demand and shared between operations of the same kind.
+(defn temporary! [(c (ptr Body)) (ty i64) (k i64)] (-> i64)
+  (let [i (+ k (* 32 (- w/I32 ty)))]
+    (when (>= i (len (.temps c)))
+      (extend-zeroed! (mut (.temps c)) (- (+ i 1) (len (.temps c)))))
+    (when (= (get (.temps c) i) 0)
+      (let [id (local! c ty)] (set! (mut (.temps c)) i (+ id 1))))
+    (- (get (.temps c) i) 1)))
+
+(defn temp! [(c (ptr Body)) (k i64)] (-> i64) (temporary! c w/I64 k))
+
+(defn take! [(c (ptr Body)) (ty i64)] (-> i64)
+  (let [k (- w/I32 ty) head (get (.heads c) k)]
+    (if (= head 0) (local! c ty)
+        (let [id (- head 1)]
+          (set! (mut (.heads c)) k (get (.links c) (- id (.parameters c))))
+          id))))
+
+(defn release! [(c (ptr Body)) (id i64)] (-> void)
+  (let [i (- id (.parameters c)) k (- w/I32 (get (.locals c) i))]
+    (set! (mut (.links c)) i (get (.heads c) k))
+    (set! (mut (.heads c)) k (+ id 1))))
+
+(defn fail! [(c (ptr Body)) (reason String)] (-> void)
+  (plan/fail! (.p c) (format (.a (.p c)) "{}: {}" (.name (.s c)) reason)))
+
+(defn setup [(a (dyn Allocator)) (p (ptr Plan)) (s (ptr Symbol))] (-> (ptr Body))
+  (let [c (box! a Body (zeroed Body))]
+    (set! (.a c) a)
+    (set! (.p c) p)
+    (set! (.s c) s)
+    (set! (.f c) (.body s))
+    (set! (.b c) (w/buffer a))
+    (set! (.fixes c) (ArrayList::new [Fix] a))
+    (set! (.slots c) (ArrayList::new [Slot] a))
+    (set! (.locals c) (ArrayList::new [i64] a))
+    (set! (.temps c) (ArrayList::new [i64] a))
+    (set! (.heads c) (ArrayList::new [i64] a))
+    (extend-zeroed! (mut (.heads c)) 32)
+    (set! (.links c) (ArrayList::new [i64] a))
+    (set! (.ends c) (ArrayList::new [i64] a))
+    (set! (.alignment c) 16)
+    (set! (.base c) -1)
+    (set! (.saved c) -1)
+    (set! (.pending c) -1)
+    (set! (.pc c) -1)
+    c))
+
+(defn close! [(c (ptr Body))] (-> void) (buf/buf-free! (.b c)))
+
+(defn fix! [(c (ptr Body)) (kind i64) (symbol i64) (addend i64)] (-> void)
+  (push! (mut (.fixes c)) (Fix :offset (.len (.b c)) :kind kind :symbol symbol :addend addend)))
+
+(defn index! [(c (ptr Body)) (kind i64) (symbol i64) (index i64)] (-> void)
+  (if (.object (.p c))
+      (do (fix! c kind symbol 0) (w/fixed! (.b c) index 5))
+      (w/u! (.b c) index)))
+
+(defn pointer-constant! [(c (ptr Body)) (id i64) (addend i64) (n i64) (func bool)] (-> void)
+  (let [p (.p c) b (.b c) wide (.wide p)]
+    (if (.object p)
+        (let [kind (if func (if wide w/TABLE-SLEB64 w/TABLE-SLEB)
+                            (if wide w/MEMORY-SLEB64 w/MEMORY-SLEB))]
+          (w/byte! b (if wide 0x42 0x41))
+          (fix! c kind id addend)
+          (w/fixed! b (if wide n (cast i64 (prim/cast i32 n))) (if wide 10 5)))
+        (w/address! b wide n))))
+
+(defn symbol! [(c (ptr Body)) (v i64)] (-> void)
+  (let [p (.p c) m (.m p) f (.f c) id (view/imm f v) addend (view/imm2 f v)
+        fn (= (.kind (mod/symbol m (mod/target-id m id))) mod/FUNCTION)]
+    (pointer-constant! c id addend (plan/address! p id addend) fn)))
+
+(defn word! [(c (ptr Body))] (-> void) (unless (.wide (.p c)) (w/byte! (.b c) 0xad)))
+(defn wrap! [(c (ptr Body))] (-> void) (unless (.wide (.p c)) (w/byte! (.b c) 0xa7)))
+
+(defn read! [(c (ptr Body)) (id i64)] (-> void)
+  (let [b (.b c)]
+    (if (and (= id (.pending c)) (= (.len b) (.after c)))
+        (do (prim/store! (prim/index (.data b) (.position c)) (: 0x22 u8))
+            (set! (.pending c) -1))
+        (w/get! b id))))
+
+(defn write! [(c (ptr Body)) (id i64)] (-> void)
+  (let [b (.b c)]
+    (when (> (.level (.p c)) 0)
+      (set! (.pending c) id)
+      (set! (.position c) (.len b)))
+    (w/put! b id)
+    (set! (.after c) (.len b))))
+
+(defn save! [(c (ptr Body)) (v i64)] (-> void)
+  (let [s (slot c v)]
+    (when (= (view/ty (.f c) v) op/T-I128) (write! c (.high s)))
+    (write! c (.low s))))
+
+;;; A tree of these expressions neither traps nor touches floating status,
+;;; memory, or control. Single-use trees can be emitted at their consumer.
+(defn simple? [(f (ptr cir/Func)) (v i64)] (-> bool)
+  (let [o (view/op f v)]
+    (and (= (view/ty f v) op/T-I64)
+         (or (and (>= o op/ADD) (<= o op/ASHR))
+             (= o op/NEG) (= o op/NOT) (= o op/SEXT) (= o op/ZEXT)
+             (= o op/ADDI) (= o op/PTRADD) (= o op/COPY) (= o op/SELECT)
+             (and (= o op/ICMP) (= (view/ty f (view/operand f v 0)) op/T-I64))))))
+
+(defn uses! [(c (ptr Body)) (v i64) (block-id i64) (position i64)] (-> void)
+  (let [f (.f c)]
+    (for [i (range 0 (view/nops f v))]
+      (let [x (view/operand f v i) s (slot c x)]
+        (set! (.uses s) (+ (.uses s) 1))
+        (cond (or (= position 0) (!= (.home s) (+ block-id 1))) (set! (.last s) -1)
+              (and (>= (.last s) 0) (> position (.last s))) (set! (.last s) position))))))
+
+(defn outputs [(f (ptr cir/Func)) (v i64)] (-> i64)
+  (cond (= (view/op f v) op/TAILCALL) 0
+        (= (view/op f v) op/CALL) (view/aux f v)
+        (= (view/ty f v) op/T-VOID) 0 :else 1))
+
+(defn scan! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
+  (let [f (.f c) p (.p c)]
+    (extend-zeroed! (mut (.slots c)) (view/value-count f))
+    (extend-zeroed! (mut (.ends c)) (+ 1 (len (.insts f))))
+    (for [v (range 0 (view/value-count f))]
+      (when (= (view/op f v) op/CONST)
+        (set! (.literal (slot c v)) true)
+        (set! (.number (slot c v)) (view/imm f v))))
+    (for [i (range 0 (flow/count-blocks g))]
+      (let [b (flow/block-at g i)]
+        (for [k (range 0 (view/phi-count f b))]
+          (let [v (view/phi f b k)]
+            (plan/note! p (view/ty f v))
+            (uses! c v b 0)))
+        (for [k (range (view/block-first f b) (view/block-end f b))]
+          (let [v (view/inst f k) o (view/op f v)]
+            (when (or (= o op/DYNALLOCA) (= o op/STACKRESTORE)) (set! (.dynamic c) true))
+            (for [j (range 0 (outputs f v))]
+              (set! (.home (slot c (+ v j))) (+ b 1))
+              (plan/note! p (view/ty f (+ v j))))
+            (uses! c v b (+ k 1))))))))
+
+;;; Walk each block backwards. When a definition is sunk to the point of
+;;; use, extend the lifetimes of its inputs to that same point. Limit the
+;;; depth of trees to keep emitter recursion bounded on generated programs.
+(defn expressions! [(c (ptr Body)) (b i64)] (-> void)
+  (let [f (.f c) (mut k) (view/block-end f b)]
+    (while (> k (view/block-first f b))
+      (set! k (- k 1))
+      (let [v (view/inst f k) s (slot c v)]
+        (when (and (= (.uses s) 1) (> (.last s) 0) (< (.depth s) 48) (simple? f v))
+          (set! (.expr s) true)
+          (for [i (range 0 (view/nops f v))]
+            (let [x (slot c (view/operand f v i))]
+              (when (and (>= (.last x) 0) (< (.last x) (.last s))) (set! (.last x) (.last s)))
+              (set! (.depth x) (+ (.depth s) 1)))))))))
+
+(defn assign! [(c (ptr Body)) (v i64) (position i64)] (-> void)
+  (let [ty (view/ty (.f c) v) s (slot c v) last (if (= (.last s) 0) position (.last s))]
+    (unless (or (.expr s) (.literal s))
+      (set! (.low s) (take! c (plan/wasm-type ty)))
+      (when (= ty op/T-I128) (set! (.high s) (take! c w/I64)))
+      (when (and (> (.level (.p c)) 0) (> last 0) (> position 0))
+        (set! (.next s) (get (.ends c) last))
+        (set! (mut (.ends c)) last (+ v 1))))))
+
+(defn expire! [(c (ptr Body)) (position i64)] (-> void)
+  (let [(mut link) (get (.ends c) position)]
+    (while (> link 0)
+      (let [v (- link 1) s (slot c v)]
+        (release! c (.low s))
+        (when (= (view/ty (.f c) v) op/T-I128) (release! c (.high s)))
+        (set! link (.next s))))))
+
+(defn parameters! [(c (ptr Body))] (-> void)
+  (let [f (.f c) sig (.signature (.s c)) (mut i) 0]
+    (for [param (.params sig)]
+      (set! (.parameters c) (+ (.parameters c) (plan/parts (.ty param)))))
+    (for [k (range 0 (view/arg-count f))]
+      (let [v (view/arg f k) s (slot c v) ty (view/ty f v) flags (.flags (get (.params sig) k))]
+        (set! (.low s) (if (= (plan/abi-type (.p c) ty flags) w/I32) (local! c w/I64) i))
+        (when (= ty op/T-I128) (set! (.high s) (+ i 1)))
+        (set! i (+ i (plan/parts ty)))))))
+
+(defn stack! [(c (ptr Body))] (-> void)
+  (let [f (.f c) p (.p c) (mut size) 0]
+    (for [id (.allocas f)]
+      (let [v (cast i64 id) alignment (view/imm2 f v) bytes (view/imm f v)]
+        (when (> alignment (.alignment c)) (set! (.alignment c) alignment))
+        (set! size (w/align size alignment))
+        (set! (.number (slot c v)) size)
+        (if (> bytes (- 281474976710656 size)) (fail! c "fixed Wasm stack frame is too large")
+            (set! size (+ size bytes)))))
+    (set! (.frame-size c) (w/align size 16))
+    (when (and (not (.object p)) (> (.frame-size c) (.stack-size (.opts p))))
+      (fail! c "fixed frame exceeds the requested Wasm stack size"))
+    (when (or (> size 0) (.dynamic c))
+      (set! (.saved c) (local! c w/I64))
+      (when (> size 0) (set! (.base c) (local! c w/I64))))))
+
+(defn allocate! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
+  (let [f (.f c)]
+    (scan! c g)
+    (parameters! c)
+    (stack! c)
+    (for [i (range 0 (flow/count-blocks g))]
+      (let [b (flow/block-at g i)]
+        (when (>= (.level (.p c)) 2) (expressions! c b))
+        (for [j (range 0 (view/phi-count f b))] (assign! c (view/phi f b j) 0))
+        (for [k (range (view/block-first f b) (view/block-end f b))]
+          (let [v (view/inst f k)]
+            (for [j (range 0 (outputs f v))] (assign! c (+ v j) (+ k 1)))
+            (expire! c (+ k 1))))))))
+
+(defn declarations! [(c (ptr Body)) (decl (ptr Buf))] (-> void)
+  (let [locals (.locals c) (mut groups) 0 (mut i) 0]
+    (for [j (range 0 (len locals))]
+      (when (or (= j 0) (!= (get locals j) (get locals (- j 1)))) (set! groups (+ groups 1))))
+    (w/u! decl groups)
+    (while (< i (len locals))
+      (let [ty (get locals i) start i]
+        (while (and (< i (len locals)) (= ty (get locals i))) (set! i (+ i 1)))
+        (w/u! decl (- i start))
+        (w/byte! decl ty)))))
+
+(defn finish! [(c (ptr Body))] (-> void)
+  (let [p (.p c) b (.b c) decl (w/buffer (.a c)) code (.code p)]
+    (defer (buf/buf-free! decl))
+    (when (> (+ (len (.locals c)) (.parameters c)) 50000)
+      (fail! c "function exceeds the portable limit of 50,000 Wasm locals"))
+    (w/end! b)
+    (declarations! c decl)
+    (w/u! code (+ (.len decl) (.len b)))
+    (w/append! code decl)
+    (for [r (.fixes c)]
+      (push! (mut (.code-fixes p))
+             (Fix :offset (+ (.len code) (.offset r)) :kind (.kind r)
+                  :symbol (.symbol r) :addend (.addend r))))
+    (w/append! code b)))

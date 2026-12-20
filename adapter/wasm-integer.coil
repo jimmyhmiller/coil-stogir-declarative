@@ -1,0 +1,142 @@
+;;; Word arithmetic with CIR's wrapping shifts, total division and
+;;; narrow-width predicates. No Wasm division executes with a bad divisor.
+(module native-backend.wasm-integer)
+(import "coil.primitive" :as prim)
+(import "native.buf" :use [Buf])
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.output-ops" :as table)
+(import "native-backend.view" :as view)
+(import "native-backend.wasm-binary" :as w)
+(import "native-backend.wasm-body" :as body :use [Body])
+(import "native-backend.wasm-values" :as val)
+
+(defn shr! [(b (ptr Buf)) (shift i64)] (-> void)
+  (w/i64! b shift) (w/byte! b 0x88))
+
+(defn sign! [(b (ptr Buf))] (-> void) (w/i64! b 63) (w/byte! b 0x87))
+
+(defn half! [(b (ptr Buf)) (x i64) (high bool)] (-> void)
+  (w/get! b x)
+  (if high (shr! b 32) (val/extend! b 32 false)))
+
+;;; High 64 bits of a 64 x 64 multiplication. Each intermediate adds at
+;;; most one 32-bit carry to a product of two 32-bit numbers.
+(defn mul-high! [(b (ptr Buf)) (x i64) (y i64) (t i64) (signed bool)] (-> void)
+  (half! b x true) (half! b y true) (w/byte! b 0x7e)
+  (half! b x true) (half! b y false) (w/byte! b 0x7e)
+  (half! b x false) (half! b y false) (w/byte! b 0x7e)
+  (shr! b 32) (w/byte! b 0x7c)
+  (w/tee! b t) (shr! b 32) (w/byte! b 0x7c)
+  (half! b x false) (half! b y true) (w/byte! b 0x7e)
+  (half! b t false) (w/byte! b 0x7c) (shr! b 32) (w/byte! b 0x7c)
+  (when signed
+    (w/get! b x) (sign! b) (w/get! b y) (w/byte! b 0x83) (w/byte! b 0x7d)
+    (w/get! b y) (sign! b) (w/get! b x) (w/byte! b 0x83) (w/byte! b 0x7d)))
+
+(defn product! [(c (ptr Body)) (v i64) (signed bool) (overflow bool)] (-> void)
+  (let [b (.b c) x (body/temp! c 0) y (body/temp! c 1) t (body/temp! c 2)]
+    (val/arg! c v 0) (w/put! b x)
+    (val/arg! c v 1) (w/put! b y)
+    (mul-high! b x y t signed)
+    (when overflow
+      (if signed (do (w/get! b x) (w/get! b y) (w/byte! b 0x7e) (sign! b)) (w/i64! b 0))
+      (w/byte! b 0x52))))
+
+(defn overflow! [(c (ptr Body)) (v i64) (o i64) (width i64)] (-> void)
+  (let [b (.b c) signed (!= (view/imm2 (.f c) v) 0) add (= o op/ADDO) mul (= o op/MULO)
+        calc (cond add 0x7c mul 0x7e :else 0x7d)]
+    (cond (< width 64)
+            (let [r (body/temp! c 0)]
+              (val/arg! c v 0) (val/arg! c v 1) (w/byte! b calc)
+              (w/tee! b r) (val/extend! b width signed)
+              (w/get! b r) (w/byte! b 0x52))
+          mul (product! c v signed true)
+          signed
+            (let [x (body/temp! c 0) y (body/temp! c 1) r (body/temp! c 2)]
+              (val/arg! c v 0) (w/tee! b x)
+              (val/arg! c v 1) (w/tee! b y)
+              (w/byte! b calc) (w/tee! b r)
+              (w/get! b x) (w/byte! b 0x85)
+              (w/get! b (if add r x)) (w/get! b y) (w/byte! b 0x85)
+              (w/byte! b 0x83) (w/i64! b 0) (w/byte! b 0x53))
+          add
+            (let [x (body/temp! c 0)]
+              (val/arg! c v 0) (w/tee! b x) (val/arg! c v 1)
+              (w/byte! b 0x7c) (w/get! b x) (w/byte! b 0x54))
+          :else (do (val/arg! c v 0) (val/arg! c v 1) (w/byte! b 0x54)))
+    (w/byte! b 0xad)))
+
+(defn divide! [(c (ptr Body)) (v i64) (o i64)] (-> void)
+  (let [b (.b c) f (.f c) rem (or (= o op/SREM) (= o op/UREM))
+        rhs (body/slot c (view/operand f v 1)) number (.number rhs)]
+    (if (and (> (.level (.p c)) 0) (.literal rhs))
+        (cond (= number 0) (if rem (val/arg! c v 0) (w/i64! b 0))
+              (and (= o op/SDIV) (= number -1))
+                (do (w/i64! b 0) (val/arg! c v 0) (w/byte! b 0x7d))
+              :else (do (val/arg! c v 0) (w/i64! b number) (w/byte! b (table/wasm o))))
+        (let [x (body/temp! c 0) y (body/temp! c 1)]
+          (val/arg! c v 0) (w/put! b x)
+          (val/arg! c v 1) (w/tee! b y) (w/byte! b 0x50)
+          (w/byte! b 4) (w/byte! b w/I64)
+          (if rem (w/get! b x) (w/i64! b 0))
+          (w/else! b)
+          (when (= o op/SDIV)
+            (w/get! b y) (w/i64! b -1) (w/byte! b 0x51)
+            (w/byte! b 4) (w/byte! b w/I64)
+            (w/i64! b 0) (w/get! b x) (w/byte! b 0x7d)
+            (w/else! b))
+          (w/get! b x) (w/get! b y) (w/byte! b (table/wasm o))
+          (when (= o op/SDIV) (w/end! b))
+          (w/end! b)))))
+
+(defn rotate! [(c (ptr Body)) (v i64) (left bool) (width i64)] (-> void)
+  (let [b (.b c)]
+    (cond (= width 64)
+            (do (val/arg! c v 0) (val/arg! c v 1) (w/byte! b (if left 0x89 0x8a)))
+          (= width 32)
+            (do (val/arg! c v 0) (w/byte! b 0xa7) (val/arg! c v 1) (w/byte! b 0xa7)
+                (w/byte! b (if left 0x77 0x78)) (w/byte! b 0xad))
+          :else
+            (let [x (body/temp! c 0) n (body/temp! c 1)]
+              (val/arg! c v 0) (val/extend! b width false) (w/tee! b x)
+              (val/arg! c v 1) (w/i64! b width) (w/byte! b 0x82) (w/tee! b n)
+              (w/byte! b (if left 0x86 0x88))
+              (w/get! b x) (w/i64! b width) (w/get! b n) (w/byte! b 0x7d)
+              (w/byte! b (if left 0x88 0x86))
+              (w/byte! b 0x84) (val/extend! b width false)))))
+
+(defn reverse! [(c (ptr Body)) (v i64) (bytes bool) (width i64)] (-> void)
+  (let [b (.b c) x (body/temp! c 0)
+        masks [6148914691236517205 3689348814741910323 1085102592571150095
+               71777214294589695 281470681808895]]
+    (val/arg! c v 0)
+    (for [k (range (if bytes 3 0) 5)]
+      (let [n (<< 1 k) mask (get masks k)]
+        (w/tee! b x) (shr! b n) (w/i64! b mask) (w/byte! b 0x83)
+        (w/get! b x) (w/i64! b mask) (w/byte! b 0x83)
+        (w/i64! b n) (w/byte! b 0x86) (w/byte! b 0x84)))
+    (w/i64! b 32) (w/byte! b 0x89)
+    (when (< width 64) (shr! b (- 64 width)))))
+
+(defn count! [(c (ptr Body)) (v i64) (o i64) (width i64)] (-> void)
+  (let [b (.b c)]
+    (val/arg! c v 0)
+    (when (< width 64)
+      (if (= o op/CTZ)
+          (do (w/i64! b (prim/cast i64 (<< (: 1 u64) (cast u64 width)))) (w/byte! b 0x84))
+          (val/extend! b width false)))
+    (w/byte! b (table/wasm o))
+    (when (and (= o op/CLZ) (< width 64)) (w/i64! b (- 64 width)) (w/byte! b 0x7d))))
+
+(defn emit! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) o (view/op f v) width (view/imm f v)]
+    (cond (body/simple? f v) (val/expression! c v)
+          (and (>= o op/SDIV) (<= o op/UREM)) (divide! c v o)
+          (or (= o op/SMULH) (= o op/UMULH)) (product! c v (= o op/SMULH) false)
+          (or (= o op/ROTL) (= o op/ROTR)) (rotate! c v (= o op/ROTL) width)
+          (or (= o op/CLZ) (= o op/CTZ) (= o op/POPCNT)) (count! c v o width)
+          (or (= o op/BSWAP) (= o op/BITREV)) (reverse! c v (= o op/BSWAP) width)
+          (or (= o op/ADDO) (= o op/SUBO) (= o op/MULO)) (overflow! c v o width)
+          (= o op/LO) (val/arg! c v 0)
+          (= o op/HI) (val/high! c (view/operand f v 0))
+          :else (body/fail! c "unrecognized integer operation"))))

@@ -1,0 +1,224 @@
+;;; Wasm index spaces, canonical function types and the linear-memory image.
+;;; The first pass fixes every function index. Indirect signatures are
+;;; interned as code is emitted. An alias shares a table slot and address
+;;; with its definition, but retains its own symbol in an object.
+(module native-backend.wasm-plan)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :use [format])
+(import "coil.primitive" :as prim)
+(import "native.buf" :as buf :use [Buf])
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.view" :as view)
+(import "native-backend.module" :as mod :use [Module Signature])
+(import "native-backend.output-target" :as tgt :use [Options])
+(import "native-backend.wasm-binary" :as w :use [Fix])
+
+(const SP "__stack_pointer")
+(const LOW "__stack_low")
+(const HEAP "__heap_base")
+(const TABLE "__indirect_function_table")
+(const MEMORY "__linear_memory")
+
+(defstruct Entry
+  [(index i64) (signature i64) (address i64) (segment i64) (global i64)])
+
+(defstruct Helper [(name String) (signature i64) (key i64)])
+
+(defstruct Plan
+  [(a (dyn Allocator)) (m (ptr Module)) (opts Options)
+   (object bool) (wide bool) (pointer i64) (level i64)
+   (entries (ArrayList Entry)) (function-ids (ArrayList i64)) (imports i64)
+   (helpers (ArrayList Helper))
+   (data-ids (ArrayList i64)) (elements (ArrayList i64)) (table bool)
+   (type-ids (HashMap String i64)) (types (ArrayList String)) (signature (ptr Buf))
+   (low i64) (heap i64) (pages i64) (maximum i64) (globals i64)
+   (code (ptr Buf)) (code-fixes (ArrayList Fix)) (data-fixes (ArrayList Fix))
+   (bulk bool) (tail bool) (saturating bool) (shared bool)
+   (uses-bulk bool) (uses-tail bool) (uses-saturating bool)
+   (simd bool) (refs bool) (multi bool) (indirect bool) (overlong bool)
+   (stack bool) (checked bool) (error String)])
+
+(defn entry :inline (Always) [(p (ptr Plan)) (id i64)] (-> (ptr Entry))
+  (prim/index (data (slice (.entries p))) id))
+
+(defn resolved [(p (ptr Plan)) (id i64)] (-> (ptr Entry))
+  (entry p (mod/target-id (.m p) id)))
+
+(defn fail! [(p (ptr Plan)) (reason String)] (-> void)
+  (when (= (.error p) "") (set! (.error p) reason)))
+
+(defn wasm-type [(ty i64)] (-> i64)
+  (cond (= ty op/T-F32) w/F32 (= ty op/T-F64) w/F64
+        (= ty op/T-V128) w/V128 (= ty op/T-REF) w/EXTERNREF :else w/I64))
+
+(defn abi-type [(p (ptr Plan)) (ty i64) (flags i64)] (-> i64)
+  (cond (!= ty op/T-I64) (wasm-type ty)
+        (mod/address? flags) (.pointer p)
+        (or (< (mod/width flags) 8) (!= (& flags mod/RESULT-BIT) 0)) w/I32
+        :else w/I64))
+
+(defn parts [(ty i64)] (-> i64) (if (= ty op/T-I128) 2 1))
+
+(defn note! [(p (ptr Plan)) (ty i64)] (-> void)
+  (when (= ty op/T-REF) (set! (.refs p) true))
+  (when (= ty op/T-V128) (set! (.simd p) true)))
+
+(defn component! [(p (ptr Plan)) (ty i64) (flags i64)] (-> void)
+  (note! p ty)
+  (w/byte! (.signature p) (abi-type p ty flags))
+  (when (= ty op/T-I128) (w/byte! (.signature p) w/I64)))
+
+(defn intern! [(p (ptr Plan))] (-> i64)
+  (let [b (.signature p) key (cast String (slice::new (.data b) (.len b)))]
+    (defer (buf/buf-clear! b))
+    (match (get (.type-ids p) key)
+      (Some [id] id)
+      (None []
+        (let [id (len (.types p)) kept (cast String (w/copy (.a p) b))]
+          (push! (mut (.types p)) kept)
+          (insert! (mut (.type-ids p)) kept id)
+          id)))))
+
+(defn begin! [(p (ptr Plan)) (count i64)] (-> void)
+  (when (> count 1000) (fail! p "WebAssembly function exceeds the portable limit of 1,000 parameters"))
+  (w/byte! (.signature p) 0x60)
+  (w/u! (.signature p) count))
+
+(defn results! [(p (ptr Plan)) (count i64)] (-> void)
+  (when (> count 1) (set! (.multi p) true))
+  (w/u! (.signature p) count))
+
+(defn function-type! [(p (ptr Plan)) (sig Signature)] (-> i64)
+  (let [(mut args) (if (.variadic sig) 1 0) (mut count) 0]
+    (for [param (.params sig)] (set! args (+ args (parts (.ty param)))))
+    (for [ty (.results sig)] (set! count (+ count (parts ty))))
+    (begin! p args)
+    (for [param (.params sig)] (component! p (.ty param) (.flags param)))
+    (when (.variadic sig) (w/byte! (.signature p) (.pointer p)))
+    (results! p count)
+    (for [ty (.results sig)] (component! p ty (.result-flags sig)))
+    (intern! p)))
+
+(defn indirect-type! [(p (ptr Plan)) (f (ptr cir/Func)) (v i64) (abi mod/Call)] (-> i64)
+  (let [(mut args) (if (.variadic abi) 1 0) (mut count) 0 (mut fixed-end) 1]
+    (for [k (range 1 (view/nops f v))]
+      (when (!= (& (view/operand-flags f v k) cir/AF-VARIADIC) 0) (break))
+      (set! args (+ args (parts (view/ty f (view/operand f v k)))))
+      (set! fixed-end (+ k 1)))
+    (for [k (range 0 (view/aux f v))] (set! count (+ count (parts (view/ty f (+ v k))))))
+    (begin! p args)
+    (for [k (range 1 fixed-end)]
+      (component! p (view/ty f (view/operand f v k)) (view/operand-flags f v k)))
+    (when (.variadic abi) (w/byte! (.signature p) (.pointer p)))
+    (results! p count)
+    (for [k (range 0 (view/aux f v))] (component! p (view/ty f (+ v k)) (.result-flags abi)))
+    (intern! p)))
+
+;;; Absolute addresses in modules. In objects the address is a provisional
+;;; value in the input file and every use is relocated by the linker.
+(defn address! [(p (ptr Plan)) (id i64) (addend i64)] (-> i64)
+  (let [root (mod/target-id (.m p) id) e (entry p root) s (mod/symbol (.m p) root)]
+    (when (= (.kind s) mod/FUNCTION)
+      (when (!= addend 0) (fail! p "a WebAssembly table reference cannot have a byte addend"))
+      (when (= (.address e) 0)
+        (set! (.table p) true)
+        (push! (mut (.elements p)) (.index e))
+        (set! (.address e) (len (.elements p)))))
+    (+ (.address e) addend)))
+
+(defn sp-symbol [(p (ptr Plan))] (-> i64) (len (.symbols (.m p))))
+(defn low-symbol [(p (ptr Plan))] (-> i64) (+ (sp-symbol p) 1))
+(defn table-symbol [(p (ptr Plan))] (-> i64) (+ (sp-symbol p) (if (.checked p) 2 (if (.stack p) 1 0))))
+(defn helper-symbol [(p (ptr Plan))] (-> i64) (+ (table-symbol p) (if (.table p) 1 0)))
+(defn function-count [(p (ptr Plan))] (-> i64) (+ (len (.function-ids p)) (len (.helpers p))))
+
+(defn functions! [(p (ptr Plan)) (imports bool)] (-> void)
+  (let [m (.m p)]
+    (for [id (range 0 (len (.symbols m)))]
+      (let [s (mod/symbol m id) e (entry p id)]
+        (when (and (= (.kind s) mod/FUNCTION) (= (.imported s) imports))
+          (set! (.index e) (len (.function-ids p)))
+          (set! (.signature e) (function-type! p (.signature s)))
+          (push! (mut (.function-ids p)) id))))))
+
+(defn memory! [(p (ptr Plan))] (-> void)
+  (let [m (.m p) opts (.opts p) (mut top) (if (.object p) 0 (.data-base opts))
+        limit (if (.wide p) 281474976710656 4294967296)]
+    (for [id (range 0 (len (.symbols m)))]
+      (let [s (mod/symbol m id) e (entry p id)]
+        (when (and (= (.kind s) mod/DATA) (not (.imported s)))
+          (set! (.segment e) (len (.data-ids p)))
+          (push! (mut (.data-ids p)) id)
+          (set! (.address e) (w/align top (.alignment s)))
+          (set! top (+ (.address e) (len (.bytes s))))
+          (when (or (< top 0) (>= top limit)) (fail! p "data exceeds the Wasm address space")))))
+    (set! (.low p) (w/align top 16))
+    (set! (.heap p) (if (.object p) top (+ (.low p) (.stack-size opts))))
+    (set! (.pages p) (>> (w/align (.heap p) 65536) 16))
+    (set! (.maximum p) (>> (.memory-max opts) 16))
+    (when (and (.shared p) (= (.maximum p) 0)) (set! (.maximum p) (>> limit 16)))
+    (when (or (< (.heap p) 0) (>= (.heap p) limit) (> (.memory-max opts) limit)
+              (and (> (.maximum p) 0) (> (.pages p) (.maximum p))))
+      (fail! p "data and stack do not fit the requested WebAssembly memory"))
+    (for [id (.data-ids p)]
+      (for [ref (.references (mod/symbol m id))]
+        (address! p (.target ref) (.addend ref))))))
+
+(defn exports! [(p (ptr Plan))] (-> void)
+  (let [m (.m p) opts (.opts p) (mut names) (HashMap::new [String bool] (.a p))]
+    (set! (.globals p) 2)
+    (insert! (mut names) HEAP true)
+    (when (.export-stack opts) (insert! (mut names) SP true))
+    (when (.export-memory opts) (insert! (mut names) "memory" true))
+    (when (.export-table opts)
+      (set! (.table p) true)
+      (insert! (mut names) TABLE true))
+    (for [id (range 0 (len (.symbols m)))]
+      (let [s (mod/symbol m id) name (.export-name s)]
+        (when (!= name "")
+          (match (insert! (mut names) name true)
+            (Some [_] (fail! p (format (.a p) "duplicate WebAssembly export '{}'" name)))
+            (None [] (do)))
+          (when (= (.kind (mod/symbol m (mod/target-id m id))) mod/DATA)
+            (set! (.global (entry p id)) (.globals p))
+            (set! (.globals p) (+ (.globals p) 1))))))))
+
+(defn plan [(m (ptr Module)) (a (dyn Allocator))] (-> (ptr Plan))
+  (let [p (box! a Plan (zeroed Plan)) t (.target m) o (.options t) features (.features o)]
+    (set! (.a p) a)
+    (set! (.m p) m)
+    (set! (.opts p) o)
+    (set! (.object p) (= (.output o) "object"))
+    (set! (.wide p) (= (.pointer-bytes t) 8))
+    (set! (.pointer p) (if (.wide p) w/I64 w/I32))
+    (set! (.level p) (.level o))
+    (set! (.bulk p) (tgt/enabled? features "bulk-memory" true))
+    (set! (.tail p) (tgt/enabled? features "tail-call" true))
+    (set! (.saturating p) (tgt/enabled? features "nontrapping-fptoint" true))
+    (set! (.overlong p) (and (.object p) (tgt/enabled? features "reference-types" true)))
+    (set! (.shared p) (tgt/enabled? features "atomics" false))
+    (set! (.entries p) (ArrayList::new [Entry] a))
+    (extend-zeroed! (mut (.entries p)) (len (.symbols m)))
+    (set! (.function-ids p) (ArrayList::new [i64] a))
+    (set! (.helpers p) (ArrayList::new [Helper] a))
+    (set! (.data-ids p) (ArrayList::new [i64] a))
+    (set! (.elements p) (ArrayList::new [i64] a))
+    (set! (.type-ids p) (HashMap::new [String i64] a))
+    (set! (.types p) (ArrayList::new [String] a))
+    (set! (.signature p) (w/buffer a))
+    (set! (.code p) (w/buffer a))
+    (set! (.code-fixes p) (ArrayList::new [Fix] a))
+    (set! (.data-fixes p) (ArrayList::new [Fix] a))
+    (functions! p true)
+    (set! (.imports p) (len (.function-ids p)))
+    (functions! p false)
+    (memory! p)
+    (unless (.object p) (exports! p))
+    p))
+
+(defn free! [(p (ptr Plan))] (-> void)
+  (buf/buf-free! (.signature p))
+  (buf/buf-free! (.code p)))
