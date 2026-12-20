@@ -180,6 +180,26 @@ def cross():
     apple()
 
 
+def target_models():
+    # Ask the real target machines for their layouts. Check that the ABI
+    # chosen before lowering agrees with the resulting object's format.
+    for triple, abi, size, fmt in (
+        ("x86_64-pc-windows-linux", "win64", 8, "COFF-x86-64"),
+        ("x86_64-pc-cygwin", "win64", 8, "COFF-x86-64"),
+        ("amd64-pc-win32", "win64", 8, "COFF-x86-64"),
+        ("aarch64-w64-mingw32", "winarm64", 8, "COFF-ARM64"),
+        ("aarch64-unknown-darwin", "darwinpcs", 8, "Mach-O arm64"),
+        ("aarch64-apple-linux-gnu", "aapcs64", 8, "elf64-littleaarch64"),
+        ("x86_64-unknown-linux-gnux32", "x32", 4, "elf32-x86-64"),
+    ):
+        out = run(Path.cwd() / "output", triple, "auto", 0, "object", "model.o")
+        require(f"backend=llvm abi={abi} pointer={size} " in out, f"{triple} selected {out}")
+        header = run("llvm-readobj", "--file-headers", "model.o")
+        require(f"Format: {fmt}\n" in header and f"AddressSize: {size * 8}bit\n" in header,
+                f"wrong object model for {triple}\n{header}")
+    ok("LLVM target aliases, vendor and OS fields, x32 and object formats")
+
+
 def deployment_targets():
     for suffix, version in (("macosx", "11.0"), ("macosx10.15", "11.0"), ("macosx14.2.1", "14.2.1"),
                             ("macos15.1", "15.1"), ("darwin23.4", "14.0"), ("darwin25", "26.0"),
@@ -533,6 +553,7 @@ def main():
             run("./llvm-tools")
             ok("CIR op policy audit, malformed input, invalid IR, missing tools and target features")
             host()
+            target_models()
             deployment_targets()
             if not DARWIN:
                 cross()
