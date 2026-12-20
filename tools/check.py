@@ -114,6 +114,7 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
         ("sealed", "cannot add an edge to a sealed block"),
         ("sealed-args", "cannot change arguments of a sealed block"),
         ("late", "declare block parameters before reading variables"),
+        ("param-input", "a block parameter only has an owner"),
         *((f"ssa-{name}", "does not dominate this use") for name in
           ("operand", "parameter", "edge", "inferred", "explicit", "order", "retired",
            "unreachable", "unplaced", "call-result")),
@@ -146,12 +147,12 @@ def check_split() -> None:
 
 
 def check_library_boundary(coil: str, work: Path) -> None:
-    # Checking the pass reader on its own catches dependencies that a
-    # sibling reader happens to import when the entire backend is built.
-    standalone = subprocess.run([coil, "check", "lang/pass.coil"], cwd=SOURCES,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if standalone.returncode:
-        fail(f"standalone pass reader did not check:\n{standalone.stdout[-3000:]}")
+    # A sibling module can mask a missing import in a whole-backend build.
+    for source in ("lang/pass.coil", "rt/graph.coil"):
+        standalone = subprocess.run([coil, "check", source], cwd=SOURCES,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if standalone.returncode:
+            fail(f"{source} did not check on its own:\n{standalone.stdout[-3000:]}")
     boundary = work / "boundary"
     boundary.mkdir()
     (boundary / "Coil.toml").write_text(
