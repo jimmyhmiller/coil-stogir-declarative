@@ -234,10 +234,12 @@ on `PATH` or set `.llvm-bin` to their directory. Only `opt` is needed for
 IR. `llvm-tools/targets a opts` returns the registered-target banner.
 Resolution obtains the target machine layout from `opt` before the client
 builds any functions. Compilation runs `verify,default<Olevel>,verify` and
-then `llc` for object output. A tool warning such as an ignored CPU or
-feature, a missing tool, a version mismatch, a nonzero exit, a timeout or
-empty output fails the request. The default deadline is 300,000 ms per
-tool invocation. Set `.llvm-timeout-ms` to zero to remove that deadline.
+then `llc` for object output. A missing tool, a version mismatch, a
+nonzero exit, a timeout, empty output or an ignored CPU or feature
+fails the request. Tool diagnostics also fail the request, with one
+exception. LLVM 21's LoongArch32 advisory on the standardization status
+of `ilp32s`, `ilp32f` or `ilp32d` is reported to stderr when it is
+the only diagnostic. The default deadline is 300,000 ms per invocation. Set `.llvm-timeout-ms` to zero to remove that deadline.
 
 An embedder with an LLVM TargetMachine can set the backend to `"llvm"`,
 use `target/describe opts layout major`, then `llvm/ir m`. This returns

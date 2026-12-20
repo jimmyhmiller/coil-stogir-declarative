@@ -386,6 +386,15 @@ PORTS = (
 
 
 def ports():
+    # LLVM 21 writes a draft-ABI advisory to stderr. A successful compile
+    # must still honor the floating-point ABI chosen by the feature list.
+    for features, expected in (("", 1), ("+f", 2), ("+d", 3)):
+        for level in LEVELS:
+            run("./output", "loongarch32-linux-gnu", "auto", level, "object", "loong.o", features)
+            elf = Path("loong.o").read_bytes()
+            require(elf[:6] == b"\x7fELF\x01\x01" and elf[36] & 7 == expected,
+                    f"incorrect LoongArch32 ELF ABI for {features!r}")
+    ok("LoongArch32 soft, single and double float ABI object flags")
     for triple, cpu, size, endian in PORTS:
         flags = ["-ffreestanding", "-fno-builtin", "-fomit-frame-pointer", "-fno-pic", "-fno-stack-protector"]
         linker = ["ld.lld"]
