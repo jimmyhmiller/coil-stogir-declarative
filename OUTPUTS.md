@@ -119,7 +119,10 @@ means the producer must supply the platform's C argument classification.
 such as `"+m,+a"` or `"-bulk-memory,-sign-ext"`. Native accepts `lzcnt`
 on x86-64 and `lse` on arm64. LLVM accepts `.cpu`, target-specific
 features and `.relocation` values `"default"`, `"pic"` and `"static"`.
-Direct Wasm features are listed below. A failure in verification or a
+On LLVM Wasm, `-bulk-memory` also disables LLVM's default copy and
+fill subset unless you explicitly request `+bulk-memory-opt`. Use
+`target/llvm-features a options` to obtain the same flag string for
+an in-process LLVM machine. Direct Wasm features are listed below. A failure in verification or a
 selected backend is returned to the client without retrying another route.
 
 Use [verify/validate](adapter/verify.coil) to preflight an assembled module.
@@ -196,7 +199,9 @@ promotions and mark each trailing operand `AF-VARIADIC`. CIR has no
 `va_start` instruction for a variadic definition. Explicit tail transfers
 must be possible with the selected ABI, stack and result convention. Set
 `.tail-hint` for an optional sibling call. An explicit `CALL-LAST` cannot
-be weakened by this hint. On LLVM WebAssembly set `+tail-call` for a
+be weakened by this hint. When an optional call returns a narrow integer
+to a wider caller, the callee's extension is applied before conversion
+to the caller's result type. On LLVM WebAssembly set `+tail-call` for a
 guaranteed transfer. With that feature, the printer also promotes eligible
 return-position calls with matching prototypes and no escaping frame to
 `musttail`. Ordinary pointer arguments are eligible, even at `-O0`. Hidden
@@ -232,8 +237,20 @@ that text with its own LLVM. Coil uses the same function printer with
 its in-process machine and richer debug metadata. For LLVM Wasm, keep
 the reference legalization pass after optimization when using externref.
 See [llvm-references.coil](adapter/llvm-references.coil) and
-[the runtime definitions](targets/wasm/builtins.ll). Linking may still
-require target compiler-rt, libc or libm, just as for a C object.
+[the runtime definitions](targets/wasm/builtins.ll). Optimization can
+introduce wide operations even when the input uses only 64-bit values.
+LLVM Wasm objects include weak definitions for these integer helpers.
+The linker can discard unused definitions.
+
+Wasm and bare-metal LLVM triples (OS `none`) also get weak implementations
+of memory libcalls unless the module provides the symbol. The shared
+[runtime](adapter/llvm-runtime.coil) uses target-width `size_t` and
+[byte loops](targets/freestanding/memory.ll) with builtin recognition
+disabled. With `+bulk-memory`, Wasm uses [intrinsic wrappers](targets/wasm/bulk.ll)
+for copies, moves and fills. For portable CIR, provide valid memory
+ranges. Use `MEMMOVEV` if source and destination may overlap. Other
+operations may still require target compiler-rt, libc or libm, just as
+for a C object.
 
 Portable operations include CFG and parallel transfers, total integer
 division, shifts, overflow, i128 arithmetic, saturating float conversion,
@@ -331,6 +348,18 @@ its address and the complete source range is readable. Mutation, address
 comparisons and shared memory keep the private copy. Loop lowering also
 works for a self-call hint with the tail-call feature disabled. Other
 hints on such hosts can still use a physical call and return.
+
+At O2 and O3, small counted self loops can advance 16 or 64 iterations
+at once. The compiler composes additions, subtractions and multiplication
+by constants on full-width integer parameters with wrapping arithmetic.
+It checks the original ordering and the remaining unsigned distance
+before advancing. The original loop handles short trips, the remainder
+and inclusive endpoints. For other short bodies with an invariant bound,
+the emitter can unroll four or eight steps. Each step preserves the
+order of memory operations, floating-point rounding and ABI conversions.
+The cost limit includes inlined calls. A changing bound or a live use of
+the entry test in the body keeps the original loop.
+
 Multiple-entry loops use a dispatcher. Switches use jump tables or
 comparisons. Edge values are read before any destination local changes.
 [Arithmetic helpers](targets/wasm/math.wat) implement wide division and

@@ -336,7 +336,15 @@ def cross():
                 client(case, target, "auto", level, "object", "cross.o", features)
                 run("ld.lld", "-static", "-o", "program", "caller.o", "cross.o")
                 run(f"qemu-{arch}", "./program")
-        ok(f"{target} LLVM selected automatically, O0/O2 executed via QEMU")
+        # Supply the exit syscall from the C side only. Compile the CIR
+        # side for bare metal and resolve every memory libcall from it.
+        run("clang", "-target", target, *flags, "-O2", "-ffreestanding", "-fno-builtin",
+            "-fno-stack-protector", "-c", TESTS / "output-transfers.c", "-o", "caller.o")
+        for level in LEVELS:
+            client("transfers", f"{arch}-unknown-none-elf", "auto", level, "object", "cross.o", features)
+            run("ld.lld", "-static", "-o", "program", "caller.o", "cross.o")
+            run(f"qemu-{arch}", "./program")
+        ok(f"{target} automatic LLVM and freestanding memory O0/O2 executed via QEMU")
     for level in LEVELS:
         client("main", "arm64-apple-macosx11.0.0", "native", level, "object", "apple.o")
         run("ld64.lld", "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
@@ -538,6 +546,25 @@ def recursion():
         ok(f"{arch} direct and LLVM tail recursion with pointer, parallel and narrow assignments")
 
 
+def loops():
+    for arch in ("wasm32", "wasm64"):
+        for level in range(4):
+            modules = ["loops.wasm"]
+            client("loops", arch, "wasm", level, "wasm", "loops.wasm")
+            for backend in ("wasm", "llvm"):
+                client("loops", arch, backend, level, "object", "loops.o", "+tail-call")
+                modules.append(linked(arch, "loops.o", f"loops-{backend}.wasm", "--export-all"))
+            node("loops", *modules)
+            wat = run("wasm-tools", "print", "loops.wasm")
+            if level >= 2:
+                batches = [*(f"affine_{i}" for i in range(64)), "nonlinear", "effect", "ordered32", "ordered64"]
+                for name in [*batches, "moving", "condition", "transferred"]:
+                    body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
+                    expected = 2 if name in batches else 1
+                    require(body.count("loop ") == expected, f"{name} O{level} counted loop eligibility")
+        ok(f"{arch} O0..3 counted loops, wrapping arithmetic, signed and unsigned endpoints, side effects")
+
+
 def copies():
     for arch in ("wasm32", "wasm64"):
         for level in range(4):
@@ -582,8 +609,16 @@ def leaves():
 
 
 def transfers():
+    for template in ("wasm/bulk.ll", "freestanding/memory.ll"):
+        run("opt", "-passes=verify", "-disable-output", ROOT / "targets" / template)
     for arch in ("wasm32", "wasm64"):
-        for level in LEVELS:
+        # Recompile saved IR without supplying any target-specific flags.
+        client("transfers", arch, "llvm", 2, "llvm-ir", "transfers.ll", "-bulk-memory")
+        run("llc", "-O2", "-filetype=obj", "transfers.ll", "-o", "saved.o")
+        saved = linked(arch, "saved.o", "saved.wasm", "--export-all")
+        validate(saved, "--features=-bulk-memory")
+        node("transfers", arch, "--llvm", saved)
+        for level in range(4):
             for bulk in ("+bulk-memory", "-bulk-memory"):
                 paths = []
                 for kind, path in (("wasm", "transfers.wasm"), ("object", "transfers.o")):
@@ -601,7 +636,15 @@ def transfers():
                                     f"{name} did not use a direct short transfer")
                     paths.append(path)
                 node("transfers", arch, *paths)
-            ok(f"{arch} O{level} transfers and bounds with and without bulk memory")
+                client("transfers", arch, "llvm", level, "object", "transfers-llvm.o", bulk)
+                llvm = linked(arch, "transfers-llvm.o", "transfers-llvm.wasm", "--export-all")
+                if bulk.startswith("-"):
+                    validate(llvm, "--features=-bulk-memory")
+                else:
+                    wat = run("wasm-tools", "print", llvm)
+                    require("memory.fill" in wat and "memory.copy" in wat, f"{arch} unused +bulk-memory")
+                node("transfers", arch, "--llvm", llvm)
+            ok(f"{arch} O{level} direct and LLVM transfers with and without bulk memory, direct bounds")
 
 
 def optimization():
@@ -782,6 +825,7 @@ def main():
             recursion()
             leaves()
             copies()
+            loops()
             transfers()
             optimization()
             numeric(args.count)
