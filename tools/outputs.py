@@ -381,9 +381,10 @@ def loops():
             node("loops", *modules)
             wat = run("wasm-tools", "print", "loops.wasm")
             if level >= 2:
-                for name in [*(f"affine_{i}" for i in range(64)), "nonlinear", "moving", "effect"]:
+                batches = [*(f"affine_{i}" for i in range(64)), "nonlinear", "effect", "ordered32", "ordered64"]
+                for name in [*batches, "moving", "condition"]:
                     body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
-                    expected = 2 if name.startswith("affine_") else 1
+                    expected = 2 if name in batches else 1
                     require(body.count("loop ") == expected, f"{name} O{level} counted loop eligibility")
         ok(f"{arch} O0..3 counted loops, wrapping arithmetic, signed and unsigned endpoints, side effects")
 

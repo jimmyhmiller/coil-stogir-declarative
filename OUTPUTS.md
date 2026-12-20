@@ -343,8 +343,11 @@ at once. The compiler composes additions, subtractions and multiplication
 by constants on full-width integer parameters with wrapping arithmetic.
 It checks the original ordering and the remaining unsigned distance
 before advancing. The original loop handles short trips, the remainder
-and inclusive endpoints. Effects, nonlinear updates and changing limits
-keep per-iteration execution.
+and inclusive endpoints. For other short bodies with an invariant bound,
+the emitter can unroll four or eight steps. Each step preserves the
+order of memory operations, floating-point rounding and ABI conversions.
+The cost limit includes inlined calls. A changing bound or a live use of
+the entry test in the body keeps the original loop.
 
 Multiple-entry loops use a dispatcher. Switches use jump tables or
 comparisons. Edge values are read before any destination local changes.
