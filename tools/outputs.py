@@ -308,6 +308,21 @@ def wasm_system(arch, level):
     ok(f"{arch} O{level} private and shared atomics, imported memory and four workers")
 
 
+def leaves():
+    Path("replace.c").write_text("long long replaceable(long long x) { return x - 99; }\n")
+    for arch in ("wasm32", "wasm64"):
+        run("clang", "--target=" + arch, "-ffreestanding", "-O2", "-c", "replace.c", "-o", "replace.o")
+        for level in range(4):
+            client("leaves", arch, "wasm", level, "wasm", "leaves.wasm")
+            client("leaves", arch, "wasm", level, "object", "leaves.o")
+            linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all", "replace.o")
+            node("leaves", arch, "leaves.wasm", "leaves-linked.wasm")
+            wat = run("wasm-tools", "print", "leaves.wasm")
+            require(("call $read" in wat) == (level < 2), "leaf expansion did not follow optimization level")
+            require("call $write" in wat and "call $compare" in wat, "byval storage lost its identity")
+        ok(f"{arch} O0..3 scalar calls, byval source bounds, isolation and address identity")
+
+
 def transfers():
     for arch in ("wasm32", "wasm64"):
         for level in LEVELS:
@@ -499,6 +514,7 @@ def main():
                 for level in LEVELS:
                     wasm_system(arch, level)
             words()
+            leaves()
             transfers()
             optimization()
             numeric(args.count)
