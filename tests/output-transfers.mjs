@@ -4,6 +4,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 const [, , arch, ...paths] = process.argv;
+// LLVM memory intrinsics require valid ranges and non-overlapping memcpy.
+// The direct implementation also promises Wasm bounds and copy behavior.
+const llvm = paths[0] === "--llvm";
+if (llvm) paths.shift();
 for (const path of paths) {
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path));
     const bytes = new Uint8Array(e.memory.buffer);
@@ -19,6 +23,8 @@ for (const path of paths) {
             for (const [name, rest] of cases) {
                 for (const [d, s] of [[0, 72], [45, 48], [48, 45], [51, 51],
                                       [128-n, 50], [50, 128-n], [129-n, 0], [0, 129-n]]) {
+                    if (llvm && (d+n > 128 || (!fill && s+n > 128)
+                            || (op === "copy" && Math.abs(d-s) < n))) continue;
                     window.set(sample);
                     const expected = sample.slice();
                     const dst = base + BigInt(d);
@@ -41,6 +47,7 @@ for (const path of paths) {
     for (const op of [e.move, e.copy, e.fill]) {
         op(0n, 0n, 0n);
         op(limit, limit, 0n);
+        if (llvm) continue;
         assert.throws(() => op(limit + 1n, 0n, 0n), WebAssembly.RuntimeError);
         assert.throws(() => op(-1n, 0n, 2n), WebAssembly.RuntimeError);
         assert.throws(() => op(base, base, -1n), WebAssembly.RuntimeError);
@@ -62,6 +69,6 @@ for (const path of paths) {
     assert.ok(extra.subarray(65535, 131072).every(byte => byte === 17));
     e.move(limit + 131071n, limit + 65535n, 65537n);
     assert.ok(extra.subarray(131071).every(byte => byte === 17));
-    assert.throws(() => e.fill(limit + 131071n, 0n, 65538n), WebAssembly.RuntimeError);
+    if (!llvm) assert.throws(() => e.fill(limit + 131071n, 0n, 65538n), WebAssembly.RuntimeError);
     assert.ok(extra.subarray(131071).every(byte => byte === 17));
 }

@@ -108,7 +108,10 @@ means the producer must supply the platform's C argument classification.
 such as `"+m,+a"` or `"-bulk-memory,-sign-ext"`. Native accepts `lzcnt`
 on x86-64 and `lse` on arm64. LLVM accepts `.cpu`, target-specific
 features and `.relocation` values `"default"`, `"pic"` and `"static"`.
-Direct Wasm features are listed below. A failure in verification or a
+On LLVM Wasm, `-bulk-memory` also disables LLVM's default copy and
+fill subset unless you explicitly request `+bulk-memory-opt`. Use
+`target/llvm-features a options` to obtain the same flag string for
+an in-process LLVM machine. Direct Wasm features are listed below. A failure in verification or a
 selected backend is returned to the client without retrying another route.
 
 Use [verify/validate](adapter/verify.coil) to preflight an assembled module.
@@ -226,8 +229,17 @@ See [llvm-references.coil](adapter/llvm-references.coil) and
 [the runtime definitions](targets/wasm/builtins.ll). Optimization can
 introduce wide operations even when the input uses only 64-bit values.
 LLVM Wasm objects include weak definitions for these integer helpers.
-The linker can discard unused definitions. Other operations may still
-require target compiler-rt, libc or libm, just as for a C object.
+The linker can discard unused definitions.
+
+Wasm and bare-metal LLVM triples (OS `none`) also get weak implementations
+of memory libcalls unless the module provides the symbol. The shared
+[runtime](adapter/llvm-runtime.coil) uses target-width `size_t` and
+[byte loops](targets/freestanding/memory.ll) with builtin recognition
+disabled. With `+bulk-memory`, Wasm uses [intrinsic wrappers](targets/wasm/bulk.ll)
+for copies, moves and fills. For portable CIR, provide valid memory
+ranges. Use `MEMMOVEV` if source and destination may overlap. Other
+operations may still require target compiler-rt, libc or libm, just as
+for a C object.
 
 Portable operations include CFG and parallel transfers, total integer
 division, shifts, overflow, i128 arithmetic, saturating float conversion,

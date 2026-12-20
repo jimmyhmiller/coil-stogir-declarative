@@ -164,7 +164,15 @@ def cross():
                 client(case, target, "auto", level, "object", "cross.o", features)
                 run("ld.lld", "-static", "-o", "program", "caller.o", "cross.o")
                 run(f"qemu-{arch}", "./program")
-        ok(f"{target} LLVM selected automatically, O0/O2 executed via QEMU")
+        # Supply the exit syscall from the C side only. Compile the CIR
+        # side for bare metal and resolve every memory libcall from it.
+        run("clang", "-target", target, *flags, "-O2", "-ffreestanding", "-fno-builtin",
+            "-fno-stack-protector", "-c", TESTS / "output-transfers.c", "-o", "caller.o")
+        for level in LEVELS:
+            client("transfers", f"{arch}-unknown-none-elf", "auto", level, "object", "cross.o", features)
+            run("ld.lld", "-static", "-o", "program", "caller.o", "cross.o")
+            run(f"qemu-{arch}", "./program")
+        ok(f"{target} automatic LLVM and freestanding memory O0/O2 executed via QEMU")
     for level in LEVELS:
         client("main", "arm64-apple-macosx11.0.0", "native", level, "object", "apple.o")
         run("ld64.lld", "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
@@ -420,8 +428,16 @@ def leaves():
 
 
 def transfers():
+    for template in ("wasm/bulk.ll", "freestanding/memory.ll"):
+        run("opt", "-passes=verify", "-disable-output", ROOT / "targets" / template)
     for arch in ("wasm32", "wasm64"):
-        for level in LEVELS:
+        # Recompile saved IR without supplying any target-specific flags.
+        client("transfers", arch, "llvm", 2, "llvm-ir", "transfers.ll", "-bulk-memory")
+        run("llc", "-O2", "-filetype=obj", "transfers.ll", "-o", "saved.o")
+        saved = linked(arch, "saved.o", "saved.wasm", "--export-all")
+        validate(saved, "--features=-bulk-memory")
+        node("transfers", arch, "--llvm", saved)
+        for level in range(4):
             for bulk in ("+bulk-memory", "-bulk-memory"):
                 paths = []
                 for kind, path in (("wasm", "transfers.wasm"), ("object", "transfers.o")):
@@ -439,7 +455,15 @@ def transfers():
                                     f"{name} did not use a direct short transfer")
                     paths.append(path)
                 node("transfers", arch, *paths)
-            ok(f"{arch} O{level} transfers and bounds with and without bulk memory")
+                client("transfers", arch, "llvm", level, "object", "transfers-llvm.o", bulk)
+                llvm = linked(arch, "transfers-llvm.o", "transfers-llvm.wasm", "--export-all")
+                if bulk.startswith("-"):
+                    validate(llvm, "--features=-bulk-memory")
+                else:
+                    wat = run("wasm-tools", "print", llvm)
+                    require("memory.fill" in wat and "memory.copy" in wat, f"{arch} unused +bulk-memory")
+                node("transfers", arch, "--llvm", llvm)
+            ok(f"{arch} O{level} direct and LLVM transfers with and without bulk memory, direct bounds")
 
 
 def optimization():
