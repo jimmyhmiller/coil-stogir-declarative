@@ -4,8 +4,20 @@ import { readFileSync } from "node:fs";
 
 const [, , arch, ...paths] = process.argv;
 const addr = arch === "wasm64" ? BigInt : Number;
+const widths = [1, 8, 8, 16, 16, 32, 32];
+const env = Object.fromEntries(widths.map((_, i) => [`receive_${i}`, x => Number(BigInt.asIntN(32, x))]));
 for (const path of paths) {
-    const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path));
+    const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path), { env });
+    for (const x of [0n, 1n, 2n, -1n, -2n, 256n, 0x8000n, 0x80010081n, 0xffff_ffff_0000_0000n]) {
+        const arg = BigInt.asIntN(64, x);
+        assert.equal(e.predicate(arg), arg > 0n ? 100n : arg, path);
+        for (const [i, bits] of widths.entries()) {
+            const value = (i % 2 ? BigInt.asIntN : BigInt.asUintN)(bits, arg);
+            assert.equal(e[`observe_${i}`](arg), value + (value ? 5n : -7n), path);
+            assert.equal(e[`receive_edge_${i}`](arg), value || 91n, path);
+            assert.equal(e[`roundtrip_${i}`](arg), value, path);
+        }
+    }
     assert.equal(e.interposed(100n), path === paths[0] ? 107n : 1n, path);
     for (const x of [21n, -1n, 0n, 0x7fffffffffffffffn]) {
         assert.equal(e.nested_pair(x, -13n), BigInt.asIntN(64, x * x - 169n), path);

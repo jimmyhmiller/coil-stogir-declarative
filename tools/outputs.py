@@ -541,9 +541,13 @@ def leaves():
             client("leaves", arch, "wasm", level, "object", "leaves.o")
             # LLD 20 omits the synthetic stack pointer from --export-all.
             linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all",
-                   "--export=__stack_pointer", "replace.o")
+                   "--export=__stack_pointer", "--allow-undefined", "replace.o")
             node("leaves", arch, "leaves.wasm", "leaves-linked.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
+            if level >= 2:
+                predicate = wat.split("  (func $predicate ", 1)[1].split("\n  )", 1)[0]
+                require("i64.gt_s" in predicate and "extend" not in predicate and "i64.and" not in predicate,
+                        "expanded comparison should stay in i32 through a boolean test")
             # A remaining call to modify_edge must not stand in for modify.
             called = set(re.findall(r"\b(?:return_)?call\s+\$([^\s()]+)", wat))
             for name in ("read", "twice", "offsets", "product", "difference", "assemble"):
