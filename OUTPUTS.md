@@ -288,9 +288,13 @@ uses the current page count, so memory growth takes effect immediately.
 O0 keeps distinct locals. O1 reuses typed locals and fuses adjacent
 stores and reads into `local.tee`. In private memory, copies and fills
 of 1 to 32 known bytes, including by-value arguments, use overlap-safe
-loads and stores. O2 and O3 also fold scalar expressions,
-eliminate dead computations and emit single-use trees on the operand
-stack. The emitter structures reducible loops and forward branches
+loads and stores. O2 and O3 also fold scalar expressions, eliminate
+dead computations, emit single-use trees on the operand stack and inline
+small scalar functions. O3 accepts larger bodies. In private memory,
+a read-only aggregate parameter can use the original bytes when its
+address never escapes and every access is within the copy. The full
+source range must remain readable. Object emission preserves calls to
+replaceable definitions. The emitter structures reducible loops and forward branches
 directly. Multiple-entry loops use a dispatcher. Switches use jump tables
 or comparisons. Edge values are read before any destination local changes.
 [Arithmetic helpers](targets/wasm/math.wat) implement wide division and

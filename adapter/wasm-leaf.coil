@@ -1,0 +1,139 @@
+;;; Inline small straight-line scalar functions without mutating the input
+;;; module. Callees can read memory, but cannot modify it, call out, retain
+;;; a by-value address, or refer to a frame. Even in the presence of aliasing
+;;; this lets us read the original bytes instead of making a private copy.
+(module native-backend.wasm-leaf)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as prim)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.view" :as view)
+(import "native-backend.module" :as mod :use [Symbol])
+(import "native-backend.wasm-binary" :as w)
+(import "native-backend.wasm-plan" :as plan :use [Plan])
+(import "native-backend.wasm-body" :as body :use [Body Slot])
+(import "native-backend.wasm-values" :as val)
+
+(defn scalar? [(ty i64)] (-> bool)
+  (or (= ty op/T-I64) (= ty op/T-F32) (= ty op/T-F64)))
+
+;;; Track the definitions available to the expanded body. A trivial
+;;; continuation block is fine if its live inputs are already definitions
+;;; in the caller. A join that needs an edge move stays a separate call.
+(defn candidate? [(p (ptr Plan)) (s (ptr Symbol))] (-> bool)
+  (block :check
+    (let [f (.body s) sig (.signature s) (mut budget) (if (= (.level p) 2) 6 14)
+          (mut available) 0 (mut byval) 0]
+      (when (or (.variadic sig) (.returns-twice sig) (.returns-twice f)
+                ; Only a final module can assume that a visible symbol
+                ; will not be replaced by the linker.
+                (and (.object p) (!= (.binding s) mod/LOCAL))
+                (> (view/block-count f) 4) (> (len (.allocas f)) 0)
+                (> (view/value-count f) 48) (> (view/arg-count f) 8))
+        (return-from :check false))
+      (for [i (range 0 (view/arg-count f))]
+        (let [param (get (.params sig) i) bit (<< 1 (view/arg f i))]
+          (unless (scalar? (.ty param)) (return-from :check false))
+          (set! available (| available bit))
+          (when (mod/byval? (.flags param))
+            (when (.shared p) (return-from :check false))
+            (set! byval (| byval bit))
+            (set! budget (+ budget 4)))))
+      (for [x (range 0 (view/value-count f))]
+        (when (or (= (view/op f x) op/CONST) (= (view/op f x) op/SYM))
+          (set! available (| available (<< 1 x)))))
+      (for [b (range 0 (view/block-count f))]
+        (let [term (view/term f b)]
+          (when (< term 0) (return-from :check false))
+          (if (= (+ b 1) (view/block-count f))
+              (unless (= (view/op f term) op/RET) (return-from :check false))
+              (unless (and (= (view/op f term) op/BR) (= (view/target f term 0) (+ b 1)))
+                (return-from :check false)))
+          (for [k (range (view/block-first f b) (view/block-end f b))]
+            (let [v (view/inst f k) o (view/op f v)]
+              (unless (or (= v term)
+                          (and (> budget 0) (scalar? (view/ty f v))
+                               (or (= o op/LOAD) (body/simple? f v)
+                                   (and (>= o op/FADD) (<= o op/FSQRT)))))
+                (return-from :check false))
+              (for [i (range 0 (view/nops f v))]
+                (let [x (view/operand f v i) bit (<< 1 x)]
+                  (when (or (= (& available bit) 0) (not (scalar? (view/ty f x))))
+                    (return-from :check false))
+                  (when (!= (& byval bit) 0)
+                    (let [size (>> (view/arg-flags f (view/imm f x)) 12)]
+                      (unless (and (= o op/LOAD) (>= (view/imm f v) 0)
+                                   (<= (view/imm f v) (- size (& (view/imm2 f v) 255))))
+                        (return-from :check false))))))
+              (set! available (| available (<< 1 v)))
+              (unless (= v term) (set! budget (- budget 1)))))))
+      true)))
+
+(defn plan! [(p (ptr Plan))] (-> void)
+  (when (>= (.level p) 2)
+    (for [i (range (.imports p) (len (.function-ids p)))]
+      (let [id (get (.function-ids p) i)]
+        (set! (.leaf (plan/entry p id)) (candidate? p (mod/symbol (.m p) id)))))))
+
+;;; A caller needs one pool, regardless of the number of uses. Separate
+;;; these locals from operation temporaries and the caller's live values.
+(defn local! [(c (ptr Body)) (k i64) (ty i64)] (-> i64)
+  (let [index (+ (* 4 k) (- w/I32 ty))]
+    (when (>= index (len (.leaf-locals c)))
+      (extend-zeroed! (mut (.leaf-locals c)) (- (+ index 1) (len (.leaf-locals c)))))
+    (when (= (get (.leaf-locals c) index) 0)
+      (let [id (body/local! c ty)] (set! (mut (.leaf-locals c)) index (+ id 1))))
+    (- (get (.leaf-locals c) index) 1)))
+
+(defn argument! [(c (ptr Body)) (to (ptr Slot)) (v i64) (i i64)] (-> void)
+  (let [f (.f c) b (.b c) x (view/operand f v i) ty (view/ty f x)
+        flags (view/operand-flags f v i) abi (plan/abi-type (.p c) ty flags)
+        direct (and (= abi w/I32) (= (& flags mod/RESULT-BIT) 0)
+                    (or (mod/address? flags) (= (mod/width flags) 4)))
+        src (body/slot c x) o (view/op f x)
+        local (and (not (.literal src)) (not (.expr src)) (!= o op/ALLOCA) (!= o op/SYM))]
+    (when direct
+      (set! (.from-i32 to) (if (and (not (mod/address? flags)) (mod/signed? flags)) 0xac 0xad)))
+    (if (and local (if direct (!= (.from-i32 src) 0)
+                             (and (!= abi w/I32) (= (.from-i32 src) 0))))
+        (set! (.low to) (.low src))
+        (do (set! (.low to) (local! c i (if direct w/I32 (plan/wasm-type ty))))
+            (val/to-abi! c x flags)
+            (unless direct (val/from-abi! c ty flags))
+            (body/write! c (.low to))))
+    ; A copy checks the entire source, even if the function only needs
+    ; its first field. A nonwrapping offset checks the last byte too.
+    (when (and (mod/byval? flags)
+               (not (and (= o op/ALLOCA) (>= (view/imm f x) (>> flags 12)))))
+      (body/read! c (.low to))
+      (w/byte! b 0x2d) (w/memarg! b 0 (- (>> flags 12) 1)) (w/byte! b 0x1a))))
+
+(defn swap! [(c (ptr Body)) (s (ptr Symbol))] (-> void)
+  (let [slots (.slots c)]
+    (set! (.slots c) (.leaf-slots c))
+    (set! (.leaf-slots c) slots)
+    (set! (.s c) s)
+    (set! (.f c) (.body s))))
+
+(defn enter! [(c (ptr Body)) (v i64) (s (ptr Symbol))] (-> void)
+  (let [f (.body s)]
+    (clear! (mut (.leaf-slots c)))
+    (extend-zeroed! (mut (.leaf-slots c)) (view/value-count f))
+    (for [i (range 0 (view/arg-count f))]
+      (argument! c (prim/index (data (slice (.leaf-slots c))) (view/arg f i)) v i))
+    (swap! c s)
+    (for [x (range 0 (view/value-count f))]
+      (when (= (view/op f x) op/CONST) (body/constant! (body/slot c x) (view/imm f x))))
+    (for [b (range 0 (view/block-count f))]
+      (for [k (range (view/block-first f b) (view/block-end f b))]
+        (let [x (view/inst f k)]
+          (set! (.home (body/slot c x)) (+ b 1))
+          (body/uses! c x b (+ k 1)))))
+    (let [(mut next) (view/arg-count f)]
+      (for [b (range 0 (view/block-count f))]
+        (body/expressions! c b)
+        (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
+          (let [x (view/inst f k) slot (body/slot c x)]
+            (unless (.expr slot)
+              (set! (.low slot) (local! c next (plan/wasm-type (view/ty f x))))
+              (set! next (+ next 1)))))))))
