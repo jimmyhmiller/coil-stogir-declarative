@@ -65,7 +65,7 @@ def tools():
     if DARWIN:
         cmds.append("otool")
     else:
-        cmds += ["ldd", "ld.lld", "ld64.lld", "lld-link", *[f"qemu-{arch}" for arch in ARCHES]]
+        cmds += ["ldd", "ld.lld", "ld64.lld", "lld-link", "qemu-arm", *[f"qemu-{arch}" for arch in ARCHES]]
     missing = [name for name in cmds if not shutil.which(name)]
     require(not missing, f"need {', '.join(missing)} on PATH")
     require(int(run("node", "-p", "process.versions.node.split('.')[0]")) >= 24,
@@ -165,6 +165,7 @@ def text_targets(exe):
     invoke("--target", "riscv32-unknown-none-elf", "--features", "+m", "--print-backend",
            "-O3", "-o", "text-cross.o", message=b"backend=llvm ", isolated=False)
     require("Arch: riscv32" in run("llvm-readobj", "--file-header", "text-cross.o"), "wrong cross object")
+    armv4t(invoke)
 
     # Usage, input, target resolution and module errors must leave files intact.
     dest = Path("existing.cir")
@@ -184,6 +185,26 @@ def text_targets(exe):
            status=1, message=b"compile:")
     require(dest.read_bytes() == flat, "an unsuccessful compilation changed the destination")
     ok("textual CIR and SCIR to native, LLVM and Wasm, file and pipe I/O and failure handling")
+
+
+def armv4t(invoke):
+    """Use one ARM caller for ARM and Thumb functions, including interworking."""
+    if not DARWIN:
+        run("clang", "-target", "armv4t-unknown-linux-gnueabi", "-mcpu=arm7tdmi", "-marm",
+            "-O2", "-ffreestanding", "-fno-stack-protector", "-c", TESTS / "output-clients.c",
+            "-o", "arm-caller.o")
+    for arch, marker in (("armv4t", "$a"), ("thumbv4t", "$t")):
+        for level in LEVELS:
+            obj = f"{arch}-O{level}.o"
+            invoke("--target", f"{arch}-none-eabi", "--cpu", "arm7tdmi", "--print-backend",
+                   f"-O{level}", "-o", obj, message=b"backend=llvm ", isolated=False)
+            info = run("llvm-readobj", "--symbols", "--arch-specific", obj)
+            for expected in ("Arch: arm", "Value: arm7tdmi", "Description: ARM v4T", f"Name: {marker}"):
+                require(expected in info, f"missing {expected} in {obj}")
+            if not DARWIN:
+                run("ld.lld", "-static", "-o", "arm-program", "arm-caller.o", obj)
+                run("qemu-arm", "-cpu", "ti925t", "./arm-program")
+    ok("ARM7TDMI ARM and Thumb O0/O2 objects" + ("" if DARWIN else " executed via QEMU"))
 
 
 def client_targets(compiler):

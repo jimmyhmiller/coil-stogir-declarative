@@ -305,9 +305,12 @@ and compares random return bits, stack restoration and mutated memory.
 Run from a checkout on x86-64 Linux or Apple silicon with the pinned Coil, Cargo,
 LLVM 21+ including `clang`, `opt`, `llc`, `llvm-readobj` and `llvm-dwarfdump`,
 `wasm-ld`, `wasm-tools` and Node 24+. Linux also needs `ld.lld`,
-`ld64.lld`, `lld-link` and QEMU user emulation for AArch64, big-endian
+`ld64.lld`, `lld-link` and QEMU user emulation for ARM, AArch64, big-endian
 AArch64 and RV32/RV64. The [CI workflow](.github/workflows/check.yml)
-shows tool setup.
+shows tool setup. The ARM7TDMI checks compile the same CIR functions to
+ARM and Thumb objects and inspect their CPU attributes and instruction
+sets. On Linux an ARM caller invokes both under QEMU's ARMv4T `ti925t`
+model, including calls that switch instruction sets.
 
 ```sh
 python3 tools/check.py "$(command -v coil)" --outputs --count 6000
