@@ -71,7 +71,7 @@ def subwords(x, y, w):
                 a < b, a <= b, a > b, a >= b)
     yield sa
     yield a if x & 1 else b
-    yield (a + (x & 15) * b) & mask
+    yield (a - 1 + (x & 15) * b) & mask
 
 
 def write(file):

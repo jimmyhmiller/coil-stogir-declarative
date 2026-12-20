@@ -45,6 +45,7 @@ if (mode === 'linked') {
   for (let x = -2048n; x <= 2048n; x++) {
     assert.equal(e.extended(Number(x), Number(x * 7n)), BigInt.asIntN(8, x) - BigInt.asUintN(16, x * 7n));
     assert.equal(e.widen_byte(x), BigInt.asIntN(8, x) + 1n);
+    assert.equal(e.inc_byte(Number(x)), Number(BigInt.asIntN(8, x + 1n)));
     assert.equal(e.round_trip(x), x * 4n + 70n);
     e.make_big(p, x);
     for (let i = 0; i < 3; i++) assert.equal(memory().getBigInt64(192 + 8*i, true), x + BigInt(i + 1));

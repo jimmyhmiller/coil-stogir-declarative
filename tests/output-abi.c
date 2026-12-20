@@ -30,6 +30,7 @@ __attribute__((noinline)) word host_mix(int count, ...) {
     return small + 7 + *p + value;
 }
 extern word extended(int8_t, uint16_t);
+extern int8_t inc_byte(int8_t);
 extern char *advance(char *);
 extern word widen_byte(word);
 extern word round_trip(word);
@@ -57,6 +58,7 @@ int check_abi(void) {
         if (mixed_args(&x, x) != 2 * x + 6) return 9;
         if (invoke(triple, x) != 3 * x + 7) return 10;
         if (invoke(callback(), x) != x + 8 || callback()(x) != x + 1) return 11;
+        if (inc_byte(x) != (int8_t)(x + 1)) return 12;
     }
     return 0;
 }
