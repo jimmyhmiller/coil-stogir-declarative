@@ -297,8 +297,11 @@ def main() -> int:
     if args.count < 17398:
         run([fuzz, 1, 17398], "fuzz rounding regression", timeout=60)
     fired: dict[str, int] = {}
-    for start in range(1, args.count + 1, CHUNK):
-        n = min(CHUNK, args.count + 1 - start)
+    chunks = [(start, min(CHUNK, args.count + 1 - start)) for start in range(1, args.count + 1, CHUNK)]
+    # Ways through a loop are parted in one program of some thousands: that one is in the short run too.
+    if args.count < 1533:
+        chunks.append((1533, 1))
+    for start, n in chunks:
         try:
             result = subprocess.run([str(fuzz), str(n), str(start)], cwd=work, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, timeout=300)
