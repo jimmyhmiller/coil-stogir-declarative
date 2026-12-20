@@ -25,7 +25,7 @@ TESTS = ROOT / "tests"
 LEVELS = (0, 2)
 DARWIN = sys.platform == "darwin"
 HOST = "arm64-apple-macosx11.0.0" if DARWIN else "x86_64-unknown-linux-gnu"
-ARCHES = ("aarch64", "riscv32", "riscv64")
+ARCHES = ("aarch64", "aarch64_be", "riscv32", "riscv64")
 CLIENTS = ("output", "output-fuzz", "output-system", "output-errors", "llvm-tools", "wasm-only", "output-numeric")
 # Forbid both discovery and direct lookup of LLVM executables while emitting.
 ISOLATED = {"PATH": "/nonexistent", "LLVM_CONFIG": "/nonexistent/llvm-config"}
@@ -91,6 +91,8 @@ def client(case, target, backend, level, kind, path, features=""):
     if case == "main":
         size = 4 if target.startswith(("wasm32", "riscv32")) else 8
         require(f"backend={actual} " in out and f"pointer={size} layout=" in out, f"{target} selected {out}")
+        if target.startswith("aarch64_be"):
+            require("layout=E-" in out, "expected big endian data layout")
     if kind == "llvm-ir":
         verify_ir(path, target)
     elif target.startswith("wasm"):
@@ -125,14 +127,22 @@ def host():
                 flags = [] if DARWIN else ["-no-pie"]
                 run("clang", "-O2", *flags, TESTS / f"output-{case}.c", "host.o", "-o", "caller")
                 run("./caller")
+            client("thread", HOST, backend, level, "object", "thread.o")
+            for flags in ([[]] if DARWIN else [["-no-pie"], ["-pie"]]):
+                run("clang", "-pthread", "-O2", *flags, TESTS / "output-thread.c", "thread.o", "-o", "caller")
+                run("./caller")
+            if not DARWIN:
+                desc = run("llvm-readobj", "--relocations", "--symbols", "thread.o")
+                for expected in ("R_X86_64_GOTTPOFF host_local", "R_X86_64_64 thread_text 0x3", "Type: TLS"):
+                    require(expected in desc, f"missing {expected} in thread.o")
             client("shared", HOST, backend, level, "object", "atomics.o")
             run("clang", "-shared", "atomics.o", "-o", "atomics.so")
             run(sys.executable, TESTS / "output-atomic.py", "./atomics.so")
-            ok(f"{HOST} {backend} O{level} C data and function pointers, ABI, control, stack and atomics")
+            ok(f"{HOST} {backend} O{level} C data and function pointers, ABI, control, stack, threads and atomics")
 
 
 def cross():
-    # On Linux the three other ELF tests are full freestanding executables.
+    # On Linux the other ELF tests are full freestanding executables.
     # Their only operating system dependency is the exit syscall.
     for arch in ARCHES:
         target = f"{arch}-unknown-linux-gnu"
@@ -174,7 +184,7 @@ def windows():
         run(os.environ.get("ZIG", "zig"), "build-lib", "-target", "x86_64-windows-msvc", "-OReleaseSmall",
             "-fcompiler-rt", f"-femit-bin={runtime}", "builtins.zig")
     target = "x86_64-pc-windows-msvc"
-    for case in ("main", "abi", "control"):
+    for case in ("main", "abi", "control", "thread"):
         run("clang", "-target", target, "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
             "-c", TESTS / f"output-{case}.c", "-o", "caller.obj")
         for level in LEVELS:
