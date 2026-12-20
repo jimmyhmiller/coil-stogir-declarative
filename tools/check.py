@@ -122,8 +122,14 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
 
 def check_split() -> None:
     allowed = {"lang", "rt", "adapter", "tests"}
-    stray = [p.relative_to(SOURCES) for p in SOURCES.rglob("*.coil")
-             if p.relative_to(SOURCES).parts[0] not in allowed]
+    # Worktrees, dependency checkouts and generated projects can each
+    # contain their own complete source tree. Check this package only.
+    skip = {".git", ".coil", ".worktrees", "out"}
+    stray = []
+    for root, dirs, files in os.walk(SOURCES):
+        if Path(root) == SOURCES:
+            dirs[:] = [d for d in dirs if d not in allowed and d not in skip]
+        stray.extend((Path(root) / name).relative_to(SOURCES) for name in files if name.endswith(".coil"))
     if stray:
         fail("the backend holds Coil that should be written in a language: "
              + " ".join(str(p) for p in stray))
