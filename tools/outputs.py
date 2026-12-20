@@ -544,7 +544,8 @@ def leaves():
                    "--export=__stack_pointer", "replace.o")
             node("leaves", arch, "leaves.wasm", "leaves-linked.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
-            require(("call $read" in wat) == (level < 2), "leaf expansion did not follow optimization level")
+            for name in ("read", "twice", "offsets", "product", "difference"):
+                require((f"call ${name}" in wat) == (level < 2), f"{name} expansion missed O{level}")
             require("call $write" in wat and "call $compare" in wat, "byval storage lost its identity")
             require("call $alternate" not in wat and "call $modify" in wat and "call $identity" in wat,
                     "byval tail recursion needs read-only copies without observable addresses")

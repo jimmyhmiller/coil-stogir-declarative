@@ -11,32 +11,42 @@
 (import "native-backend.module" :as mod :use [Symbol])
 (import "native-backend.wasm-binary" :as w)
 (import "native-backend.wasm-plan" :as plan :use [Plan])
-(import "native-backend.wasm-body" :as body :use [Body Slot])
+(import "native-backend.wasm-body" :as body :use [Body Slot Layer])
 (import "native-backend.wasm-values" :as val)
 
 (defn scalar? [(ty i64)] (-> bool)
   (or (= ty op/T-I64) (= ty op/T-F32) (= ty op/T-F64)))
 
+;;; Eligible return-position hints can disappear entirely. An explicit
+;;; transfer or a result conversion stays at its original call boundary.
+(defn tail? [(p (ptr Plan)) (s (ptr Symbol)) (v i64)] (-> bool)
+  (let [abi (mod/call-abi (.m p) s v)]
+    (and (.tail-hint abi) (= (.result-flags abi) (.result-flags (.signature s))))))
+
 ;;; Track the definitions available to the expanded body. A trivial
 ;;; continuation block is fine if its live inputs are already definitions
 ;;; in the caller. A join that needs an edge move stays a separate call.
-(defn candidate? [(p (ptr Plan)) (s (ptr Symbol))] (-> bool)
+;;;
+;;; A positive cost includes every nested expansion. Only callees from
+;;; earlier rounds are eligible, so cycles cannot enter the expansion
+;;; plan and the depth bound is independent of definition order.
+(defn cost [(p (ptr Plan)) (s (ptr Symbol)) (round i64)] (-> i64)
   (block :check
     (let [f (.body s) sig (.signature s) (mut budget) (if (= (.level p) 2) 6 14)
-          (mut available) 0 (mut byval) 0]
+          (mut available) 0 (mut byval) 0 (mut total) 1]
       (when (or (.variadic sig) (.returns-twice sig) (.returns-twice f)
                 ; Only a final module can assume that a visible symbol
                 ; will not be replaced by the linker.
                 (and (.object p) (!= (.binding s) mod/LOCAL))
                 (> (view/block-count f) 4) (> (len (.allocas f)) 0)
                 (> (view/value-count f) 48) (> (view/arg-count f) 8))
-        (return-from :check false))
+        (return-from :check 0))
       (for [i (range 0 (view/arg-count f))]
         (let [param (get (.params sig) i) bit (<< 1 (view/arg f i))]
-          (unless (scalar? (.ty param)) (return-from :check false))
+          (unless (scalar? (.ty param)) (return-from :check 0))
           (set! available (| available bit))
           (when (mod/byval? (.flags param))
-            (when (.shared p) (return-from :check false))
+            (when (.shared p) (return-from :check 0))
             (set! byval (| byval bit))
             (set! budget (+ budget 4)))))
       (for [x (range 0 (view/value-count f))]
@@ -44,46 +54,71 @@
           (set! available (| available (<< 1 x)))))
       (for [b (range 0 (view/block-count f))]
         (let [term (view/term f b)]
-          (when (< term 0) (return-from :check false))
+          (when (< term 0) (return-from :check 0))
           (if (= (+ b 1) (view/block-count f))
-              (unless (= (view/op f term) op/RET) (return-from :check false))
+              (unless (or (= (view/op f term) op/RET)
+                          (and (= (view/op f term) op/TAILCALL) (tail? p s term)))
+                (return-from :check 0))
               (unless (and (= (view/op f term) op/BR) (= (view/target f term 0) (+ b 1)))
-                (return-from :check false)))
+                (return-from :check 0)))
           (for [k (range (view/block-first f b) (view/block-end f b))]
             (let [v (view/inst f k) o (view/op f v)]
-              (unless (or (= v term)
-                          (and (> budget 0) (scalar? (view/ty f v))
-                               (or (= o op/LOAD) (body/simple? f v)
-                                   (and (>= o op/FADD) (<= o op/FSQRT)))))
-                (return-from :check false))
+              (when (or (!= v term) (= o op/TAILCALL))
+                (unless (scalar? (view/ty f v)) (return-from :check 0))
+                (cond (or (= o op/CALL) (= o op/TAILCALL))
+                        (let [id (view/imm f v)]
+                          (when (< id 0) (return-from :check 0))
+                          (let [callee (plan/entry p id)]
+                            (when (or (= (.cost callee) 0) (>= (.depth callee) round))
+                              (return-from :check 0))
+                            (set! total (+ total (.cost callee)))))
+                      (or (= o op/LOAD) (body/simple? f v) (and (>= o op/FADD) (<= o op/FSQRT)))
+                        (set! total (+ total 1))
+                      :else (return-from :check 0))
+                (when (> total (+ budget 1)) (return-from :check 0)))
               (for [i (range 0 (view/nops f v))]
                 (let [x (view/operand f v i) bit (<< 1 x)]
                   (when (or (= (& available bit) 0) (not (scalar? (view/ty f x))))
-                    (return-from :check false))
+                    (return-from :check 0))
                   (when (!= (& byval bit) 0)
                     (let [size (>> (view/arg-flags f (view/imm f x)) 12)]
-                      (unless (and (= o op/LOAD) (>= (view/imm f v) 0)
-                                   (<= (view/imm f v) (- size (& (view/imm2 f v) 255))))
-                        (return-from :check false))))))
-              (set! available (| available (<< 1 v)))
-              (unless (= v term) (set! budget (- budget 1)))))))
-      true)))
+                      (unless (or (and (= o op/LOAD) (>= (view/imm f v) 0)
+                                       (<= (view/imm f v) (- size (& (view/imm2 f v) 255))))
+                                  (and (or (= o op/CALL) (= o op/TAILCALL))
+                                       (mod/byval? (view/operand-flags f v i))
+                                       (<= (>> (view/operand-flags f v i) 12) size)))
+                        (return-from :check 0))))))
+              (for [j (range 0 (body/outputs f v))]
+                (unless (scalar? (view/ty f (+ v j))) (return-from :check 0))
+                (set! available (| available (<< 1 (+ v j)))))))))
+      total)))
 
 (defn plan! [(p (ptr Plan))] (-> void)
   (when (>= (.level p) 2)
-    (for [i (range (.imports p) (len (.function-ids p)))]
-      (let [id (get (.function-ids p) i)]
-        (set! (.leaf (plan/entry p id)) (candidate? p (mod/symbol (.m p) id)))))))
+    (for [round (range 1 (if (= (.level p) 2) 4 5))]
+      (let [(mut changed) false]
+        (for [i (range (.imports p) (len (.function-ids p)))]
+          (let [id (get (.function-ids p) i) e (plan/entry p id)]
+            (when (= (.cost e) 0)
+              (let [n (cost p (mod/symbol (.m p) id) round)]
+                (when (> n 0)
+                  (set! (.cost e) n)
+                  (set! (.depth e) round)
+                  (set! changed true))))))
+        (unless changed (break))))))
 
-;;; A caller needs one pool, regardless of the number of uses. Separate
-;;; these locals from operation temporaries and the caller's live values.
+;;; A nested expansion may refer to its caller's locals. Give each
+;;; active level separate scratch, reused across sibling calls.
+(defn layer [(c (ptr Body))] (-> (ptr Layer))
+  (prim/index (data (slice (.layers c))) (- (.nest c) 1)))
+
 (defn local! [(c (ptr Body)) (k i64) (ty i64)] (-> i64)
-  (let [index (+ (* 4 k) (- w/I32 ty))]
-    (when (>= index (len (.leaf-locals c)))
-      (extend-zeroed! (mut (.leaf-locals c)) (- (+ index 1) (len (.leaf-locals c)))))
-    (when (= (get (.leaf-locals c) index) 0)
-      (let [id (body/local! c ty)] (set! (mut (.leaf-locals c)) index (+ id 1))))
-    (- (get (.leaf-locals c) index) 1)))
+  (let [index (+ (* 4 k) (- w/I32 ty)) frame (layer c)]
+    (when (>= index (len (.locals frame)))
+      (extend-zeroed! (mut (.locals frame)) (- (+ index 1) (len (.locals frame)))))
+    (when (= (get (.locals frame) index) 0)
+      (let [id (body/local! c ty)] (set! (mut (.locals frame)) index (+ id 1))))
+    (- (get (.locals frame) index) 1)))
 
 (defn argument! [(c (ptr Body)) (to (ptr Slot)) (v i64) (i i64)] (-> void)
   (let [f (.f c) b (.b c) x (view/operand f v i) ty (view/ty f x)
@@ -104,30 +139,41 @@
     ; A copy checks the entire source, even if the function only needs
     ; its first field. A nonwrapping offset checks the last byte too.
     (when (and (mod/byval? flags)
-               (not (and (= o op/ALLOCA) (>= (view/imm f x) (>> flags 12)))))
+               (not (and (= o op/ALLOCA) (>= (view/imm f x) (>> flags 12))))
+               (not (and (> (.nest c) 1) (cir/entry-param? (view/value f x))
+                         (mod/byval? (view/arg-flags f (view/imm f x))))))
       (body/read! c (.low to))
       (w/byte! b 0x2d) (w/memarg! b 0 (- (>> flags 12) 1)) (w/byte! b 0x1a))))
 
 (defn swap! [(c (ptr Body)) (s (ptr Symbol))] (-> void)
-  (let [slots (.slots c)]
-    (set! (.slots c) (.leaf-slots c))
-    (set! (.leaf-slots c) slots)
+  (let [slots (.slots c) frame (layer c)]
+    (set! (.slots c) (.slots frame))
+    (set! (.slots frame) slots)
     (set! (.s c) s)
     (set! (.f c) (.body s))))
 
+(defn leave! [(c (ptr Body)) (caller (ptr Symbol))] (-> void)
+  (swap! c caller)
+  (set! (.nest c) (- (.nest c) 1)))
+
 (defn enter! [(c (ptr Body)) (v i64) (s (ptr Symbol))] (-> void)
-  (let [f (.body s)]
-    (clear! (mut (.leaf-slots c)))
-    (extend-zeroed! (mut (.leaf-slots c)) (view/value-count f))
+  (when (= (.nest c) (len (.layers c)))
+    (push! (mut (.layers c)) (Layer :slots (ArrayList::new [Slot] (.a c))
+                                    :locals (ArrayList::new [i64] (.a c)))))
+  (set! (.nest c) (+ (.nest c) 1))
+  (let [f (.body s) frame (layer c)]
+    (clear! (mut (.slots frame)))
+    (extend-zeroed! (mut (.slots frame)) (view/value-count f))
     (for [i (range 0 (view/arg-count f))]
-      (argument! c (prim/index (data (slice (.leaf-slots c))) (view/arg f i)) v i))
+      (argument! c (prim/index (data (slice (.slots frame))) (view/arg f i)) v i))
     (swap! c s)
     (for [x (range 0 (view/value-count f))]
       (when (= (view/op f x) op/CONST) (body/constant! (body/slot c x) (view/imm f x))))
     (for [b (range 0 (view/block-count f))]
       (for [k (range (view/block-first f b) (view/block-end f b))]
         (let [x (view/inst f k)]
-          (set! (.home (body/slot c x)) (+ b 1))
+          (for [j (range 0 (body/outputs f x))]
+            (set! (.home (body/slot c (+ x j))) (+ b 1)))
           (body/uses! c x b (+ k 1)))))
     (let [(mut next) (view/arg-count f)]
       (for [b (range 0 (view/block-count f))]
@@ -135,5 +181,6 @@
         (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
           (let [x (view/inst f k) slot (body/slot c x)]
             (unless (.expr slot)
-              (set! (.low slot) (local! c next (plan/wasm-type (view/ty f x))))
-              (set! next (+ next 1)))))))))
+              (for [j (range 0 (body/outputs f x))]
+                (set! (.low (body/slot c (+ x j))) (local! c next (plan/wasm-type (view/ty f (+ x j)))))
+                (set! next (+ next 1))))))))))
