@@ -320,6 +320,12 @@ def transfers():
                         path = linked(arch, path, "transfers-linked.wasm", "--export-all")
                     if bulk.startswith("-"):
                         validate(path, "--features=-bulk-memory")
+                    if kind == "wasm" and level >= 1:
+                        wat = run("wasm-tools", "print", path)
+                        for name in ("copy13", "zero32", "move16", "fill7"):
+                            body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
+                            require("i64.store" in body and "memory." not in body and "loop" not in body,
+                                    f"{name} did not use a direct short transfer")
                     paths.append(path)
                 node("transfers", arch, *paths)
             ok(f"{arch} O{level} transfers and bounds with and without bulk memory")
