@@ -259,6 +259,8 @@
    (reloc-kind (ArrayList i64))
    ; Where each table in the code begins and ends.
    (tables (ArrayList i64))
+   ; Whether it starts where a line of the cache does (backend/emit.pass).
+   (by-line bool)
    ; Frame changes resolved to final byte offsets (backend/frames.pass).
    (unwind (ArrayList i64))
    ; For a function compiled to be looked at as it runs: pairs of where in the
@@ -290,7 +292,7 @@
               :inlined (ArrayList::new [u64] a) :objects (ArrayList::new [i64] a)
               :unwind (ArrayList::new [i64] a) :tables (ArrayList::new [i64] a)
               :locs (ArrayList::new [u64] a) :shown (ArrayList::new [i64] a)
-              :said (ArrayList::new [i64] a) :done false)))
+              :said (ArrayList::new [i64] a) :by-line false :done false)))
 
 (defn compiled-free! [(c (ptr Compiled))] (-> void)
   (free! (mut (.code c)))
@@ -1837,6 +1839,11 @@
       (and fixed-a (!= op ir/SUB)) (graph/intern! (mut (.g s)) op W (cast u64 bits) 2 b a 0)
       :else (graph/intern! (mut (.g s)) op W (cast u64 bits) 2 a b 0))))
 
+;;; Float `a` made an integer of type TYPE by OP; with FITS not 0 whoever made the instruction
+;;; says that it is one that type has, or is not looked at.
+(defn whole-part! [(s (mut Adapter)) (op i32) (type i32) (a i32) (fits i64)] (-> i32)
+  (graph/intern! (mut (.g s)) op type (: (if (= fits 0) 0 1) u64) 1 a 0 0))
+
 (defn instruction! [(s (mut Adapter)) (v u32)] (-> void)
   (let [f (.f s)
         x (cir/val f v)
@@ -2017,13 +2024,13 @@
       (= op cop/OP-FPTOSI)
         (define! (mut s) v
                  (if (= (.imm x) 32)
-                     (ir/sext! (mut (.g s)) W (ir/ftosi! (mut (.g s)) ir/T-I32 (value (mut s) a)))
-                     (ir/trunc! (mut (.g s)) W (ir/ftosi! (mut (.g s)) ir/T-I64 (value (mut s) a)))))
+                     (ir/sext! (mut (.g s)) W (whole-part! (mut s) ir/FTOSI ir/T-I32 (value (mut s) a) (.imm2 x)))
+                     (ir/trunc! (mut (.g s)) W (whole-part! (mut s) ir/FTOSI ir/T-I64 (value (mut s) a) (.imm2 x)))))
       (= op cop/OP-FPTOUI)
         (define! (mut s) v
                  (if (= (.imm x) 32)
-                     (ir/zext! (mut (.g s)) W (ir/ftoui! (mut (.g s)) ir/T-U32 (value (mut s) a)))
-                     (ir/trunc! (mut (.g s)) W (ir/ftoui! (mut (.g s)) ir/T-U64 (value (mut s) a)))))
+                     (ir/zext! (mut (.g s)) W (whole-part! (mut s) ir/FTOUI ir/T-U32 (value (mut s) a) (.imm2 x)))
+                     (ir/trunc! (mut (.g s)) W (whole-part! (mut s) ir/FTOUI ir/T-U64 (value (mut s) a) (.imm2 x)))))
       (= op cop/OP-BITCAST)
         (let [from (cast i64 (.ty (cir/val f a)))]
           (define! (mut s) v
@@ -2300,6 +2307,7 @@
   (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx) (.unwind cx))
   (for [x (.told cx)] (push! (mut (.shown out)) x))
   (for [x (.tables-at cx)] (push! (mut (.tables out)) x))
+  (set! (.by-line out) (.by-line cx))
   (for [i (range 0 (len (.located cx)))]
     (let [x (get (.located cx) i)]
       (push! (mut (.said out))
@@ -2336,6 +2344,7 @@
     (clear! (mut (.code out)))
     (clear! (mut (.unwind out)))
     (clear! (mut (.tables out)))
+    (set! (.by-line out) false)
     (for [item unwind] (push! (mut (.unwind out)) item))
     (clear! (mut (.reloc-at out)))
     (clear! (mut (.reloc-symbol out)))
@@ -2429,14 +2438,18 @@
 (defn place-code! [(ta (ptr asm/Asm)) (symbol u32) (c (ptr Compiled))] (-> void)
   (place-code-in! ta symbol c asm/SEC-TEXT isa/FUNCTION-ALIGN))
 
+;;; The bytes that where `c` starts is a multiple of.
+(defn starts-at [(c (ptr Compiled)) (align i64)] (-> i64)
+  (max (if (.by-line c) 64 isa/FUNCTION-ALIGN) align))
+
 ;;; A frontend may request a separate executable section, for example
 ;;; startup functions. Keep the definition, references and tables together.
 (defn place-code-in! [(ta (ptr asm/Asm)) (symbol u32) (c (ptr Compiled)) (text i64) (align i64)] (-> void)
   (unless (.done c) (panic "native backend: a function is put in place before it is compiled"))
   (let [b (asm/sect-buf ta text)]
-    (while (!= (& (.len b) (- (max isa/FUNCTION-ALIGN align) 1)) 0) (buf/emit8! b (cast u8 isa/FUNCTION-FILL))))
+    (while (!= (& (.len b) (- (starts-at c align) 1)) 0) (buf/emit8! b (cast u8 isa/FUNCTION-FILL))))
   (let [code (.code c)
-        at (asm/sect-append! ta text (.data code) (len code) (max isa/FUNCTION-ALIGN align))
+        at (asm/sect-append! ta text (.data code) (len code) (starts-at c align))
         nr (len (.reloc-at c))
         (mut count) nr
         (mut table) (: 0 u32)]
@@ -2821,9 +2834,9 @@
       (elem (mut (.kept m)) symbol)))
 
 ;;; Whether whatever `callee` may do can be done in `caller`, and nothing is done there
-;;; that may not be in it.
-(defn can-do? [(caller (ptr cir/Func)) (callee (ptr cir/Func))] (-> bool)
-  (and (or (.no-contract caller) (not (.no-contract callee)))
+;;; that may not be in it. `contract` is whether products and sums are made one anywhere.
+(defn can-do? [(caller (ptr cir/Func)) (callee (ptr cir/Func)) (contract bool)] (-> bool)
+  (and (or (not contract) (.no-contract caller) (not (.no-contract callee)))
        (= (& (.needs-low callee) (.needs-low caller)) (.needs-low callee))
        (= (& (.needs-high callee) (.needs-high caller)) (.needs-high callee))))
 ;;; Whether `call` is worth replacing by what is kept of `symbol`. `copied` is
@@ -2855,7 +2868,7 @@
     (cond
       (or (not (.fits k)) (= (.returns k) 0) (get (.never m) symbol)) false
       (not (in/agrees? g call k)) false
-      (not (can-do? (.f s) (get (.functions m) symbol))) false
+      (not (can-do? (.f s) (get (.functions m) symbol) (and (!= (primitive/cast u64 (.ta s)) 0) (.fp-contract (.ta s))))) false
       (get (.always m) symbol) true
       (<= enough 0) false
       (!= (& (graph/shape-marks g (cast i64 (graph/payload g call))) graph/CALL-AGAIN) 0) false
