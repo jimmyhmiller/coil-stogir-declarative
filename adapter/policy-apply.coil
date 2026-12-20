@@ -6,13 +6,105 @@
 (import "coil.math" :use [min])
 (import "coil.string" :as str)
 (import "native.cir" :as cir)
+(import "native.asm" :as asm)
+(import "native.cir-ops" :as cop)
+(import "coil.primitive" :as prim)
+(import "native-backend.policy-profile" :as prof)
 (import "native-backend.rt.policy" :as p)
 (import "native-backend.rt.graph" :as graph)
 (import "native-backend.backend.nodes" :as ir)
 
-(defstruct Plan [(program (ptr p/Program)) (arch String)])
-(defn create [(a (dyn Allocator)) (program (ptr p/Program)) (x64 bool)] (-> (ptr Plan))
-  (box! a Plan (Plan :program program :arch (if x64 "x86_64" "aarch64"))))
+;;; A session is shared by a driver's input units. A plan is prepared for
+;;; exactly one unit before parallel work starts. The frontend certifies
+;;; individual library call sites as it lowers them.
+(defstruct Session [(program (ptr p/Program)) (database (ptr prof/Database)) (output String)])
+(defstruct Plan
+  [(a (dyn Allocator)) (program (ptr p/Program)) (session (ptr Session)) (arch String)
+   (unit (ptr prof/Unit)) (training prof/Training) (identity i64)])
+
+(defn create [(a (dyn Allocator)) (session (ptr Session)) (x64 bool)] (-> (ptr Plan))
+  (box! a Plan (Plan :a a :session session :program (.program session) :arch (if x64 "x86_64" "aarch64")
+                     :unit (prim/cast (ptr prof/Unit) 0) :training (zeroed prof/Training) :identity 0)))
+
+(defn enabled? [(plan (ptr Plan))] (-> bool) (!= (prim/cast u64 plan) 0))
+(defn recording? [(plan (ptr Plan))] (-> bool) (and (enabled? plan) (> (.unit (.training plan)) 0)))
+
+(defn observed [(plan (ptr Plan)) (symbol i64) (v i64)] (-> (ptr prof/Site))
+  (prof/find-site (.unit plan) (prof/site-key symbol v)))
+
+(defn count [(plan (ptr Plan)) (symbol i64) (v i64)] (-> i64)
+  (let [site (observed plan symbol v)]
+    (if (= (prim/cast u64 site) 0) -1 (.total site))))
+
+(defn branches! [(plan (ptr Plan)) (f (ptr cir/Func)) (symbol i64)] (-> void)
+  (let [s (.program plan)]
+    ; A frontend which supplied its own observations owns their identity.
+    (when (and (p/enabled? s p/WEIGHTS) (= (len (.profiles f)) 0))
+      (for [v (range 0 (len (.values f)))]
+        (when (= (cast i64 (.op (cir/val f (cast u32 v)))) cop/OP-CONDBR)
+          (let [(mut facts) (function plan f) site (observed plan symbol v)]
+            (set! (.site facts) v)
+            (when (!= (prim/cast u64 site) 0)
+              (set! (.available facts) true)
+              (set! (.calls facts) (.total site))
+              (set! (.first facts) (.yes site)))
+            (let [i (p/choose s p/WEIGHTS (mut facts))]
+              (when (>= i 0)
+                (let [rule (get (.rules s) i)
+                      yes (p/number s (.x rule) (mut facts))
+                      no (p/number s (.y rule) (mut facts))]
+                  (if (or (< yes 0) (< no 0) (and (= yes 0) (= no 0)))
+                      (p/explain s i (mut facts) "skipped, no edge counts")
+                      (let [id (prof/mix (cast u64 (.identity plan)) (prof/site-key symbol v))]
+                        (cir/branch-profile! f (cast u32 v) (if (= id 0) (: 1 u64) id)
+                                             (cast u64 yes) (cast u64 no) 0 0)
+                        (when (.explain s)
+                          (p/explain s i (mut facts) (str/format (.a plan) "edge counts {} {}" yes no))))))))))))))
+
+(defn prepare! [(plan (ptr Plan)) (ta (ptr asm/Asm)) (level i32)
+                (functions (ArrayList (ptr cir/Func))) (order (ArrayList u32))] (-> String)
+  (block :done
+    (let [session (.session plan) db (.database session) output (.output session)]
+      (when (or (!= output "") (> (len (.paths db)) 0) (p/enabled? (.program plan) p/WEIGHTS))
+        (set! (.identity plan) (prof/identity (.arch plan) ta level functions order)))
+      (when (!= output "")
+        (for [i (range 0 (cast i64 (asm/sym-count ta)))]
+          (let [name (.name (asm/sym-at ta (cast u32 i)))]
+            (when (or (= name prof/RECORD) (= name prof/DESCRIPTOR))
+              (return-from :done "reserved profiling symbol is already defined or referenced"))))
+        (set! (.training plan) (prof/training! ta (.identity plan) output)))
+      (when (> (len (.paths db)) 0)
+        (let [u (prof/find-unit db (.identity plan))]
+          (when (= (prim/cast u64 u) 0)
+            (return-from :done (str/format (.a plan) "no matching profile for unit {} (stale or missing profile)" (.identity plan))))
+          (let [why (prof/validate u functions)]
+            (when (!= why "") (return-from :done why)))
+          (set! (.unit plan) u)))
+      (for [id order] (branches! plan (get functions (cast i64 id)) (cast i64 id)))
+      "")))
+
+(defn probe! [(g (ptr graph/Graph)) (plan (ptr Plan)) (symbol i64) (v i64) (ctrl i32)
+              (kind i64) (value i32)] (-> i32)
+  (let [t (.training plan) target (ir/symbol! g (cast u64 (.record t)))
+        call (ir/call-node! g 0 ctrl target 4)]
+    (graph/set-input! g call 2 (ir/symbol! g (cast u64 (.descriptor t))))
+    (graph/set-input! g call 3 (ir/const! g ir/T-PTR (cast u64 (prof/site-key symbol v))))
+    (graph/set-input! g call 4 (ir/const! g ir/T-PTR (cast u64 kind)))
+    (graph/set-input! g call 5 value)
+    call))
+
+(defn record-call! [(g (ptr graph/Graph)) (plan (ptr Plan)) (symbol i64) (v i64)
+                    (call i32) (indirect bool)] (-> void)
+  (let [ctrl (graph/input (load g) call 0)
+        arg (if indirect (graph/input (load g) call 1) (ir/const! g ir/T-PTR 0))
+        note (probe! g plan symbol v ctrl (if indirect prof/INDIRECT prof/DIRECT) arg)]
+    (graph/set-input! g call 0 note)))
+
+(defn record-branch! [(g (ptr graph/Graph)) (plan (ptr Plan)) (symbol i64) (v i64)
+                      (branch i32)] (-> void)
+  (let [ctrl (graph/input (load g) branch 0) test (graph/input (load g) branch 1)
+        note (probe! g plan symbol v ctrl prof/BRANCH (ir/zext! g ir/T-PTR test))]
+    (graph/set-input! g branch 0 note)))
 
 (defn function [(plan (ptr Plan)) (f (ptr cir/Func))] (-> p/Facts)
   (let [(mut facts) (zeroed p/Facts)]
