@@ -1,0 +1,83 @@
+;;; A Wasm byval copy lives in linear memory, independently of the
+;;; engine call stack. A return_call releases the outgoing area before
+;;; the callee can read it. Only forward existing private copies when
+;;; their addresses are unobservable and they stay read-only.
+(module native-backend.wasm-tail)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.module" :as mod :use [Module Symbol])
+(import "native-backend.output-target" :as target :use [Target])
+(import "native-backend.output-flow" :as flow)
+(import "native-backend.view" :as view)
+
+(defn incoming [(f (ptr cir/Func)) (x i64)] (-> i64)
+  (if (= (view/op f x) op/ARG) (view/arg-flags f (view/imm f x)) 0))
+
+(defn forwarded? [(f (ptr cir/Func)) (b i64)] (-> bool)
+  (block :check
+    (for [i (range 0 (view/phi-count f b))]
+      (let [v (view/phi f b i)]
+        (for [k (range 0 (view/nops f v))]
+          (when (mod/byval? (incoming f (view/operand f v k))) (return-from :check true)))))
+    false))
+
+(defn copied? [(f (ptr cir/Func)) (v i64)] (-> bool)
+  (block :check
+    (for [i (range (if (< (view/imm f v) 0) 1 0) (view/nops f v))]
+      (when (mod/byval? (view/operand-flags f v i)) (return-from :check true)))
+    false))
+
+;;; Both emitters and the required-transfer check use this proof. Look
+;;; at every reachable use, including uses forwarded through edges.
+;;; Each byval operand on each self edge must itself be an incoming
+;;; copy with enough bytes and alignment.
+(defn reusable? [(t Target) (s (ptr Symbol)) (g (ptr flow/Analysis)) (id i64)] (-> bool)
+  (block :check
+    (let [f (.body s) opts (.options t) (mut copies) false (mut recursive) false]
+      (when (or (< id 0) (.frame-escapes f) (.returns-twice f)
+                (.returns-twice (.signature s)) (.variadic (.signature s))
+                (and (= (.binding s) mod/WEAK) (!= (.output opts) "wasm")))
+        (return-from :check false))
+      (for [param (.params (.signature s))]
+        (when (mod/byval? (.flags param)) (set! copies true)))
+      (unless copies (return-from :check false))
+      (when (target/enabled? (.features opts) "atomics" false) (return-from :check false))
+      (for [i (range 0 (flow/count-blocks g))]
+        (let [v (view/term f (flow/block-at g i))]
+          (when (and (>= v 0) (= (view/op f v) op/TAILCALL) (= (view/imm f v) id))
+            (set! recursive true))))
+      (unless recursive (return-from :check false))
+      (for [i (range 0 (flow/count-blocks g))]
+        (let [b (flow/block-at g i)]
+          (when (forwarded? f b) (return-from :check false))
+          (for [k (range (view/block-first f b) (view/block-end f b))]
+            (let [v (view/inst f k) o (view/op f v)]
+              (when (or (= o op/DYNALLOCA) (= o op/STACKRESTORE)) (return-from :check false))
+              (for [j (range 0 (view/nops f v))]
+                (let [flags (incoming f (view/operand f v j))
+                      passed (if (and (or (= o op/CALL) (= o op/TAILCALL))
+                                      (or (> j 0) (>= (view/imm f v) 0)))
+                                 (view/operand-flags f v j) 0)]
+                  (cond (mod/byval? flags)
+                          (let [size (>> flags 12)]
+                            (unless (or (and (= o op/LOAD) (not (cir/volatile? f (cast u32 v)))
+                                             (>= (view/imm f v) 0) (<= (view/imm f v) (- size (& (view/imm2 f v) 255))))
+                                        (and (mod/byval? passed) (<= (>> passed 12) size)
+                                             (<= (& passed 7) (& flags 7))))
+                              (return-from :check false)))
+                        (and (= o op/TAILCALL) (= (view/imm f v) id) (mod/byval? passed))
+                          (return-from :check false))))))))
+      true)))
+
+(defn required-error [(m (ptr Module)) (s (ptr Symbol)) (g (ptr flow/Analysis))] (-> String)
+  (block :check
+    (let [f (.body s) (mut required) false]
+      (for [i (range 0 (flow/count-blocks g))]
+        (let [v (view/term f (flow/block-at g i))]
+          (when (and (= (view/op f v) op/TAILCALL) (copied? f v)
+                     (not (.tail-hint (mod/call-abi m s v))))
+            (when (!= (view/imm f v) (mod/lookup m (.name s)))
+              (return-from :check "required Wasm tail transfer cannot retain an outgoing byval copy"))
+            (set! required true))))
+      (if (and required (not (reusable? (.target m) s g (mod/lookup m (.name s)))))
+          "required Wasm byval self transfer needs read-only incoming copies and a private fixed frame" ""))))

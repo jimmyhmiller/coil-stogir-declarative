@@ -356,6 +356,21 @@ def recursion():
         ok(f"{arch} direct and LLVM tail recursion with pointer, parallel and narrow assignments")
 
 
+def copies():
+    for arch in ("wasm32", "wasm64"):
+        for level in range(4):
+            target = arch + "-unknown-unknown"
+            modules = []
+            for backend in ("wasm", "llvm"):
+                client("copies", target, backend, level, "object", "copies.o", "+tail-call")
+                path = linked(arch, "copies.o", f"copies-{backend}.wasm", "--export-all", "--export=__stack_pointer")
+                modules.append(path)
+                wat = run("wasm-tools", "print", path)
+                require("call $alternate" not in wat, "byval self transfer retained an outgoing call area")
+            node("copies", arch, *modules)
+        ok(f"{arch} required byval transfers and private mutations through direct and LLVM O0..3")
+
+
 def leaves():
     Path("replace.c").write_text("long long replaceable(long long x) { return x - 99; }\n")
     for arch in ("wasm32", "wasm64"):
@@ -574,6 +589,7 @@ def main():
             words()
             recursion()
             leaves()
+            copies()
             transfers()
             optimization()
             numeric(args.count)
