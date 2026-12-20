@@ -2,6 +2,12 @@
 
 We’re building a native code generator to compete with LLVM on compile time and the speed of the code it produces. Coil is its first compiler integration. It feeds the backend Coil IR (CIR), and the backend takes it from there through optimization, instruction selection, register allocation, and machine-code emission. It’s early days, but the lowest optimization level already has a clear advantage in code-generation time.
 
+For a compiler that already builds CIR, start with the [module output
+guide](OUTPUTS.md) and the [standalone client](tests/output.coil).
+Stogir can select the native object writer, use an optional LLVM toolchain
+for other triples or write WebAssembly modules and linkable objects directly.
+The existing single-function native and JIT APIs still work without LLVM.
+
 ## How it compares with LLVM
 
 | Compared with LLVM | AArch64 macOS | x86-64 Linux |
@@ -19,7 +25,7 @@ The backend describes its internals in small domain-specific languages (DSLs). T
 
 The backend is developed here. [Coil](https://github.com/jimmyhmiller/coil) runs it as `--backend native`, and takes it as a git dependency pinned to a commit, in its `Coil.toml` and `src/compiler/Coil.toml`. [`tools/`](tools/) are the tools that were Coil’s `scripts/native-backend/`. See Coil’s [native backend reference](https://github.com/jimmyhmiller/coil/blob/main/docs/reference/NATIVE_BACKEND.md) for how Coil uses it.
 
-## What it supports
+## Native targets
 
 | Target | Calling convention | Object format |
 | --- | --- | --- |
@@ -108,6 +114,10 @@ Run the suite on AArch64 macOS, x86-64 Linux or AArch64 Linux with a Coil compil
 ```sh
 python3 tools/check.py "$(which coil)"   # --count N: programs each fuzzer runs (6000)
 ```
+
+On Linux x86-64 or Apple silicon, add `--outputs` to run the module
+clients, external C callers, LLVM verification and Wasm execution tests.
+[Output validation](OUTPUTS.md#validation) lists the tools and cross-target checks.
 
 Coil runs the same tests on the commit it pins with `scripts/tests/native-backend.py`. The other tools in [`tools/`](tools/) run from a Coil checkout.
 
