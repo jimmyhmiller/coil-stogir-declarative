@@ -25,6 +25,7 @@ column copied: Job -> Vreg
 # Live in the backwards walk, and remaining consumers in one window.
 column live-block: Vreg -> Block
 column issue-window: Vreg -> Int
+column live-after: Vreg -> Bool
 column producer: Vreg -> Job
 column consumers: Vreg -> Int
 column uses-left: Vreg -> Int
@@ -49,6 +50,12 @@ state fixed-at: [Word]
 state general-mask: Word
 state pressure-changed: Bool
 tally windows-ordered: Int
+column may-reorder: Block -> Bool
+state may-retry: Bool
+state scheduling-again: Bool
+state scarce: Int
+tally pressure-probes: Int
+tally pressure-wins: Int
 
 fn register?(k: Int) -> Bool = k == isa.K-USE or k == isa.K-DEF or k == isa.K-MOD
 
@@ -123,7 +130,8 @@ fn note(v: Vreg, b: Block) {
   if v.issue-window != issue-start {
     v.issue-window = issue-start
     v.producer = none
-    v.consumers = if v.live-block == b then 1 else 0
+    v.live-after = v.live-block == b
+    v.consumers = if v.live-after then 1 else 0
     issue-values.push(v)
   }
 }
@@ -315,6 +323,47 @@ fn next-job(from: Int, stop: Int, tick: Int) -> Job {
   best
 }
 
+# A real spill identifies the bank that ran short. Work back from
+# consumers this time, making definitions as late as possible and
+# closing lifetimes in that bank first. Memory has one queue, traversed
+# in reverse. A value becomes available to define after all its local
+# consumers have been placed. A use beyond the window stays live.
+fn backward-job(from: Int, stop: Int) -> Job {
+  var last-memory = true
+  var best: Job = none
+  var score = 0
+  for pos in from..stop {
+    let q: Job = id(pos)
+    if q.issued-at == 0 and (q.latency > 0 or last-memory) {
+      if q.latency == 0 { last-memory = false }
+      var ready = true
+      var gain = 0
+      for v in q.results {
+        if v.uses-left != 0 { ready = false }
+        if v.consumers != 0 { gain = gain + (if v.class == scarce then 4 else 1) }
+      }
+      for v in q.sources {
+        if v.uses-left == v.consumers { gain = gain - (if v.class == scarce then 4 else 1) }
+      }
+      if ready and (best == none or gain > score) { best = q  score = gain }
+    }
+  }
+  if best == none { panic("no ready instruction in reverse order") }
+  best
+}
+
+fn reverse-order(from: Int, stop: Int) {
+  issue-order.clear()
+  for pos in from..stop { issue-order.push(none) }
+  for v in issue-values { v.uses-left = v.consumers - (if v.live-after then 1 else 0) }
+  for k in reverse 0..stop - from {
+    let q = backward-job(from, stop)
+    issue-order[k] = q
+    q.issued-at = stop - from - k
+    for v in q.sources { v.uses-left = v.uses-left - 1 }
+  }
+}
+
 # Physical operands never move. Fixed ranges include ABI arguments,
 # temporaries and implicit scratch registers. Accumulate their changes
 # once in position order, even for functions with thousands of calls.
@@ -367,16 +416,30 @@ fn window(b: Block, start: Int, end: Int) {
   peak-wide = live-wide
   issue-start = end
   issue-values.clear()
+  var movable = false
   for at in reverse start..end + 1 {
     let i: Inst = id(at)
+    if not movable and room.issue-latency(i.inst-op) > 0 { movable = true }
     for k in 0..isa.operand-count(i.inst-op) {
       if register?(isa.operand-kind(i.inst-op, k)) and mach.arg(i, k) > 0 { note(id(mach.arg(i, k)), b) }
     }
     backwards(i, b)
     peak-general = max(peak-general, live-general)
     peak-simd = max(peak-simd, live-simd)
+    peak-wide = max(peak-wide, live-wide)
   }
-  if peak-general <= cheap-general and peak-simd <= cheap-simd { return }
+  if not movable { return }
+  if not scheduling-again {
+    # A tied operand or a fixed use just outside the window can make
+    # even an apparent fit spill. Remember such blocks before allocation.
+    if (peak-general > 0 and (peak-general + 1 >= free-general or (calls and peak-general >= cheap-general))) or
+       (peak-simd > 0 and (peak-simd + 1 >= free-simd or (calls and peak-simd >= cheap-simd))) or
+       (peak-wide > 0 and peak-wide + 1 >= cheap-simd) {
+      b.may-reorder = true
+      may-retry = true
+    }
+    if peak-general <= cheap-general and peak-simd <= cheap-simd { return }
+  }
   let from = Job.count + 1
   var cursor = end
   while cursor >= start {
@@ -399,6 +462,21 @@ fn window(b: Block, start: Int, end: Int) {
     }
   }
   begin-order(from, stop, g, f, w)
+  if scheduling-again {
+    reverse-order(from, stop)
+    begin-order(from, stop, g, f, w)
+    var changed = false
+    for k in 0..issue-order.len {
+      let q = issue-order[k]
+      if int(q) != stop - k - 1 { changed = true }
+      take(q, k + 1)
+    }
+    if changed { install(start) }
+    live-general = g
+    live-simd = f
+    live-wide = w
+    return
+  }
   # Jobs were collected backwards, the same direction as liveness.
   for pos in reverse from..stop { take(id(pos), stop - pos) }
   let old = charge()
@@ -436,7 +514,7 @@ fn block-order(b: Block) {
   while end >= b.first-inst {
     var start = end + 1
     var size = span(end, b.first-inst)
-    while size > 0 and start + 128 > end {
+    while size > 0 and end - start + 1 + size <= 128 {
       start = start - size
       size = if start > b.first-inst then span(start - 1, b.first-inst) else 0
     }
@@ -453,5 +531,23 @@ fn run(free: Word) -> Bool {
   pressure-changed = false
   capacities(free)
   for b in order { block-order(b) }
+  pressure-changed
+}
+
+# One alternative for one hot block of a bounded function. Both plans
+# start with the same physical ranges and virtual live-in sets.
+fn candidate?() -> Bool =
+  may-retry and Inst.count <= 1024 and Vreg.count <= 4096 and Node.count <= 4096 and Block.count <= 128
+
+fn again(observation: Int) -> Bool {
+  let b: Block = id(observation / 2)
+  if not b.may-reorder or b.cold { panic("invalid spill feedback") }
+  pressure-probes = pressure-probes + 1
+  scarce = observation % 2
+  scheduling-again = true
+  pressure-changed = false
+  for v in Vreg { v.live-block = none  v.issue-window = 0 }
+  block-order(b)
+  if pressure-changed { pressure-wins = pressure-wins + 1 }
   pressure-changed
 }

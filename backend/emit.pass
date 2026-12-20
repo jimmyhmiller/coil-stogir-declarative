@@ -57,6 +57,76 @@ state dropped: Int                     # a jump that the branch before it made n
 state row-at: [Int]                    # where in the code what is computed starts to come from
 state row-from: [Int]                  # somewhere else in the source, and from where
 
+# Count actual frame transfers after rematerialization, delayed stores,
+# slot sharing, edge moves and copy elimination. A slot by itself need
+# not generate any traffic on a hot path. ABI saves are separate.
+state writing-block: Block
+column spill-general: Block -> Int
+column spill-simd: Block -> Int
+column spill-reads: Block -> Int
+column spill-writes: Block -> Int
+column extra-moves: Block -> Int
+
+fn traffic(r: Int) {
+  let b = writing-block
+  if frames.floating?(r) { b.spill-simd = b.spill-simd + 1 }
+  else { b.spill-general = b.spill-general + 1 }
+}
+
+fn keep(r: Int, slot: Int, wide: Bool) {
+  traffic(r)
+  writing-block.spill-writes = writing-block.spill-writes + 1
+  frames.keep(r, slot, wide)
+}
+
+fn fetch(r: Int, slot: Int, wide: Bool) {
+  traffic(r)
+  writing-block.spill-reads = writing-block.spill-reads + 1
+  frames.fetch(r, slot, wide)
+}
+
+fn weight(b: Block) -> Int =
+  if b.cold then 0 else if post.len == order.len then b.often else layout.once()
+
+# Give the retry the block and bank responsible for the most hot
+# traffic. Block IDs survive layout. A zero observation ends the trial.
+fn feedback() -> Int {
+  if post.len == order.len { layout.weigh() }
+  var best = 0
+  var issue = 0
+  for b in order {
+    if b.may-reorder {
+      let count = weight(b) * max(b.spill-general, b.spill-simd)
+      if count > best {
+        best = count
+        issue = 2 * int(b) + (if b.spill-general >= b.spill-simd then 0 else 1)
+      }
+    }
+  }
+  if issue > 0 { pressure-probes = pressure-probes + 1 }
+  issue
+}
+
+# Count each preserved register's save and restore once, and each
+# spilled store or reload when executed. A move costs half a transfer.
+# Size counts even on cold paths, at one transfer per 128 bytes.
+fn price() -> Int {
+  if scheduling-again and post.len == order.len { layout.weigh() }
+  var cost = 2 * bit-count(saved) * layout.once() + code.len * (layout.once() / 128)
+  var stores = 0
+  var loads = 0
+  for b in order {
+    cost = cost + weight(b) * (b.spill-writes + b.spill-reads) + weight(b) / 2 * b.extra-moves
+    stores = stores + b.spill-writes
+    loads = loads + b.spill-reads
+  }
+  if tracing {
+    print("; allocated retry={} stores={} reloads={} preserved={} bytes={} cost={}",
+          scheduling-again, stores, loads, bit-count(saved), code.len, cost)
+  }
+  cost
+}
+
 fn marker(r: Int) -> Int = 0 - r - 1
 
 # Most instructions follow allocation order. A block moved for
@@ -113,7 +183,7 @@ fn finish(i: Inst, k: Int) {
   if k < isa.operand-count(op) and alloc.writes?(isa.operand-kind(op, k)) {
     let a = mach.arg(i, k)
     if a > 0 and id(a).slot != 0 and not alloc.remade?(id(a)) and not id(a).delayed and not (id(a).late and not i.home.cold) and not (cfg.on?(26) and written-again?(i, id(a))) {
-      frames.keep(here(id(a), 2 * int(i) + 1).reg - 1, out-slots + id(a).slot - 1, id(a).wide)
+      keep(here(id(a), 2 * int(i) + 1).reg - 1, out-slots + id(a).slot - 1, id(a).wide)
     }
   }
 }
@@ -148,7 +218,10 @@ fn already-equal?(to: Int, from: Int) -> Bool {
 }
 
 fn copy(to: Int, from: Int) {
-  if not cfg.on?(40) or not already-equal?(to, from) { frames.copy(to, from) }
+  if not cfg.on?(40) or not already-equal?(to, from) {
+    writing-block.extra-moves = writing-block.extra-moves + 1
+    frames.copy(to, from)
+  }
 }
 
 fn load-input(d: Int, i: Inst) {
@@ -159,13 +232,15 @@ fn load-input(d: Int, i: Inst) {
 
 fn emit-move(to: Int, from: Int, wide: Bool) {
   if 0 - from > alloc.remade() {
+    let start = Inst.count
     let v: Vreg = id(0 - from - alloc.remade())
     if alloc.incoming?(v) { load-input(marker(to), id(v.writes[0])) }
     else {
       let n: Node = id(int(v))
       lower.emit(n, n.tile, marker(to))
     }
-  } else if from < 0 { frames.fetch(to, out-slots + (0 - from) - 1, wide) } else { copy(to, from) }
+    writing-block.extra-moves = writing-block.extra-moves + Inst.count - start
+  } else if from < 0 { fetch(to, out-slots + (0 - from) - 1, wide) } else { copy(to, from) }
 }
 
 # Every pending move, each source read before anything overwrites it. A ring
@@ -201,7 +276,7 @@ fn flush-moves() {
 
 # Value `v`, in register `r` (+ 1), begins to wait in the frame, and was not
 # stored as it was written. (Before any move made together with this is.)
-fn put-away(v: Vreg, r: Int) { frames.keep(r - 1, out-slots + v.slot - 1, v.wide) }
+fn put-away(v: Vreg, r: Int) { keep(r - 1, out-slots + v.slot - 1, v.wide) }
 
 # A piece that starts inside a block takes its value from the piece before it.
 fn transition(p: Piece) {
@@ -881,7 +956,7 @@ fn open-frame(b: Block) {
   for v in b.live-in {
     if v.slot != 0 and not v.late and not alloc.remade?(v) {
       let from = alloc.piece-at(v, 2 * before.last-inst + 1)
-      frames.keep(from.reg - 1, out-slots + v.slot - 1, v.wide)
+      keep(from.reg - 1, out-slots + v.slot - 1, v.wide)
     }
   }
 }
@@ -897,6 +972,7 @@ fn oftener?(b: Block, x: Block, y: Block) -> Bool {
 }
 
 fn block-code(b: Block, next: Int) {
+  writing-block = b
   block-start = b.final-first
   if frame-at != none {
     if unwind-tables and rows-open != (b.framed and not b.opens) { frames.rows(not rows-open) }
