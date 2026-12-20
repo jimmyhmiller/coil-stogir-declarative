@@ -32,6 +32,9 @@ __attribute__((noinline)) word host_mix(int count, ...) {
 extern word extended(int8_t, uint16_t);
 extern char *advance(char *);
 extern word widen_byte(word);
+extern word hint_byte(word);
+extern word hint_indirect(word);
+extern uint16_t hint_u16(word);
 extern word round_trip(word);
 extern struct Big make_big(word);
 extern word consume_big(struct Big);
@@ -47,6 +50,9 @@ int check_abi(void) {
         if (extended(x, x * 7) != (word)(int8_t)x - (uint16_t)(x * 7)) return 1;
         if (advance((char *)&x) != (char *)&x + 3) return 2;
         if (widen_byte(x) != (int8_t)x + 1) return 3;
+        if (hint_byte(x) != (int8_t)x) return 12;
+        if (hint_indirect(x) != (int8_t)x) return 13;
+        if (hint_u16(x) != (uint16_t)(int8_t)x) return 14;
         if (round_trip(x) != x * 4 + 70) return 4;
         struct Big b = make_big(x);
         if (b.a != x + 1 || b.b != x + 2 || b.c != x + 3) return 5;

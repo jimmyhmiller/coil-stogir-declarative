@@ -185,7 +185,9 @@ promotions and mark each trailing operand `AF-VARIADIC`. CIR has no
 `va_start` instruction for a variadic definition. Explicit tail transfers
 must be possible with the selected ABI, stack and result convention. Set
 `.tail-hint` for an optional sibling call. An explicit `CALL-LAST` cannot
-be weakened by this hint. On LLVM WebAssembly set `+tail-call` for a
+be weakened by this hint. When an optional call returns a narrow integer
+to a wider caller, the callee's extension is applied before conversion
+to the caller's result type. On LLVM WebAssembly set `+tail-call` for a
 guaranteed transfer. With that feature, the printer also promotes eligible
 return-position calls with matching prototypes and no escaping frame to
 `musttail`. Ordinary pointer arguments are eligible, even at `-O0`. Hidden
