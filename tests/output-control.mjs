@@ -22,6 +22,7 @@ for (const path of process.argv.slice(2)) {
     for (let i = 0n; i <= 2048n; i++) {
       assert.equal(e.rotate_three(i % 59n, 31n, 32n, 33n), 31n + (i%59n)%3n);
       assert.equal(e.rooms(i + 16n, i), 4n*i + 16n);
+      assert.equal(e.reuse_slot(i), i*2n + 23n);
       assert.equal(stack.value, initial);
     }
     for (const i of [0n, 1n, 2n, 3n, 4n, -1n, 1n << 43n]) {
@@ -34,11 +35,10 @@ for (const path of process.argv.slice(2)) {
   // Direct code must reject stack exhaustion and wrap *before* publishing
   // an invalid stack pointer. LLVM does not check the stack limit.
   if (!e.check_control || e.rooms) {
-    // With --stack-first the bottom is zero. Reserving exactly initial
-    // bytes succeeds there and the *second* reservation in rooms traps.
-    // Exceed the available space on the first reservation in both layouts.
+    // Taking the entire address range would return null with --stack-first.
+    // Crossing the lower bound must trap in either linker layout.
     const available = BigInt(initial) - BigInt(e.__stack_low?.value ?? 0);
-    for (const size of [-1n, available + 1n, 1n << 50n]) {
+    for (const size of [-1n, BigInt(initial), available + 1n, 1n << 50n]) {
       assert.throws(() => e.rooms(size, 0n), WebAssembly.RuntimeError);
       assert.equal(stack.value, initial);
     }
