@@ -245,6 +245,42 @@ several results, an indirect call and a shim with inline code and a relocation.
   kind and symbol. `result` names the first return register and `registers`
   lists additional return registers.
 
+### Optional memory certificates
+
+An ordinary scalar or vector load or store may carry one
+`access=(domain, group, path, bytes, grants)` attribute. SCIR uses
+`:access [domain group path bytes grants]`. All five fields are unsigned
+32-bit numbers. A producer interns the names for the entire module.
+Choose nonzero domain and group numbers. A path, including zero, identifies
+a particular member and representation within the group. Use the exact
+access size. Volatile, shown and atomic operations cannot carry this fact.
+
+Grant bit 0 certifies a reader and bit 1 certifies a writer. Use 1, 2 or 3.
+In one domain, a certified write cannot supply any bytes of a certified
+read in a different group. That is a semantic promise by the producer.
+Different paths alone imply nothing. If two types overlap, assign them a
+common group or omit the certificate. Also omit it for uncertain casts,
+raw byte accesses and any language mode where the promise cannot be made.
+
+```cir
+store %p, %n [bytes=4, access=(1, 7, 0, 4, 3)]
+store %q, 13 [bytes=4, access=(1, 8, 0, 4, 2)]
+%v: i64 = load %p [bytes=4, access=(1, 7, 0, 4, 3)]
+```
+
+The native optimizer can reuse `%n`'s low word in the final load. A
+subsequent untyped read may still see the second store. An exact fact
+surviving under this condition applies only to the same address, size,
+descriptor and compatible representation. It does not justify removing
+a store or moving an access. Physical separation, scalar `kind` and
+parameter promises are independent. Other writers can ignore certificates.
+
+The native builder accepts `cir/access!(f, v, domain, group, path, bytes,
+grants)` in increasing value order. The table survives finished function
+copies. The inliner resolves module names into the destination graph's
+table. A producer combining modules must first remap independent domains.
+See the [client builders](../clients/README.md#memory-certificates).
+
 ## Using the library
 
 The [C and Rust clients](../clients/README.md) build the same native

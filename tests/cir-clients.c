@@ -72,6 +72,17 @@ static void dispatch(void) {
     finish(f, "choose.o");
 }
 
+static void access_facts(void) {
+    CirBuilder *f = cir_begin("access_facts", CIR_I64, &error);
+    CirValue p = cir_arg(f, CIR_I64), n = cir_arg(f, CIR_I64);
+    cir_store(f, p, n, 4);
+    cir_access(f, 1, 8, 0, 4, 3);
+    CirValue v = cir_load(f, CIR_I64, p, 4);
+    cir_access(f, 1, 8, 0, 4, 3);
+    cir_ret(f, v);
+    finish(f, "access.o");
+}
+
 static void memory(void) {
     CirBuilder *f = cir_begin("swap_byte", CIR_I64, &error);
     CirValue p = cir_arg(f, CIR_I64), value = cir_arg(f, CIR_I64);
@@ -126,6 +137,16 @@ static void errors(void) {
     cir_zext(f, byte, 16);
     invalid(f, "source width");
 
+    f = cir_begin("no_access", CIR_VOID, NULL);
+    cir_access(f, 1, 1, 0, 4, 3);
+    invalid(f, "invalid memory access");
+
+    f = cir_begin("duplicate_access", CIR_VOID, NULL);
+    cir_load(f, CIR_I64, cir_arg(f, CIR_I64), 4);
+    cir_access(f, 1, 1, 0, 4, 3);
+    cir_access(f, 1, 1, 0, 4, 3);
+    invalid(f, "invalid memory access");
+
     f = cir_begin("foreign", CIR_I64, NULL);
     cir_arg(f, CIR_I64);
     cir_ret(f, a);
@@ -179,6 +200,7 @@ int main(void) {
     loop();
     dispatch();
     memory();
+    access_facts();
     subwords();
     assert(fclose(sexp) == 0);
     return 0;
