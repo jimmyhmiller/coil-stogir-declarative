@@ -1,0 +1,125 @@
+(module native-backend.llvm-integer)
+(import "coil.string" :use [format])
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.output-ops" :as table)
+(import "native-backend.llvm-values" :use [Printer tmp emit! error! declare! operand ref-value value-type
+                                          truth widen-bool! narrow widen!])
+(import "native-backend.view" :as view)
+
+;;; Both sdiv and srem are undefined at MIN/-1 in LLVM. Divert division
+;;; by zero and that pair before the operation, even at -O0. In CIR the
+;;; zero-divisor quotient is zero and the remainder is the dividend.
+(defn division! [(p (ptr Printer)) (v i64) (o i64)] (-> void)
+  (let [a (.a p) ty (value-type p v) left (operand p v 0) right (operand p v 1)
+        signed (or (= o op/SDIV) (= o op/SREM)) rem (or (= o op/SREM) (= o op/UREM))
+        zero (tmp p) minus (tmp p) (mut unsafe) zero divisor (tmp p) q (tmp p) (mut result) q]
+    (emit! p (format a "{} = icmp eq {} {}, 0" zero ty right))
+    (when signed
+      (set! unsafe (tmp p))
+      (emit! p (format a "{} = icmp eq {} {}, -1" minus ty right))
+      (emit! p (format a "{} = or i1 {}, {}" unsafe zero minus)))
+    (emit! p (format a "{} = select i1 {}, {} 1, {} {}" divisor unsafe ty ty right))
+    (emit! p (format a "{} = {} {} {}, {}" q (table/llvm o) ty left divisor))
+    (when (= o op/SDIV)
+      (let [neg (tmp p)]
+        (set! result (tmp p))
+        (emit! p (format a "{} = sub {} 0, {}" neg ty left))
+        (emit! p (format a "{} = select i1 {}, {} {}, {} {}" result minus ty neg ty q))))
+    (emit! p (format a "%v{} = select i1 {}, {} {}, {} {}" v zero ty (if rem left "0") ty result))))
+
+(defn multiply-high! [(p (ptr Printer)) (v i64) (signed bool)] (-> void)
+  (let [a (.a p) ext (if signed "sext" "zext") x (tmp p) y (tmp p) m (tmp p) high (tmp p)]
+    (emit! p (format a "{} = {} i64 {} to i128" x ext (operand p v 0)))
+    (emit! p (format a "{} = {} i64 {} to i128" y ext (operand p v 1)))
+    (emit! p (format a "{} = mul i128 {}, {}" m x y))
+    (emit! p (format a "{} = lshr i128 {}, 64" high m))
+    (emit! p (format a "%v{} = trunc i128 {} to i64" v high))))
+
+(defn overflow! [(p (ptr Printer)) (v i64) (o i64) (width i64)] (-> void)
+  (let [a (.a p) signed (!= (view/imm2 (.f p) v) 0) name (table/llvm o)
+        x (operand p v 0) y (operand p v 1) t (tmp p) bit (tmp p)]
+    (if (= width 64)
+        (let [fn-name (format a "@llvm.{}{}.with.overflow.i64" (if signed "s" "u") name)]
+          (declare! p (format a "declare {{ i64, i1 }} {}(i64, i64)" fn-name))
+          (emit! p (format a "{} = call {{ i64, i1 }} {}(i64 {}, i64 {})" t fn-name x y))
+          (emit! p (format a "{} = extractvalue {{ i64, i1 }} {}, 1" bit t)))
+        ; The CIR predicate for a narrow width compares the extended
+        ; low bits with the full word result, with both operands intact.
+        (let [ext (tmp p)]
+          (emit! p (format a "{} = {} i64 {}, {}" t name x y))
+          (emit! p (format a "{} = {} i{} {} to i64" ext (if signed "sext" "zext") width (narrow p t width)))
+          (emit! p (format a "{} = icmp ne i64 {}, {}" bit t ext))))
+    (widen! p v bit 1 false)))
+
+(defn bits! [(p (ptr Printer)) (v i64) (o i64) (width i64)] (-> void)
+  (let [a (.a p) word (operand p v 0) t (tmp p)]
+    (cond (= o op/BSWAP)
+            (do (declare! p "declare i64 @llvm.bswap.i64(i64)")
+                (emit! p (format a "{} = call i64 @llvm.bswap.i64(i64 {})" t word))
+                (emit! p (format a "%v{} = lshr i64 {}, {}" v t (- 64 width))))
+          (or (= o op/ROTL) (= o op/ROTR))
+            (let [name (format a "@llvm.{}.i{}" (table/llvm o) width)
+                  x (narrow p word width) amount (tmp p)]
+              ; Modulo the width before narrowing also works for i3, i5, ...
+              (emit! p (format a "{} = urem i64 {}, {}" amount (operand p v 1) width))
+              (declare! p (format a "declare i{} {}(i{}, i{}, i{})" width name width width width))
+              (emit! p (format a "{} = call i{} {}(i{} {}, i{} {}, i{} {})" t width name
+                               width x width x width (narrow p amount width)))
+              (widen! p v t width false))
+          :else
+            (let [name (format a "@llvm.{}.i{}" (table/llvm o) width)
+                  count (or (= o op/CLZ) (= o op/CTZ))]
+              (declare! p (format a "declare i{} {}(i{}{})" width name width (if count ", i1" "")))
+              (emit! p (format a "{} = call i{} {}(i{} {}{})" t width name width
+                               (narrow p word width) (if count ", i1 false" "")))
+              (widen! p v t width false)))))
+
+(defn shift! [(p (ptr Printer)) (v i64) (o i64)] (-> void)
+  (let [a (.a p) ty (value-type p v) x (view/operand (.f p) v 1)
+        from (value-type p x) (mut count) (ref-value p x) masked (tmp p)]
+    (unless (= from ty)
+      (let [t (tmp p)]
+        (emit! p (format a "{} = {} {} {} to {}" t (if (= ty "i64") "trunc" "zext") from count ty))
+        (set! count t)))
+    (emit! p (format a "{} = and {} {}, {}" masked ty count (if (= ty "i64") 63 127)))
+    (emit! p (format a "%v{} = {} {} {}, {}" v (table/llvm o) ty (operand p v 0) masked))))
+
+(defn integer! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [a (.a p) f (.f p) o (view/op f v) w (view/imm f v) ty (value-type p v)]
+    (cond
+      (and (>= o op/ADD) (<= o op/XOR))
+        (emit! p (format a "%v{} = {} {} {}, {}" v (table/llvm o) ty (operand p v 0) (operand p v 1)))
+      (or (= o op/SHL) (= o op/LSHR) (= o op/ASHR)) (shift! p v o)
+      (or (= o op/SDIV) (= o op/UDIV) (= o op/SREM) (= o op/UREM)) (division! p v o)
+      (= o op/NEG) (emit! p (format a "%v{} = sub {} 0, {}" v ty (operand p v 0)))
+      (= o op/NOT) (emit! p (format a "%v{} = xor {} {}, -1" v ty (operand p v 0)))
+      (= o op/LO) (emit! p (format a "%v{} = trunc i128 {} to i64" v (operand p v 0)))
+      (= o op/HI)
+        (let [t (tmp p)]
+          (emit! p (format a "{} = lshr i128 {}, 64" t (operand p v 0)))
+          (emit! p (format a "%v{} = trunc i128 {} to i64" v t)))
+      (= o op/PAIR)
+        (let [lo (tmp p) hi (tmp p) up (tmp p)]
+          (emit! p (format a "{} = zext i64 {} to i128" lo (operand p v 0)))
+          (emit! p (format a "{} = zext i64 {} to i128" hi (operand p v 1)))
+          (emit! p (format a "{} = shl i128 {}, 64" up hi))
+          (emit! p (format a "%v{} = or i128 {}, {}" v lo up)))
+      (and (= o op/ZEXT) (= w 1) (= ty "i64"))
+        (let [id (truth p v) bit (format a "%c{}" id)]
+          (when (= id v) (emit! p (format a "{} = trunc i64 {} to i1" bit (operand p v 0))))
+          (widen-bool! p v bit))
+      (or (= o op/SEXT) (= o op/ZEXT))
+        (let [x (narrow p (operand p v 0) w)]
+          (if (= ty "i64") (widen! p v x w (= o op/SEXT))
+              (emit! p (format a "%v{} = {} i{} {} to i128" v (table/llvm o) w x))))
+      (= o op/ICMP)
+        (let [pred (get ["eq" "ne" "slt" "sle" "sgt" "sge" "ult" "ule" "ugt" "uge"] w)
+              bit (format a "%c{}" v)]
+          (emit! p (format a "{} = icmp {} {} {}, {}" bit pred (value-type p (view/operand f v 0))
+                           (operand p v 0) (operand p v 1)))
+          (widen-bool! p v bit))
+      (or (= o op/SMULH) (= o op/UMULH)) (multiply-high! p v (= o op/SMULH))
+      (or (= o op/ADDO) (= o op/SUBO) (= o op/MULO)) (overflow! p v o w)
+      (or (= o op/CLZ) (= o op/CTZ) (= o op/BSWAP) (= o op/BITREV)
+          (= o op/POPCNT) (= o op/ROTL) (= o op/ROTR)) (bits! p v o w)
+      :else (error! p (format a "unknown CIR integer operation {}" (op/name o))))))

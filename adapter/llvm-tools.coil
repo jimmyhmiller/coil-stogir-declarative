@@ -1,0 +1,135 @@
+;;; Optional command-line LLVM driver. This adapter is the only part of
+;;; the LLVM route that starts a process. A compiler with a TargetMachine
+;;; can use output-target/describe and the IR printer directly.
+(module native-backend.llvm-tools)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.libc" :as libc)
+(import "coil.slice" :use [subslice])
+(import "coil.string" :as str :use [format])
+(import "coil.subprocess" :as proc)
+(import "coil.temp" :as temp)
+(import "native-backend.output-target" :as target :use [Target Options])
+
+(defn program [(a (dyn Allocator)) (o Options) (name String)] (-> String)
+  (if (= (.llvm-bin o) "") name (format a "{}/{}" (.llvm-bin o) name)))
+
+;;; LLVM accepts bad -mcpu and -mattr values with a warning and exits 0.
+;;; Treat diagnostics as errors too, including invalid debug information.
+;;; Files, not capped pipes, carry the IR, bitcode and object.
+(defn run [(a (dyn Allocator)) (tool String) (args (slice String))] (-> (Result String String))
+  (let [(mut options) (zeroed proc/RunOptions)
+        (mut capture) (zeroed proc/RunResult)]
+    (set! (.program options) tool)
+    (set! (.args options) args)
+    (set! (.deadline options) (None))
+    (set! (.stdout-limit options) 1048576)
+    (set! (.stderr-limit options) 262144)
+    (match (proc/run a (cast (ptr proc/RunResult) (mut capture)) options)
+      (Err [e] (Err (format a "cannot run {}: {}" tool e)))
+      (Ok [_]
+        (let [out (cast String (.stdout capture)) err (cast String (.stderr capture))]
+          (match (.status capture)
+            (proc/ExitStatus::Signaled [sig] (Err (format a "{} killed by signal {}: {}" tool sig err)))
+            (proc/ExitStatus::Exited [code]
+              (cond (!= code 0) (Err (format a "{} exited with status {}: {}" tool code err))
+                    (!= err "") (Err (format a "{}: {}" tool err))
+                    (.stdout-truncated capture) (Err (format a "truncated {} response" tool))
+                    :else (Ok out)))))))))
+
+(defn targets [(a (dyn Allocator)) (o Options)] (-> (Result String String))
+  (run a (program a o "llc") ["--version"]))
+
+(defn version [(banner String)] (-> i64)
+  (block :major
+    (let [(mut found) false]
+      (for [word (split banner " ")]
+        (when found
+          (for [s (split word ".")]
+            (match (parse-int s) (Some [n] (return-from :major n)) (None [] (break)))))
+        (set! found (= word "version"))))
+    0))
+
+(defn machine [(a (dyn Allocator)) (o Options)] (-> (ArrayList String))
+  (let [(mut args) (ArrayList::new [String] a)]
+    (push! (mut args) (format a "-mtriple={}" (.triple o)))
+    (when (!= (.cpu o) "") (push! (mut args) (format a "-mcpu={}" (.cpu o))))
+    (when (!= (.features o) "") (push! (mut args) (format a "-mattr={}" (.features o))))
+    args))
+
+(defn resolve [(a (dyn Allocator)) (o Options)] (-> (Result Target String))
+  (block :resolve
+    (let [bad (target/diagnose a o)]
+      (when (!= bad "") (return-from :resolve (Err bad)))
+      (unless (= (target/backend-for o) "llvm")
+        (return-from :resolve (Err "LLVM target probe requested for a different backend"))))
+    (let [opt (program a o "opt")
+          major (match (run a opt ["--version"])
+                  (Ok [s] (version s)) (Err [e] (return-from :resolve (Err e))))
+          (mut args) (machine a o)]
+      (when (< major 21)
+        (return-from :resolve (Err (format a "expected LLVM 21 or newer, got major version {} from {}" major opt))))
+      (when (= (.output o) "object")
+        (match (targets a o)
+          (Err [e] (return-from :resolve (Err e)))
+          (Ok [s] (unless (= (version s) major)
+                    (return-from :resolve (Err (format a "opt {} and llc {} must match" major (version s))))))))
+      ; Let the registered LLVM target, including its ABI and CPU options,
+      ; fill in the layout of an empty module. No host-width inference.
+      (for [arg ["-S" "-passes=verify" "-o" "-" "-"]] (push! (mut args) arg))
+      (match (run a opt (slice args))
+        (Err [e] (Err (format a "LLVM target {}: {}" (.triple o) e)))
+        (Ok [s]
+          (for [line (split s "\n")]
+            (when (and (starts-with? line "target datalayout = \"") (ends-with? line "\""))
+              (let [layout (sub line (len "target datalayout = \"") (- (len line) 1))
+                    t (target/describe o layout major)]
+                (unless (and (or (starts-with? layout "e") (starts-with? layout "E"))
+                             (or (= (.pointer-bytes t) 4) (= (.pointer-bytes t) 8)))
+                  (return-from :resolve (Err (format a "unsupported LLVM memory layout '{}'" layout))))
+                (return-from :resolve (Ok t)))))
+          (Err (format a "{} did not supply a data layout for {}" opt (.triple o))))))))
+
+;;; The opt banner includes a random temporary path. Keep the actual
+;;; source_filename and make repeated textual emission deterministic.
+(defn without-banner [(bytes (slice u8))] (-> (slice u8))
+  (block :result
+    (when (starts-with? (cast String bytes) "; ModuleID = ")
+      (for [i (range 0 (len bytes))]
+        (when (= (get bytes i) 10)
+          (return-from :result (subslice bytes (+ i 1) (len bytes))))))
+    bytes))
+
+;;; Verification precedes optimization, and the optimized code is verified
+;;; again. The temporary directory is private to this invocation, including
+;;; when several clients use the same compiler process concurrently.
+(defn compile [(a (dyn Allocator)) (t Target) (ir String)] (-> (Result (slice u8) String))
+  (block :compile
+    (let [o (.options t) level (.level o) text (= (.output o) "llvm-ir")
+          path (str/to-cstr a (format a "{}/stogir-XXXXXX" (temp/base-dir)))]
+      (when (or (= (cast i64 path) 0) (= (cast i64 (libc/mkdtemp path)) 0))
+        (return-from :compile (Err (format a "cannot create temporary directory in {}" (temp/base-dir)))))
+      (let [dir (str/from-cstr path)
+            input (format a "{}/input.ll" dir) optimized (format a "{}/optimized" dir)
+            obj (format a "{}/module.o" dir) (mut args) (machine a o)]
+        (defer (temp/remove! dir))
+        (match (fs/write-file a input ir)
+          (Err [e] (return-from :compile (Err (format a "cannot write {}: {}" input e))))
+          (Ok [_] (do)))
+        (when text (push! (mut args) "-S"))
+        (push! (mut args) (format a "-passes=verify,default<O{}>,verify" level))
+        (for [arg [input "-o" optimized]] (push! (mut args) arg))
+        (match (run a (program a o "opt") (slice args))
+          (Err [e] (return-from :compile (Err e))) (Ok [_] (do)))
+        (unless text
+          (let [(mut codegen) (machine a o)]
+            (when (or (= (.relocation o) "pic") (= (.relocation o) "static"))
+              (push! (mut codegen) (format a "-relocation-model={}" (.relocation o))))
+            (for [arg [(format a "-O={}" level) "-filetype=obj" optimized "-o" obj]]
+              (push! (mut codegen) arg))
+            (match (run a (program a o "llc") (slice codegen))
+              (Err [e] (return-from :compile (Err e))) (Ok [_] (do)))))
+        (match (fs/read-file a (if text optimized obj))
+          (Err [e] (Err (format a "reading LLVM output: {}" e)))
+          (Ok [bytes] (if (= (len bytes) 0) (Err "LLVM produced empty output") (Ok (if text (without-banner bytes) bytes)))))))))

@@ -1,0 +1,130 @@
+;;; The reusable function printer. Clients with their own machine shims
+;;; or debug-info producers can use the same entry, block and instruction
+;;; writers, inserting extra lines at the appropriate program points.
+(module native-backend.llvm-function)
+(import "coil.string" :use [StringBuilder format format!])
+(import "coil.primitive" :as prim)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.output-ops" :as table)
+(import "native-backend.view" :as view)
+(import "native-backend.llvm-values" :use [Printer reachable? emit! raw! tmp error! declare! operand
+                                          typed-ref ref-value value-type pointer-name pointer-made!
+                                          pointer-of define-pointer! condition widen!])
+(import "native-backend.llvm-analysis" :as analysis)
+(import "native-backend.llvm-abi" :as abi)
+(import "native-backend.llvm-calls" :as calls)
+(import "native-backend.llvm-float" :as floats)
+(import "native-backend.llvm-integer" :as ints)
+(import "native-backend.llvm-memory" :as memory)
+(import "native-backend.llvm-vector" :as vectors)
+
+(defn phi! [(p (ptr Printer)) (b i64) (v i64)] (-> void)
+  (let [a (.a p) f (.f p) name (pointer-name p v) (mut line) (StringBuilder::new a)
+        (mut count) 0]
+    (if (= name "") (format! (mut line) "%v{} = phi {} " v (value-type p v))
+        (format! (mut line) "{} = phi ptr " name))
+    (for [i (range 0 (view/nops f v))]
+      (let [from (view/target f v i)]
+        (unless (reachable? p from) (continue))
+        (let [x (view/operand f v i) term (view/term f from)
+              value (cond (= name "") (ref-value p x)
+                          (= (view/op f x) op/CONST) (format a "inttoptr (i64 {} to ptr)" (view/imm f x))
+                          :else (pointer-of p x))]
+          ; LLVM counts edges. CIR stores a single input per predecessor.
+          (for [k (range 0 (view/targets f term))]
+            (when (= (view/target f term k) b)
+              (when (> count 0) (push-str! (mut line) ", "))
+              (format! (mut line) "[ {}, %b{} ]" value from)
+              (set! count (+ count 1)))))))
+    (emit! p (finish! (mut line)))))
+
+(defn branch! [(p (ptr Printer)) (v i64) (o i64)] (-> void)
+  (let [a (.a p) f (.f p)
+        suffix (if (< (.loop-id p) 0) "" (format a ", !llvm.loop !{}" (.loop-id p)))]
+    (cond
+      (= o op/BR) (emit! p (format a "br label %b{}{}" (view/target f v 0) suffix))
+      (= o op/CONDBR)
+        (emit! p (format a "br i1 {}, label %b{}, label %b{}{}" (condition p (view/operand f v 0))
+                         (view/target f v 0) (view/target f v 1) suffix))
+      (= o op/SWITCH)
+        (let [(mut line) (StringBuilder::new a)]
+          (format! (mut line) "switch i64 {}, label %b{} [" (operand p v 0) (view/target f v 0))
+          (for [k (range 0 (view/case-count f v))]
+            (format! (mut line) " i64 {}, label %b{}" (prim/cast i64 (view/case-value f v k))
+                     (view/target f v (+ k 1))))
+          (format! (mut line) " ]{}" suffix)
+          (emit! p (finish! (mut line))))
+      :else
+        (do (unless (= o op/NEVER)
+              (declare! p "declare void @llvm.trap()")
+              (emit! p "call void @llvm.trap()"))
+            (emit! p "unreachable")))))
+
+(defn is-constant! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [a (.a p) f (.f p) x (view/operand f v 0) ty (view/ty f x)
+        suffix (cond (= ty op/T-F32) "f32" (= ty op/T-F64) "f64" (= ty op/T-V128) "v16i8" :else (value-type p x))
+        t (tmp p)]
+    (if (= ty op/T-REF)
+        ; The only reference value known at compile time is ref.null.
+        (emit! p (format a "%v{} = add i64 0, {}" v (if (= (view/op f x) op/CONST) 1 0)))
+        (do (declare! p (format a "declare i1 @llvm.is.constant.{}({})" suffix (value-type p x)))
+            (emit! p (format a "{} = call i1 @llvm.is.constant.{}({})" t suffix (typed-ref p x)))
+            (widen! p v t 1 false)))))
+
+(defn copy! [(p (ptr Printer)) (v i64) (observe bool)] (-> void)
+  (let [a (.a p) x (view/operand (.f p) v 0)]
+    (when observe
+      ; The producer is constrained FP in this function. Keep the use
+      ; even when the identity's result has no other consumer.
+      (declare! p "declare void @llvm.sideeffect()")
+      (emit! p (format a "call void @llvm.sideeffect() [ \"stogir.observe\"({}) ]" (typed-ref p x))))
+    (if (!= (pointer-name p v) "")
+        (define-pointer! p v (pointer-of p x))
+        (emit! p (format a "%v{} = freeze {}" v (typed-ref p x))))))
+
+(defn instruction! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [f (.f p) a (.a p) o (view/op f v)]
+    (cond
+      (= o op/RET) (calls/ret! p v)
+      (or (= o op/CALL) (= o op/TAILCALL)) (calls/call! p v)
+      (or (= o op/BR) (= o op/CONDBR) (= o op/SWITCH) (= o op/TRAP) (= o op/NEVER) (= o op/UNREACHABLE))
+        (branch! p v o)
+      (= o op/SELECT)
+        (emit! p (format a "%v{} = select i1 {}, {}, {}" v (condition p (view/operand f v 0))
+                         (typed-ref p (view/operand f v 1)) (typed-ref p (view/operand f v 2))))
+      (and (>= o op/ADD) (<= o op/BITREV)) (ints/integer! p v)
+      (and (>= o op/FADD) (<= o op/BITCAST)) (floats/float! p v)
+      (or (= o op/COPY) (= o op/OBSERVE)) (copy! p v (= o op/OBSERVE))
+      (= o op/ISCONST) (is-constant! p v)
+      (= o op/SAID)
+        ; SAID describes only a debugger location. Preserve its payload
+        ; in textual IR even when no variable table was supplied.
+        (raw! p (format a "  ; CIR SAID {} {}\n" (view/imm f v) (view/imm2 f v)))
+      (= (table/requires o) "simd") (vectors/vector! p v)
+      :else (memory/memory! p v)))
+  (set! (.loop-id p) -1))
+
+(defn begin! [(p (ptr Printer)) (linkage String) (attrs String)] (-> void)
+  (analysis/analyze! p)
+  (raw! p (format (.a p) "define {}{}{}{} {{\n" linkage (abi/signature p true)
+                  (if (.strict-fp p) " strictfp" "") attrs))
+  (raw! p (if (.again p) "entry:\n" "b0:\n"))
+  (abi/take-params! p))
+
+(defn alloca! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [f (.f p) alignment (view/imm2 f v)]
+    (emit! p (format (.a p) "%a{} = alloca i8, i64 {}, align {}" v (view/imm f v) (if (> alignment 0) alignment 1)))
+    (pointer-made! p v)))
+
+(defn block! [(p (ptr Printer)) (b i64)] (-> void)
+  (let [f (.f p)]
+    (when (and (= b 0) (.again p)) (emit! p "br label %b0"))
+    (when (or (> b 0) (.again p)) (raw! p (format (.a p) "b{}:\n" b)))
+    (for [i (range 0 (view/phi-count f b))] (phi! p b (view/phi f b i)))
+    (for [i (range 0 (view/phi-count f b))]
+      (let [v (view/phi f b i)]
+        (when (!= (pointer-name p v) "") (pointer-made! p v))))))
+
+(defn finish-function! [(p (ptr Printer))] (-> String)
+  (raw! p "}\n\n")
+  (finish! (mut (.out p))))

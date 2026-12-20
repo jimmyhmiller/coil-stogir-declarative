@@ -1,0 +1,167 @@
+(module native-backend.llvm-calls)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format format!])
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.module" :as mod)
+(import "native-backend.llvm-values" :use [Printer abi value-type tmp emit! error! need! info ref-value
+                                          pointer pointer-name pointer-made! narrow truth typed-ref
+                                          bit-result? quote-name widen-bool! widen!])
+(import "native-backend.llvm-abi" :as proto)
+(import "native-backend.output-target" :as target)
+(import "native-backend.view" :as view)
+
+(defn returned [(p (ptr Printer)) (v i64)] (-> String)
+  (let [a (.a p) flags (.result-flags (.signature (.s p)))]
+    (cond (mod/address? flags) (format a "ptr {}" (pointer p v 0))
+          (bit-result? flags)
+            (let [id (truth p v)]
+              (if (>= id 0) (format a "i1 %c{}" id) (format a "i1 {}" (narrow p (ref-value p v) 1))))
+          (< (mod/width flags) 8)
+            (let [bits (* 8 (mod/width flags))]
+              (format a "i{} {}" bits (narrow p (ref-value p v) bits)))
+          :else (typed-ref p v))))
+
+(defn ret! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [f (.f p) a (.a p) n (view/nops f v)]
+    (cond (= n 0) (emit! p "ret void")
+          (= n 1) (emit! p (format a "ret {}" (returned p (view/operand f v 0))))
+          :else
+            (let [ty (proto/result-type p (slice (.results (.signature (.s p)))) 0)
+                  (mut agg) "poison"]
+              (for [k (range 0 n)]
+                (let [t (tmp p)]
+                  (emit! p (format a "{} = insertvalue {} {}, {}, {}" t ty agg
+                                   (typed-ref p (view/operand f v k)) k))
+                  (set! agg t)))
+              (emit! p (format a "ret {} {}" ty agg))))))
+
+(defn as-double [(p (ptr Printer)) (v i64)] (-> String)
+  (let [a (.a p) value (ref-value p v)]
+    (if (= (view/ty (.f p) v) op/T-F64) value
+        (let [pair (tmp p) t (tmp p)]
+          (emit! p (format a "{} = insertelement <2 x float> zeroinitializer, float {}, i32 0" pair value))
+          (emit! p (format a "{} = bitcast <2 x float> {} to double" t pair))
+          t))))
+
+(defn nonnull? [(site mod/Call) (k i64)] (-> bool)
+  (block :answer (for [i (.nonnull site)] (when (= i k) (return-from :answer true))) false))
+
+(defstruct Args [(values String) (fixed String) (types String) (varargs bool) (memory bool) (scalar bool)])
+
+;;; The three lists differ. A call gives values with attributes, a
+;;; declaration omits values, and the variadic function type takes bare
+;;; fixed parameter types. Varargs have already had their C promotions.
+(defn arguments [(p (ptr Printer)) (v i64) (first i64) (site mod/Call)] (-> Args)
+  (let [f (.f p) a (.a p)
+        (mut values) (StringBuilder::new a) (mut fixed) (StringBuilder::new a)
+        (mut types) (StringBuilder::new a)
+        (mut variadic) (.variadic site) (mut following) 0 (mut count) 0
+        (mut memory) false (mut scalar) true
+        shared (proto/shared? (.convention site))
+        (mut words) (ArrayList::new [String] a) (mut floats) (ArrayList::new [String] a)]
+    (for [i (range first (view/nops f v))]
+      (when (> following 0) (set! following (- following 1)) (continue))
+      (let [x (view/operand f v i) flags (view/operand-flags f v i) ty (view/ty f x)
+            vararg (!= (& flags cir/AF-VARIADIC) 0)]
+        (when vararg (set! variadic true))
+        (when (proto/memory? flags) (set! memory true))
+        (when (or memory (mod/address? flags)) (set! scalar false))
+        (when shared
+          (if (= ty op/T-I64) (push! (mut words) (pointer p x 0)) (push! (mut floats) (as-double p x)))
+          (continue))
+        (set! following (proto/parts-after flags))
+        (let [group (> following 0)
+              plain (if group (proto/group-type p v i (+ following 1)) (proto/boundary-type p ty flags))
+              param (if group (format a "{}{}" plain (proto/group-align p ty flags))
+                        (proto/param-type p ty flags (nonnull? site (- i first))))
+              (mut passed) "poison"]
+          (cond group
+                  (for [k (range 0 (+ 1 following))]
+                    (let [t (tmp p)]
+                      (emit! p (format a "{} = insertvalue {} {}, {}, {}" t plain passed
+                                       (typed-ref p (view/operand f v (+ i k))) k))
+                      (set! passed t)))
+                (mod/address? flags) (set! passed (pointer p x 0))
+                (and (= ty op/T-I64) (< (mod/width flags) 8))
+                  (set! passed (narrow p (ref-value p x) (* (mod/width flags) 8)))
+                :else (set! passed (ref-value p x)))
+          (when (> i first) (push-str! (mut values) ", "))
+          (format! (mut values) "{} {}" param passed)
+          (unless vararg
+            (when (> count 0) (push-str! (mut fixed) ", ") (push-str! (mut types) ", "))
+            (push-str! (mut fixed) param)
+            (push-str! (mut types) plain)
+            (set! count (+ count 1))))))
+    (when shared
+      (let [plain (proto/shared-params p (slice words) (slice floats) true false)]
+        (push-str! (mut values) (proto/shared-params p (slice words) (slice floats) false false))
+        (push-str! (mut types) plain)
+        (push-str! (mut fixed) plain)))
+    (when variadic
+      (let [dots (if (= count 0) "..." ", ...")]
+        (push-str! (mut fixed) dots)
+        (push-str! (mut types) dots)))
+    (Args :values (finish! (mut values)) :fixed (finish! (mut fixed)) :types (finish! (mut types))
+          :varargs variadic :memory memory :scalar scalar)))
+
+;;; An explicit CIR TAILCALL is a guarantee. A producer can also record
+;;; that it only knows that a call is in return position. Do not pass a
+;;; frame-escape promise on such a call unless the body justifies it.
+(defn marker [(p (ptr Printer)) (v i64) (tail bool) (site mod/Call) (args Args)] (-> String)
+  (block :marker
+    (unless tail (return-from :marker ""))
+    (unless (.tail-hint site) (return-from :marker "musttail "))
+    (let [f (.f p) cc (proto/convention (.convention site)) sig (.signature (.s p))
+          t (.target p) jump (if (and (target/wasm? (.arch t))
+                                     (not (target/enabled? (.features (.options t)) "tail-call" false)))
+                                "tail " "musttail ")
+          same (and (= cc (proto/convention (.convention sig)))
+                    (= (.result-flags site) (.result-flags sig)))]
+      (cond (or (.frame-escapes f) (.returns-twice f) (.returns-twice site)) ""
+            (and same (or (= cc "tailcc") (= cc "swifttailcc") (proto/shared? cc))) jump
+            (.exact-tails p)
+              (if (and same (not (.varargs args)) (not (.memory args))
+                       (= (.types args) (proto/parameters p false true))) jump "")
+            (and same (= (view/imm f v) (.id p)) (.scalar args) (<= (view/aux f v) 1)
+                 (not (.varargs args))) jump
+            (not same) ""
+            :else "tail "))))
+
+(defn emit-call! [(p (ptr Printer)) (v i64) (call String) (rtype String) (flags i64) (tail bool)] (-> void)
+  (let [a (.a p) n (view/aux (.f p) v) own (.result-flags (.signature (.s p)))]
+    (if (= n 0)
+        (do (emit! p call) (when tail (emit! p "ret void")))
+        (let [bit (bit-result? flags) address (mod/address? flags)
+              bits (* 8 (mod/width flags))
+              r (cond (> n 1) (tmp p) bit (format a "%c{}" v)
+                      address (pointer-name p v) (< bits 64) (tmp p) :else (format a "%v{}" v))]
+          (emit! p (format a "{} = {}" r call))
+          (cond (and tail (= flags own)) (emit! p (format a "ret {} {}" rtype r))
+                (> n 1)
+                  (for [k (range 0 n)]
+                    (emit! p (format a "%v{} = extractvalue {} {}, {}" (+ v k) rtype r k)))
+                :else
+                  (do (cond (and bit tail) (widen! p v r 1 false)
+                            bit (widen-bool! p v r)
+                            address (pointer-made! p v)
+                            (< bits 64) (widen! p v r bits (mod/signed? flags)))
+                      (when tail (emit! p (format a "ret {}" (returned p v))))))))))
+
+(defn call! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [a (.a p) f (.f p) id (view/imm f v) direct (>= id 0) tail (= (view/op f v) op/TAILCALL)
+        site (abi p v) flags (.result-flags site)
+        prefix (proto/prefix p (.convention site))
+        callee (if direct (format a "@{}" (quote-name a (get (.names p) id))) (pointer p (view/operand f v 0) 0))
+        args (arguments p v (if direct 0 1) site)
+        (mut results) (ArrayList::new [i64] a)]
+    (for [k (range 0 (view/aux f v))] (push! (mut results) (view/ty f (+ v k))))
+    (let [rtype (proto/result-type p (slice results) flags)
+          head (format a "{}{}{}" prefix (proto/result-attrs flags) rtype)
+          twice (if (.returns-twice site) " returns_twice" "")
+          proto (if (.varargs args) (format a " ({})" (.types args)) "")
+          marker (marker p v tail site args)]
+      (when (and direct (= (cast i64 (.m p)) 0))
+        (need! p id (format a "declare {} {}({}){}" head callee (.fixed args) twice)))
+      (emit-call! p v (format a "{}call {}{} {}({}){}" marker head proto callee (.values args) twice)
+                  rtype flags tail))))

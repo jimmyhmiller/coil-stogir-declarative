@@ -1,0 +1,143 @@
+;;; Keep addresses in pointer SSA until a word is really needed. In
+;;; particular, converting an alloca where it is made tells LLVM it escapes.
+;;; A phi may be a pointer only when every reachable input can be one, and
+;;; there is a path back to an actual address. An integer induction variable
+;;; initialized to zero satisfies the first condition, but fails the second.
+(module native-backend.llvm-analysis)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [format])
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.module" :as mod)
+(import "native-backend.output-flow" :as flow)
+(import "native-backend.view" :as view)
+(import "native-backend.llvm-values" :use [Printer info nonnull? abi reachable? bit-result? truth])
+
+(defn known! [(p (ptr Printer)) (v i64) (prefix String)] (-> void)
+  (let [i (info p v)]
+    (set! (.base i) true)
+    (set! (.name i) (format (.a p) "{}{}" prefix v))))
+
+(defn note-uses! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [f (.f p) o (view/op f v)
+        test (or (= o op/CONDBR) (= o op/SELECT)
+                 (and (= o op/ZEXT) (= (view/imm f v) 1) (= (view/ty f v) op/T-I64))
+                 (and (= o op/RET) (bit-result? (.result-flags (.signature (.s p))))))]
+    (for [k (range 0 (view/nops f v))]
+      (let [x (view/operand f v k) i (info p x)]
+        (unless (and (= k 0) test (>= (truth p x) 0)) (set! (.numbered i) true))
+        (when (cond (or (= o op/CALL) (= o op/TAILCALL))
+                      (or (and (= k 0) (< (view/imm f v) 0)) (mod/address? (view/operand-flags f v k)))
+                    (or (= o op/MEMCPY) (= o op/MEMCPYV) (= o op/MEMMOVEV)) (< k 2)
+                    (or (= o op/LOAD) (= o op/STORE) (= o op/ATOMIC-LOAD) (= o op/ATOMIC-STORE)
+                        (= o op/ATOMIC-RMW) (= o op/CMPXCHG) (= o op/MEMSETV) (= o op/MEMZERO)
+                        (= o op/PTRADD) (= o op/ADDI) (= o op/STACKRESTORE) (= o op/ENDED)) (= k 0)
+                    :else false)
+          (set! (.address i) true))))))
+
+(defn address? [(p (ptr Printer)) (v i64)] (-> bool)
+  (or (= (view/op (.f p) v) op/SYM) (.pointer (info p v))))
+
+(defn extend! [(p (ptr Printer)) (moves (slice i64)) (phis (slice i64)) (rooted bool)] (-> void)
+  (let [f (.f p) (mut changed) true]
+    (for [v moves] (set! (.pointer (info p v)) false))
+    (for [v phis]
+      (let [i (info p v)] (set! (.pointer i) (and (not rooted) (.candidate i)))))
+    (while changed
+      (set! changed false)
+      (for [v moves]
+        (let [i (info p v)]
+          (when (and (not (.pointer i)) (address? p (view/operand f v 0)))
+            (set! (.pointer i) true)
+            (set! changed true))))
+      (when rooted
+        (for [v phis]
+          (let [i (info p v)]
+            (when (and (.candidate i) (not (.pointer i)))
+              (for [k (range 0 (view/nops f v))]
+                (when (and (reachable? p (view/target f v k)) (address? p (view/operand f v k)))
+                  (set! (.pointer i) true)
+                  (set! changed true)
+                  (break))))))))))
+
+(defn compatible? [(p (ptr Printer)) (v i64)] (-> bool)
+  (block :check
+    (let [f (.f p)]
+      (for [k (range 0 (view/nops f v))]
+        (let [x (view/operand f v k)]
+          (when (and (reachable? p (view/target f v k)) (not (address? p x))
+                     (or (!= (view/op f x) op/CONST)
+                         (and (= (.pointer-bytes (.target p)) 4) (!= (>> (view/imm f x) 32) 0))))
+            (return-from :check false))))
+      true)))
+
+(defn classify! [(p (ptr Printer)) (moves (slice i64)) (phis (slice i64))] (-> void)
+  (let [f (.f p) (mut settled) false]
+    (while (not settled)
+      (set! settled true)
+      (for [rooted [false true]]
+        (extend! p moves phis rooted)
+        (for [v phis]
+          (let [i (info p v)]
+            (when (and (.candidate i) (or (not (.pointer i)) (not (compatible? p v))))
+              (set! (.candidate i) false)
+              (set! settled false))))
+        (unless settled (break))))
+    (for [v moves]
+      (let [i (info p v)]
+        (when (.pointer i) (set! (.name i) (format (.a p) "%q{}" v)))))
+    (for [v phis]
+      (if (.pointer (info p v))
+          (set! (.name (info p v)) (format (.a p) "%q{}" v))
+          ; Conversions cannot go between phis. Give a pointer taken by
+          ; a word phi a number in its defining block.
+          (for [k (range 0 (view/nops f v))]
+            (when (reachable? p (view/target f v k))
+              (set! (.word-phi (info p (view/operand f v k))) true)))))))
+
+(defn analyze! [(p (ptr Printer))] (-> void)
+  (let [f (.f p) a (.a p) bytes (.pointer-bytes (.target p))
+        (mut state) (flow/analyze f) g (cast (ptr flow/Analysis) (mut state))
+        (mut moves) (ArrayList::new [i64] a) (mut phis) (ArrayList::new [i64] a)]
+    (defer (flow/release! g))
+    (flow/flow-dominators! g)
+    (extend-zeroed! (mut (.values p)) (view/value-count f))
+    (for [b (range 0 (view/block-count f))]
+      (push! (mut (.reachable p)) (flow/reachable? g b)))
+    (for [k (range 0 (view/arg-count f))]
+      (when (mod/address? (.flags (get (.params (.signature (.s p))) k)))
+        (known! p (view/arg f k) "%s")))
+    (for [v (.allocas f)] (known! p (cast i64 v) "%a"))
+    (for [r (range 0 (flow/count-blocks g))]
+      (let [b (flow/block-at g r) term (view/term f b)]
+        (when (>= term 0)
+          (for [i (range 0 (view/targets f term))]
+            (when (= (view/target f term i) 0) (set! (.again p) true))))
+        (for [i (range 0 (view/phi-count f b))]
+          (let [v (view/phi f b i)]
+            (when (= (view/ty f v) op/T-I64)
+              (set! (.candidate (info p v)) true)
+              (push! (mut phis) v))
+            (for [k (range 0 (view/nops f v))]
+              (when (reachable? p (view/target f v k))
+                (set! (.numbered (info p (view/operand f v k))) true)))))
+        (for [k (range (view/block-first f b) (view/block-end f b))]
+          (let [v (view/inst f k) o (view/op f v)]
+            (note-uses! p v)
+            (when (or (= o op/OBSERVE) (and (= o op/FCMP) (>= (view/imm f v) 14)))
+              (set! (.strict-fp p) true))
+            (cond (or (= o op/DYNALLOCA) (= o op/FRESH) (= o op/STACKSAVE) (= o op/TLSADDR) (= o op/FRAMEADDR)
+                      (and (or (= o op/CALL) (= o op/TAILCALL)) (= (view/aux f v) 1)
+                           (mod/address? (.result-flags (abi p v)))))
+                    (known! p v "%q")
+                  ; 32-bit GEP truncates; CIR arithmetic retains all 64 bits.
+                  (or (and (= bytes 8) (or (= o op/PTRADD) (= o op/ADDI)))
+                      (and (= o op/COPY) (= (view/ty f v) op/T-I64)))
+                    (do (push! (mut moves) v) (do)))))))
+    (for [v (range 0 (view/value-count f))]
+      (let [i (info p v)]
+        (when (and (= (view/op f v) op/LOAD) (= (view/ty f v) op/T-I64)
+                   (= (view/imm2 f v) bytes) (or (.address i) (nonnull? p v)))
+          (known! p v "%q"))
+        (set! (.pointer i) (.base i))))
+    (classify! p (slice moves) (slice phis))))

@@ -1,0 +1,123 @@
+(module native-backend.llvm-float)
+(import "coil.string" :use [StringBuilder format format!])
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.output-ops" :as table)
+(import "native-backend.llvm-values" :use [Printer tmp emit! declare! error! operand typed-ref ref-value
+                                          value-type widen-bool! narrow widen!])
+(import "native-backend.view" :as view)
+
+(defn suffix [(ty String)] (-> String)
+  (cond (= ty "float") "f32" (= ty "double") "f64" :else ty))
+
+(defn compare [(p (ptr Printer)) (name String) (ty String) (x String) (y String)
+               (pred String) (signal bool)] (-> void)
+  (let [a (.a p)]
+    (if (or (.strict-fp p) signal)
+        (let [intr (format a "@llvm.experimental.constrained.{}.{}" (if signal "fcmps" "fcmp") (suffix ty))]
+          (declare! p (format a "declare i1 {}({}, {}, metadata, metadata)" intr ty ty))
+          (emit! p (format a "{} = call i1 {}({} {}, {} {}, metadata !\"{}\", metadata !\"fpexcept.strict\")"
+                           name intr ty x ty y pred)))
+        (emit! p (format a "{} = fcmp {} {} {}, {}" name pred ty x y)))))
+
+(defn comparison! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [a (.a p) f (.f p) n (view/imm f v)
+        pred (get ["oeq" "one" "olt" "ole" "ogt" "oge" "une" "ueq" "ord" "uno"
+                   "ult" "ule" "ugt" "uge" "olt" "ole"] n)
+        bit (format a "%c{}" v)]
+    (compare p bit (value-type p (view/operand f v 0)) (operand p v 0) (operand p v 1) pred (>= n 14))
+    (widen-bool! p v bit)))
+
+(defn op2 [(p (ptr Printer)) (inst String) (ty String) (x String) (y String)] (-> String)
+  (let [t (tmp p)]
+    (emit! p (format (.a p) "{} = {} {} {}, {}" t inst ty x y))
+    t))
+
+(defn choose [(p (ptr Printer)) (ty String) (cond-value String) (x String) (y String)] (-> String)
+  (let [t (tmp p)]
+    (emit! p (format (.a p) "{} = select i1 {}, {} {}, {} {}" t cond-value ty x ty y))
+    t))
+
+;;; Match rt.bits, including -0 < +0, the first signaling NaN before
+;;; either quiet NaN, and the quiet-NaN-only exception for *NM. LLVM's
+;;; minnum/maxnum allow either sign of zero and different NaN payloads.
+(defn minimum! [(p (ptr Printer)) (v i64) (o i64)] (-> void)
+  (let [a (.a p) ty (value-type p v) single (= ty "float") it (if single "i32" "i64")
+        minimum (or (= o op/FMIN) (= o op/FMINNM)) nm (or (= o op/FMINNM) (= o op/FMAXNM))
+        magnitude (if single "2147483647" "9223372036854775807")
+        inf (if single "2139095040" "9218868437227405312")
+        quiet (if single "4194304" "2251799813685248")
+        x (operand p v 0) y (operand p v 1) ix (tmp p) iy (tmp p)
+        better (tmp p) equal (tmp p)]
+    (emit! p (format a "{} = bitcast {} {} to {}" ix ty x it))
+    (emit! p (format a "{} = bitcast {} {} to {}" iy ty y it))
+    (compare p better ty x y (if minimum "olt" "ogt") false)
+    (compare p equal ty x y "oeq" false)
+    (let [tie (op2 p (if minimum "or" "and") it ix iy)
+          best (choose p it equal tie (choose p it better ix iy))
+          nx (op2 p "icmp ugt" it (op2 p "and" it ix magnitude) inf)
+          ny (op2 p "icmp ugt" it (op2 p "and" it iy magnitude) inf)
+          sx (op2 p "and" "i1" nx (op2 p "icmp eq" it (op2 p "and" it ix quiet) "0"))
+          sy (op2 p "and" "i1" ny (op2 p "icmp eq" it (op2 p "and" it iy quiet) "0"))
+          which (choose p "i1" sx "true" (choose p "i1" sy "false" nx))
+          nan (op2 p "or" it (choose p it which ix iy) quiet)
+          use-nan (if nm (op2 p "or" "i1" (op2 p "or" "i1" sx sy) (op2 p "and" "i1" nx ny))
+                      (op2 p "or" "i1" nx ny))
+          number (if nm (choose p it nx iy (choose p it ny ix best)) best)]
+      (emit! p (format a "%v{} = bitcast {} {} to {}" v it (choose p it use-nan nan number) ty)))))
+
+(defn intrinsic! [(p (ptr Printer)) (v i64) (name String) (convert bool) (rounding bool)] (-> void)
+  (let [a (.a p) f (.f p) ty (value-type p v) source (value-type p (view/operand f v 0))
+        strict (and (.strict-fp p) (!= name "fabs"))
+        kind (if strict "experimental.constrained." "")
+        extra (if convert (format a ".{}" (suffix source)) "")
+        fn-name (format a "@llvm.{}{}.{}{}" kind name (suffix ty) extra)
+        (mut args) (StringBuilder::new a) (mut types) (StringBuilder::new a)]
+    (for [k (range 0 (view/nops f v))]
+      (when (> k 0) (push-str! (mut args) ", ") (push-str! (mut types) ", "))
+      (let [x (view/operand f v k)]
+        (push-str! (mut args) (typed-ref p x))
+        (push-str! (mut types) (value-type p x))))
+    (when strict
+      (when rounding
+        (push-str! (mut args) ", metadata !\"round.dynamic\"")
+        (push-str! (mut types) ", metadata"))
+      (push-str! (mut args) ", metadata !\"fpexcept.strict\"")
+      (push-str! (mut types) ", metadata"))
+    (declare! p (format a "declare {} {}({})" ty fn-name (finish! (mut types))))
+    (emit! p (format a "%v{} = call {} {}({})" v ty fn-name (finish! (mut args))))))
+
+(defn bitcast! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [a (.a p) x (view/operand (.f p) v 0) from (value-type p x) to (value-type p v)
+        source (ref-value p x)]
+    (cond (= from to) (emit! p (format a "%v{} = freeze {} {}" v to source))
+          (and (= from "float") (= to "i64"))
+            (let [t (tmp p)]
+              (emit! p (format a "{} = bitcast float {} to i32" t source))
+              (widen! p v t 32 false))
+          (and (= from "i64") (= to "float"))
+            (emit! p (format a "%v{} = bitcast i32 {} to float" v (narrow p source 32)))
+          :else (emit! p (format a "%v{} = bitcast {} {} to {}" v from source to)))))
+
+(defn float! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [a (.a p) f (.f p) o (view/op f v) ty (value-type p v) name (table/llvm o)]
+    (cond
+      (and (>= o op/FADD) (<= o op/FDIV))
+        (if (.strict-fp p) (intrinsic! p v name false true)
+            (emit! p (format a "%v{} = {} {} {}, {}" v name ty (operand p v 0) (operand p v 1))))
+      (= o op/FNEG) (emit! p (format a "%v{} = fneg {} {}" v ty (operand p v 0)))
+      (or (= o op/FABS) (= o op/FSQRT) (= o op/FMA)) (intrinsic! p v name false true)
+      (and (>= o op/FMIN) (<= o op/FMAXNM)) (minimum! p v o)
+      (= o op/FRINT)
+        (intrinsic! p v (get ["roundeven" "ceil" "floor" "trunc" "round"] (view/imm f v)) false false)
+      (= o op/FCMP) (comparison! p v)
+      (or (= o op/FPEXT) (= o op/FPTRUNC) (= o op/SITOFP) (= o op/UITOFP))
+        (if (.strict-fp p) (intrinsic! p v name true (!= o op/FPEXT))
+            (emit! p (format a "%v{} = {} {} to {}" v name (typed-ref p (view/operand f v 0)) ty)))
+      (or (= o op/FPTOSI) (= o op/FPTOUI))
+        (let [bits (view/imm f v) x (view/operand f v 0) from (value-type p x) t (tmp p)
+              intr (format a "@llvm.{}.sat.i{}.{}" name bits (suffix from))]
+          (declare! p (format a "declare i{} {}({})" bits intr from))
+          (emit! p (format a "{} = call i{} {}({})" t bits intr (typed-ref p x)))
+          (widen! p v t bits (= o op/FPTOSI)))
+      (= o op/BITCAST) (bitcast! p v)
+      :else (error! p (format a "unknown CIR float operation {}" (op/name o))))))
