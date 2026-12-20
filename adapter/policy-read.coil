@@ -1,0 +1,314 @@
+;;; Compile application policies once per invocation. The caller owns an
+;;; arena for the complete program, including any imported source buffers.
+(module native-backend.policy-read)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.math" :use [max])
+(import "coil.path" :as path)
+(import "coil.string" :as str)
+(import "coil.langkit.peg" :as peg)
+(import "coil.langkit.source" :as source)
+(import "native-backend.policy.syntax" :as syntax)
+(import "native-backend.rt.policy" :as p)
+
+(defstruct Reader
+  [(a (dyn Allocator)) (program (ptr p/Program)) (grammar peg/Grammar)
+   (stack (ArrayList String)) (error String) (bytes i64)])
+
+(defstruct Input
+  [(reader (ptr Reader)) (program (ptr p/Program)) (path String) (text String)
+   (tree peg/Tree) (phase i64)])
+
+(defn reader [(a (dyn Allocator)) (s (ptr p/Program))] (-> Reader)
+  (Reader :a a :program s :grammar (syntax/grammar a)
+          :stack (ArrayList::new [String] a) :error "" :bytes 0))
+
+(defn tag [(r (ptr Input)) (n i64)] (-> String)
+  (.tag (get (.nodes (.tree r)) n)))
+
+(defn end [(r (ptr Input)) (n i64)] (-> i64)
+  (.end (get (.nodes (.tree r)) n)))
+
+(defn token [(r (ptr Input)) (n i64)] (-> String)
+  (peg/text (.tree r) n (.text r)))
+
+(defn fail! [(r (ptr Input)) (n i64) (message String)] (-> i64)
+  (let [rd (.reader r)]
+    (when (= (.error rd) "")
+      (let [span (.span (get (.nodes (.tree r)) n))
+            d (source/Diagnostic :span span :message message)]
+        (set! (.error rd) (source/render (.a rd) (.path r) (.text r) d))))
+    -1))
+
+(defn phase [(s String)] (-> i64)
+  (cond (= s "module") p/MODULE (= s "function") p/FUNCTION
+        (= s "call") p/CALL (= s "indirect-call") p/INDIRECT
+        (= s "builtin") p/BUILTIN (= s "branch") p/BRANCH
+        :else 0))
+
+(defn action [(kind i64) (name String)] (-> i64)
+  (cond (= kind p/MODULE)
+          (cond (= name "inline-limits") p/LIMITS
+                (= name "growth-limit") p/GROWTH :else 0)
+        (= kind p/FUNCTION)
+          (cond (= name "no-unroll") p/NO-UNROLL (= name "no-vectorize") p/NO-VECTORIZE
+                (= name "align-loops") p/ALIGN (= name "branch-miss-penalty") p/MISS-PENALTY
+                (= name "select-budget") p/SELECT-BUDGET :else 0)
+        (and (= kind p/CALL) (= name "inline-budget")) p/BUDGET
+        (and (= kind p/CALL) (= name "specialize")) p/SPECIALIZE
+        (and (= kind p/INDIRECT) (= name "promote")) p/PROMOTE
+        (and (= kind p/BUILTIN) (= name "expand")) p/EXPAND
+        (and (= kind p/BRANCH) (= name "weights")) p/WEIGHTS
+        :else 0))
+
+;;; The inliner knows the simplified callee, but an earlier specialization
+;;; decision cannot depend on a body which has yet to be simplified.
+(defn fact [(kind i64) (act i64) (name String)] (-> i64)
+  (let [call (= kind p/CALL) indirect (= kind p/INDIRECT) builtin (= kind p/BUILTIN)
+        budget (= act p/BUDGET) site (or call indirect builtin)
+        observed (or site (= kind p/BRANCH))]
+    (cond
+      (= name "target.arch") p/ARCH
+      (and (!= kind p/MODULE) (= name "function.name")) p/CALLER
+      (and (!= kind p/MODULE) (= name "function.blocks")) p/BLOCKS
+      (and (!= kind p/MODULE) (= name "function.values")) p/VALUES
+      (and site (= name "caller.name")) p/CALLER
+      (and (or call builtin) (= name "callee.name")) p/CALLEE
+      (and budget (= name "callee.size")) p/SIZE
+      (and budget (= name "callee.private")) p/PRIVATE
+      (and budget (= name "callee.callsites")) p/CALLERS
+      (and budget (= name "default")) p/DEFAULT
+      (and budget (= name "site.cold")) p/COLD
+      (and budget (= name "site.in_loop")) p/LOOP
+      (and site (= name "site.argc")) p/ARGC
+      (and (or call builtin) (= name "site.constants")) p/CONSTANTS
+      (and observed (= name "site.id")) p/SITE
+      (and observed (= name "profile.available")) p/PROFILE
+      (and observed (= name "profile.calls")) p/CALLS
+      (and indirect (= name "profile.top1_pct")) p/TOP1
+      (and indirect (= name "profile.top2_pct")) p/TOP2
+      (and indirect (= name "profile.second_pct")) p/SECOND
+      (and indirect (= name "profile.first")) p/FIRST-NAME
+      (and indirect (= name "profile.second")) p/SECOND-NAME
+      (and (= kind p/BRANCH) (= name "profile.true_pct")) p/TRUE-PCT
+      :else 0)))
+
+(defn fact-type [(op i64)] (-> i64)
+  (cond (or (= op p/ARCH) (= op p/CALLER) (= op p/CALLEE)
+            (= op p/FIRST-NAME) (= op p/SECOND-NAME)) p/STRING
+        (or (= op p/PRIVATE) (= op p/COLD) (= op p/LOOP) (= op p/PROFILE)) p/BOOL
+        :else p/NUMBER))
+
+(defn operator [(name String)] (-> i64)
+  (cond (= name "and") p/AND (= name "or") p/OR
+        (= name "==") p/EQ (= name "!=") p/NE
+        (= name "<") p/LT (= name "<=") p/LE
+        (= name ">") p/GT (= name ">=") p/GE
+        (= name "+") p/ADD (= name "-") p/SUB (= name "*") p/MUL
+        :else 0))
+
+(defn expr [(r (ptr Input)) (id i64)] (-> p/Expr)
+  (get (.exprs (.program r)) id))
+
+(defn emit! [(r (ptr Input)) (pos i64) (op i64) (ty i64) (left i64) (right i64)
+             (value i64) (text String)] (-> i64)
+  (let [s (.program r) id (len (.exprs s))
+        depth (+ 1 (max (if (< left 0) 0 (.depth (expr r left)))
+                        (if (< right 0) 0 (.depth (expr r right)))))]
+    (cond (> depth 48) (fail! r pos "rule expression is too deep")
+          (>= id 65536) (fail! r pos "policy has more than 65536 expressions")
+          :else
+            (do (push! (mut (.exprs s)) (p/Expr :op op :type ty :left left :right right
+                                                :number value :text text :depth depth))
+                id))))
+
+(defn natural [(text String)] (-> i64)
+  (block :done
+    (when (= (len text) 0) (return-from :done -1))
+    (let [(mut v) 0]
+      (for [b (bytes text)]
+        (when (or (< b #\0) (> b #\9)) (return-from :done -1))
+        (let [digit (cast i64 (- b #\0))]
+          (when (> v (/ (- p/MAXIMUM digit) 10)) (return-from :done -1))
+          (set! v (+ (* 10 v) digit))))
+      (load v))))
+
+(defn expression! [(r (ptr Input)) (at i64) (act i64)] (-> i64)
+  (block :done
+    (let [kind (tag r at)]
+      (cond
+        (= kind "name")
+          (let [name (token r at) op (fact (.phase r) act name)]
+            (if (= op 0)
+                (fail! r at (str/format (.a (.reader r)) "unknown or unavailable fact '{}'" name))
+                (emit! r at op (fact-type op) -1 -1 0 "")))
+        (= kind "text") (emit! r at p/LITERAL p/STRING -1 -1 0 (token r at))
+        (= kind "number")
+          (let [v (natural (token r at))]
+            (if (< v 0) (fail! r at "number does not fit in 63 bits")
+                (emit! r at p/LITERAL p/NUMBER -1 -1 v "")))
+        (or (= kind "true") (= kind "false"))
+          (emit! r at p/LITERAL p/BOOL -1 -1 (p/truth (= kind "true")) "")
+        (= kind "not")
+          (let [x (expression! r (+ at 1) act)]
+            (if (and (>= x 0) (= (.type (expr r x)) p/BOOL))
+                (emit! r at p/NOT p/BOOL x -1 0 "") (fail! r at "'not' requires a boolean")))
+        :else
+          (let [(mut x) (expression! r (+ at 1) act) (mut i) (end r (+ at 1))]
+            (while (and (>= x 0) (< i (end r at)))
+              (let [op (operator (trim (token r i))) rhs (end r i)
+                    y (expression! r rhs act) left (.type (expr r x))]
+                (when (< y 0) (return-from :done -1))
+                (unless (and (> op 0) (= left (.type (expr r y)))
+                             (cond (or (= op p/EQ) (= op p/NE)) true
+                                   (or (= op p/AND) (= op p/OR)) (= left p/BOOL)
+                                   :else (= left p/NUMBER)))
+                  (return-from :done (fail! r i "operator applied to incompatible types")))
+                (set! x (emit! r i op (if (>= op p/ADD) p/NUMBER p/BOOL) x y 0 ""))
+                (set! i (end r rhs))))
+            (load x))))))
+
+(defn latest [(s (ptr p/Program)) (name String)] (-> i64)
+  (block :done
+    (let [(mut i) (len (.rules s))]
+      (while (> i 0)
+        (set! i (- i 1))
+        (when (= (.name (get (.rules s) i)) name) (return-from :done (load i))))
+      -1)))
+
+(defn literal-in? [(r (ptr Input)) (id i64) (low i64) (high i64)] (-> bool)
+  (let [e (expr r id)]
+    (and (= (.type e) p/NUMBER) (= (.op e) p/LITERAL) (>= (.number e) low) (<= (.number e) high))))
+
+(defn check! [(r (ptr Input)) (at i64) (rule p/Rule)] (-> void)
+  (let [act (.action rule) n (.argc rule) x (.x rule) y (.y rule) z (.z rule)
+        valid
+          (cond
+            (= act p/LIMITS) (and (= n 3) (literal-in? r x 0 4096) (literal-in? r y 0 4096)
+                                  (literal-in? r z 0 1048576))
+            (= act p/BUDGET) (and (= n 1) (= (.type (expr r x)) p/NUMBER))
+            (= act p/GROWTH) (and (= n 1) (literal-in? r x 1 1048576))
+            (= act p/ALIGN) (and (= n 1) (literal-in? r x 0 64)
+                                  (let [v (.number (expr r x))] (or (= v 0) (= (& v (- v 1)) 0))))
+            (= act p/SELECT-BUDGET) (and (= n 1) (literal-in? r x 0 512))
+            (= act p/MISS-PENALTY) (and (= n 1) (or (literal-in? r x 0 0) (literal-in? r x 16 1024)))
+            (= act p/SPECIALIZE) (and (= n 2) (literal-in? r x 0 255) (literal-in? r y 0 p/MAXIMUM))
+            (= act p/PROMOTE)
+              (or (and (= n 1) (literal-in? r x 1 2))
+                  (and (or (= n 1) (= n 2))
+                       (= (.type (expr r x)) p/STRING) (= (.op (expr r x)) p/LITERAL) (!= (.text (expr r x)) "")
+                       (or (= n 1) (and (= (.type (expr r y)) p/STRING) (= (.op (expr r y)) p/LITERAL)
+                                        (!= (.text (expr r y)) "") (!= (.text (expr r x)) (.text (expr r y)))))))
+            (= act p/WEIGHTS) (and (= n 2) (literal-in? r x 0 2147483647) (literal-in? r y 0 2147483647)
+                                   (> (+ (.number (expr r x)) (.number (expr r y))) 0))
+            :else (= n 0))]
+    (unless valid
+      (fail! r at (str/format (.a (.reader r)) "invalid arguments to '{}'" (token r (+ at 1)))))))
+
+(defn rule! [(r (ptr Input)) (at i64)] (-> void)
+  (block :done
+    (let [s (.program r) a (.a s)
+          disable (= (tag r at) "disable")
+          override (= (tag r (+ at 1)) "override")
+          id (if override (+ at 2) (+ at 1))
+          name (token r id)
+          old (latest s name)]
+      (when (or override disable)
+        (when (or (< old 0) (not (.active (get (.rules s) old))))
+          (fail! r id (str/format a "no active rule named '{}'" name))
+          (return-from :done (do)))
+        (set! (.active (elem (mut (.rules s)) old)) false)
+        (when disable (return-from :done (do))))
+      (when (and (>= old 0) (not override))
+        (fail! r id (str/format a "duplicate rule '{}' (use override)" name))
+        (return-from :done (do)))
+      (when (>= (len (.rules s)) 1024)
+        (fail! r id "too many rules (limit 1024)")
+        (return-from :done (do)))
+      (let [phase-id (+ id 1) kind (phase (token r phase-id))
+            after (+ phase-id 1) condition (= (tag r after) "when")
+            action-id (if condition (end r after) after)
+            what (token r (+ action-id 1)) act (action kind what)]
+        (set! (.phase r) kind)
+        (when (= act 0)
+          (fail! r action-id (str/format a "invalid action '{}' for match '{}'" what (token r phase-id)))
+          (return-from :done (do)))
+        (let [guard (if condition (expression! r (+ after 1) act) -1)
+              span (.span (get (.nodes (.tree r)) id))
+              (mut rule) (p/Rule :name name :path (.path r) :line (.line (source/locate (.text r) (.lo span)))
+                                 :action act :test guard :argc 0 :x -1 :y -1 :z -1
+                                 :next (get (.heads s) act) :active true)
+              (mut pos) (+ action-id 2)]
+          (when (and condition (or (< guard 0) (!= (.type (expr r guard)) p/BOOL)))
+            (fail! r after "a rule condition must be boolean")
+            (return-from :done (do)))
+          (while (< pos (end r action-id))
+            (let [arg (expression! r pos act)]
+              (when (< arg 0) (return-from :done (do)))
+              (cond (= (.argc rule) 0) (set! (.x rule) arg)
+                    (= (.argc rule) 1) (set! (.y rule) arg)
+                    :else (set! (.z rule) arg))
+              (set! (.argc rule) (+ 1 (.argc rule)))
+              (set! pos (end r pos))))
+          (check! r action-id rule)
+          (when (= (.error (.reader r)) "")
+            (set! (mut (.heads s)) act (len (.rules s)))
+            (push! (mut (.rules s)) rule)))))))
+
+(defn bundled [(name String)] (-> String)
+  (cond (= name "standard-pgo") (include-str "../policies/standard-pgo.rules")
+        (= name "O2") (include-str "../policies/O2.rules")
+        (= name "O3") (include-str "../policies/O3.rules")
+        (= name "Os") (include-str "../policies/Os.rules")
+        :else ""))
+
+(defn imported? [(rd (ptr Reader)) (name String)] (-> bool)
+  (block :done
+    (for [file (.files (.program rd))] (when (= file name) (return-from :done true)))
+    false))
+
+(defn file! [(rd (ptr Reader)) (file String)] (-> void)
+  (let [a (.a rd)]
+    (match (path/realpath-opt a file)
+      (None [] (set! (.error rd) (str/format a "cannot open rules file '{}'" file)))
+      (Some [full]
+        (unless (imported? rd full)
+          (match (fs/read-text a full)
+            (Err [_] (set! (.error rd) (str/format a "cannot read rules file '{}' as UTF-8" full)))
+            (Ok [text] (compile! rd full text))))))))
+
+(defn import! [(r (ptr Input)) (id i64)] (-> void)
+  (let [rd (.reader r) name (token r id)]
+    (if (= (tag r id) "text")
+        (file! rd (path/path-join (.a rd) (path/dirname (.path r)) name))
+        (let [src (bundled name)]
+          (if (= src "")
+              (do (fail! r id (str/format (.a rd) "unknown bundled policy '{}'" name)) (do))
+              (compile! rd name src))))))
+
+(defn compile! [(rd (ptr Reader)) (file String) (src String)] (-> void)
+  (block :done
+    (when (or (!= (.error rd) "") (imported? rd file)) (return-from :done (do)))
+    (let [a (.a rd) program (.program rd)]
+      (for [name (.stack rd)]
+        (when (= name file)
+          (set! (.error rd) (str/format a "cyclic policy import of '{}'" file))
+          (return-from :done (do))))
+      (when (or (>= (len (.stack rd)) 16) (>= (len (.files program)) 128)
+                (> (len src) (- 1048576 (.bytes rd))))
+        (set! (.error rd) (str/format a "policy source or import limit reached in '{}'" file))
+        (return-from :done (do)))
+      (push! (mut (.stack rd)) file)
+      (set! (.bytes rd) (+ (.bytes rd) (len src)))
+      (match (peg/parse-with-limits (.grammar rd) src a (peg/Limits :depth 512 :steps 2000000 :steps-per-byte 400))
+        (Err [d] (set! (.error rd) (source/render a file src d)))
+        (Ok [tree]
+          (let [r (box! a Input (Input :reader rd :program program :path file :text src :tree tree :phase 0))]
+            (for [n (peg/children tree 1 a)]
+              (if (= (tag r n) "import") (import! r (+ n 1)) (rule! r n))
+              (when (!= (.error rd) "") (break))))))
+      (pop! (mut (.stack rd)))
+      (when (= (.error rd) "")
+        (push! (mut (.files program)) file)
+        (push! (mut (.sources program)) src)))))
