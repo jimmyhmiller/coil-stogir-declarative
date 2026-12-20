@@ -330,7 +330,10 @@ def recursion():
                         require("br_table" in wat and "call $rotate" not in wat and "call $restart" not in wat,
                                 "self tail call missed loop or dispatcher lowering")
                 node("recursion", "recur.wasm", "recur-linked.wasm")
-        ok(f"{arch} tail recursion, parallel and narrow assignments with and without tail calls")
+            client("recur", arch, "llvm", level, "object", "recur-llvm.o", "+tail-call")
+            linked(arch, "recur-llvm.o", "recur-llvm.wasm", "--export-all", "--export=__stack_pointer")
+            node("recursion", "recur-llvm.wasm")
+        ok(f"{arch} direct and LLVM tail recursion with pointer, parallel and narrow assignments")
 
 
 def leaves():
