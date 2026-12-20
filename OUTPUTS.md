@@ -223,7 +223,10 @@ that text with its own LLVM. Coil uses the same function printer with
 its in-process machine and richer debug metadata. For LLVM Wasm, keep
 the reference legalization pass after optimization when using externref.
 See [llvm-references.coil](adapter/llvm-references.coil) and
-[the runtime definitions](targets/wasm/builtins.ll). Linking may still
+[the runtime definitions](targets/wasm/builtins.ll). Optimization can
+introduce wide operations even when the input uses only 64-bit values.
+LLVM Wasm objects include weak definitions for these integer helpers.
+The linker can discard unused definitions. Other operations may still
 require target compiler-rt, libc or libm, just as for a C object.
 
 Portable operations include CFG and parallel transfers, total integer
@@ -322,6 +325,15 @@ its address and the complete source range is readable. Mutation, address
 comparisons and shared memory keep the private copy. Loop lowering also
 works for a self-call hint with the tail-call feature disabled. Other
 hints on such hosts can still use a physical call and return.
+
+At O2 and O3, small counted self loops can advance 16 or 64 iterations
+at once. The compiler composes additions, subtractions and multiplication
+by constants on full-width integer parameters with wrapping arithmetic.
+It checks the original ordering and the remaining unsigned distance
+before advancing. The original loop handles short trips, the remainder
+and inclusive endpoints. Effects, nonlinear updates and changing limits
+keep per-iteration execution.
+
 Multiple-entry loops use a dispatcher. Switches use jump tables or
 comparisons. Edge values are read before any destination local changes.
 [Arithmetic helpers](targets/wasm/math.wat) implement wide division and

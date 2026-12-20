@@ -362,6 +362,24 @@ def recursion():
         ok(f"{arch} direct and LLVM tail recursion with pointer, parallel and narrow assignments")
 
 
+def loops():
+    for arch in ("wasm32", "wasm64"):
+        for level in range(4):
+            modules = ["loops.wasm"]
+            client("loops", arch, "wasm", level, "wasm", "loops.wasm")
+            for backend in ("wasm", "llvm"):
+                client("loops", arch, backend, level, "object", "loops.o", "+tail-call")
+                modules.append(linked(arch, "loops.o", f"loops-{backend}.wasm", "--export-all"))
+            node("loops", *modules)
+            wat = run("wasm-tools", "print", "loops.wasm")
+            if level >= 2:
+                for name in [*(f"affine_{i}" for i in range(64)), "nonlinear", "moving", "effect"]:
+                    body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
+                    expected = 2 if name.startswith("affine_") else 1
+                    require(body.count("loop ") == expected, f"{name} O{level} counted loop eligibility")
+        ok(f"{arch} O0..3 counted loops, wrapping arithmetic, signed and unsigned endpoints, side effects")
+
+
 def copies():
     for arch in ("wasm32", "wasm64"):
         for level in range(4):
@@ -596,6 +614,7 @@ def main():
             recursion()
             leaves()
             copies()
+            loops()
             transfers()
             optimization()
             numeric(args.count)
