@@ -120,6 +120,10 @@ def host():
         for backend in ("auto", "llvm"):
             for case in ("main", "abi", "control"):
                 client(case, HOST, backend, level, "object", "host.o")
+                if backend == "auto" and case == "main":
+                    object_info = run("llvm-readobj", "--sections", "--symbols", "host.o")
+                    for section in (["__const", "__DATA_CONST"] if DARWIN else [".rodata", ".data.rel.ro"]):
+                        require(section in object_info, f"missing native section {section}")
                 if backend == "llvm" and case == "main":
                     run("llvm-dwarfdump", "--verify", "host.o")
                     require("client.cir" in run("llvm-dwarfdump", "--debug-info", "host.o"),
@@ -170,6 +174,25 @@ def cross():
         for symbol in ("sum", "sum_alias", "refs"):
             require(f"Name: {symbol}\n" in exports, f"missing COFF export {symbol}")
     ok("arm64 Mach-O and x86-64 COFF O0/O2 linked libraries")
+    apple()
+
+
+def apple():
+    """Link with the Apple C ABI and run each freestanding image under QEMU."""
+    target = "arm64-apple-macosx11.0.0"
+    Path("exit.s").write_text(".global _start\n_start:\n bl _main\n mov x8, #93\n svc #0\n")
+    run("clang", "-target", target, "-c", "exit.s", "-o", "exit.o")
+    for case in ("main", "abi", "control"):
+        run("clang", "-target", target, "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+            "-c", TESTS / f"output-{case}.c", "-o", "caller.o")
+        for backend in ("auto", "llvm"):
+            for level in LEVELS:
+                client(case, target, backend, level, "object", "apple.o")
+                run("ld64.lld", "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0", "-e", "_start",
+                    "-no_fixup_chains", "-fatal_warnings", "-o", "program.macho", "exit.o", "caller.o", "apple.o")
+                run(sys.executable, TESTS / "output-darwin.py", "program.macho", "apple-test")
+                run("qemu-aarch64", "./apple-test")
+    ok("Apple arm64 freestanding C and Mach-O segments, native and LLVM O0/O2 under QEMU")
 
 
 def windows():

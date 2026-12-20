@@ -19,6 +19,10 @@ for (const path of process.argv.slice(2)) {
     assert.equal(data.getUint8(payload), "d".charCodeAt(0));
     const callback = table.get(addr(read(base + (wide ? 8 : 4))));
     assert.equal(callback, sum);
+    const fixed = Number(e.fixed_refs.value);
+    assert.equal(fixed % 64, 0);
+    assert.equal(read(fixed), payload - 2);
+    assert.equal(table.get(addr(read(fixed + (wide ? 8 : 4)))), sum);
     const cell = 128;
     for (let x = -1024n; x <= 4096n; x++) {
         const y = 2n*x - 301n;
