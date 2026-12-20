@@ -70,12 +70,14 @@ The dump goes to standard output.
   and accepts `;` and `#` comments.
 - Function arguments are typed. The result after `->` defaults to `void`.
   Write multiple results as `-> (i64, f64)` or `-> [i64 f64]`.
-- The first block is the entry. Declare its arguments on the function.
-  Every block needs one final terminator. A block may appear before its
-  predecessors. Branches can refer to later labels, including loop headers.
+- The first block is the entry. Its parameters appear once in the function
+  signature and receive their values from the caller. Branches can target
+  any other block, including one declared later. Every block needs one
+  final terminator.
 - Value names are unique within a function. Block labels have their own
-  namespace. A value must dominate its uses in reachable code. Use a block
-  parameter when incoming paths supply different values.
+  namespace. A definition must dominate its uses in reachable code. A
+  branch uses arguments at its terminator, so a value local to one arm
+  can be passed by that arm. Use a block parameter at the join.
 - A branch supplies the destination's parameters in order, with the exact
   count and types. They are bound simultaneously, so `br loop(%b, %a)` can
   swap values. Two arms can pass different arguments to the same block.

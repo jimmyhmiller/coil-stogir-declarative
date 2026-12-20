@@ -145,21 +145,21 @@ record Block {
   iend: u32;
   # An ordered slice of Func.params, including during construction.
   param-begin: u32;
-  param-count: u32;
-  param-capacity: u32;
-  explicit-count: u32;
+  param-count: u32 = initial;
+  param-capacity: u32 = initial;
+  explicit-count: u32 = initial;
   term: u32 = none();
   pred-first: u32 = none();
   npred: u32;
   # The last variable read in this open block that needs arguments.
   incomplete: u32 = none();
-  sealed: bool;
+  sealed: bool = entry;
   # Seldom reached, as whoever builds the function says (mark-cold!).
   cold: bool;
   info: u32;
   info2: u32;
 }
-construct Block as empty-block() inline;
+construct Block as make-block(initial: u32, entry: bool) inline;
 
 # One occurrence of a successor, even when another arm names the same
 # block. The target threads these edges through its predecessor list.
@@ -171,6 +171,15 @@ record Edge {
   arg-count: u32;
   capacity: u32;
 }
+
+# The builder borrows these slices for one call. A case's key, target
+# and arguments travel together until they are copied into the function.
+record Destination { block: u32; args: span[u32]; }
+construct Destination as dest(block: u32, args: span[u32]) inline;
+construct Destination as target(block: u32) inline;
+
+record SwitchCase { value: u64; dest: Destination; }
+construct SwitchCase as switch-case(value: u64, dest: Destination) inline;
 
 record PendingParam {
   next: u32;
@@ -209,7 +218,7 @@ record Func {
   insts: list[u32];
   blocks: list[Block];
   edges: list[Edge];
-  args: list[u32];
+  # ABI metadata indexed by the parameters of block zero.
   arg-sret: list[bool];
   arg-flags: list[u32];
   allocas: list[u32];
@@ -260,6 +269,7 @@ record Func {
   incomplete: list[PendingParam] snapshot fresh;
   undef-i64: u32 = none();
   small-consts: list[u32] = repeat[u32](64, none()) reset fill none();
+  control: Control = Control-new() snapshot fresh reset keep drop Control-free!;
   scratch-uses: list[u32] snapshot fresh reset keep;
   scratch-insts: list[u32] snapshot fresh reset keep;
   locs: list[u64];
@@ -394,18 +404,6 @@ intern iconst!(f: ref[Func], v: i64) -> u32 {
 
 fn sym!(f: ref[Func], sym: u32, addend: i64) -> u32 = push-value!(f, OP-SYM, T-I64, i64-of(sym), addend);
 
-fn arg!(f: ref[Func], ty: i64, sret: bool) -> u32 = arg-flagged!(f, ty, sret, typed[u32](0));
-
-# An argument with flags (see the AF-… constants and bits 16..23).
-insert append-argument!(f: ref[Func], v: u32, sret: bool, flags: u32) -> void inline {
-  column f.args = v; column f.arg-sret = sret; column f.arg-flags = flags;
-}
-rewrite arg-flagged!(f: ref[Func], ty: i64, sret: bool, flags: u32) -> u32 {
-  create v = push-value!(f, OP-ARG, ty, len(f.args), 0);
-  apply append-argument!(f, v, sret, flags);
-  result = v;
-}
-
 # A stack slot of `size` bytes; its value is the slot's address.
 # A static stack slot; its `next` is its ordinal in `allocas`.
 insert append-alloca!(f: ref[Func], v: u32) -> void inline { column f.allocas = v; }
@@ -424,8 +422,11 @@ scatter resize-alloca!(f: ref[Func], v: u32, size: i64) {
 }
 
 # ---- blocks ----
+# Function parameters can be declared before the first block. In that
+# case they already occupy its row at the start of f.params. Entry has
+# no incoming edges and never needs inferred parameters.
 insert new-block!(f: ref[Func]) -> u32 {
-  column f.blocks = empty-block();
+  column f.blocks = make-block(if(len(f.blocks) == 0, u32-of(len(f.params)), typed[u32](0)), len(f.blocks) == 0);
 }
 
 # Make `b` the block instructions go to. The previous block must be terminated.
@@ -453,10 +454,10 @@ fn cur-block(f: ref[Func]) -> u32 = f.cur;
 
 fn terminated?(f: ref[Func]) -> bool = ((f.cur == none()) or ((blk(f, f.cur)).term != none()));
 
-insert append-edge!(f: ref[Func], from: u32, to: u32) -> u32 inline {
+insert append-edge!(f: ref[Func], to: u32, count: u32) -> u32 inline {
   column f.edges = make Edge {
-    from = from; to = to; next = (blk(f, to)).pred-first;
-    arg-begin = typed[u32](0); arg-count = typed[u32](0); capacity = typed[u32](0);
+    from = f.cur; to = to; next = (blk(f, to)).pred-first;
+    arg-begin = u32-of(len(f.edge-args)); arg-count = count; capacity = count;
   };
 }
 scatter link-predecessor!(f: ref[Func], to: u32, edge: u32) inline {
@@ -464,11 +465,14 @@ scatter link-predecessor!(f: ref[Func], to: u32, edge: u32) inline {
   field target.pred-first = edge;
   field target.npred = target.npred + typed[u32](1);
 }
-rewrite add-edge!(f: ref[Func], from: u32, to: u32) -> void {
+rewrite add-edge!(f: ref[Func], d: Destination) -> void {
+  let to = d.block;
   apply panic("invalid branch target") when to >= block-count(f);
+  apply panic("cannot branch to the function entry block") when to == typed[u32](0);
   # A sealed block may already reuse a predecessor's definition directly.
   apply panic("cannot add an edge to a sealed block") when (blk(f, to)).sealed;
-  create edge = append-edge!(f, from, to);
+  create edge = append-edge!(f, to, u32-of(len(d.args)));
+  apply append-args!(f, d.args);
   apply link-predecessor!(f, to, edge);
 }
 
@@ -605,50 +609,79 @@ scatter begin-edges!(f: ref[Func], v: u32, count: u32) inline {
   field x.edge-count = count;
 }
 
-rewrite br!(f: ref[Func], target: u32) -> void {
-  let b = f.cur;
+rewrite br-to!(f: ref[Func], d: Destination) -> void {
   create v = inst!(f, OP-BR, T-VOID, 0, 0);
   apply begin-edges!(f, v, typed[u32](1));
-  apply add-edge!(f, b, target);
-  apply terminate!(f, b, v);
+  apply add-edge!(f, d);
+  apply terminate!(f, f.cur, v);
 }
-
-rewrite condbr!(f: ref[Func], c: u32, t: u32, e: u32) -> void {
-  let b = f.cur;
+rewrite condbr-to!(f: ref[Func], c: u32, yes: Destination, no: Destination) -> void {
   create v = op1!(f, OP-CONDBR, T-VOID, c, 0, 0);
   apply begin-edges!(f, v, typed[u32](2));
-  apply add-edge!(f, b, t);
-  apply add-edge!(f, b, e);
-  apply terminate!(f, b, v);
+  apply add-edge!(f, yes);
+  apply add-edge!(f, no);
+  apply terminate!(f, f.cur, v);
 }
 
-# Default first, then one edge per case in the order of the case values.
+# The default is the first edge. Each case adds a key and exactly one edge.
+rewrite begin-switch!(f: ref[Func], x: u32, default: Destination, n: i64) -> void inline {
+  create v = op1!(f, OP-SWITCH, T-VOID, x, len(f.case-values), 0);
+  apply begin-edges!(f, v, u32-of(n + 1));
+  apply add-edge!(f, default);
+  apply terminate!(f, f.cur, v);
+}
 insert append-case-value!(f: ref[Func], value: u64) -> void inline {
   column f.case-values = value;
 }
-pipeline append-switch-case!(f: ref[Func], value: u64, target: u32) inline {
-  run append-case-value!(f, value);
-  run add-edge!(f, f.cur, target);
+pipeline append-case!(f: ref[Func], arm: SwitchCase) inline {
+  run append-case-value!(f, arm.value);
+  run add-edge!(f, arm.dest);
 }
-sweep append-switch-cases!(f: ref[Func], values: ref[list[u64]], targets: ref[list[u32]], n: i64) inline {
-  rows { from i in range(0, n); yield = i; }
-  apply = append-switch-case!(f, read(values)[row], read(targets)[row]);
+sweep append-cases!(f: ref[Func], cases: span[SwitchCase]) inline {
+  rows { from arm in cases; yield = arm; }
+  apply = append-case!(f, row);
 }
-rewrite switch!(f: ref[Func], x: u32, default: u32, values: ref[list[u64]], targets: ref[list[u32]]) -> void {
-  let b = f.cur;
+pipeline switch-to!(f: ref[Func], x: u32, default: Destination, cases: span[SwitchCase]) {
+  run begin-switch!(f, x, default, len(cases));
+  run append-cases!(f, cases);
+}
+
+# Short forms and frontends that already have the switch columns. All
+# paths feed the same edge builder without allocating temporary lists.
+fn br!(f: ref[Func], b: u32) -> void = br-to!(f, target(b));
+fn condbr!(f: ref[Func], c: u32, t: u32, e: u32) -> void = condbr-to!(f, c, target(t), target(e));
+fn br-args!(f: ref[Func], b: u32, args: span[u32]) -> void = br-to!(f, dest(b, args));
+fn condbr-args!(f: ref[Func], c: u32, t: u32, yes: span[u32], e: u32, no: span[u32]) -> void =
+  condbr-to!(f, c, dest(t, yes), dest(e, no));
+
+fn column-dest(b: u32, args: span[span[u32]], i: i64) -> Destination =
+  if(len(args) == 0, target(b), dest(b, args[i]));
+sweep append-targets!(f: ref[Func], values: ref[list[u64]], targets: ref[list[u32]], args: span[span[u32]]) inline {
+  rows {
+    from i in range(0, len(read(values)));
+    yield = switch-case(read(values)[i], column-dest(read(targets)[i], args, i + 1));
+  }
+  apply = append-case!(f, row);
+}
+rewrite switch-columns!(f: ref[Func], x: u32, default: u32, values: ref[list[u64]], targets: ref[list[u32]], args: span[span[u32]]) -> void {
   let n = len(read(values));
   apply panic("each switch case needs a target") when n != len(read(targets));
-  create v = op1!(f, OP-SWITCH, T-VOID, x, len(f.case-values), 0);
-  apply begin-edges!(f, v, u32-of(n + 1));
-  apply add-edge!(f, b, default);
-  apply append-switch-cases!(f, values, targets, n);
-  apply terminate!(f, b, v);
+  apply begin-switch!(f, x, column-dest(default, args, 0), n);
+  apply append-targets!(f, values, targets, args);
+}
+fn switch!(f: ref[Func], x: u32, default: u32, values: ref[list[u64]], targets: ref[list[u32]]) -> void =
+  switch-columns!(f, x, default, values, targets, zero[span[span[u32]]]);
+rewrite switch-args!(f: ref[Func], x: u32, default: u32, values: ref[list[u64]], targets: ref[list[u32]], args: span[span[u32]]) -> void {
+  apply panic("expected arguments for the default and every switch case") when len(args) != len(read(values)) + 1;
+  apply switch-columns!(f, x, default, values, targets, args);
 }
 
 fn edge(f: ref[Func], e: u32) -> ref[Edge] = element(address(f, edges), i64-of(e));
 fn edge-arg(f: ref[Func], e: u32, i: u32) -> u32 = f.edge-args[i64-of((edge(f, e)).arg-begin + i)];
 fn block-param-count(f: ref[Func], b: u32) -> u32 = (blk(f, b)).param-count;
 fn block-param(f: ref[Func], b: u32, i: u32) -> u32 = f.params[i64-of((blk(f, b)).param-begin + i)];
+fn arg-count(f: ref[Func]) -> i64 = if(len(f.blocks) == 0, len(f.params), i64-of(block-param-count(f, typed[u32](0))));
+fn arg(f: ref[Func], i: i64) -> u32 = if(len(f.blocks) == 0, f.params[i], block-param(f, typed[u32](0), u32-of(i)));
 
 scatter set-arg-range!(f: ref[Func], e: u32, begin: u32, count: u32) inline {
   let row = edge(f, e);
@@ -676,24 +709,6 @@ rewrite set-successor-args!(f: ref[Func], b: u32, k: u32, args: span[u32]) -> vo
   apply panic("cannot change arguments of a sealed block") when target.sealed;
   apply set-arg-range!(f, e, u32-of(len(f.edge-args)), u32-of(len(args)));
   apply append-args!(f, args);
-}
-pipeline br-args!(f: ref[Func], target: u32, args: span[u32]) {
-  run br!(f, target);
-  run set-successor-args!(f, f.cur, typed[u32](0), args);
-}
-pipeline condbr-args!(f: ref[Func], c: u32, t: u32, yes: span[u32], e: u32, no: span[u32]) {
-  run condbr!(f, c, t, e);
-  run set-successor-args!(f, f.cur, typed[u32](0), yes);
-  run set-successor-args!(f, f.cur, typed[u32](1), no);
-}
-sweep pass-switch-args!(f: ref[Func], args: span[span[u32]]) inline {
-  rows { from i in range(0, len(args)); yield = u32-of(i); }
-  apply = set-successor-args!(f, f.cur, row, args[i]);
-}
-rewrite switch-args!(f: ref[Func], x: u32, default: u32, values: ref[list[u64]], targets: ref[list[u32]], args: span[span[u32]]) -> void {
-  apply panic("expected arguments for the default and every switch case") when len(args) != len(read(values)) + 1;
-  apply switch!(f, x, default, values, targets);
-  apply pass-switch-args!(f, args);
 }
 
 sweep append-return-values!(f: ref[Func], vals: ref[list[u32]], n: i64) inline {
@@ -878,17 +893,37 @@ fn lookup-def(f: ref[Func], var: u32, block: u32) -> u32 = let ld = f.last-def[i
 
 # Declare explicit parameters before reading variables in a block. The
 # sealed SSA builder appends its own parameters after that public prefix.
-rewrite block-param!(f: ref[Func], block: u32, ty: i64) -> u32 {
-  apply panic("invalid block for parameter") when block >= block-count(f);
-  create bb = blk(f, block);
-  apply panic("entry arguments must be declared with arg!") when block == typed[u32](0);
-  apply panic("declare block parameters before reading variables") when bb.explicit-count != bb.param-count;
+fn block-param!(f: ref[Func], block: u32, ty: i64) -> u32 =
+  explicit-param!(f, block, ty, false, typed[u32](0));
+fn arg!(f: ref[Func], ty: i64, sret: bool) -> u32 = arg-flagged!(f, ty, sret, typed[u32](0));
+fn arg-flagged!(f: ref[Func], ty: i64, sret: bool, flags: u32) -> u32 =
+  explicit-param!(f, typed[u32](0), ty, sret, flags);
+
+insert append-abi!(f: ref[Func], sret: bool, flags: u32) -> void inline {
+  column f.arg-sret = sret;
+  column f.arg-flags = flags;
+}
+rewrite explicit-param!(f: ref[Func], block: u32, ty: i64, sret: bool, flags: u32) -> u32 {
   apply panic("invalid block parameter type") when ty <= T-VOID or ty > T-REF;
-  create p = append-param!(f, block, ty);
-  apply declare-param!(bb);
+  create p = if(block == typed[u32](0) and len(f.blocks) == 0, initial-param!(f, ty), declare-param!(f, block, ty));
+  apply append-abi!(f, sret, flags) when block == typed[u32](0);
   result = p;
 }
-scatter declare-param!(bb: ref[Block]) inline { field bb.explicit-count = bb.param-count; }
+insert append-initial!(f: ref[Func], p: u32) -> void inline { column f.params = p; }
+rewrite initial-param!(f: ref[Func], ty: i64) -> u32 {
+  create p = new-param!(f, typed[u32](0), ty, len(f.params));
+  apply append-initial!(f, p);
+  result = p;
+}
+rewrite declare-param!(f: ref[Func], block: u32, ty: i64) -> u32 {
+  apply panic("invalid block for parameter") when block >= block-count(f);
+  create bb = blk(f, block);
+  apply panic("declare block parameters before reading variables") when bb.explicit-count != bb.param-count;
+  create p = append-param!(f, block, ty);
+  apply mark-explicit!(bb);
+  result = p;
+}
+scatter mark-explicit!(bb: ref[Block]) inline { field bb.explicit-count = bb.param-count; }
 
 # A signature and each incoming edge grow independently. Recursive SSA
 # reads can add more parameters while an earlier one is being filled.
@@ -916,15 +951,20 @@ rewrite reserve-param!(f: ref[Func], bb: ref[Block]) -> void {
   create begin = grow-row!(borrow(f.params), bb.param-begin, bb.param-count, capacity);
   apply move-params!(bb, begin, capacity);
 }
-rewrite append-param!(f: ref[Func], block: u32, ty: i64) -> u32 {
-  let bb = blk(f, block);
-  create v = push-value!(f, OP-BLOCK-PARAM, ty, i64-of(bb.param-count), 0);
-  apply reserve-param!(f, bb);
-  apply attach-param!(f, bb, v, block);
+rewrite new-param!(f: ref[Func], block: u32, ty: i64, index: i64) -> u32 inline {
+  create v = push-value!(f, OP-BLOCK-PARAM, ty, index, 0);
+  apply own-param!(val(f, v), block);
   result = v;
 }
-scatter attach-param!(f: ref[Func], bb: ref[Block], v: u32, block: u32) inline {
-  field (val(f, v)).block = block;
+scatter own-param!(p: ref[Value], block: u32) inline { field p.block = block; }
+rewrite append-param!(f: ref[Func], block: u32, ty: i64) -> u32 {
+  let bb = blk(f, block);
+  create v = new-param!(f, block, ty, i64-of(bb.param-count));
+  apply reserve-param!(f, bb);
+  apply attach-param!(f, bb, v);
+  result = v;
+}
+scatter attach-param!(f: ref[Func], bb: ref[Block], v: u32) inline {
   write f.params at i64-of(bb.param-begin + bb.param-count) = v;
   field bb.param-count = bb.param-count + typed[u32](1);
 }
@@ -1083,8 +1123,8 @@ prune drop-dead!(f: ref[Func]) {
     yield = f.operands[i64-of(x.opb) + k];
   }
   roots {
-    from i in range(0, len(f.args) + len(f.edge-args));
-    yield = if(i < len(f.args), f.args[i], f.edge-args[i - len(f.args)]);
+    from v in f.edge-args;
+    yield = v;
   }
   operands {
     from k in range(0, i64-of(item.nops));
@@ -1271,6 +1311,21 @@ scatter publish-params!(f: ref[Func]) inline {
   field f.params = f.scratch-args;
   field f.scratch-args = old;
 }
+# Retiring an entry parameter explicitly changes the function signature.
+# The retained ordinals are increasing, so ABI columns can move in place.
+scatter move-abi!(f: ref[Func]) inline {
+  from i in range(0, arg-count(f));
+  let old = (val(f, arg(f, i))).imm;
+  write f.arg-sret at i = f.arg-sret[old];
+  write f.arg-flags at i = f.arg-flags[old];
+}
+rewrite pack-abi!(f: ref[Func]) -> void inline {
+  let count = arg-count(f);
+  require count < len(f.arg-flags);
+  apply move-abi!(f);
+  apply truncate(f.arg-sret, count);
+  apply truncate(f.arg-flags, count);
+}
 materialize layout-args!(f: ref[Func]) inline {
   target = f.scratch-args;
   groups { from e in range(0, len(f.edges)); yield = u32-of(e); }
@@ -1296,6 +1351,7 @@ scatter number-params!(f: ref[Func]) inline {
 pipeline pack-params!(f: ref[Func]) {
   run layout-params!(f);
   run publish-params!(f);
+  run pack-abi!(f);
   run layout-args!(f);
   run publish-args!(f);
   run number-params!(f);
@@ -1303,8 +1359,11 @@ pipeline pack-params!(f: ref[Func]) {
 # Validate even arguments that will disappear through forwarding.
 rewrite check-edge!(f: ref[Func], e: u32) -> void {
   let row = edge(f, e);
-  let b = blk(f, row.to);
-  apply panic("wrong number of block arguments") when row.arg-count != b.param-count;
+  let source = blk(f, row.from);
+  apply panic("edge must belong to the final terminator of its source block")
+    when source.term == none() or source.ibegin == source.iend or f.insts[i64-of(source.iend) - 1] != source.term
+      or e < (val(f, source.term)).edge-begin or e >= (val(f, source.term)).edge-begin + (val(f, source.term)).edge-count;
+  apply panic("wrong number of block arguments") when row.arg-count != block-param-count(f, row.to);
 }
 sweep check-edges!(f: ref[Func]) inline {
   rows { from e in range(0, len(f.edges)); yield = u32-of(e); }
@@ -1313,6 +1372,7 @@ sweep check-edges!(f: ref[Func]) inline {
 rewrite check-param!(f: ref[Func], e: u32, p: u32) -> void inline {
   let x = val(f, p);
   let v = edge-arg(f, e, u32-of(x.imm));
+  apply panic("invalid block argument") when v >= value-count(f);
   apply panic("block argument type mismatch") when (val(f, v)).ty != x.ty;
 }
 sweep check-arg-types!(f: ref[Func]) inline {
@@ -1324,20 +1384,115 @@ sweep check-arg-types!(f: ref[Func]) inline {
   }
   apply = check-param!(f, u32-of(e), row);
 }
-pipeline seal-and-check!(f: ref[Func]) {
-  run seal-all-blocks!(f);
-  run check-edges!(f);
-  run check-arg-types!(f);
+# ---- SSA verification ----
+# Dominance is over reachable blocks. A use on an edge takes place at
+# the source's terminator, including when both arms go to one block.
+graph Control(f: ref[Func]) in control {
+  blocks = block-count(f);
+  entry = typed[u32](0);
+  successor-count = successor-count(f, b);
+  successor = successor(f, b, k);
+  predecessors {
+    chain e from (blk(f, b)).pred-first until none() next (edge(f, e)).next;
+    yield = (edge(f, e)).from;
+  }
 }
+
+# Reuse the pruning and compaction buffers. Values keep their IDs when
+# instructions move, so the order must come from the current layout.
+scatter index-instructions!(f: ref[Func]) inline {
+  from b in range(0, len(f.blocks));
+  let bb = f.blocks[b];
+  from i in range(i64-of(bb.ibegin), i64-of(bb.iend));
+  let v = i64-of(f.insts[i]);
+  write f.scratch-uses at v = u32-of(i);
+  write f.scratch-insts at v = u32-of(b);
+}
+fn available-in?(f: ref[Func], def: u32, b: u32) -> bool =
+  def == b or not(control-reachable?(f, b)) or control-dominates?(f, def, b);
+
+fn precedes?(f: ref[Func], v: u32, b: u32, i: u32) -> bool =
+  let pos = f.scratch-uses[i64-of(v)], def = f.scratch-insts[i64-of(v)] in
+    pos != none() and if(def == b, pos < i, available-in?(f, def, b));
+
+# Further results are defined with their call. Static objects, symbols
+# and constants are independent of instruction placement.
+fn available?(f: ref[Func], v: u32, b: u32, i: u32) -> bool =
+  v < value-count(f) and not(dead?(f, v)) and
+    (let x = val(f, v), op = as[i64](x.op) in choose {
+      op == OP-CONST or op == OP-SYM or op == OP-ALLOCA => true;
+      op == OP-BLOCK-PARAM => x.block < block-count(f) and x.imm >= 0
+        and x.imm < i64-of(block-param-count(f, x.block))
+        and block-param(f, x.block, u32-of(x.imm)) == v and available-in?(f, x.block, b);
+      op == OP-CALLRES => x.block < value-count(f) and precedes?(f, x.block, b, i);
+      else => precedes?(f, v, b, i);
+    });
+
+record InvalidUse { value: u32; block: u32; inst: u32; }
+fn valid-ssa() -> InvalidUse = make InvalidUse { value = none(); block = none(); inst = none(); };
+
+reduce invalid-operand(f: ref[Func]) -> InvalidUse {
+  initial = valid-ssa();
+  rows {
+    from b in range(0, len(f.blocks));
+    let bb = f.blocks[b];
+    from i in range(i64-of(bb.ibegin), i64-of(bb.iend));
+    let user = f.insts[i];
+    let x = val(f, user);
+    from k in range(0, i64-of(x.nops));
+    let v = operand(f, x, u32-of(k));
+    where not(available?(f, v, u32-of(b), u32-of(i)));
+    yield = make InvalidUse { value = v; block = u32-of(b); inst = user; };
+  }
+  step = if(acc.inst == none(), row, acc);
+}
+reduce invalid-argument(f: ref[Func]) -> InvalidUse {
+  initial = valid-ssa();
+  rows {
+    from e in f.edges;
+    let bb = blk(f, e.from);
+    from k in range(0, i64-of(e.arg-count));
+    let v = f.edge-args[i64-of(e.arg-begin) + k];
+    where not(available?(f, v, e.from, bb.iend - typed[u32](1)));
+    yield = make InvalidUse { value = v; block = e.from; inst = bb.term; };
+  }
+  step = if(acc.inst == none(), row, acc);
+}
+
+rewrite check-ssa!(f: ref[Func]) -> InvalidUse {
+  apply check-edges!(f);
+  apply check-arg-types!(f);
+  apply control-dominators!(f);
+  apply fill!(borrow(f.scratch-uses), len(f.values), none());
+  apply fill!(borrow(f.scratch-insts), len(f.values), typed[u32](0));
+  apply index-instructions!(f);
+  create bad = invalid-operand(f);
+  result = if(bad.inst == none(), invalid-argument(f), bad);
+}
+rewrite require-ssa!(f: ref[Func], bad: InvalidUse) -> void {
+  apply panic("{}: value %v{} does not dominate this use at %v{} in b{}", f.name, bad.value, bad.inst, bad.block) when bad.inst != none();
+}
+rewrite verify!(f: ref[Func]) -> void {
+  create bad = check-ssa!(f);
+  apply require-ssa!(f, bad);
+}
+
 # The text reader supplies every argument explicitly. Preserve even
 # unused instructions and parameters so a read/write cycle is lossless.
-pipeline finish-explicit!(f: ref[Func]) {
-  run seal-and-check!(f);
-  run pack-params!(f);
-  run cache-runtime-calls!(f);
+rewrite try-finish-explicit!(f: ref[Func]) -> InvalidUse {
+  apply seal-all-blocks!(f);
+  create bad = check-ssa!(f);
+  apply pack-params!(f) when bad.inst == none();
+  apply cache-runtime-calls!(f) when bad.inst == none();
+  result = bad;
+}
+rewrite finish-explicit!(f: ref[Func]) -> void {
+  create bad = try-finish-explicit!(f);
+  apply require-ssa!(f, bad);
 }
 pipeline finish!(f: ref[Func]) {
-  run seal-and-check!(f);
+  run seal-all-blocks!(f);
+  run verify!(f);
   run simplify-params!(f);
   run rewrite-forwarded-operands!(f);
   run pack-params!(f);
@@ -1434,6 +1589,7 @@ pipeline commit!(e: ref[Edits]) {
   run pack-params!(e.f);
   run compact-dead!(e.f);
   run drop-dead-allocas!(e.f);
+  run verify!(e.f);
 }
 
 # ---- control flow ----
@@ -1449,7 +1605,8 @@ fn branches-to?(f: ref[Func], b: u32, target: u32) -> bool =
 
 # ---- values usable anywhere ----
 # Allocas and arguments are no instruction: they are usable anywhere.
-fn invariant?(f: ref[Func], v: u32) -> bool = let op = as[i64]((val(f, v)).op) in op == OP-ALLOCA or op == OP-ARG;
+fn entry-param?(x: ref[Value]) -> bool = as[i64](x.op) == OP-BLOCK-PARAM and x.block == typed[u32](0);
+fn invariant?(f: ref[Func], v: u32) -> bool = let x = val(f, v) in as[i64](x.op) == OP-ALLOCA or entry-param?(x);
 
 # An ADDI chain ending at an alloca or argument computes the same address
 # anywhere, so it may move to the entry block.
@@ -1457,7 +1614,7 @@ follow hoistable?(f: ref[Func], v: u32) -> bool {
   start = v; view = val(f, node);
   stop = as[i64](item.op) != OP-ADDI;
   next = operand(f, item, typed[u32](0));
-  result = as[i64](item.op) == OP-ALLOCA or as[i64](item.op) == OP-ARG;
+  result = invariant?(f, node);
 }
 sweep hoist-chain!(e: ref[Edits], v: u32) {
   rows {

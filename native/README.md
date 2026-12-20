@@ -23,51 +23,69 @@ so there is one implementation for both uses and nothing generated.
 
 ## Building blocks
 
-`cir/block-param!` declares a typed parameter of a non-entry block and
-returns its value ID. Function arguments still use `cir/arg!`. The example
-below returns either `a - b` or `b - a` depending on the condition. Both
-arms enter the same block.
+The parameters of block zero are the function arguments. `cir/block-param!`
+returns the new parameter's value ID for any block. Use `cir/arg!` or
+`cir/arg-flagged!` for entry parameters that carry ABI metadata. These
+helpers also work before the first `new-block!`. The entry block has no
+incoming branches.
+
+This function returns either `a - b` or `b - a`. Both arms enter the same
+block with the values in different orders.
 
 ```clojure
 (let [entry (cir/new-block! f)
       join (cir/new-block! f)
+      condition (cir/block-param! f entry cop/T-I64)
+      a (cir/block-param! f entry cop/T-I64)
+      b (cir/block-param! f entry cop/T-I64)
       x (cir/block-param! f join cop/T-I64)
       y (cir/block-param! f join cop/T-I64)]
   (cir/set-block! f entry)
-  (let [condition (cir/arg! f cop/T-I64 false)
-        a (cir/arg! f cop/T-I64 false)
-        b (cir/arg! f cop/T-I64 false)]
-    (cir/condbr-args! f condition join [a b] join [b a]))
+  (cir/condbr-to! f condition (cir/dest join [a b]) (cir/dest join [b a]))
   (cir/set-block! f join)
   (cir/ret1! f (cir/op2! f cop/OP-SUB cop/T-I64 x y 0 0))
   (cir/finish! f))
 ```
 
-- `br-args!` takes a destination and a slice of values. `condbr-args!`
-  takes the condition and two destination/slice pairs. `switch-args!`
-  takes the usual selector, default, case values and targets, followed by
-  a slice of argument lists. The default comes first, then one list per
-  case in the order supplied.
+Use `cir/dest` to pair a target with its arguments, or `cir/target` for
+an empty argument list. `br-to!`, `condbr-to!` and `switch-to!` copy these
+values into the function. A switch takes the default separately and keeps
+each case value with its destination.
+
+```clojure
+(cir/switch-to! f selector (cir/dest join [fallback])
+                [(cir/switch-case 0 (cir/dest join [a]))
+                 (cir/switch-case 1 (cir/target other))])
+```
+
 - `br!`, `condbr!` and `switch!` start with empty argument lists.
   `set-successor-args!` sets one list by source block and zero-based
-  successor index before sealing. All these builders copy the values.
-- Explicit parameters come first. Declare them before reading variables
-  in the block. The sealed SSA builder appends parameters on demand for
-  `use-var!` and fills those positions from `def-var!` on every incoming
-  edge. A caller supplies only the explicit arguments. Seal a block once
-  all incoming edges and their explicit arguments are known, or let
-  `finish!` seal it. Sealing fixes the incoming edges and arguments.
-- `finish!` checks the number and types of arguments on each edge. When
-  an inferred parameter simplifies to a single value, its position also
-  disappears from every incoming edge. Retiring a parameter and calling
-  `commit!` removes the same column while preserving declaration order.
+  successor index before sealing. The default is successor zero of a
+  switch. The `-args!` helpers also accept separate targets and arguments.
+- Declare explicit parameters before reading variables in the block.
+  The sealed SSA builder appends inferred parameters for `use-var!` after
+  the explicit ones. It fills their positions from `def-var!` on each
+  incoming edge. A caller supplies only the explicit arguments. Seal a
+  block once all incoming edges and their explicit arguments are known,
+  or let `finish!` seal it.
+- `finish!` runs `verify!` before simplification and dead code removal.
+  It checks argument counts, types and SSA dominance. Each definition
+  must be available at its use. An edge uses its arguments at the source
+  terminator. Within a block, instruction order determines availability.
+  The [text reader](../adapter/cir-read.coil) uses the same verifier and
+  reports the source location of an invalid reference.
+- Simplifying an inferred parameter removes the same position from every
+  incoming edge. Retiring a parameter and calling `commit!` also removes
+  that position and rechecks the edited function. Retiring an entry
+  parameter changes the function signature and moves the associated ABI
+  metadata with the remaining parameters.
 
-Use `block-param-count` and `block-param` to read the signature. Use
-`successor-edge` and `edge-arg` to read a specific branch arm. All indices
-start at zero. A terminator's ordinary operands include its selector, if
-any. Targets and their arguments live on the edges. See
-[the block argument tests](../tests/block-args.coil) for loops, switches
-and edits.
+Use `block-param-count` and `block-param` to read a block's signature.
+`arg-count` and `arg` read the entry signature. Use `successor-edge` and
+`edge-arg` to read a specific branch arm. All indices start at zero.
+A terminator's ordinary operands include its selector, if any. Targets
+and their arguments live on the edges. See the [block argument
+tests](../tests/block-args.coil) for loops, switches and edits.
 
 ## Library declarations
 
@@ -117,11 +135,11 @@ The declarations already used by the native sources are:
 - `gather`: column-major ragged rows with a declared resolver. The language
   reserves and publishes the row before resolving its inputs, so recursive
   construction can append more rows without invalidating the reserved offsets.
-- `graph`: a control-flow graph said once: block count, each block's run of
-  positions, successors and predecessors. The language owns the storage and
-  derives the block of each position, immediate dominators (reverse postorder
-  and sparse intersection), `dominates?` on positions, and forward and backward
-  stopped reachability for `reach`, each with its own generation stamp.
+- `graph` declares a block count, entry, successors and predecessors.
+  The generated dominator tree uses reverse postorder and sparse intersection.
+  For block graphs, `reachable?` and `dominates?` use subtree intervals.
+  Providing `points`, `begin` and `end` together selects position queries
+  and adds forward and backward stopped reachability for `reach`.
 - `epoch-map`: key/value storage, a hash equation, initial capacity and load
   policy. The language derives probing, growth, rehashing and epoch-wrap clearing.
 - `consensus`: agreement over a pure row query, with an explicit empty identity.
@@ -200,15 +218,15 @@ short-circuit. Expressions in rows and constraints reject explicit mutation,
 imperative control flow and effectful `!` calls. Called functions must follow
 the language's naming convention for effects.
 
-The native public types and entry points retain their ABI. The compiler and
-standalone backend both consume these sources.
+The compiler and standalone backend both consume these sources. Rebuild
+clients when the layout of a native record changes.
 Tests and measurements must cover both uses before claiming completion or
 performance parity. Source-size accounting includes the declaration compilers.
 The standalone suite runs the independent clients under LLVM O1 and native O0.
 
-After editing:
+Run the standalone checks from the project root.
 
-    python3 scripts/tests/native-backend.py /absolute/path/to/coil
+    python3 tools/check.py "$(command -v coil)"
 
 The second client in `toy/storage.pass`, called by `tests/toy.coil`, exercises
 the same declarations with noncompiler data: recursive and unknown-boundary

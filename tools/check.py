@@ -33,6 +33,8 @@ COIL and run:
     hand-built functions compiled straight from CIR;
   - block-args: repeated destinations, parallel moves, SSA and edits,
     interpreted and compiled directly and through O2 and O3;
+  - dominance: all four-block control-flow graphs with no edges into
+    entry, checked by removing each possible dominator in turn;
   - optimized: hand-built functions through the optimizer (level 2), each run
     and, on AArch64, its code checked for what the optimizer must leave out;
   - memory: ordering across barriers and temporary records selected by a branch;
@@ -77,7 +79,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "narrow", "far", "scale"]
+SINGLES = ["rules", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
@@ -96,12 +98,17 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
         ("extra", "wrong number of block arguments"),
         ("type", "block argument type mismatch"),
         ("value", "invalid block argument"),
-        ("entry", "entry arguments must be declared with arg!"),
+        ("entry", "cannot branch to the function entry block"),
+        ("after-term", "edge must belong to the final terminator"),
+        ("second-term", "edge must belong to the final terminator"),
         ("index", "invalid successor index"),
         ("target", "invalid branch target"),
         ("sealed", "cannot add an edge to a sealed block"),
         ("sealed-args", "cannot change arguments of a sealed block"),
         ("late", "declare block parameters before reading variables"),
+        *((f"ssa-{name}", "does not dominate this use") for name in
+          ("operand", "parameter", "edge", "inferred", "explicit", "order", "retired",
+           "unreachable", "unplaced", "call-result")),
     ):
         result = subprocess.run([exe, case], cwd=work, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=10)
@@ -139,6 +146,10 @@ def check_library_boundary(coil: str, work: Path) -> None:
         ('library declarative\nfn value() -> u32 { typed[u32](7); }\n', "function equations, not statement bodies"),
         ('library declarative\nrewrite value!() -> u32 { create value = do { typed[u32](7); }; result = value; }\n',
          "procedural control and assignment are not allowed"),
+        ('library declarative\ngraph Flow(f: ref[State]) in flow {\n'
+         '  blocks = 1; entry = 0; points = 1; successor-count = 0; successor = 0;\n'
+         '  predecessors { from i in range(0, 0); yield = i; }\n}\n',
+         "graph positions require points, begin and end together"),
     ]
     index_source = ('library declarative\nrecord Cell { value: u64; }\n'
                     'record Table { chunks: list[list[Cell]] capacity CAPACITY; count: i64; }\n'
