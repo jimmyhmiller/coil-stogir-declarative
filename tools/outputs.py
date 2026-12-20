@@ -116,6 +116,59 @@ def node(name, *args):
     return run("node", TESTS / f"output-{name}.mjs", *args)
 
 
+def text_targets(exe):
+    """Drive the text reader through the same target and module API."""
+    src = TESTS / "cir-text/dispatch.cir"
+    flat = src.read_bytes()
+    sexpr = run(exe, "--to", "scir", src).encode()
+    require(run(exe, "--check", src) == "", "the compiler's text check printed output")
+
+    def invoke(*args, data=flat, status=0, message=b"", isolated=True):
+        result = subprocess.run([exe, *args], input=data, capture_output=True, timeout=120,
+                                env={**os.environ, **(ISOLATED if isolated else {})})
+        require(result.returncode == status and message in result.stderr,
+                f"cir {args} returned {result.returncode}: {result.stderr[-1000:]!r}")
+        return result.stdout
+
+    require(invoke("--to", "cir", "-", data=sexpr) == flat, "the compiler changed a text round trip")
+    for arch in ("wasm32", "wasm64"):
+        triple = f"{arch}-unknown-unknown"
+        module = f"text-{arch}.wasm"
+        args = ["--target", triple, "--to", "wasm", "-O2", "--print-backend"]
+        binary = invoke(*args, "--from", "scir", "-o", "-", data=sexpr, message=b"backend=wasm ")
+        require(not invoke(*args, "-o", module, src, message=b"backend=wasm "),
+                "writing a named artifact must leave stdout empty")
+        require(binary == Path(module).read_bytes(), "file and stdin disagreed on Wasm bytes")
+        validate(module)
+        node("clients", module)
+    for requested, name in (("auto", "native"), ("llvm", "llvm")):
+        invoke("--backend", requested, "--target", HOST, "-o", "text.o", "--print-backend", "-O0",
+               message=f"backend={name} ".encode(), isolated=name == "native")
+        flags = [] if DARWIN else ["-no-pie"]
+        run("clang", *flags, TESTS / "output-clients.c", "text.o", "-o", "text-caller")
+        run("./text-caller")
+    llvm = Path(shutil.which("opt")).parent
+    invoke("--target", HOST, "--to", "llvm-ir", "--llvm-bin", llvm, "-O1", "-o", "text.ll")
+    verify_ir("text.ll", HOST)
+    invoke("--target", "riscv32-unknown-none-elf", "--features", "+m", "--print-backend",
+           "-O3", "-o", "text-cross.o", message=b"backend=llvm ", isolated=False)
+    require("Arch: riscv32" in run("llvm-readobj", "--file-header", "text-cross.o"), "wrong cross object")
+
+    # Usage, input, target resolution and module errors must leave files intact.
+    dest = Path("existing.cir")
+    dest.write_bytes(flat)
+    opts = ["--target", "wasm32", "--to", "wasm", "-o", dest]
+    invoke("--to", "wasm", "-o", dest, status=2, message=b"--target")
+    invoke(*opts, "--check", status=2, message=b"usage")
+    invoke(*opts, dest.resolve(), status=2, message=b"same file")
+    invoke(*opts, data=b"fn @bad() { entry: ret %missing }", status=1, message=b"undefined value")
+    invoke(*opts, "--backend", "native", status=1, message=b"target:")
+    invoke(*opts, data=flat.replace(b"call @helper(%x)", b"call @helper()"),
+           status=1, message=b"compile:")
+    require(dest.read_bytes() == flat, "an unsuccessful compilation changed the destination")
+    ok("textual CIR and SCIR to native, LLVM and Wasm, file and pipe I/O and failure handling")
+
+
 def client_targets(compiler):
     """Exercise both public bindings, their tool selection and the emitted code."""
     work = Path.cwd()
@@ -524,6 +577,9 @@ def main():
             run("./output-errors", env=ISOLATED)
             run("./llvm-tools")
             ok("CIR op policy audit, malformed input, invalid IR, missing tools and target features")
+            cir = Path.cwd() / "cir"
+            run(compiler, "build", "adapter/cir-cli.coil", "--debug-checks", "-o", cir, cwd=ROOT, timeout=600)
+            text_targets(cir)
             client_targets(compiler)
             host()
             deployment_targets()

@@ -54,7 +54,7 @@ override detection. The default output is canonical text in the input
 syntax. Comments and source formatting are discarded. `--check` runs the
 same parser and semantic checks without printing. Errors include a source
 location and the span of the offending text. Exit codes are 0 for success,
-1 for invalid input and 2 for invalid command options.
+1 for input, target or output errors and 2 for invalid command options.
 
 To capture a function as it enters the backend, set
 `DECLARATIVE_SHOW=cir:NAME` or `DECLARATIVE_SHOW=scir:NAME` in a compiler
@@ -62,6 +62,58 @@ built with this revision. Use an exact function name or quote
 `DECLARATIVE_SHOW='cir:*'` for all functions. The existing
 `DECLARATIVE_SHOW=NAME` and `DECLARATIVE_SHOW=?` diagnostic modes still work.
 The dump goes to standard output.
+
+## Compile a program
+
+Use `--target` with `-o` for compilation. The same command accepts both
+syntaxes. For example, build a standalone Wasm module from the
+[two-function example](../tests/cir-text/dispatch.cir) and call it in Node.
+
+```sh
+out/cir --target wasm32-unknown-unknown --to wasm -O2 --print-backend \
+    tests/cir-text/dispatch.cir -o out/dispatch.wasm
+node -e 'WebAssembly.instantiate(require("node:fs").readFileSync("out/dispatch.wasm"))
+    .then(({instance}) => console.log(instance.exports.dispatch(5n, 11n)))'
+```
+
+This prints `18n`. Change the triple to `wasm64-unknown-unknown` to use
+64-bit memory. The direct Wasm writer needs neither LLVM nor a linker.
+
+The default compilation output is a relocatable object. The following
+examples use LLVM for a RISC-V object, a Thumb-1 object for ARM7TDMI, and
+verified textual IR. A freestanding object still needs the target's own
+startup code and linker setup to make an executable.
+
+```sh
+out/cir --target riscv32-unknown-none-elf --features +m -O2 \
+    tests/cir-text/sum.cir -o out/sum.o
+out/cir --target thumbv4t-none-eabi --cpu arm7tdmi -O2 \
+    tests/cir-text/dispatch.cir -o out/dispatch-thumb.o
+out/cir --target x86_64-unknown-linux-gnu --to llvm-ir \
+    tests/cir-text/abs.scir -o out/abs.ll
+```
+
+- `--backend auto` selects direct Wasm for wasm32 and wasm64, native for
+  Linux x86-64 and Apple arm64, and LLVM for other targets. `--to llvm-ir`
+  selects LLVM. To require a backend, choose `native`, `llvm` or `wasm`.
+  A failed selection or compilation returns an error.
+- `--print-backend` writes the resolved backend, triple, pointer size and
+  calling convention to standard error. Use `-o -` for binary or IR
+  output on standard output. The driver only replaces an output file
+  after successfully compiling and writing the entire result.
+- Optimization levels are `-O0` through `-O3`. LLVM uses matching `opt`
+  and `llc` (version 21 or newer) on the search path or in `--llvm-bin DIR`.
+  Set `--relocation pic` or `--relocation static` for LLVM objects.
+- Functions may call other definitions in the file, including forward
+  references. Imported functions derive their signatures from direct
+  calls. Layout, memory accesses and ABI flags must describe the target.
+  The same [module rules](../clients/README.md#choose-a-target) apply to
+  the C and Rust builders.
+
+To work on the text syntax before a new operation has machine support,
+build `adapter/cir-format.coil` for the check and conversion commands.
+It shares the compiler's reader, printer and diagnostics, and can be built
+independently of the output policies and machine writers.
 
 ## Functions and blocks
 

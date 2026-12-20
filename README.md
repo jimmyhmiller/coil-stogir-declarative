@@ -110,7 +110,8 @@ a compiler built with this backend to inspect the function named `sum`.
 The [C and Rust clients](clients/README.md) build native CIR directly and
 emit text or a host object. The [target API](clients/README.md#choose-a-target)
 also compiles one or more functions to native or cross-target objects,
-verified LLVM IR and standalone WebAssembly. The operation builders
+verified LLVM IR and standalone WebAssembly. The [cir command](cir/README.md#compile-a-program)
+compiles either text syntax to those same outputs. The operation builders
 are generated from the same [operation declarations](cir/cir.ops).
 
 ## The DSLs

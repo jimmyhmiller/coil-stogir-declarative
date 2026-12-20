@@ -325,8 +325,10 @@ def check_cir_text(coil: str, work: Path, direct: str | None, optimized: str | N
         shutil.copytree(SOURCES / name, project / name)
     exe = project / "cir-tool"
 
+    # The text-only entry point also accepts operations with no target
+    # lowering yet. tools/outputs.py exercises the full compilation driver.
     def build() -> None:
-        result = subprocess.run([coil, "build", "adapter/cir-cli.coil", "--debug-checks", "-o", str(exe)],
+        result = subprocess.run([coil, "build", "adapter/cir-format.coil", "--debug-checks", "-o", str(exe)],
                                 cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if result.returncode:
             fail(f"CIR tool did not build:\n{result.stdout[-3000:]}")

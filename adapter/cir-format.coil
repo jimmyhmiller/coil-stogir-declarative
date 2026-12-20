@@ -1,0 +1,144 @@
+;;; Text tools can use new operations as soon as the schema describes
+;;; them, even before a machine writer declares its output policy.
+;;; The full compiler shares this parser and its diagnostics.
+(module native-backend.cir-format)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.fs" :as fs)
+(import "coil.io" :as io)
+(import "coil.path" :as path)
+(import "native-backend.output-target" :as target)
+(import "coil.string" :as str)
+(import "coil.langkit.source" :as source)
+(import "native-backend.cir-forms" :as forms)
+(import "native-backend.cir-read" :as read)
+(import "native-backend.cir-write" :as write)
+
+(defstruct Command
+  [(program forms/Program) (check bool) (sexpr bool) (options target/Options)
+   (out String) (show bool)])
+
+(const TEXT-USAGE "usage: cir [--from cir|scir] [--to cir|scir | --check] [FILE|-]")
+(const USAGE "usage: cir [--from cir|scir] [--to cir|scir | --check] [FILE|-]\n       cir [--from cir|scir] --target TRIPLE [--to object|llvm-ir|wasm] [OPTIONS] -o OUT [FILE|-]")
+
+(defn argument [(argv (ptr (ptr i8))) (k i64)] (-> String)
+  (str/from-cstr (p/load (p/index argv k))))
+
+(defn detect [(path String) (text String)] (-> String)
+  (block :done
+    (when (ends-with? path ".scir") (return-from :done "scir"))
+    (when (ends-with? path ".cir") (return-from :done "cir"))
+    (let [(mut comment) false]
+      (for [c (bytes text)]
+        (cond (or (= c #\newline) (= c #\return)) (set! comment false)
+              (or comment (= c #\space) (= c #\tab)) (do)
+              (or (= c #\;) (= c #\#) (= c #\/)) (set! comment true)
+              :else (return-from :done (if (= c #\() "scir" "cir")))))
+    "cir"))
+
+(defn help [(targets bool)] (-> void)
+  (println "{}" (if targets USAGE TEXT-USAGE))
+  (println "Read standard input by default. With no target, print canonical text unless --check is set.")
+  (when targets
+    (println "With --target, emit a relocatable object by default. Use -o - for standard output.")
+    (println "  --backend auto|native|llvm|wasm    Choose the writer (default auto)")
+    (println "  -O0, -O1, -O2, -O3                 Optimization level (default -O0)")
+    (println "  --cpu CPU  --features +a,-b        Machine and feature overrides")
+    (println "  --llvm-bin DIR                     Directory containing opt and llc")
+    (println "  --relocation default|pic|static    LLVM relocation model")
+    (println "  --print-backend                    Report the resolved target on standard error")))
+
+(defn text? [(kind String)] (-> bool)
+  (or (= kind "cir") (= kind "scir")))
+
+(defn option? [(arg String)] (-> bool)
+  (or (= arg "--from") (= arg "--to") (= arg "--target") (= arg "-o")
+      (= arg "--backend") (= arg "--features") (= arg "--cpu")
+      (= arg "--llvm-bin") (= arg "--relocation")))
+
+(defn same-path? [(a (dyn Allocator)) (src String) (dest String)] (-> bool)
+  (match (path/realpath-opt a src)
+    (None [] (= src dest))
+    (Some [x]
+      (match (path/realpath-opt a dest)
+        (None [] false)
+        (Some [y] (= x y))))))
+
+(defn parse [(argc i64) (argv (ptr (ptr i8))) (a (dyn Allocator)) (targets bool)]
+    (-> (Result Command i64))
+  (block :done
+    (let [(mut from) "" (mut to) "" (mut file) "" (mut check) false (mut k) 1
+          (mut out) "" (mut show) false (mut machine) false (mut opts) (target/options "")]
+      (while (< k argc)
+        (let [arg (argument argv k)]
+          (set! k (+ k 1))
+          (cond
+            (or (= arg "-h") (= arg "--help")) (do (help targets) (return-from :done (Err 0)))
+            (= arg "--check") (set! check true)
+            (= arg "--print-backend") (set! show true)
+            (and (= (len arg) 3) (starts-with? arg "-O")
+                 (>= (byte-at arg 2) #\0) (<= (byte-at arg 2) #\3))
+              (do (set! machine true)
+                  (set! (.level opts) (- (cast i64 (byte-at arg 2)) 48)))
+            (option? arg)
+              (do
+                (when (>= k argc) (eprintln "missing argument after {}" arg) (return-from :done (Err 2)))
+                (let [value (argument argv k)]
+                  (set! k (+ k 1))
+                  (when (and (= value "") (or (= arg "--from") (= arg "--to")))
+                    (eprintln "empty format after {}" arg) (return-from :done (Err 2)))
+                  (cond
+                    (= arg "--from") (set! from value)
+                    (= arg "--to") (set! to value)
+                    :else
+                      (do (set! machine true)
+                          (cond (= arg "--target") (set! (.triple opts) value)
+                                (= arg "--backend") (set! (.backend opts) value)
+                                (= arg "--features") (set! (.features opts) value)
+                                (= arg "--cpu") (set! (.cpu opts) value)
+                                (= arg "--llvm-bin") (set! (.llvm-bin opts) value)
+                                (= arg "--relocation") (set! (.relocation opts) value)
+                                :else (set! out value))))))
+            (or (!= file "") (and (!= arg "-") (starts-with? arg "-")))
+              (do (eprintln "{}" (if targets USAGE TEXT-USAGE)) (return-from :done (Err 2)))
+            :else (set! file arg))))
+      (let [code (or machine show (= to "object") (= to "wasm") (= to "llvm-ir"))
+            stdin (or (= file "") (= file "-")) path (if stdin "<stdin>" (load file))]
+        (when (or (and (!= from "") (not (text? from)))
+                  (and (!= to "") (not (or (text? to) (= to "object") (= to "llvm-ir") (= to "wasm"))))
+                  (and code (not targets)) (and check (or code (!= to ""))) (and code (text? to)))
+          (eprintln "{}" (if targets USAGE TEXT-USAGE)) (return-from :done (Err 2)))
+        (when code
+          (when (or (= (.triple opts) "") (= out ""))
+            (eprintln "compilation needs --target TRIPLE and -o OUT") (return-from :done (Err 2)))
+          (when (and (not stdin) (!= out "-") (same-path? a file out))
+            (eprintln "input and output name the same file") (return-from :done (Err 2)))
+          (when (!= to "") (set! (.output opts) to)))
+        (match (if stdin (io/read-to-string a (io/stdin)) (fs/read-text a path))
+          (Err [_] (do (eprintln "cannot read {} as UTF-8" path) (Err 1)))
+          (Ok [text]
+            (let [lang (if (= from "") (detect path text) (load from))]
+              (match (read/parse text (= lang "scir") a)
+                (Err [err] (do (eprintln "{}" (source/render a path text err)) (Err 1)))
+                (Ok [program]
+                  (Ok (Command :program program :check check :sexpr (= (if (= to "") lang (load to)) "scir")
+                               :options opts :out out :show show)))))))))))
+
+(defn render [(c Command) (a (dyn Allocator))] (-> i64)
+  (unless (.check c) (print "{}" (write/program (.program c) (.sexpr c) a)))
+  0)
+
+(defn run [(argc i64) (argv (ptr (ptr i8))) (a (dyn Allocator))] (-> i64)
+  (match (parse argc argv a false)
+    (Err [code] code)
+    (Ok [c]
+      (defer (forms/release! (.program c)))
+      (render c a))))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [arena (p/alloc-stack ScratchArena)]
+    (ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
+    (let [code (run (cast i64 argc) argv (allocator arena))]
+      (ScratchArena::close! arena)
+      code)))
