@@ -207,6 +207,15 @@ return-position calls with matching prototypes and no escaping frame to
 `musttail`. Ordinary pointer arguments are eligible, even at `-O0`. Hidden
 result pointers and by-value storage need separate ABI handling.
 
+On both Wasm routes, a bit, byte or 16-bit C result travels in an i32.
+The emitter truncates incoming values before using them and extends
+outgoing values according to their signedness. The same applies to byte
+and 16-bit C parameters. Host imports and indirect calls may supply
+unspecified upper bits. An optional return-position call to such a
+callee can use an ordinary call to perform this conversion. A required
+tail transfer delegates the complete return ABI to the target, including
+the correct extension if the target is a host function.
+
 Both Wasm emitters use a loop for a self transfer that only forwards
 read-only incoming by-value copies. The updated arguments cross their
 usual ABI boundaries in parallel. Each copy must remain private and
