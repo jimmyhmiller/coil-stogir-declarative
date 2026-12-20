@@ -88,7 +88,8 @@ def client(case, target, backend, level, kind, path, features=""):
     actual = backend
     if backend == "auto":
         actual = ("llvm" if kind == "llvm-ir" else "wasm" if target.startswith("wasm")
-                  else "native" if target in (HOST, APPLE) else "llvm")
+                  else "native" if target == HOST or target.startswith(("arm64-apple-macos", "arm64-apple-darwin"))
+                  else "llvm")
     out = run(*args, target, backend, level, kind, path, features, env=None if actual == "llvm" else ISOLATED)
     if case == "main":
         size = 4 if target.startswith(("wasm32", "riscv32")) else 8
@@ -177,6 +178,16 @@ def cross():
             require(f"Name: {symbol}\n" in exports, f"missing COFF export {symbol}")
     ok("arm64 Mach-O and x86-64 COFF O0/O2 linked libraries")
     apple()
+
+
+def deployment_targets():
+    for suffix, version in (("macosx", "11.0"), ("macosx10.15", "11.0"), ("macosx14.2.1", "14.2.1"),
+                            ("macos15.1", "15.1"), ("darwin23.4", "14.0"), ("darwin25", "26.0"),
+                            ("darwin27.2", "27.2")):
+        client("main", f"arm64-apple-{suffix}", "auto", 0, "object", "version.o")
+        header = run("llvm-readobj", "--macho-version-min", "version.o")
+        require(f"Version: {version}\n" in header, f"wrong deployment target for {suffix}\n{header}")
+    ok("native Mach-O deployment targets")
 
 
 def apple_entry():
@@ -456,6 +467,7 @@ def main():
             run("./llvm-tools")
             ok("CIR op policy audit, malformed input, invalid IR, missing tools and target features")
             host()
+            deployment_targets()
             if not DARWIN:
                 cross()
             if args.wine:
