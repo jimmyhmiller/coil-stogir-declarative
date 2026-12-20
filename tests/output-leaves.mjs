@@ -25,6 +25,26 @@ for (const path of paths) {
     assert.equal(e.offset_load(left, right), 169n, path);
     assert.throws(() => e.other_load(left, addr(end)), WebAssembly.RuntimeError);
     assert.throws(() => e.offset_load(right, left), WebAssembly.RuntimeError);
+    const mem = new DataView(e.memory.buffer);
+    for (const size of [4, 8]) {
+        for (const x of [-0, 0, 1.5, Infinity, NaN, -Math.PI]) {
+            const expected = size === 4 ? Math.fround(x) : x;
+            assert.equal(e["after_fp_" + size](addr(end - 48), x), expected, path);
+            assert.equal(mem["getFloat" + (size * 8)](end - 45, true), expected, path);
+        }
+    }
+    for (let i = 0; i < 9; i++) {
+        const field = e["after_" + i], off = i === 6 || i === 7 ? 7 : 0;
+        const value = -0x7110f77b9a010709n;
+        mem.setBigInt64(end - 32, 5n, true);
+        mem.setBigInt64(end - 17, 0n, true);
+        const got = field(addr(end - 24), addr(end - 32), value);
+        const written = i === 5 ? 17n : value;
+        const expected = [value, 5n, value, value, BigInt.asUintN(32, value), 17n,
+                          value, value, BigInt.asUintN(64, value) >> 56n];
+        assert.equal(got, expected[i], path);
+        assert.equal(mem.getBigInt64(end - 24 + off, true), written, path);
+    }
     if (e.memory.buffer instanceof SharedArrayBuffer) continue;
     for (const n of [0n, 1n, -1n, 0x100000000n, 0x7fffffffffffffffn])
         assert.equal(e.guard_4(n), BigInt.asIntN(64, (n === 0n ? -99n : n) + 11n), path);
@@ -133,6 +153,11 @@ for (const path of paths) {
     // LLVM byval requires a complete source object. The direct emitter
     // additionally checks its full range, even for omitted copies.
     if (llvm) continue;
+    const wrapped = mem.getBigInt64(6, true);
+    assert.equal(e.after_6(addr(-1), p, 23n), 23n);
+    assert.throws(() => e.after_7(addr(-1), p, 42n), WebAssembly.RuntimeError);
+    assert.equal(mem.getBigInt64(6, true), 42n);
+    mem.setBigInt64(6, wrapped, true);
     assert.equal(e.discard_guard(p, addr(end), -1n), -1n);
     assert.throws(() => e.discard_guard(p, addr(end), 1n), WebAssembly.RuntimeError);
     bytes[end - 1] = 42;

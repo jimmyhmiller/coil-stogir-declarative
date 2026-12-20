@@ -6,6 +6,7 @@
 (import "coil.scratch" :use [ScratchArena])
 (import "coil.string" :use [format])
 (import "native-backend.rt.scratch" :as scratch)
+(import "native.cir" :as cir)
 (import "native-backend.cir.ops" :as op)
 (import "native-backend.view" :as view)
 (import "native-backend.output-flow" :as flow)
@@ -68,9 +69,16 @@
         (integer/emit! c v)
       :else (body/fail! c (format (.a c) "no WebAssembly selection for {}" (op/name o))))))
 
-(defn inline-call! [(c (ptr Body)) (v i64) (id i64)] (-> void)
+;;; Only skip pure expressions in this same block. In particular a call
+;;; or a volatile read must separate a store from a later expansion.
+(defn prior [(f (ptr cir/Func)) (b i64) (k i64)] (-> i64)
+  (let [first (view/block-first f b) (mut i) k]
+    (while (and (> i first) (body/simple? f (view/inst f (- i 1)))) (set! i (- i 1)))
+    (if (> i first) (view/inst f (- i 1)) -1)))
+
+(defn inline-call! [(c (ptr Body)) (v i64) (id i64) (prev i64)] (-> void)
   (let [keep (not (body/discarded? c v))]
-    (expand! c v id keep)
+    (expand! c v id keep prev)
     (when keep
       (calls/results! c v (.result-flags (.signature (mod/symbol (.m (.p c)) id))) true))))
 
@@ -79,7 +87,7 @@
     (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
       (let [x (view/inst f k) o (view/op f x)]
         (unless (or (.expr (body/slot c x)) (.dead (body/slot c x)))
-          (cond (= o op/CALL) (inline-call! c x (view/imm f x))
+          (cond (= o op/CALL) (inline-call! c x (view/imm f x) (prior f b k))
                 (and (or (= o op/STORE) (= o op/LOAD)) (.words (body/slot c (view/operand f x 0))))
                   (leaf/access! c x o)
                 :else (do (operation! c x o) (when (!= (view/ty f x) op/T-VOID) (body/save! c x)))))))))
@@ -99,30 +107,30 @@
 ;;; Expand a costed call tree onto the operand stack. Each nested
 ;;; live result crosses the same ABI conversion as a physical call.
 ;;; The block walks retain every store and potentially trapping operation.
-(defn expand! [(c (ptr Body)) (v i64) (id i64) (keep bool)] (-> void)
+(defn expand! [(c (ptr Body)) (v i64) (id i64) (keep bool) (prev i64)] (-> void)
   (let [p (.p c) caller (.s c) callee (mod/symbol (.m p) id) f (.body callee)
         entry (plan/entry p id) flags (.result-flags (.signature callee))]
-    (leaf/enter! c v callee entry)
+    (leaf/enter! c v callee entry prev)
     (if (.choice entry) (inline-choice! c flags keep)
-        (let [blocks (.blocks entry) ret (view/term f (- blocks 1))]
+        (let [blocks (.blocks entry) last (- blocks 1) ret (view/term f last)]
           (for [b (range 0 blocks)] (inline-block! c b))
           (if (= (view/op f ret) op/TAILCALL)
-              (expand! c ret (view/imm f ret) keep)
+              (expand! c ret (view/imm f ret) keep (prior f last (- (view/block-end f last) 1)))
               (when keep
                 (for [i (range 0 (view/nops f ret))] (val/to-abi! c (view/operand f ret i) flags))))))
     (leaf/leave! c caller)))
 
-(defn call! [(c (ptr Body)) (v i64)] (-> void)
+(defn call! [(c (ptr Body)) (v i64) (b i64) (k i64)] (-> void)
   (let [p (.p c) f (.f c) id (view/imm f v) tail (= (view/op f v) op/TAILCALL)]
     (if (and (>= id 0) (> (.cost (plan/entry p id)) 0) (or (not tail) (leaf/tail? p (.s c) v)))
-        (if tail (do (expand! c v id true) (stack/leave! c) (w/byte! (.b c) 0x0f))
-            (inline-call! c v id))
+        (if tail (do (expand! c v id true (prior f b k)) (stack/leave! c) (w/byte! (.b c) 0x0f))
+            (inline-call! c v id (prior f b k)))
         (calls/call! c v))))
 
-(defn instruction! [(c (ptr Body)) (v i64)] (-> void)
-  (let [f (.f c) o (view/op f v) s (body/slot c v)]
+(defn instruction! [(c (ptr Body)) (b i64) (k i64)] (-> void)
+  (let [f (.f c) v (view/inst f k) o (view/op f v) s (body/slot c v)]
     (cond (or (.dead s) (.literal s) (.expr s)) (do)
-          (= o op/CALL) (call! c v)
+          (= o op/CALL) (call! c v b k)
           :else (do (operation! c v o)
                     (when (!= (view/ty f v) op/T-VOID) (body/save! c v))))))
 
@@ -139,7 +147,7 @@
                   (for [_ (range 0 n)]
                     (val/inputs! c)
                     (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
-                      (instruction! c (view/inst f k)))
+                      (instruction! c b k))
                     (calls/update! c (view/term f b)))
                   (loops/finish! c)))))))))
 
@@ -152,7 +160,7 @@
       (= o op/TAILCALL)
         (if (and (>= self 0) (= self (view/imm f term)))
             (calls/back! c term (+ (.height s) (if (.dispatch s) 1 0)))
-            (call! c term))
+            (call! c term b (- (view/block-end f b) 1)))
       (= o op/BR) (cfg/edge! s b term 0 0 true)
       (= o op/CONDBR) (cfg/condition! s b term)
       (= o op/SWITCH) (switch/emit! s b term)
@@ -178,7 +186,7 @@
       (for [b (.order s)]
         (cfg/enter! s b)
         (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
-          (instruction! c (view/inst f k)))
+          (instruction! c b k))
         (terminate! s b (view/term f b) self))
       (cfg/finish! s)
       (when (>= self 0) (w/end! buf) (w/byte! buf 0)))
