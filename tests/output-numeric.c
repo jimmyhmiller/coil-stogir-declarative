@@ -9,8 +9,10 @@ typedef uint64_t Word;
 extern void wide(void *,Word,Word,Word,Word);
 extern void float32(void *,Word,Word,Word);
 extern void float64(void *,Word,Word,Word);
-extern Word fused32(Word,Word,Word) __asm__("fma32");
-extern Word fused64(Word,Word,Word) __asm__("fma64");
+#define LABEL_(x) #x
+#define LABEL(x) LABEL_(x)
+extern Word fused32(Word,Word,Word) __asm__(LABEL(__USER_LABEL_PREFIX__) "fma32");
+extern Word fused64(Word,Word,Word) __asm__(LABEL(__USER_LABEL_PREFIX__) "fma64");
 extern void vectors(void *);
 
 int main(int argc, char **argv) {

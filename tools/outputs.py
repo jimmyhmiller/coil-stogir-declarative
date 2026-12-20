@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Exercise the public output APIs on Linux x86-64 or Apple silicon.
+
+Run directly or with tools/check.py --outputs. Compile the clients from
+source. All other files live in a fresh temporary directory. Missing tools,
+translates that time out, invalid binaries and wrong results fail the run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / "tests"
+LEVELS = (0, 2)
+DARWIN = sys.platform == "darwin"
+HOST = "arm64-apple-macosx11.0.0" if DARWIN else "x86_64-unknown-linux-gnu"
+ARCHES = ("aarch64", "riscv32", "riscv64")
+CLIENTS = ("output", "output-fuzz", "output-system", "output-errors", "llvm-tools", "wasm-only", "output-numeric")
+# Forbid both discovery and direct lookup of LLVM executables while emitting.
+ISOLATED = {"PATH": "/nonexistent", "LLVM_CONFIG": "/nonexistent/llvm-config"}
+
+
+def require(test, reason):
+    if not test:
+        raise SystemExit(f"outputs FAIL  {reason}")
+
+
+def ok(message):
+    print(f"ok   {message}", flush=True)
+
+
+def run(*args, cwd=None, env=None, timeout=180, out=None):
+    command = list(map(str, args))
+    try:
+        finished = subprocess.run(command, cwd=cwd, timeout=timeout, stdin=subprocess.DEVNULL,
+                                  stdout=out or subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env={**os.environ, **(env or {})})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"outputs FAIL  {shlex.join(command)}\n{exc}") from exc
+    stdout = (finished.stdout or b"").decode(errors="replace")
+    if finished.returncode != 0:
+        stderr = finished.stderr.decode(errors="replace")
+        raise SystemExit(f"outputs FAIL  {shlex.join(command)} exited {finished.returncode}\n"
+                         f"{stdout[-3000:]}\n{stderr[-3000:]}")
+    return stdout
+
+
+def tools():
+    have = (sys.platform, platform.machine().lower())
+    require(have in {("linux", "x86_64"), ("darwin", "arm64")}, f"no host C caller setup for {have}")
+    cmds = ["opt", "llc", "clang", "llvm-readobj", "llvm-dwarfdump", "node", "wasm-tools", "wasm-ld"]
+    if DARWIN:
+        cmds.append("otool")
+    else:
+        cmds += ["ldd", "ld.lld", "ld64.lld", "lld-link", *[f"qemu-{arch}" for arch in ARCHES]]
+    missing = [name for name in cmds if not shutil.which(name)]
+    require(not missing, f"need {', '.join(missing)} on PATH")
+    require(int(run("node", "-p", "process.versions.node.split('.')[0]")) >= 24,
+            "use Node 24 or later for memory64 and table64")
+    for tool in ("opt", "llc", "clang", "wasm-ld", "wasm-tools", "node"):
+        print(run(tool, "--version").strip().splitlines()[0], flush=True)
+
+
+def build(compiler, name):
+    exe = Path.cwd() / name
+    run(compiler, "build", f"{name}.coil", "--backend", "native", "-O0", "-o", exe, cwd=TESTS, timeout=600)
+    deps = run("otool", "-L", exe) if DARWIN else run("ldd", exe)
+    require("libllvm" not in deps.lower() and "libclang" not in deps.lower(),
+            f"{name} unexpectedly links LLVM\n{deps}")
+    return exe
+
+
+def client(case, target, backend, level, kind, path, features=""):
+    args = [Path.cwd() / "output"] if case == "main" else [Path.cwd() / "output-system", case]
+    actual = backend
+    if backend == "auto":
+        actual = ("llvm" if kind == "llvm-ir" else "wasm" if target.startswith("wasm")
+                  else "native" if target in (HOST, "arm64-apple-macosx11.0.0") else "llvm")
+    out = run(*args, target, backend, level, kind, path, features, env=None if actual == "llvm" else ISOLATED)
+    if case == "main":
+        size = 4 if target.startswith(("wasm32", "riscv32")) else 8
+        require(f"backend={actual} " in out and f"pointer={size} layout=" in out, f"{target} selected {out}")
+    if kind == "llvm-ir":
+        verify_ir(path, target)
+    elif target.startswith("wasm"):
+        validate(path)
+
+
+def verify_ir(path, target):
+    run("opt", "-passes=verify", "-disable-output", path)
+    ir = Path(path).read_text()
+    require(f'target triple = "{target}"' in ir and 'target datalayout = "' in ir, f"wrong target in {path}")
+
+
+def validate(path, *flags):
+    run("wasm-tools", "validate", *flags, path)
+
+
+def node(name, *args):
+    return run("node", TESTS / f"output-{name}.mjs", *args)
+
+
+def host():
+    for level in LEVELS:
+        client("main", HOST, "auto", level, "llvm-ir", "sample.ll")
+        require("client.cir" in Path("sample.ll").read_text(), "missing source metadata in sample.ll")
+        for backend in ("auto", "llvm"):
+            for case in ("main", "abi", "control"):
+                client(case, HOST, backend, level, "object", "host.o")
+                if backend == "llvm" and case == "main":
+                    run("llvm-dwarfdump", "--verify", "host.o")
+                    require("client.cir" in run("llvm-dwarfdump", "--debug-info", "host.o"),
+                            "missing source metadata in host.o")
+                flags = [] if DARWIN else ["-no-pie"]
+                run("clang", "-O2", *flags, TESTS / f"output-{case}.c", "host.o", "-o", "caller")
+                run("./caller")
+            client("shared", HOST, backend, level, "object", "atomics.o")
+            run("clang", "-shared", "atomics.o", "-o", "atomics.so")
+            run(sys.executable, TESTS / "output-atomic.py", "./atomics.so")
+            ok(f"{HOST} {backend} O{level} C data and function pointers, ABI, control, stack and atomics")
+
+
+def cross():
+    # On Linux the three other ELF tests are full freestanding executables.
+    # Their only operating system dependency is the exit syscall.
+    for arch in ARCHES:
+        target = f"{arch}-unknown-linux-gnu"
+        flags, features = [], ""
+        if arch.startswith("riscv"):
+            flags = [f"-march=rv{arch[-2:]}im", "-mabi=ilp32" if arch.endswith("32") else "-mabi=lp64"]
+            features = "+m"
+        for case in ("main", "abi", "control"):
+            run("clang", "-target", target, *flags, "-O2", "-ffreestanding", "-fno-builtin",
+                "-fno-stack-protector", "-c", TESTS / f"output-{case}.c", "-o", "caller.o")
+            for level in LEVELS:
+                client(case, target, "auto", level, "object", "cross.o", features)
+                run("ld.lld", "-static", "-o", "program", "caller.o", "cross.o")
+                run(f"qemu-{arch}", "./program")
+        ok(f"{target} LLVM selected automatically, O0/O2 executed via QEMU")
+    for level in LEVELS:
+        client("main", "arm64-apple-macosx11.0.0", "native", level, "object", "apple.o")
+        run("ld64.lld", "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0",
+            "-dylib", "apple.o", "-o", "arm64.dylib")
+        require("Mach-O arm64" in run("llvm-readobj", "--file-headers", "arm64.dylib"), "bad Darwin dylib")
+        client("main", "x86_64-pc-windows-msvc", "auto", level, "object", "windows.obj")
+        run("lld-link", "/dll", "/noentry", "/out:windows.dll", "windows.obj",
+            "/export:sum", "/export:sum_alias", "/export:refs")
+        exports = run("llvm-readobj", "--coff-exports", "windows.dll")
+        for symbol in ("sum", "sum_alias", "refs"):
+            require(f"Name: {symbol}\n" in exports, f"missing COFF export {symbol}")
+    ok("arm64 Mach-O and x86-64 COFF O0/O2 linked libraries")
+
+
+def linked(arch, obj, module, *flags):
+    run("wasm-ld", "-m" + arch, "--no-entry", *flags, obj, "-o", module)
+    validate(module)
+    return module
+
+
+def wasm_system(arch, level):
+    target = f"{arch}-unknown-unknown"
+    for case in ("main", "control", "abi", "references"):
+        paths = [f"{case}.wasm"]
+        client(case, target, "auto", level, "wasm", paths[0])
+        if case in ("control", "abi"):
+            run("clang", "--target=" + target, "-ffreestanding", "-O2",
+                *(["-mtail-call"] if case == "control" else []),
+                "-c", TESTS / f"output-{case}.c", "-o", "caller.o")
+        if case == "references":
+            client(case, target, "llvm", level, "llvm-ir", "references.ll", "+reference-types")
+        for backend in ("wasm", "llvm"):
+            features = {"control": "+tail-call", "references": "+reference-types"}.get(case, "")
+            client(case, target, backend, level, "object", "input.o", features)
+            flags = {
+                "main": ["--export-all", "--export-table"],
+                "control": ["--export=check_control", "--export=__stack_pointer", "caller.o"],
+                "abi": ["--export=check_abi", "--export=make_pair", "--export=__stack_pointer", "caller.o"],
+                "references": ["--export=chain", "--export=choose", "--allow-undefined"],
+            }[case]
+            if case == "control" and backend == "wasm":
+                flags.append("--export=rooms")
+            paths.append(linked(arch, "input.o", f"{case}-{backend}.wasm", *flags))
+        if case == "abi":
+            node(case, paths[0])
+            for path in paths[1:]:
+                node(case, path, "linked")
+        elif case == "main":
+            run("node", TESTS / "output.mjs", *paths)
+            wat = run("wasm-tools", "print", paths[0])
+            require("loop" in wat and "br_table" not in wat, "sum loop compiled via dispatcher")
+        else:
+            node(case, *paths)
+    ok(f"{arch} O{level} direct and linked via both backends, data, calls, references, stack and control")
+
+    for mode in ("private", "shared"):
+        features = "+atomics" if mode == "shared" else ""
+        flags = ["--shared-memory", "--max-memory=4294967296"] if mode == "shared" else []
+        client(mode, target, "wasm", level, "wasm", "atomic.wasm", features)
+        node("atomic", "atomic.wasm", mode)
+        client(mode, target, "wasm", level, "object", "atomic.o", features)
+        node("atomic", linked(arch, "atomic.o", "atomic.wasm", "--export-all", *flags), mode)
+    client("workers", target, "wasm", level, "wasm", "workers.wasm", "+atomics")
+    node("workers", "workers.wasm", arch[-2:])
+    ok(f"{arch} O{level} private and shared atomics, imported memory and four workers")
+
+
+def numeric(count):
+    programs = []
+    for level in LEVELS:
+        for kind, ext in (("llvm-ir", "ll"), ("object", "o")):
+            run(Path.cwd() / "output-numeric", HOST, level, kind, "num." + ext)
+        verify_ir("num.ll", HOST)
+        programs.append(f"./numeric{level}")
+        run("clang", "-O2", TESTS / "output-numeric.c", "num.o", "-o", programs[-1], "-lm")
+    run("clang", "-std=c11", "-ffp-contract=off", "-O2", TESTS / "output-fma.c", "-o", "fma", "-lm")
+    n = min(1_000_000, max(20_000, count * 200))
+    for precision in (32, 64):
+        with open(f"fma{precision}.dat", "wb") as out:
+            run("./fma", precision, n, out=out)
+    for arch in ("wasm32", "wasm64"):
+        for level in LEVELS:
+            def emit(kind, path, *features):
+                run(Path.cwd() / "wasm-only", arch, level, kind, path, *features, env=ISOLATED)
+                validate(path)
+                return path
+
+            paths = [emit("wasm", "numeric.wasm"),
+                     linked(arch, emit("object", "numeric.o"), "lib.wasm", "--export-all"),
+                     emit("wasm", "legacy.wasm", "-multivalue,-nontrapping-fptoint")]
+            validate("legacy.wasm", "--features=-multi-value,-saturating-float-to-int")
+            for case in ("wide", "float", "vector"):
+                node(case, *paths)
+            for precision in (32, 64):
+                node("fma", f"fma{precision}.dat", precision, *paths)
+            node("differential", paths[0], *programs)
+            ok(f"{arch} O{level} wide, floating point, SIMD, FMA ({n} random per type), host byte comparison")
+
+
+def words():
+    oracle = TESTS / "output-words.py"
+    run(sys.executable, oracle, "words.bin")
+    for level in LEVELS:
+        for backend in ("native", "llvm"):
+            client("words", HOST, backend, level, "object", "words.o")
+            run("clang", "-shared", "words.o", "-o", "words.so")
+            run(sys.executable, oracle, "words.bin", "./words.so")
+        for arch in ("wasm32", "wasm64"):
+            client("words", arch, "wasm", level, "wasm", "words.wasm")
+            node("words", "words.bin", "words.wasm")
+        ok(f"O{level} integer widths 1 through 64 and unaligned packed loads and stores")
+
+
+def fuzz(count):
+    exe = Path.cwd() / "output-fuzz"
+    for level in LEVELS:
+        for backend in ("native", "llvm"):
+            # Bound the time spent in a single LLVM optimization and limit
+            # the failure to a sequence of seeds we can print and reproduce.
+            start = time.monotonic()
+            for first in range(1, count + 1, 250):
+                n = min(250, count - first + 1)
+                run(exe, HOST, backend, level, "fuzz.o", first, n, env=ISOLATED if backend == "native" else None)
+                run("clang", "-fPIC", "-shared", "-O2", TESTS / "output-fuzz.c", "fuzz.o", "-o", "fuzz.so")
+                run(sys.executable, TESTS / "output-fuzz.py", "fuzz.so", "fuzz.o.expected", first, n)
+            ok(f"{backend} O{level} {count * 3} return values and memory images ({time.monotonic() - start:.2f}s)")
+        for arch in ("wasm32", "wasm64"):
+            start = time.monotonic()
+            path = Path("random.wasm")
+            run(exe, arch, "wasm", level, path, 1, count, env=ISOLATED, timeout=600)
+            emitted = time.monotonic()
+            validate(path)
+            checked = time.monotonic()
+            node("fuzz", path, 1, count)
+            ok(f"{arch} O{level} {count * 3} results, stack and memory images, {path.stat().st_size} bytes, "
+               f"oracle+generation {emitted-start:.2f}s, Node {time.monotonic()-checked:.2f}s")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("--count", type=int, default=6000)
+    args = parser.parse_args()
+    require(args.count > 0, "--count must be positive")
+    tools()
+    compiler = args.compiler.resolve(strict=True)
+    here = Path.cwd()
+    with tempfile.TemporaryDirectory(prefix="stogir-outputs-") as work:
+        os.chdir(work)
+        try:
+            # Two large native compiles use roughly five GiB together.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(lambda name: build(compiler, name), CLIENTS))
+            ok(f"{len(CLIENTS)} clients compiled without linking LLVM")
+            run("./output-errors", env=ISOLATED)
+            run("./llvm-tools")
+            ok("CIR op policy audit, malformed input, invalid IR, missing tools and target features")
+            host()
+            if not DARWIN:
+                cross()
+            for arch in ("wasm32", "wasm64"):
+                for level in LEVELS:
+                    wasm_system(arch, level)
+            words()
+            numeric(args.count)
+            fuzz(args.count)
+        finally:
+            os.chdir(here)
+    print("outputs PASS")
+
+
+if __name__ == "__main__":
+    main()

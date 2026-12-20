@@ -2,7 +2,10 @@
 """The native backend's own tests (tests/). Coil runs the same as
 scripts/tests/native-backend.py, over its src/native-backend.
 
-    tools/check.py <coil> [--count N]
+    tools/check.py <coil> [--count N] [--outputs]
+
+With --outputs, also run the module writers' ABI, cross-target,
+WebAssembly execution and interpreter comparisons (tools/outputs.py).
 
 On the host's machine (macOS on AArch64, Linux on x86-64), each test built by
 COIL and run:
@@ -221,6 +224,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler")
     parser.add_argument("--count", type=int, default=6000, help="programs each fuzzer runs (default 6000)")
+    parser.add_argument("--outputs", action="store_true", help="also run the native, LLVM and direct Wasm module tests")
     args = parser.parse_args()
     host = (sys.platform, platform.machine().lower())
     if host not in {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64")}:
@@ -348,6 +352,8 @@ def main() -> int:
     print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
     shutil.rmtree(work, ignore_errors=True)
     print("native-backend: PASS")
+    if args.outputs:
+        return subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count)])
     return 0
 
 
