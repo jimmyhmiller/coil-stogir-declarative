@@ -342,7 +342,12 @@ call, keeps an enclosing by-value copy intact in case the addresses alias.
 In private memory, passing a pointer twice can expose identical loads
 inside the same expanded basic block. Reuse requires the same address
 local, extension, offset, type and load width, with no intervening store,
-call or volatile access. A read-only aggregate parameter can use the
+call or volatile access. A full-width word, float or double just stored
+from a caller argument can likewise supply a load through the same
+address in the callee. The store still executes. A nonzero displacement
+on a byval load retains its nonwrapping range check.
+
+A read-only aggregate parameter can use the
 original bytes when its address never escapes and every access is within
 the copy. A load reaching the last byte in straight-line code, including
 a nested expansion, checks the full source range via a nonwrapping

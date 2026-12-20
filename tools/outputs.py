@@ -425,6 +425,14 @@ def leaves():
                         body = module.split("  (func $" + prefix + "_load ", 1)[1].split("\n  )", 1)[0]
                         expected = 1 if private and prefix == "same" else 2
                         require(body.count("i64.load8") == expected, f"{prefix} redundant load eligibility")
+                for module, private in ((wat, True), (shared, False)):
+                    for i in (*range(9), "fp_4", "fp_8"):
+                        body = module.split(f"  (func $after_{i} ", 1)[1].split("\n  )", 1)[0]
+                        if i == 7 and not private:
+                            require("call $field_7" in body, "shared byval must retain the copy")
+                        else:
+                            reused = private and i in (0, 6, "fp_4", "fp_8")
+                            require((".load" not in body) == reused, f"store forwarding case {i}")
                 discarded = wat.split("  (func $discard_word ", 1)[1].split("\n  )", 1)[0]
                 require("i64.store" in discarded and "call " not in discarded and "const 257" not in discarded,
                         "discarded inline result should only retain effects")
