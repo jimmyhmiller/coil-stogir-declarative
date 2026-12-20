@@ -21,6 +21,16 @@ for (const path of paths) {
         }
         assert.deepEqual(bytes.subarray(at), original, path);
     }
+    const q = addr(at - 16);
+    bytes[at] = 10;
+    bytes[at - 16] = 50;
+    assert.equal(e.alternate(1000000n, p, q, p), 10n, path);
+    assert.equal(e.alternate(1000001n, p, q, p), 50n, path);
+    assert.equal(e.identity(1n, p, q, p), 0n, path);
+    assert.equal(e.modify(4n, p, q, p), 12n, path);
+    assert.equal(bytes[at], 11, path);
+    assert.equal(bytes[at - 16], 50, path);
+    assert.throws(() => e.alternate(1n, p, addr(at + 1), p), WebAssembly.RuntimeError);
     // The load only consumes bytes 1..3 but the byval source is 13 bytes.
     assert.throws(() => e.read_field(addr(at + 1), 0n), WebAssembly.RuntimeError);
     assert.throws(() => e.read_field(addr(-1), 0n), WebAssembly.RuntimeError);
