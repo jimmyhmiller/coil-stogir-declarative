@@ -96,6 +96,9 @@ An explicit list of return types is empty for void.
 | Argument with ABI flags | `cir_arg_with(f, ty, flags, sret)` | `f.arg_with(ty, flags, sret)?` |
 | Constant word | `cir_iconst(f, -1)` | `f.iconst(-1)?` |
 | Constant bits | `cir_const(f, ty, low, high)` | `f.constant(ty, low, high)?` |
+| Low eight bits | `cir_trunc(f, CIR_I8, x)` | `f.trunc(I8, x)?` |
+| Signed byte to word | `cir_sext(f, byte, 8)` | `f.sext(byte, 8)?` |
+| Byte to unsigned halfword | `cir_zext_as(f, CIR_I16, byte, 8)` | `f.zext_as(I16, byte, 8)?` |
 | Type inferred from operands | `cir_add(f, a, b)` | `f.add(a, b)?` |
 | Stack slot | `cir_alloca(f, 32, 16)` | `f.alloca(32, 16)?` |
 | Explicit result type | `cir_load(f, CIR_I64, p, 8)` | `f.load(I64, p, 8)?` |
@@ -103,6 +106,11 @@ An explicit list of return types is empty for void.
 | Intern a name | `cir_symbol(f, "helper")` | `f.symbol("helper")?` |
 | Return several values | `cir_ret_many(f, values, n)` | `f.ret_many(&values)?` |
 | Return nothing | `cir_ret_void(f)` | `f.ret_void()?` |
+
+Use [narrow integers](../cir/README.md#integer-widths) as local values and
+block parameters. Operations on matching narrow integers wrap to that
+width. Widen the result to a word before returning it or passing it to a
+call. Keep C ABI flags on the word.
 
 A normal `add` carries no range promise. Use
 `cir_add_with(f, a, b, (CirAddOptions){.fits = 32})` or

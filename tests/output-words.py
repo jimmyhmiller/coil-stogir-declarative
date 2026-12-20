@@ -51,6 +51,29 @@ def arithmetic(x, y):
     return words
 
 
+WIDTHS = (1, 8, 16, 32)
+NARROW_RESULTS = 29
+ROW = struct.Struct(f"<{1000 + len(WIDTHS) * NARROW_RESULTS}Q")
+
+
+def subwords(x, y, w):
+    mask = (1 << w) - 1
+    a, b = x & mask, y & mask
+    sa, sb = signed(a, w), signed(b, w)
+    q = abs(sa) // abs(sb) if sb else 0
+    if (sa < 0) != (sb < 0):
+        q = -q
+    for value in (a+b, a-b, a*b, a & b, a | b, a ^ b, a//b if b else 0,
+                  a%b if b else a, q, sa-sb*q, a << (y % w), a >> (y % w),
+                  sa >> (y % w), -a, ~a, a):
+        yield value & mask
+    yield from (a == b, a != b, sa < sb, sa <= sb, sa > sb, sa >= sb,
+                a < b, a <= b, a > b, a >= b)
+    yield sa
+    yield a if x & 1 else b
+    yield (a + (x & 15) * b) & mask
+
+
 def write(file):
     rng = random.Random(1024)
     edge = [0, 1, 2, 3, 7, 8, 31, 32, 63, 64, 65, 127, 256, 2**32-1,
@@ -64,7 +87,9 @@ def write(file):
             row = [x, y, *arithmetic(x, y)]
             for w in range(1, 65):
                 row.extend(results(x, y, w))
-            out.write(struct.pack("<1000Q", *(v & MAX for v in row)))
+            for w in WIDTHS:
+                row.extend(subwords(x, y, w))
+            out.write(ROW.pack(*(v & MAX for v in row)))
 
 
 def compare(file, library):
@@ -75,16 +100,21 @@ def compare(file, library):
         f = getattr(lib, f"width{w}" if w else "arithmetic")
         f.argtypes = [POINTER(c_uint64), c_uint64, c_uint64]
         f.restype = None
-        functions.append(f)
-    for x, y, *expected in struct.iter_unpack("<1000Q", file.read_bytes()):
+        size = 38 if w == 0 else 14 if w % 8 else 15
+        functions.append((f, size, 15 if w else 38))
+    for w in WIDTHS:
+        f = getattr(lib, f"subword{w}")
+        f.argtypes = [POINTER(c_uint64), c_uint64, c_uint64]
+        f.restype = None
+        functions.append((f, NARROW_RESULTS, NARROW_RESULTS))
+    for x, y, *expected in ROW.iter_unpack(file.read_bytes()):
         offset = 0
-        for w, f in enumerate(functions):
-            size = 38 if w == 0 else 14 if w % 8 else 15
+        for f, size, stride in functions:
             f(buf, x, y)
             if buf[:size] != expected[offset:offset+size]:
                 i = next(j for j in range(size) if buf[j] != expected[offset+j])
                 raise AssertionError((library, f.__name__, x, y, i, buf[i], expected[offset+i]))
-            offset += 15 if w else 38
+            offset += stride
     print(f"{library} passed all integer widths")
 
 

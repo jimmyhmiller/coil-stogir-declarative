@@ -82,6 +82,23 @@ static void memory(void) {
     finish(f, "swap.o");
 }
 
+static void subwords(void) {
+    CirBuilder *f = cir_begin("subwords", CIR_I64, &error);
+    CirValue x = cir_arg(f, CIR_I64), y = cir_arg(f, CIR_I64);
+    CirValue a = cir_trunc(f, CIR_I8, x), b = cir_trunc(f, CIR_I8, y);
+    CirValue sum = cir_add(f, a, b);
+    CirValue sign = cir_sext_as(f, CIR_I16, sum, 8);
+    CirValue result = cir_zext_as(f, CIR_I32, sign, 16);
+    CirBlock end = cir_block(f);
+    CirValue v = cir_param(f, end, CIR_I32);
+    CirValue odd = cir_trunc(f, CIR_I1, sum);
+    CirValue even = cir_const(f, CIR_I32, 0x100000002ULL, 0);
+    cir_condbr(f, odd, CIR_EDGE(end, result), CIR_EDGE(end, even));
+    cir_at(f, end);
+    cir_ret(f, cir_zext(f, v, 32));
+    finish(f, "widths.o");
+}
+
 static void invalid(CirBuilder *f, const char *why) {
     assert(!cir_finish(f, &error));
     if (!strstr(error.message, why)) {
@@ -102,6 +119,12 @@ static void errors(void) {
     assert(strstr(cir_error(f), "does not accept f32"));
     cir_ret(f, a);
     invalid(f, "does not accept f32");
+
+    assert(!cir_begin("narrow", CIR_I8, &error) && strstr(error.message, "ABI boundary"));
+    f = cir_begin("wrong_width", CIR_I64, NULL);
+    CirValue byte = cir_trunc(f, CIR_I8, cir_arg(f, CIR_I64));
+    cir_zext(f, byte, 16);
+    invalid(f, "source width");
 
     f = cir_begin("foreign", CIR_I64, NULL);
     cir_arg(f, CIR_I64);
@@ -156,6 +179,7 @@ int main(void) {
     loop();
     dispatch();
     memory();
+    subwords();
     assert(fclose(sexp) == 0);
     return 0;
 }

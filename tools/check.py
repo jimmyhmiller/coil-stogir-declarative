@@ -306,7 +306,7 @@ def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> Non
         fail("client output changed during text round trips")
     for language in ("c", "rust"):
         run("cc", SOURCES / "tests" / "cir-clients-link.c", f"max-{language}.o", "sum.o", "choose.o",
-            "swap.o", "-o", "linked")
+            "swap.o", "widths.o", "-o", "linked")
         run(project / "linked")
     print("ok   CIR clients: C11, Rust, typed edges, diagnostics, text, native objects and external calls")
 
