@@ -416,10 +416,30 @@ python3 tools/check.py "$(command -v coil)" --outputs --count 6000
 # Just the module gate
 python3 tools/outputs.py "$(command -v coil)" --count 6000
 # Extended Linux runs
-python3 tools/outputs.py "$(command -v coil)" --count 6000 --cross-fuzz --wine
+python3 tools/outputs.py "$(command -v coil)" --count 6000 --cross-ports --cross-fuzz --wine
 ```
 
-The last command adds execution of the same interpreter corpus on
+`--cross-ports` links the public module example and the ABI fixture to
+independent C peers and executes them on 18 additional Linux triples.
+It covers i386/i686, Arm and Thumb, both Arm byte orders, 32- and 64-bit
+PowerPC, SystemZ, both SPARC widths, MIPS O32/N32/N64, LoongArch64, m68k
+and Hexagon. Each peer runs at both CIR O0 and O2. The ABI fixture
+includes calls in both directions, records, callbacks and C varargs.
+
+On Ubuntu, install `qemu-user`, `binutils-sparc64-linux-gnu`,
+`binutils-powerpc64-linux-gnu` and `gcc-m68k-linux-gnu` for this option.
+It uses GNU ld for SPARC32, PowerPC64 ELFv1 and m68k. Set `M68K_CC`
+to select a different cross-GCC. The m68k ABI test builds its variadic
+reader with GCC and its other C code with Clang at O0. In a C-only
+reproduction, Clang 21's m68k `va_arg` expects stack alignment that
+its caller does not provide. Optimizing the m68k C oracle can also
+overwrite arguments for the callback with a later multiply's operands.
+Use the same compiler family on both sides of m68k structure returns.
+Clang passes the result address on the stack and GCC uses A1.
+The Hexagon peer uses `-G0` and the ABI client requests PIC so LLD
+can link the constant data.
+
+`--cross-fuzz` adds execution of the same interpreter corpus on
 little-endian cross targets. Set `WINE` to the Wine runner and `ZIG` to
 Zig for compiler-rt or supply absolute `WIN64_BUILTINS`, `RV32_BUILTINS`
 and `RV64_BUILTINS` archive paths. Cross fuzzing uses C23 `#embed`.
