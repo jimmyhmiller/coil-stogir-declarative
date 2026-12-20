@@ -245,6 +245,30 @@ several results, an indirect call and a shim with inline code and a relocation.
   kind and symbol. `result` names the first return register and `registers`
   lists additional return registers.
 
+### Branch profiles
+
+A conditional branch can carry one optional observation, written in
+flat CIR or SCIR as shown below.
+
+```text
+condbr %c, hot, cold [profile=(0x1407, 970, 30, 54, 1000)]
+(condbr c hot cold :profile [0x1407 970 30 54 1000])
+```
+
+All five integers are unsigned 64-bit values. The first is a nonzero
+site identity. The producer checks the profile against the function
+and branch before attaching the data. The following two count visits
+to the true and false edges, in that order. The last two count
+mispredictions and observed branch executions for the same site.
+Use zero for both counters of a pair when that measurement is missing.
+At least one pair must contain observations. Misses cannot exceed
+samples. Taken counts and changes of direction do not measure misses.
+
+Call `cir/branch-profile!` with the function, conditional terminator
+value and these five fields. Add rows once per branch in increasing
+value order. The observations guide optimization only. All targets
+must produce the same results if the annotations are removed.
+
 ### Optional memory certificates
 
 An ordinary scalar or vector load or store may carry one

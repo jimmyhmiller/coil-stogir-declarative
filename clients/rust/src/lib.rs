@@ -361,6 +361,20 @@ impl Builder {
         self.branch(Opcode::Condbr, cond, &yes.into(), &[no.raw(0)])
     }
 
+    /// Attach observations to the preceding conditional branch. Supply a nonzero
+    /// site identity and at least one edge count or a hardware sample count.
+    pub fn branch_profile(
+        &mut self,
+        identity: u64,
+        yes: u64,
+        no: u64,
+        misses: u64,
+        samples: u64,
+    ) -> Result<()> {
+        unsafe { ffi::cir_raw_branch_profile(self.0.ptr(), identity, yes, no, misses, samples) };
+        self.0.check()
+    }
+
     pub fn switch(
         &mut self,
         selector: Value,
