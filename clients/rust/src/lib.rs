@@ -1,4 +1,6 @@
 //! Construct native CIR, print canonical text and compile a host object.
+//! Enable the `targets` feature to resolve a destination with `TargetOptions`
+//! and emit native or cross-target objects, LLVM IR or WebAssembly.
 //!
 //! ```
 //! use cir::{Builder, Icmp, I64};
@@ -23,6 +25,13 @@ use std::{
 mod ffi {
     include!(concat!(env!("OUT_DIR"), "/abi.rs"));
 }
+
+#[cfg(feature = "targets")]
+mod targets;
+#[cfg(feature = "targets")]
+pub use ffi::CirTargetSettings as TargetSettings;
+#[cfg(feature = "targets")]
+pub use targets::{Artifact, Backend, Output, Target, TargetOptions};
 
 pub use ffi::{CirBlock as Block, CirSymbol as Symbol, CirValue as Value};
 include!(concat!(env!("OUT_DIR"), "/ops.rs"));

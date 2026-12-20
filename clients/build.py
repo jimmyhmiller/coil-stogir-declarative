@@ -16,7 +16,7 @@ from generate import generate
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build(coil: str, dest: Path) -> None:
+def build(coil: str, dest: Path, *, targets: bool = False) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     if os.sep in coil:
         coil = str(Path(coil).resolve())
@@ -27,7 +27,8 @@ def build(coil: str, dest: Path) -> None:
         command = [coil, "build", "--release", "-O1"]
         subprocess.run([*command, "adapter/cir-schema.coil", "-o", reader], cwd=ROOT, check=True)
         schema = json.loads(subprocess.check_output([reader], cwd=ROOT))
-        subprocess.run([*command, "adapter/cir-ffi.coil", "--lib", "--emit-header", abi,
+        source = "adapter/cir-target-client.coil" if targets else "adapter/cir-ffi.coil"
+        subprocess.run([*command, source, "--lib", "--emit-header", abi,
                         "-o", work / "libcir.a"], cwd=ROOT, check=True)
         generate(schema, abi.read_text(), work)
         (work / "cir.json").write_text(json.dumps(schema, indent=2) + "\n")
@@ -39,5 +40,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coil", default=os.environ.get("COIL", "coil"))
     parser.add_argument("--out", type=Path, default=ROOT / "out" / "cir-sdk")
+    parser.add_argument("--targets", action="store_true",
+                        help="include target selection, module compilation and the LLVM and Wasm writers")
     options = parser.parse_args()
-    build(options.coil, options.out.resolve())
+    build(options.coil, options.out.resolve(), targets=options.targets)

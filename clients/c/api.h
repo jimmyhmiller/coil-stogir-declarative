@@ -10,8 +10,7 @@ static inline const char *cir_error(CirBuilder *builder) {
     return (const char *)cir_raw_error(builder);
 }
 
-static inline bool cir_copy_error(CirBuilder *builder, CirError *err) {
-    const char *msg = cir_error(builder);
+static inline bool cir_copy_message(const char *msg, CirError *err) {
     if (err) {
         size_t n = msg ? strlen(msg) : 0;
         if (n >= sizeof err->message) n = sizeof err->message - 1;
@@ -19,6 +18,10 @@ static inline bool cir_copy_error(CirBuilder *builder, CirError *err) {
         err->message[n] = '\0';
     }
     return msg != NULL;
+}
+
+static inline bool cir_copy_error(CirBuilder *builder, CirError *err) {
+    return cir_copy_message(cir_error(builder), err);
 }
 
 static inline CirBuilder *cir_begin_many(const char *name, const CirType *results, size_t n, CirError *err) {

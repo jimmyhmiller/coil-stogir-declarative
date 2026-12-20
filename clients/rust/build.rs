@@ -26,6 +26,7 @@ fn main() {
         "clients/build.py",
         "clients/generate.py",
         "clients/c/api.h",
+        "clients/c/targets.h",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
@@ -35,6 +36,7 @@ fn main() {
         .arg(clients.join("build.py"))
         .arg("--out")
         .arg(&out)
+        .args(env::var_os("CARGO_FEATURE_TARGETS").map(|_| "--targets"))
         .status()
         .expect("could not run the CIR client generator");
     assert!(status.success(), "building the CIR clients failed");

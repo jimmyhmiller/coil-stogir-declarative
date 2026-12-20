@@ -59,7 +59,7 @@ def run(*args, cwd=None, env=None, timeout=180, out=None):
 def tools():
     have = (sys.platform, platform.machine().lower())
     require(have in {("linux", "x86_64"), ("darwin", "arm64")}, f"no host C caller setup for {have}")
-    cmds = ["opt", "llc", "clang", "llvm-readobj", "llvm-dwarfdump", "node", "wasm-tools", "wasm-ld"]
+    cmds = ["cc", "cargo", "opt", "llc", "clang", "llvm-readobj", "llvm-dwarfdump", "node", "wasm-tools", "wasm-ld"]
     if DARWIN:
         cmds.append("otool")
     else:
@@ -111,6 +111,58 @@ def validate(path, *flags):
 
 def node(name, *args):
     return run("node", TESTS / f"output-{name}.mjs", *args)
+
+
+def client_targets(compiler):
+    """Exercise both public bindings, their tool selection and the emitted code."""
+    work = Path.cwd()
+    sdk = work / "sdk"
+    run(sys.executable, ROOT / "clients/build.py", "--targets", "--coil", compiler,
+        "--out", sdk, timeout=600)
+    run("cc", "-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2", "-I", sdk,
+        TESTS / "cir-targets.c", sdk / "libcir.a", "-lm", "-o", "cir-targets")
+    run("cargo", "test", "--offline", "--features", "targets", "--manifest-path",
+        ROOT / "clients/rust/Cargo.toml", "--test", "targets", "--", "--include-ignored",
+        env={"CIR_TEST_OUTPUT": str(work), "CARGO_TARGET_DIR": str(work / "cargo"),
+             "COIL": str(compiler), "PYTHON": sys.executable}, timeout=600)
+
+    def emit(triple, backend, kind, level, *paths, expect):
+        text = run("./cir-targets", triple, backend, kind, level, *paths,
+                   env=None if expect == "llvm" else ISOLATED)
+        size = 4 if triple.startswith(("wasm32", "riscv32")) else 8
+        require(text.split() == [expect, triple.partition("-")[0].replace("arm64", "aarch64"), str(size)],
+                f"C target resolution for {triple} returned {text}")
+
+    emit(HOST, "auto", "llvm-ir", 2, "c.ll", expect="llvm")
+    for language in ("c", "rust"):
+        verify_ir(f"{language}.ll", HOST)
+    emit("riscv32-unknown-none-elf", "auto", "object", 2, "c-rv32.o", expect="llvm")
+    require("Arch: riscv32" in run("llvm-readobj", "--file-header", "c-rv32.o"), "wrong C object target")
+
+    def execute(*objects):
+        flags = [] if DARWIN else ["-no-pie"]
+        run("clang", "-O2", *flags, TESTS / "output-clients.c", *objects, "-o", "clients-caller")
+        run("./clients-caller")
+    for backend in ("native", "llvm"):
+        execute(f"rust-{backend}.o")
+        choice = "auto" if backend == "native" else backend
+        emit(HOST, choice, "object", 0, "c.o", expect=backend)
+        execute("c.o")
+        # Compile each function independently and let the system linker
+        # resolve the call using its inferred external declaration.
+        emit(HOST, choice, "object", 2, "dispatch.o", "helper.o", expect=backend)
+        execute("dispatch.o", "helper.o")
+    for arch in ("wasm32", "wasm64"):
+        triple = f"{arch}-unknown-unknown"
+        emit(triple, "auto", "wasm", 0, "c.wasm", expect="wasm")
+        modules = ["c.wasm", f"rust-{arch}.wasm"]
+        for module in modules:
+            validate(module)
+        for backend in ("wasm", "llvm"):
+            emit(triple, backend, "object", 2, "c.o", expect=backend)
+            modules.append(linked(arch, "c.o", f"c-{backend}.wasm", "--export=dispatch", "--export=helper"))
+        node("clients", *modules)
+    ok("C and Rust target selection, module symbols, native and LLVM objects, LLVM IR and Wasm32/64")
 
 
 def host():
@@ -354,6 +406,7 @@ def main():
             run("./output-errors", env=ISOLATED)
             run("./llvm-tools")
             ok("CIR op policy audit, malformed input, invalid IR, missing tools and target features")
+            client_targets(compiler)
             host()
             if not DARWIN:
                 cross()

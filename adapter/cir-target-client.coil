@@ -1,0 +1,135 @@
+;;; Optional target-aware client library. Importing the host-only builder
+;;; never pulls in the module writers or the LLVM tool driver.
+(module native-backend.cir-target-client)
+(import "coil.alloc" :as alloc :use [Allocator box! malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.string" :as str)
+(import "native-backend.cir-ffi" :as ffi :use [CirBuilder])
+(import "native-backend.cir-output" :as client)
+(import "native-backend.output" :as output)
+(import "native-backend.output-target" :as target)
+(import "native-backend.rt.scratch" :as scratch)
+
+(defstruct CirTargetSettings
+  [(level i64) (llvm_timeout_ms i64) (stack_size i64) (data_base i64) (memory_max i64)
+   (export_memory bool) (export_stack bool) (export_table bool)
+   (import_memory bool) (single_thread bool)])
+
+(defstruct CirTargetInfo
+  [(backend (ptr i8)) (arch (ptr i8)) (abi (ptr i8)) (layout (ptr i8))
+   (pointer_bytes i64) (pointer_align i64) (little_endian bool) (llvm_major i64)])
+
+(defstruct CirTarget
+  [(arena (ptr ScratchArena)) (target target/Target) (info CirTargetInfo) (error (ptr i8))])
+
+(defn defaults [] (-> CirTargetSettings)
+  (let [o (target/options "")]
+    (CirTargetSettings :level (.level o) :llvm_timeout_ms (.llvm-timeout-ms o)
+                       :stack_size (.stack-size o) :data_base (.data-base o) :memory_max (.memory-max o)
+                       :export_memory (.export-memory o) :export_stack (.export-stack o)
+                       :export_table (.export-table o) :import_memory (.import-memory o)
+                       :single_thread (.single-thread o))))
+
+(defn option [(t (ptr CirTarget)) (input (ptr i8)) (default String)] (-> String)
+  (if (= (p/cast u64 input) 0) default
+      (let [a (scratch/allocator (.arena t))
+            raw (slice::new (p/cast (ptr u8) input) (str/length-of-cstr input))]
+        (match (String::from-utf8 raw)
+          (Ok [_] (String::copy a raw))
+          (Err [_]
+            (do (set! (.error t) (str/to-cstr a "target options must be UTF-8")) default))))))
+
+(defn resolve [(triple (ptr i8)) (backend (ptr i8)) (kind (ptr i8)) (cpu (ptr i8))
+               (features (ptr i8)) (bin (ptr i8)) (relocation (ptr i8))
+               (settings CirTargetSettings)] (-> (ptr CirTarget))
+  (let [arena (scratch/open) a (scratch/allocator arena) t (box! a CirTarget (zeroed CirTarget))]
+    (set! (.arena t) arena)
+    (let [(mut o) (target/options (option t triple ""))]
+      (set! (.backend o) (option t backend (.backend o)))
+      (set! (.output o) (option t kind (.output o)))
+      (set! (.cpu o) (option t cpu (.cpu o)))
+      (set! (.features o) (option t features (.features o)))
+      (set! (.llvm-bin o) (option t bin (.llvm-bin o)))
+      (set! (.relocation o) (option t relocation (.relocation o)))
+      (set! (.level o) (.level settings))
+      (set! (.llvm-timeout-ms o) (.llvm_timeout_ms settings))
+      (set! (.stack-size o) (.stack_size settings))
+      (set! (.data-base o) (.data_base settings))
+      (set! (.memory-max o) (.memory_max settings))
+      (set! (.export-memory o) (.export_memory settings))
+      (set! (.export-stack o) (.export_stack settings))
+      (set! (.export-table o) (.export_table settings))
+      (set! (.import-memory o) (.import_memory settings))
+      (set! (.single-thread o) (.single_thread settings))
+      (when (= (p/cast u64 (.error t)) 0)
+        (match (output/resolve a o)
+          (Err [e] (set! (.error t) (str/to-cstr a e)))
+          (Ok [resolved]
+            (set! (.target t) resolved)
+            (set! (.info t)
+                  (CirTargetInfo :backend (str/to-cstr a (.backend resolved))
+                                 :arch (str/to-cstr a (.arch resolved))
+                                 :abi (str/to-cstr a (.abi resolved))
+                                 :layout (str/to-cstr a (.layout resolved))
+                                 :pointer_bytes (.pointer-bytes resolved)
+                                 :pointer_align (.pointer-align resolved)
+                                 :little_endian (.little-endian resolved)
+                                 :llvm_major (.llvm-major resolved)))))))
+    t))
+
+(defn target-info [(t (ptr CirTarget))] (-> CirTargetInfo) (.info t))
+(defn target-error [(t (ptr CirTarget))] (-> (ptr i8)) (.error t))
+(defn target-free! [(t (ptr CirTarget))] (-> void)
+  (when (!= (p/cast u64 t) 0) (scratch/close! (.arena t))))
+
+(export-c [defaults :as "cir_raw_target_defaults"] [resolve :as "cir_raw_resolve"]
+          [target-info :as "cir_raw_target_info"] [target-error :as "cir_raw_target_error"]
+          [target-free! :as "cir_raw_target_free"])
+
+;;; Keep only the result, separately owned from both the target and the
+;;; finished functions. In particular, an error does not poison either.
+(defstruct CirArtifact
+  [(arena (ptr ScratchArena)) (bytes (ArrayList u8)) (error (ptr i8))])
+
+(defn emit [(a (dyn Allocator)) (t (ptr CirTarget)) (functions (ptr (ptr CirBuilder))) (count i64)]
+    (-> (Result (slice u8) String))
+  (block :done
+    (when (= (p/cast u64 t) 0) (return-from :done (Err "missing output target")))
+    (when (!= (p/cast u64 (.error t)) 0) (return-from :done (Err (str/from-cstr (.error t)))))
+    (when (or (<= count 0) (> count 2147483647) (= (p/cast u64 functions) 0))
+      (return-from :done (Err "expected a nonempty array of finished CIR functions")))
+    (let [(mut inputs) (ArrayList::new [client/Input] a)]
+      (for [i (range 0 count)]
+        (let [s (p/load (p/index functions i))]
+          (when (or (= (p/cast u64 s) 0) (not (.finished s)))
+            (return-from :done (Err "finish each function before compiling")))
+          (push! (mut inputs) (client/Input :fun (.fun s) :symbols (field s symbols)))))
+      (client/compile a (.target t) (slice inputs)))))
+
+(defn compile-for [(t (ptr CirTarget)) (functions (ptr (ptr CirBuilder))) (count i64)] (-> (ptr CirArtifact))
+  (let [heap (malloc-allocator) arena (box! heap ScratchArena (zeroed ScratchArena))
+        _ (ScratchArena::init-with-capacity arena heap 1024)
+        a (allocator arena) result (box! a CirArtifact (zeroed CirArtifact))
+        tmp (scratch/open)]
+    (defer (scratch/close! tmp))
+    (set! (.arena result) arena)
+    (set! (.bytes result) (ArrayList::new [u8] a))
+    (match (emit (scratch/allocator tmp) t functions count)
+      (Err [e] (set! (.error result) (str/to-cstr a e)))
+      (Ok [bytes]
+        (if (= (len bytes) 0)
+            (set! (.error result) (str/to-cstr a "the backend produced an empty artifact"))
+            (do (extend! (mut (.bytes result)) (data bytes) (len bytes)) (do)))))
+    result))
+
+(defn artifact-error [(result (ptr CirArtifact))] (-> (ptr i8)) (.error result))
+(defn artifact-size [(result (ptr CirArtifact))] (-> i64) (len (.bytes result)))
+(defn artifact-data [(result (ptr CirArtifact))] (-> (ptr u8)) (data (slice (.bytes result))))
+(defn artifact-free! [(result (ptr CirArtifact))] (-> void)
+  (when (!= (p/cast u64 result) 0) (scratch/close! (.arena result))))
+
+(export-c [compile-for :as "cir_raw_compile_for"] [artifact-error :as "cir_raw_artifact_error"]
+          [artifact-size :as "cir_raw_artifact_size"] [artifact-data :as "cir_raw_artifact_data"]
+          [artifact-free! :as "cir_raw_artifact_free"])
