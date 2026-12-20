@@ -79,20 +79,24 @@
   (let [bad (type-error t ty)]
     (cond (!= bad "") bad
           (not (value? ty)) "void is not a parameter or result"
+          (or (< flags 0) (!= (>> flags (if result 34 32)) 0)) "unknown ABI flag"
           (and (mod/byval? flags) (or result (!= ty op/T-I64) (= (>> flags 12) 0)))
             "byval requires a word address and a nonzero copy size"
+          (and (mod/byval? flags) (!= (& flags 0x5f8) 0)) "byval conflicts with other parameter flags"
           (mod/byval? flags) ""
+          (!= (& flags 0xc0001000) 0) "unknown ABI flag"
+          (> (& (>> flags 24) 7) 3) "invalid narrow integer width"
+          (and (!= (& flags cir/AF-INDIRECT) 0) (not (mod/address? flags))) "indirect argument requires an address"
           (and (!= ty op/T-I64) (or (mod/address? flags) (< (mod/width flags) 8)))
             "a pointer or a narrow C value must be an I64"
-          (and (!= (& flags cir/AF-SEXT) 0) (!= (& flags cir/AF-ZEXT) 0))
+          (and (mod/signed? flags) (!= (& flags cir/AF-ZEXT) 0))
             "both sign and zero extension requested"
-          (and (mod/address? flags) (< (mod/width flags) 8))
+          (and (mod/address? flags) (or (< (mod/width flags) 8) (!= (& flags mod/RESULT-BIT) 0)))
             "an address cannot also be a narrow C integer"
-          (and result (!= (& flags (| cir/AF-SRET cir/AF-VARIADIC)) 0))
-            "an sret pointer or variadic value is an argument"
+          (and result (!= (& flags 0x38ff4300) 0)) "argument flags on a result"
           (and (!= (& flags mod/RESULT-BIT) 0) (or (not result) (!= ty op/T-I64)))
             "a one-bit result requires a word"
-          (and (!= (& flags mod/NONNULL-RESULT) 0) (not (mod/address? flags)))
+          (and (!= (& flags mod/NONNULL-RESULT) 0) (or (not result) (not (mod/address? flags))))
             "nonnull requires a pointer result"
           (and (!= (.backend t) "native") (!= (& flags (| cir/AF-SHOWN cir/AF-STACKED)) 0))
             "fixed stack slots require the native backend"
@@ -112,16 +116,30 @@
 
 (defn convention-error [(t Target) (cc String)] (-> String)
   (cond (or (= cc "") (= cc "C")) ""
+        (and (= cc "PreserveNone")
+             (not (and (= (.pointer-bytes t) 8) (or (= (.arch t) "x86_64") (= (.arch t) "aarch64")))))
+          "PreserveNone requires x86-64 or AArch64 with 64-bit pointers"
         (and (= (.backend t) "llvm") (or (= cc "Fast") (= cc "Cold") (= cc "Tail")
                                           (= cc "SwiftTail") (= cc "PreserveNone"))) ""
         (and (= (.backend t) "wasm") (= cc "Tail")) ""
         :else "calling convention unavailable for the chosen backend"))
 
+;;; preserve_nonecc uses a fixed LLVM prototype so that functions of
+;;; different source arities can still jump to one another.
+(defn shared-parameter? [(ty i64) (flags i64)] (-> bool)
+  (and (or (= ty op/T-I64) (= ty op/T-F32) (= ty op/T-F64))
+       (= (& flags (| 0xff0000 (| cir/AF-BYVAL (| cir/AF-INDIRECT cir/AF-SRET)))) 0)))
+
+(defn shared-limit [(t Target) (words i64) (floats i64)] (-> String)
+  (if (or (> words (if (= (.arch t) "x86_64") 6 8)) (> floats 8))
+      "too many register arguments for the PreserveNone prototype" ""))
+
 (defn signature-error [(t Target) (s (ptr Symbol))] (-> String)
   (block :check
     (let [sig (.signature s) params (.params sig) results (.results sig)
           bad (convention-error t (.convention sig))
-          (mut words) 0 (mut floats) 0 (mut remaining) 0]
+          (mut words) 0 (mut floats) 0 (mut remaining) 0
+          shared (= (.convention sig) "PreserveNone") (mut regs) 0 (mut fp) 0]
       (when (!= bad "") (return-from :check bad))
       (when (and (.variadic sig) (not (.imported s)))
         (return-from :check "CIR supports variadic calls, but has no va_start operation for a variadic definition"))
@@ -133,12 +151,20 @@
         (let [p (get params i) flags (.flags p) bad (abi-error t (.ty p) flags false)
               count (if (mod/byval? flags) 0 (& (>> flags 16) 255))]
           (when (!= bad "") (return-from :check bad))
+          (when (!= (& flags cir/AF-VARIADIC) 0)
+            (return-from :check "variadic operands do not belong in the fixed signature"))
+          (when shared
+            (unless (shared-parameter? (.ty p) flags) (return-from :check "PreserveNone needs scalar register arguments"))
+            (if (= (.ty p) op/T-I64) (set! regs (+ regs 1)) (set! fp (+ fp 1))))
           (when (and (!= (& flags cir/AF-SRET) 0) (or (!= i 0) (!= (len results) 0)))
             (return-from :check "sret must be first and replace the returned value"))
           (when (or (> (+ i count) (- (len params) 1))
+                    (and (or (> count 0) (> remaining 0)) (or (mod/address? flags) (< (mod/width flags) 8)))
                     (and (> remaining 0) (!= count (- remaining 1))))
             (return-from :check "malformed aggregate parameter group"))
           (set! remaining count)))
+      (when shared
+        (let [problem (shared-limit t regs fp)] (when (!= problem "") (return-from :check problem))))
       (when (and (!= (len results) 1) (!= (.result-flags sig) 0))
         (return-from :check "result flags require a single result"))
       (for [ty results]
@@ -152,18 +178,35 @@
 
 (defn symbol-error [(m (ptr Module)) (s (ptr Symbol))] (-> String)
   (block :check
-    (let [t (.target m) b (.backend t) kind (.kind s)]
+    (let [t (.target m) b (.backend t) kind (.kind s) wasm (target/wasm? (.arch t))
+          inline (.inline s) out (.output (.options t))
+          renamed (and (!= (.export-name s) "") (!= (.export-name s) (.name s)))]
       (cond
         (or (= (.name s) "") (contains? (.name s) "\0")) "symbol needs a nonempty name without NUL"
         (not (contains-id? 4 (.binding s))) "unknown symbol linkage"
         (and (.imported s) (!= (.binding s) mod/GLOBAL)) "imports require global linkage"
-        (and (.tls s) (!= b "llvm")) "thread-local symbols require a TLS-capable object writer"
+        (and (.imported s) (not (or (= kind mod/FUNCTION) (= kind mod/DATA)))) "invalid import kind"
+        (and (.imported s) (or (!= (cast i64 (.body s)) 0) (> (len (.bytes s)) 0)
+                               (> (len (.references s)) 0))) "import has a definition"
+        (and (.imported s) (or (!= (.import-module s) "env") (!= (.import-name s) (.name s)))
+             (not (and wasm (= kind mod/FUNCTION)))) "named host imports require WebAssembly functions"
+        (and renamed (not wasm)) "renamed exports require WebAssembly or a symbol alias"
+        (and renamed (!= out "wasm") (or (!= kind mod/FUNCTION) (.imported s)))
+          "only defined functions can have a renamed object export. Define a separate alias for data"
+        (and (.tls s) (not (and (= kind mod/DATA) (= b "llvm") (contains? (.triple (.options t)) "-linux"))))
+          "initial-exec TLS requires LLVM data on Linux"
+        (and (!= inline "") (not (and (= b "llvm") (= kind mod/FUNCTION) (not (.imported s))
+                                      (or (= inline "alwaysinline") (= inline "noinline") (= inline "inlinehint")))))
+          "expected alwaysinline, noinline or inlinehint on an LLVM function definition"
         (and (!= (.section s) "") (!= b "llvm")) "custom sections require LLVM"
+        (and (!= (.section s) "") (or (.imported s) (= kind mod/ALIAS) (contains? (.section s) "\0")))
+          "invalid section on an import or alias, or NUL in section name"
         (= kind mod/ALIAS)
           (let [id (mod/target-id m (.alias s))]
             (cond (not (valid-symbol? m id)) "alias refers to an undefined symbol"
                   (= (.kind (mod/symbol m id)) mod/ALIAS) "alias cycle"
                   (.imported (mod/symbol m id)) "alias target must be defined here"
+                  (.tls (mod/symbol m id)) "an ordinary alias cannot name a thread-local object"
                   :else ""))
         (= kind mod/FUNCTION) (signature-error t s)
         (= kind mod/DATA)
@@ -173,6 +216,11 @@
             (unless (alignment? (.alignment s)) (return-from :check "invalid data alignment"))
             (for [r (.references s)]
               (unless (valid-symbol? m (.target r)) (return-from :check "undefined data reference"))
+              (let [id (mod/target-id m (.target r))]
+                (unless (valid-symbol? m id) (return-from :check "data references an invalid alias"))
+                (when (.tls (mod/symbol m id)) (return-from :check "a static initializer cannot take a thread-local address"))
+                (when (and wasm (!= (.addend r) 0) (= (.kind (mod/symbol m id)) mod/FUNCTION))
+                  (return-from :check "a Wasm function table index has no byte addend")))
               (when (or (< (.offset r) end) (> (.offset r) (- (len (.bytes s)) (.pointer-bytes t))))
                 (return-from :check "overlapping, unordered or out-of-range address field"))
               (set! end (+ (.offset r) (.pointer-bytes t))))
@@ -187,32 +235,77 @@
                    (or (= (mod/width flags) 8) (= (mod/signed? flags) (mod/signed? formal)))
                    (= (& flags 0xff0000) (& formal 0xff0000)))))
 
+(defn convention [(cc String)] (-> String) (if (= cc "") "C" cc))
+
+;;; LLVM musttail requires congruent caller and callee prototypes except
+;;; for conventions designed for tail transfer. Native can freely reuse
+;;; registers, but cannot grow the caller's incoming stack area.
+(defn tail-error [(t Target) (s (ptr Symbol)) (v i64) (first i64) (abi mod/Call)] (-> String)
+  (block :check
+    (let [sig (.signature s) f (.body s) cc (convention (.convention abi))
+          native (= (.backend t) "native") llvm (= (.backend t) "llvm")
+          params (.params sig) count (- (view/nops f v) first)
+          (mut same) (= count (len params)) (mut words) 0 (mut floats) 0 (mut stack) false]
+      (when (or (.variadic abi) (.returns-twice f) (.returns-twice sig) (.returns-twice abi))
+        (return-from :check "cannot transfer the frame in a variadic or returns-twice tail call"))
+      (when (.frame-escapes f) (return-from :check "required tail transfer cannot leave a live caller frame"))
+      (when (!= (.result-flags abi) (.result-flags sig))
+        (return-from :check "tail call result ABI differs from the caller"))
+      (when (and llvm (!= cc (convention (.convention sig))))
+        (return-from :check "musttail calling conventions differ"))
+      (when (and (target/wasm? (.arch t))
+                 (not (target/enabled? (.features (.options t)) "tail-call" (= (.backend t) "wasm"))))
+        (return-from :check "an explicit WebAssembly tail call requires +tail-call"))
+      (for [k (range 0 count)]
+        (let [i (+ first k) ty (view/ty f (view/operand f v i)) flags (view/operand-flags f v i)]
+          (when (and (not llvm) (mod/byval? flags))
+            (return-from :check "required tail transfer cannot retain a byval copy"))
+          (when (and native (!= (& flags (| cir/AF-SHOWN cir/AF-STACKED)) 0))
+            (set! stack true))
+          (when same
+            (let [p (get params k)]
+              (unless (and (= ty (.ty p)) (same-abi? flags (.flags p))
+                           (= (& flags (| cir/AF-ALIGN16 cir/AF-STACKED)) (& (.flags p) (| cir/AF-ALIGN16 cir/AF-STACKED))))
+                (set! same false))))
+          (if (or (op/type-float? ty) (= ty op/T-V128))
+              (set! floats (+ floats 1)) (set! words (+ words (if (= ty op/T-I128) 2 1))))))
+      (cond (and (not same) llvm (not (or (= cc "SwiftTail") (= cc "Tail") (= cc "PreserveNone"))))
+              "musttail requires a matching parameter ABI or a tail calling convention"
+            (and (not same) native (or stack (> floats 8) (> words (if (= (.arch t) "x86_64") 6 8))))
+              "native tail transfer needs matching stack parameters"
+            :else ""))))
+
 (defn call-error [(m (ptr Module)) (s (ptr Symbol)) (v i64)] (-> String)
   (block :check
     (let [f (.body s) t (.target m) id (view/imm f v) direct (>= id 0)
           first (if direct 0 1) count (- (view/nops f v) first)
           results (view/aux f v) tail (= (view/op f v) op/TAILCALL)
-          (mut words) 0 (mut floats) 0 (mut vars) false]
+          (mut words) 0 (mut floats) 0 (mut vars) false
+          (mut regs) 0 (mut fp) 0 (mut remaining) 0]
       (when (and direct (not (valid-symbol? m id))) (return-from :check "undefined callee symbol"))
       (when (or (< id -1) (< count 0)
                 (and (not direct) (!= (view/ty f (view/operand f v 0)) op/T-I64)))
         (return-from :check "expected an indirect callee address"))
-      (when (!= (& (view/imm2 f v) (primitive/inot 24)) 0)
+      (when (!= (& (view/imm2 f v) (primitive/inot (if tail 88 24))) 0)
         (return-from :check "call uses a machine-specific action or exception registers"))
       (when (or (> (+ v results) (view/value-count f)) (!= (= results 0) (= (view/ty f v) op/T-VOID)))
         (return-from :check "invalid call result range"))
       (let [callee (if direct (mod/symbol m (mod/target-id m id)) s)
             sig (.signature callee) args (.params sig) returns (.results sig)
             own (.results (.signature s)) abi (mod/call-abi m s v)
-            bad (convention-error t (.convention abi))]
+            bad (convention-error t (.convention abi)) shared (= (.convention abi) "PreserveNone")]
         (when (!= bad "") (return-from :check bad))
+        (when (and (.returns-twice abi) (target/wasm? (.arch t)))
+          (return-from :check "WebAssembly cannot resume a returned call"))
+        (when (and (.variadic abi) (!= (convention (.convention abi)) "C"))
+          (return-from :check "variadic calls require the C calling convention"))
         (when direct
           (unless (= (.kind callee) mod/FUNCTION) (return-from :check "call target is data"))
           (when (or (!= results (len returns)) (< count (len args))
                     (and (not (.variadic sig)) (!= count (len args))))
             (return-from :check "call arity differs from the declaration"))
           (unless (and (= (.result-flags abi) (.result-flags sig))
-                       (= (.convention abi) (.convention sig))
+                       (= (convention (.convention abi)) (convention (.convention sig)))
                        (= (.variadic abi) (.variadic sig)))
             (return-from :check "call ABI differs from the declaration")))
         (when (and tail (!= results (len own))) (return-from :check "tail call result count differs from the caller"))
@@ -231,8 +324,21 @@
         (for [k (range 0 count)]
           (let [i (+ first k) ty (view/ty f (view/operand f v i)) flags (view/operand-flags f v i)
                 variadic (!= (& flags cir/AF-VARIADIC) 0)
+                following (if (mod/byval? flags) 0 (& (>> flags 16) 255))
                 bad (abi-error t ty flags false)]
             (when (!= bad "") (return-from :check bad))
+            (when shared
+              (unless (shared-parameter? ty flags) (return-from :check "PreserveNone needs scalar register arguments"))
+              (if (= ty op/T-I64) (set! regs (+ regs 1)) (set! fp (+ fp 1))))
+            (when (and (!= (& flags cir/AF-SRET) 0) (or (!= k 0) (!= results 0) variadic))
+              (return-from :check "sret must be first and replace the returned value"))
+            (when (and variadic (= ty op/T-REF))
+              (return-from :check "externref cannot be passed in a variadic memory area"))
+            (when (and (> remaining 0) (or (!= following (- remaining 1)) (!= vars variadic)))
+              (return-from :check "inconsistent aggregate argument group"))
+            (when (and (or (> remaining 0) (> following 0)) (or (mod/address? flags) (< (mod/width flags) 8)))
+              (return-from :check "aggregate parameters require full-width pieces"))
+            (set! remaining following)
             (when (and vars (not variadic)) (return-from :check "fixed argument follows a variadic one"))
             (when variadic (set! vars true))
             (when (and direct (!= variadic (>= k (len args))))
@@ -241,16 +347,15 @@
               (let [p (get args k)]
                 (unless (and (= ty (.ty p)) (same-abi? flags (.flags p)))
                   (return-from :check "call argument type or ABI differs from the declaration"))))
-            (when (and (not (mod/byval? flags)) (>= (+ k (& (>> flags 16) 255)) count))
+            (when (>= (+ k following) count)
               (return-from :check "aggregate extends past the last argument"))))
+        (for [k (.nonnull abi)]
+          (unless (and (contains-id? count k) (mod/address? (view/operand-flags f v (+ first k))))
+            (return-from :check "nonnull references a missing or non-pointer argument")))
+        (when shared
+          (let [problem (shared-limit t regs fp)] (when (!= problem "") (return-from :check problem))))
         (when (and tail (not (.tail-hint abi)))
-          (when (or vars (.variadic abi) (.returns-twice f))
-            (return-from :check "cannot transfer the frame in a variadic or returns-twice tail call"))
-          (when (!= (.result-flags abi) (.result-flags (.signature s)))
-            (return-from :check "tail call result ABI differs from the caller"))
-          (when (and (target/wasm? (.arch t))
-                     (not (target/enabled? (.features (.options t)) "tail-call" (= (.backend t) "wasm"))))
-            (return-from :check "an explicit WebAssembly tail call requires +tail-call")))
+          (let [problem (tail-error t s v first abi)] (when (!= problem "") (return-from :check problem))))
         (result-limit t words floats results)))))
 
 (defn memory-error [(ty i64) (bytes i64) (signed bool)] (-> String)
@@ -268,7 +373,7 @@
           (cond (not (valid-symbol? m x)) "unknown symbol reference"
                 (and (= op op/TLSADDR) (not (.tls (mod/symbol m x)))) "TLSADDR requires thread-local data"
                 (and (= op op/SYM) (.tls (mod/symbol m x))) "use TLSADDR for thread-local storage"
-                (and (= (.backend (.target m)) "wasm") (!= y 0)
+                (and (target/wasm? (.arch (.target m))) (!= y 0)
                      (= (.kind (mod/symbol m (mod/target-id m x))) mod/FUNCTION))
                   "a Wasm function table index has no byte addend"
                 :else "")
@@ -353,6 +458,25 @@
 
 (defn edge [(from i64) (to i64)] (-> i64) (| (<< from 32) to))
 
+(defn metadata-error [(m (ptr Module)) (s (ptr Symbol))] (-> String)
+  (block :check
+    (let [f (.body s) n (view/value-count f)]
+      (for [v (.calls s)]
+        (unless (and (contains-id? n v) (or (= (view/op f v) op/CALL) (= (view/op f v) op/TAILCALL)))
+          (return-from :check "call annotation requires a call value"))
+        (match (get (.calls s) v)
+          (Some [site]
+            (when (or (= (cast i64 site) 0) (< (.result-flags site) -1))
+              (return-from :check "invalid call annotation")))
+          (None [] (do))))
+      (for [v (.nonnull s)]
+        (unless (and (contains-id? n v) (= (view/ty f v) op/T-I64)
+                     (or (and (= (view/op f v) op/LOAD) (= (view/imm2 f v) (.pointer-bytes (.target m))))
+                         (and (= (view/op f v) op/ARG) (contains-id? (view/arg-count f) (view/imm f v))
+                              (mod/address? (view/arg-flags f (view/imm f v))))))
+          (return-from :check "nonnull needs a pointer argument or a pointer-width load")))
+      "")))
+
 ;;; OWNER is block + 1, -1 for globally available values, 0 for an
 ;;; unplaced instruction. POS is the instruction index + 1 (zero for phi).
 (defn body-error [(a (dyn Allocator)) (m (ptr Module)) (s (ptr Symbol))] (-> String)
@@ -368,6 +492,7 @@
                      (= (len (.arg-sret f)) (len params)) (= (len (.operands f)) (len (.argflags f)))
                      (= (len (.locs f)) n))
           (return-from :check "inconsistent CIR column lengths"))
+        (let [bad (metadata-error m s)] (when (!= bad "") (return-from :check bad)))
         (extend-zeroed! (mut owner) n)
         (extend-zeroed! (mut pos) n)
         (extend-zeroed! (mut used) (len (.insts f)))
@@ -481,8 +606,19 @@
       (defer (scratch/close! work))
       (when (!= issue "") (return-from :check issue))
       (unless (and (= (.backend t) (target/backend-for (.options t)))
-                   (or (= (.pointer-bytes t) 4) (= (.pointer-bytes t) 8)))
+                   (= (.arch t) (target/arch-of (.triple (.options t))))
+                   (= (.abi t) (target/abi-for (.triple (.options t))))
+                   (or (= (.pointer-bytes t) 4) (= (.pointer-bytes t) 8))
+                   (alignment? (.pointer-align t)))
         (return-from :check "unresolved backend or unsupported pointer representation"))
+      (let [known (target/describe (.options t) (.layout t) (.llvm-major t))]
+        (when (or (!= (.pointer-bytes t) (.pointer-bytes known))
+                  (!= (.pointer-align t) (.pointer-align known))
+                  (!= (.little-endian t) (.little-endian known))
+                  (not (or (starts-with? (.layout t) "e") (starts-with? (.layout t) "E")))
+                  (and (!= (.backend t) "llvm") (!= (.layout t) (target/built-in-layout (.arch t))))
+                  (and (= (.backend t) "llvm") (< (.llvm-major t) 21)))
+          (return-from :check "target layout or LLVM version differs from the resolved target")))
       (for [s (.symbols m)]
         (let [bad (symbol-error m s)]
           (when (!= bad "") (return-from :check (format a "{}: {}" (.name s) bad)))))
