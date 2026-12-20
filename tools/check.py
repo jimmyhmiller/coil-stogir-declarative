@@ -277,7 +277,7 @@ def check_cir_text(coil: str, work: Path, direct: str, optimized: str) -> None:
     flat = "fn @f(%a: i64) -> i64 {\ne:\n    %v = test-weighted %a, 2 [scale=4, mode=second]\n    ret %v\n}\n"
     convert("--check", text=flat, error="unknown CIR operation")
     with (project / "cir" / "cir.ops").open("a") as ops:
-        ops.write("\nop TEST-WEIGHTED 240 (a:I64, b:a) : a imm scale range(1,16) "
+        ops.write("\nop TEST-WEIGHTED 240 (a:I64, b:a from const) : a imm scale range(1,16) "
                   "imm2 mode enum TEST(first, second) = a + b * scale + mode\n")
     build()
     sexp = convert("--to", "scir", text=flat)
@@ -286,6 +286,7 @@ def check_cir_text(coil: str, work: Path, direct: str, optimized: str) -> None:
     convert("--check", text=flat.replace("scale=4", "scale=17"), error="between 1 and 16")
     convert("--check", text=sexp.replace("mode second", "mode third"), error="unknown mode")
     convert("--check", text=flat.replace("a: i64", "a: f32"), error="does not accept f32")
+    convert("--check", text=flat.replace("%a, 2", "%a, %a"), error="must come from a const")
     print("ok   CIR text: canonical fixtures, diagnostics and a new operation defined only in cir.ops")
 
 

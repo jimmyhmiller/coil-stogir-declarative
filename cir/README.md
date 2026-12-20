@@ -192,6 +192,8 @@ op LOAD 80 (p:I64) yields I64|I128|F32|F64|V128 imm offset imm2 shape pack(bytes
 ```
 
 An operand may name allowed types or the type of an earlier operand.
+`call:I64 from call` means an `i64` defined by a call instruction. For
+`caught`, this selects the first result of the call.
 `: a` uses the type of operand `a` for the result. A list such as
 `: I64|I128` defaults to the first type. `yields F32|F64` requires an
 explicit result type. `range` and `power` have inclusive bounds.
