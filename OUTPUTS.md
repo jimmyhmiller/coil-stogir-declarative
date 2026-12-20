@@ -348,9 +348,11 @@ In private memory, passing a pointer twice can expose identical loads
 inside the same expanded basic block. Reuse requires the same address
 local, extension, offset, type and load width, with no intervening store,
 call or volatile access. A read-only aggregate parameter can use the
-original bytes when its
-address never escapes and every access is within the copy. The full
-source range must remain readable. An expanded function can build a
+original bytes when its address never escapes and every access is within
+the copy. A load reaching the last byte in straight-line code, including
+a nested expansion, checks the full source range via a nonwrapping
+Wasm memory offset. Other copies retain a separate range check. Ordinary
+pointer arithmetic still wraps at the address width. An expanded function can build a
 private record of up to eight words in locals when each read sees a
 fully initialized field within one word. Volatile access, observable
 addresses and reads spanning words retain memory storage. Object

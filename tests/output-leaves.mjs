@@ -92,6 +92,14 @@ for (const path of paths) {
         assert.deepEqual(bytes.subarray(at), original, path);
         assert.equal(e.__stack_pointer.value, sp, path);
     }
+    const last = 0x83f7128d13015542n;
+    bytes[at + 4] = 0;
+    new DataView(bytes.buffer).setBigUint64(at + 5, last, true);
+    assert.equal(e.pass_last_13(p), BigInt.asIntN(64, last), path);
+    assert.equal(e.pass_last_14(addr(at - 1)), BigInt.asIntN(64, last << 8n), path);
+    assert.equal(e.final_field_0(p), BigInt.asIntN(64, last), path);
+    assert.equal(e.final_field_1(p), BigInt.asIntN(64, 2n * last), path);
+    assert.equal(e.final_field_2(p), last >> 40n, path);
     const q = addr(at - 16);
     bytes[at] = 10;
     bytes[at - 16] = 50;
@@ -114,6 +122,13 @@ for (const path of paths) {
     // LLVM byval requires a complete source object. The direct emitter
     // additionally checks its full range, even for omitted copies.
     if (llvm) continue;
+    assert.throws(() => e.pass_last_13(addr(-1)), WebAssembly.RuntimeError);
+    assert.throws(() => e.pass_last_14(p), WebAssembly.RuntimeError);
+    for (let i = 0; i < 3; i++) {
+        const field = e["final_field_" + i];
+        assert.throws(() => field(addr(at + 1)), WebAssembly.RuntimeError);
+        assert.throws(() => field(addr(-1)), WebAssembly.RuntimeError);
+    }
     assert.throws(() => e.alternate(1n, p, addr(at + 1), p), WebAssembly.RuntimeError);
     // The load only consumes bytes 1..3 but the byval source is 13 bytes.
     assert.throws(() => e.read_field(addr(at + 1), 0n), WebAssembly.RuntimeError);
