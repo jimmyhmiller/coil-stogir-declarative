@@ -15,6 +15,7 @@ fn loop_with_back_edge() -> cir::Result<()> {
     f.at(head)?;
     let more = f.icmp(Icmp::Sle, i, n)?;
     f.condbr(more, body, done)?;
+    f.branch_profile(u64::MAX, 90, 10, 2, 1000)?;
     f.at(body)?;
     let next = f.add_with(i, one, AddOptions { fits: 32 })?;
     let total = f.add(sum, i)?;
@@ -24,6 +25,7 @@ fn loop_with_back_edge() -> cir::Result<()> {
     let function = f.finish()?;
     let text = function.to_cir();
     assert!(text.contains("br b1(1, 0)"));
+    assert!(text.contains("profile=(0xffffffffffffffff, 0x5a, 0xa, 0x2, 0x3e8)"));
     assert_eq!(text.matches("fits=32").count(), 1);
     assert!(function.to_scir().contains(":predicate sle"));
     let object = function.compile()?;

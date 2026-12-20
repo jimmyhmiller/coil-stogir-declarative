@@ -138,6 +138,17 @@ For more examples see the [C tests](../tests/cir-clients.c) and
 [Rust tests](rust/tests/builder.rs). They include loops, switches,
 several results, indirect calls and debugger metadata.
 
+## Branch measurements
+
+Immediately after `cir_condbr` or `f.condbr(...)?`, call
+`cir_branch_profile(f, site, yes, no, misses, samples)` in C or
+`f.branch_profile(site, yes, no, misses, samples)?` in Rust. Supply
+a nonzero site ID for the matching code and true and false edge
+counts. Supply hardware branch misses with their sample count only
+if measured. Zeroes for both members of either pair omit it.
+See [CIR branch profiles](../cir/README.md#branch-profiles) for the
+counter and validity requirements.
+
 ## Memory certificates
 
 After an ordinary load or store call
