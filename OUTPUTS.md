@@ -290,8 +290,11 @@ small scalar functions. The budget includes nested callees, with a depth
 limit of three at O2 and four at O3. O3 also accepts larger bodies. In private memory,
 a read-only aggregate parameter can use the original bytes when its
 address never escapes and every access is within the copy. The full
-source range must remain readable. Object emission preserves calls to
-replaceable definitions.
+source range must remain readable. An expanded function can build a
+private record of up to eight words in locals when each read sees a
+fully initialized field within one word. Volatile access, observable
+addresses and reads spanning words retain memory storage. Object
+emission preserves calls to replaceable definitions.
 
 The emitter structures reducible loops and forward branches directly.
 A direct self tail call can reuse its frame as a loop when its arguments
