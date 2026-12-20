@@ -7,6 +7,9 @@ const addr = arch === "wasm64" ? BigInt : Number;
 for (const path of paths) {
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path));
     assert.equal(e.interposed(100n), path === paths[0] ? 107n : 1n, path);
+    for (const x of [21n, -1n, 0n, 0x7fffffffffffffffn]) {
+        assert.equal(e.nested_pair(x, -13n), BigInt.asIntN(64, x * x - 169n), path);
+    }
     const bytes = new Uint8Array(e.memory.buffer);
     const at = bytes.length - 13;
     const p = addr(at);

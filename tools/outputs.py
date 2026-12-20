@@ -366,7 +366,7 @@ def leaves():
             linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all", "replace.o")
             node("leaves", arch, "leaves.wasm", "leaves-linked.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
-            for name in ("read", "twice"):
+            for name in ("read", "twice", "offsets", "product", "difference"):
                 require((f"call ${name}" in wat) == (level < 2), f"{name} expansion missed O{level}")
             require("call $write" in wat and "call $compare" in wat, "byval storage lost its identity")
             require("call $alternate" not in wat and "call $modify" in wat and "call $identity" in wat,
