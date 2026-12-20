@@ -91,6 +91,20 @@ for (const path of paths) {
     assert.equal(e.final_field_0(p), BigInt.asIntN(64, last), path);
     assert.equal(e.final_field_1(p), BigInt.asIntN(64, 2n * last), path);
     assert.equal(e.final_field_2(p), last >> 40n, path);
+    for (const n of [0, 1, 127, 255]) {
+        for (const snapshot of [false, true]) {
+            bytes[at] = n;
+            const next = (n + 1) & 255;
+            const invoke = snapshot ? e.snapshot_then_write : e.write_then_read;
+            assert.equal(invoke(p), BigInt(n + next + (snapshot ? n : 0)), path);
+            assert.equal(bytes[at], next, path);
+        }
+    }
+    for (const [k, call] of [e.discard_word, e.discard_wide].entries()) {
+        const x = 0xff1199679812n + BigInt(k);
+        assert.equal(call(p, x), x, path);
+        assert.equal(new DataView(bytes.buffer).getBigInt64(at, true), x, path);
+    }
     const q = addr(at - 16);
     bytes[at] = 10;
     bytes[at - 16] = 50;
@@ -103,6 +117,11 @@ for (const path of paths) {
     // LLVM byval requires a complete source object. The direct emitter
     // additionally checks its full range, even for omitted copies.
     if (llvm) continue;
+    assert.equal(e.discard_guard(p, addr(end), -1n), -1n);
+    assert.throws(() => e.discard_guard(p, addr(end), 1n), WebAssembly.RuntimeError);
+    bytes[end - 1] = 42;
+    assert.throws(() => e.snapshot_then_write(addr(end - 1)), WebAssembly.RuntimeError);
+    assert.equal(bytes[end - 1], 42, path);
     assert.throws(() => e.pass_last_13(addr(-1)), WebAssembly.RuntimeError);
     assert.throws(() => e.pass_last_14(p), WebAssembly.RuntimeError);
     for (let i = 0; i < 3; i++) {

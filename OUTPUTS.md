@@ -332,7 +332,13 @@ small scalar functions. The budget includes nested callees, with a depth
 limit of three at O2 and four at O3. O3 also accepts larger bodies.
 An expanded scalar function can make a conditional choice between two
 values supplied to a common return block. A typed Wasm `if` evaluates
-only the chosen arm, including any potentially trapping loads.
+only the chosen arm, including any potentially trapping loads. A call
+with an unused result still executes its stores and trapping operations.
+A discarded physical result consumes all its Wasm values, including both
+halves of an i128. Expansion can omit the return conversion altogether.
+
+An expansion can write ordinary memory. Any such store, even in a nested
+call, keeps an enclosing by-value copy intact in case the addresses alias.
 In private memory, passing a pointer twice can expose identical loads
 inside the same expanded basic block. Reuse requires the same address
 local, extension, offset, type and load width, with no intervening store,
@@ -341,8 +347,8 @@ original bytes when its address never escapes and every access is within
 the copy. A load reaching the last byte in straight-line code, including
 a nested expansion, checks the full source range via a nonwrapping
 Wasm memory offset. Other copies retain a separate range check. Ordinary
-pointer arithmetic still wraps at the address width. An expanded function can build a
-private record of up to eight words in locals when each read sees a
+pointer arithmetic still wraps at the address width. An expanded function
+can build a private record of up to eight words in locals when each read sees a
 fully initialized field within one word. Volatile access, observable
 addresses and reads spanning words retain memory storage. Object
 emission preserves calls to replaceable definitions.

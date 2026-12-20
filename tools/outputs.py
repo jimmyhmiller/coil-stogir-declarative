@@ -425,6 +425,9 @@ def leaves():
                         body = module.split("  (func $" + prefix + "_load ", 1)[1].split("\n  )", 1)[0]
                         expected = 1 if private and prefix == "same" else 2
                         require(body.count("i64.load8") == expected, f"{prefix} redundant load eligibility")
+                discarded = wat.split("  (func $discard_word ", 1)[1].split("\n  )", 1)[0]
+                require("i64.store" in discarded and "call " not in discarded and "const 257" not in discarded,
+                        "discarded inline result should only retain effects")
                 last = wat.split("  (func $final_field_0 ", 1)[1].split("\n  )", 1)[0]
                 require("i64.load offset=5" in last and "load8" not in last and "call " not in last,
                         "last field load should check the full byval range")
@@ -442,9 +445,11 @@ def leaves():
                     require(f"if (result {ty})" in body, f"missing conditional expansion {mode} O{level}")
                 else:
                     require(f"call $choose_{mode}" in body, f"unexpected conditional expansion {mode} O{level}")
-            for name in ("read", "twice", "offsets", "product", "difference", "assemble"):
+            require("call $snapshot\n" in wat, "lost a byval snapshot across a nested store")
+            require(("call $relay" in wat) == (level < 3), f"nested store expansion budget at O{level}")
+            for name in ("read", "twice", "offsets", "product", "difference", "assemble", "bump_byte"):
                 require((f"call ${name}" in wat) == (level < 2), f"{name} expansion missed O{level}")
-            require("call $write" in wat and "call $compare" in wat, "byval storage lost its identity")
+            require("call $write\n" in wat and "call $compare\n" in wat, "byval storage lost its identity")
             require("call $straddle" in wat and "call $volatile_record" in wat,
                     "invalid word forwarding for a straddling read or volatile store")
             require("call $alternate" not in wat and "call $modify" in wat and "call $identity" in wat,
