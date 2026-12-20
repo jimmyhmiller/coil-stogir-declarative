@@ -308,6 +308,24 @@ def wasm_system(arch, level):
     ok(f"{arch} O{level} private and shared atomics, imported memory and four workers")
 
 
+def recursion():
+    for arch in ("wasm32", "wasm64"):
+        for level in LEVELS:
+            for feature in ("+tail-call", "-tail-call"):
+                client("recur", arch, "wasm", level, "wasm", "recur.wasm", feature)
+                client("recur", arch, "wasm", level, "object", "recur.o", feature)
+                linked(arch, "recur.o", "recur-linked.wasm", "--export-all", "--export=__stack_pointer")
+                for path in ("recur.wasm", "recur-linked.wasm"):
+                    if feature.startswith("-"):
+                        validate(path, "--features=-tail-call")
+                    if level or feature.startswith("-"):
+                        wat = run("wasm-tools", "print", path)
+                        require("br_table" in wat and "call $rotate" not in wat and "call $restart" not in wat,
+                                "self tail call missed loop or dispatcher lowering")
+                node("recursion", "recur.wasm", "recur-linked.wasm")
+        ok(f"{arch} tail recursion, parallel and narrow assignments with and without tail calls")
+
+
 def leaves():
     Path("replace.c").write_text("long long replaceable(long long x) { return x - 99; }\n")
     for arch in ("wasm32", "wasm64"):
@@ -514,6 +532,7 @@ def main():
                 for level in LEVELS:
                     wasm_system(arch, level)
             words()
+            recursion()
             leaves()
             transfers()
             optimization()

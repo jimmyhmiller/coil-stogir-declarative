@@ -283,9 +283,15 @@ small scalar functions. O3 accepts larger bodies. In private memory,
 a read-only aggregate parameter can use the original bytes when its
 address never escapes and every access is within the copy. The full
 source range must remain readable. Object emission preserves calls to
-replaceable definitions. The emitter structures reducible loops and forward branches
-directly. Multiple-entry loops use a dispatcher. Switches use jump tables
-or comparisons. Edge values are read before any destination local changes.
+replaceable definitions.
+
+The emitter structures reducible loops and forward branches directly.
+A direct self tail call can reuse its frame as a loop when its arguments
+require no new area and the frame stays private and fixed. This also
+works for a self-call hint with the tail-call feature disabled. Other
+hints on such hosts can still use a physical call and return.
+Multiple-entry loops use a dispatcher. Switches use jump tables or
+comparisons. Edge values are read before any destination local changes.
 [Arithmetic helpers](targets/wasm/math.wat) implement wide division and
 single-rounding fused multiply-add inside the module.
 
