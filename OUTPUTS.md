@@ -98,7 +98,10 @@ the external C width separately with the ABI flags below.
 Use `.pointer-bytes`, `.pointer-align`, `.little-endian`, `.layout`,
 `.arch` and `.abi` to choose offsets and ABI pieces. `.options` retains
 the request, `.backend` names the selected writer and `.llvm-major` is zero
-on the two in-process non-LLVM routes.
+on the two in-process non-LLVM routes. `target/os-of` classifies the OS
+field of both `arch-vendor-os-env` and short `arch-os-env` triples. For
+example `aarch64-w64-mingw32` uses `winarm64` and `aarch64-apple-linux-gnu`
+uses `aapcs64`. A vendor by itself does not select a calling convention.
 
 | Requested backend | Targets and selection | Output |
 | --- | --- | --- |
