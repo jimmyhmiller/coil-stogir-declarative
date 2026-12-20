@@ -8,6 +8,11 @@ Stogir can select the native object writer, use an optional LLVM toolchain
 for other triples or write WebAssembly modules and linkable objects directly.
 The existing single-function native and JIT APIs still work without LLVM.
 
+[Project optimization rules](APPLICATION_RULES.md) let an application adjust
+native compiler decisions without rebuilding the compiler. Start with
+[a profile-free SQLite policy](policies/sqlite-index.rules) or edit the
+[standard profile-guided policy](policies/standard-pgo.rules).
+
 ## How it compares with LLVM
 
 | Compared with LLVM | AArch64 macOS | x86-64 Linux |
