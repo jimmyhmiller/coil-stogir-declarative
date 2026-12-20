@@ -11,7 +11,8 @@ let llvm = false;
 for (const path of paths) {
     if (path === "--llvm") { llvm = true; continue; }
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path), { env });
-    // With stack-first linking the stack can occupy the entire initial memory.
+    // A stack-first link can reserve the entire initial memory. Grow once
+    // so the test data stays outside the stack and end stays out of bounds.
     e.memory.grow(addr(1));
     const end = e.memory.buffer.byteLength;
     new Uint8Array(e.memory.buffer).set([128, 41, 96], end-3);
@@ -70,13 +71,9 @@ for (const path of paths) {
             assert.equal(e.crossing(x, y), cross, path);
         }
     }
-    // With a stack-first link the initial memory can end at the top of
-    // the stack. Keep the source at the very end of a fresh page so it
-    // cannot overlap the caller's outgoing argument area.
     const sp = e.__stack_pointer.value;
-    e.memory.grow(addr(1));
     const bytes = new Uint8Array(e.memory.buffer);
-    const at = bytes.length - 13;
+    const at = end - 13;
     const p = addr(at);
     for (const value of [0, 0x7ff0, 0x8020, 0x138842, 0xffffff]) {
         bytes.set([value, value >> 8, value >> 16], at + 1);
