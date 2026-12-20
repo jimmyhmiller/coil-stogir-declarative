@@ -55,7 +55,8 @@ def rust_abi(header: str) -> str:
                 decl = re.fullmatch(r"\s*(.+[ *])(\w+);", member)
                 if not decl:
                     raise ValueError(f"unsupported C member {member}")
-                result.append(f"    pub(super) {decl[2]}: {ty(decl[1])},")
+                visibility = "pub" if name == "CirTargetSettings" else "pub(super)"
+                result.append(f"    {visibility} {decl[2]}: {ty(decl[1])},")
             result.append("}")
         elif m := re.fullmatch(r"(.+[ *])(cir_raw_\w+)\((.*)\);", line):
             args = [] if m[3] in ("", "void") else m[3].split(",")
@@ -278,6 +279,8 @@ def generate(schema: dict, abi: str, dest: Path) -> None:
             raise ValueError(f"{op['name']} needs a variadic builder")
         operation(c, rust, op, types)
     c.append((HERE / "c" / "api.h").read_text())
+    if "cir_raw_compile_for(" in abi:
+        c.append((HERE / "c" / "targets.h").read_text())
     (dest / "cir.h").write_text("\n".join(c))
     (dest / "abi.rs").write_text(rust_abi(abi))
     (dest / "ops.rs").write_text("\n".join(rust))

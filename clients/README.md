@@ -154,13 +154,99 @@ several results, indirect calls and debugger metadata.
   exposes the same data as `to_cir()`, `to_scir()` and `compile()?`.
   Keep each builder and its function on one thread.
 
-Compilation uses the direct backend and emits one host object per function.
+The default build uses the direct backend and emits one host object per function.
 The object writer supports arm64 Mach-O on macOS and AArch64 or x86-64 ELF
 on Linux. Link external symbols separately. Use trusted CIR and follow the
 target ABI, including register flags and instruction-specific promises.
 The checker validates the CIR structure. The target may still reject it.
 The object API reports unsupported `shimcall`, `tlsaddr` and coverage
 instrumentation. These functions can still be built and printed.
+
+## Choose a target
+
+Build the C library with `python3 clients/build.py --targets` or enable
+the Rust crate's `targets` feature. This adds the same target resolver,
+verifier and module writers used by [Coil clients](../adapter/output.coil).
+The original host-object calls keep their behavior in either build.
+
+Resolve before choosing pointer widths, offsets or ABI flags. A target
+owns its options and exposes the selected backend, architecture, ABI,
+data layout, pointer size and alignment in bytes, byte order and LLVM
+major version when applicable. For example, given a finished function
+`fn` and a destination file `file`, a C caller can write a Wasm module
+without a linker.
+
+```c
+bool write_wasm(CirFunction *fn, FILE *file, CirError *err) {
+    CirTargetOptions options = cir_target_options("wasm32-unknown-unknown");
+    options.output = "wasm";
+    options.settings.level = 2;
+    CirTarget *target = cir_resolve(options, err);
+    if (!target) return false;
+    CirArtifact *module = cir_compile_for(fn, target, err);
+    cir_target_free(target);
+    if (!module) return false;
+    size_t n = cir_artifact_size(module);
+    bool ok = fwrite(cir_artifact_data(module), 1, n, file) == n;
+    cir_artifact_free(module);
+    return ok;
+}
+```
+
+Rust can compile several functions together. Here automatic selection
+uses LLVM for a 32-bit RISC-V object.
+
+```rust
+fn compile_rv32(functions: &[&cir::Function]) -> cir::Result<cir::Artifact> {
+    let mut options = cir::TargetOptions::new("riscv32-unknown-none-elf");
+    options.features = "+m";
+    options.settings.level = 2;
+    let target = options.resolve()?;
+    assert_eq!(target.pointer_bytes(), 4);
+    target.compile(functions)
+}
+```
+
+| Output | C option | Rust option | Automatic selection |
+| --- | --- | --- | --- |
+| Relocatable object (default) | `"object"` | `Output::Object` | Native for Apple arm64 and Linux x86-64, direct Wasm for wasm32 and wasm64, LLVM for other triples |
+| Standalone WebAssembly | `"wasm"` | `Output::Wasm` | Direct Wasm for wasm32 or wasm64 |
+| Verified LLVM IR | `"llvm-ir"` | `Output::LlvmIr` | LLVM |
+
+Set `backend` to `"native"`, `"wasm"` or `"llvm"` in C or use
+`Backend::Native`, `Backend::Wasm` or `Backend::Llvm` in Rust to force
+a route. Unsupported combinations and failed compiles return a diagnostic.
+A selected LLVM route uses LLVM 21 or newer. Put matching `opt` and `llc`
+on `PATH` or set `llvm_bin` to their directory. To use LLVM for Wasm,
+request an object and link it with `wasm-ld`. Neither direct backend
+needs LLVM.
+
+Initialize options with the constructors above. `level` accepts 0 through 3.
+The other settings control the LLVM subprocess timeout, Wasm stack, memory,
+table and exports. Set `single_thread` only if memory is private to one
+thread. [The option definitions](../adapter/output-target.coil) specify
+units and defaults.
+
+- In C, `cir_target_info(target)` returns a description whose strings borrow
+  the target. `cir_compile_many(target, functions, count, err)` accepts an
+  array of finished functions. In Rust, use `function.compile_for(&target)`
+  for a single function or `target.compile(&[&f, &g])` for several.
+- Each definition has global linkage. A call can reference another definition
+  by name in any order. The first direct call supplies the signature of an
+  imported function. Other uses must agree. A symbol referenced only as an
+  address is external data. Use the [module API](../adapter/module.coil)
+  for explicit declarations, data definitions, aliases and custom linkage.
+  Pinned register calls and host coverage instrumentation need a separate
+  machine-specific adapter.
+- Compilation borrows the inputs. Both the target and the functions can be
+  reused after an error. Result bytes live until `cir_artifact_free` or Rust
+  `Artifact` drop, independently of both inputs. A Rust artifact implements
+  `AsRef<[u8]>` and dereferences to a byte slice.
+
+[The C test](../tests/cir-targets.c) and [the Rust test](rust/tests/targets.rs)
+show independent symbol tables, multi-function output and error handling.
+`python3 tools/check.py "$(command -v coil)" --clients --outputs` also links
+and executes their artifacts.
 
 ## Adding an operation
 

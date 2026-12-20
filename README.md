@@ -108,8 +108,10 @@ Set `DECLARATIVE_SHOW=cir:sum` or `DECLARATIVE_SHOW=scir:sum` when running
 a compiler built with this backend to inspect the function named `sum`.
 
 The [C and Rust clients](clients/README.md) build native CIR directly and
-emit text or a linkable object. Their operation builders are generated
-from the same [operation declarations](cir/cir.ops).
+emit text or a host object. The [target API](clients/README.md#choose-a-target)
+also compiles one or more functions to native or cross-target objects,
+verified LLVM IR and standalone WebAssembly. The operation builders
+are generated from the same [operation declarations](cir/cir.ops).
 
 ## The DSLs
 
@@ -158,7 +160,7 @@ python3 tools/check.py "$(which coil)"   # --count N: programs each fuzzer runs 
 
 Add `--clients` for the C and Rust clients, or `--clients-only` for their
 tests and the CIR text fixtures. The client checks use a C11 compiler
-and Cargo. CI runs the suite with `--clients`.
+and Cargo. CI runs both `--clients` and `--outputs`.
 
 Coil runs the same tests on the commit it pins with `scripts/tests/native-backend.py`. The other tools in [`tools/`](tools/) run from a Coil checkout.
 
