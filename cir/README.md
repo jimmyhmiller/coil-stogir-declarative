@@ -154,6 +154,9 @@ several results, an indirect call and a shim with inline code and a relocation.
 
 ## Using the library
 
+The [C and Rust clients](../clients/README.md) build the same native
+functions and can print them in either syntax.
+
 Import [`native-backend.cir-read`](../adapter/cir-read.coil),
 [`native-backend.cir-write`](../adapter/cir-write.coil) and
 [`native-backend.cir-forms`](../adapter/cir-forms.coil) as `read`, `write`
@@ -187,8 +190,8 @@ expands [cir.ops](cir.ops) into the native numeric definitions, interpreter
 and [text schema](schema.numbers) at compile time.
 
 ```text
-op ADD 10 (a:I64|I128, b:a) : a imm fits = a + b
-op LOAD 80 (p:I64) yields I64|I128|F32|F64|V128 imm offset imm2 shape pack(bytes:8 power(1,16), signed:1) aux kind role load = load(p + offset, bytes, signed)
+op ADD 10 (a:I64|I128, b:a) : a imm fits optional = a + b
+op LOAD 80 (p:I64) yields I64|I128|F32|F64|V128 imm offset optional imm2 shape pack(bytes:8 power(1,16), signed:1 optional) aux kind optional role load = load(p + offset, bytes, signed)
 ```
 
 An operand may name allowed types or the type of an earlier operand.
@@ -199,10 +202,12 @@ An operand may name allowed types or the type of an earlier operand.
 explicit result type. `range` and `power` have inclusive bounds.
 `enum` gives the labels in numeric order. `pack` lays out subfields
 from the low bit upward. Fields default to zero where that value is
-allowed. Calls, branches and result bindings express their structural
-fields directly in the syntax.
+allowed. Mark a field `optional` to place it in the generated clients'
+options structs with a zero default. Calls, branches and result bindings
+express their structural fields directly in the syntax.
 
-For a new ordinary operation, edit `cir.ops`. The reader, checker and both
-printers pick it up together. [The test runner](../tools/check.py) verifies
-this by adding an operation to a temporary copy and rebuilding. New target
-lowerings and new structural forms require their own implementation.
+For a new ordinary operation, edit `cir.ops`. The reader, checker, printers
+and generated C and Rust clients pick it up together. With `--clients`,
+[the test runner](../tools/check.py) verifies this by adding an operation
+to a temporary copy and rebuilding. New target lowerings and new structural
+forms require their own implementation.

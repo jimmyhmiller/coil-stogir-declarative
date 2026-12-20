@@ -99,12 +99,16 @@ out/cir --to cir tests/cir-text/abs.scir
 Set `DECLARATIVE_SHOW=cir:sum` or `DECLARATIVE_SHOW=scir:sum` when running
 a compiler built with this backend to inspect the function named `sum`.
 
+The [C and Rust clients](clients/README.md) build native CIR directly and
+emit text or a linkable object. Their operation builders are generated
+from the same [operation declarations](cir/cir.ops).
+
 ## The DSLs
 
 | File | What you describe |
 | --- | --- |
 | [`.ir`](backend/nodes.ir) | Graph node types, operands, results, and semantics. The node definitions give the optimizer and rule tests a shared definition of what an operation means. |
-| [`.ops`](cir/cir.ops) | CIR types, operations, operand and result constraints, named immediates and semantics. These declarations also drive the text reader, printer and reference interpreter. |
+| [`.ops`](cir/cir.ops) | CIR types, operations, operand and result constraints, named immediates and semantics. These declarations also drive the clients, text reader, printer and reference interpreter. |
 | [`.syntax`](cir/cir.syntax) | LangKit grammars for the flat and [S-expression](cir/scir.syntax) spellings of CIR. |
 | [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions. |
 | [`.flow`](backend/facts.flow) | Facts about values and how to derive them from inputs. Rewrite guards can use facts such as a value’s upper bound on bit width. |
@@ -143,6 +147,10 @@ Run the suite on AArch64 macOS, x86-64 Linux or AArch64 Linux with a Coil compil
 ```sh
 python3 tools/check.py "$(which coil)"   # --count N: programs each fuzzer runs (6000)
 ```
+
+Add `--clients` for the C and Rust clients, or `--clients-only` for their
+tests and the CIR text fixtures. The client checks use a C11 compiler
+and Cargo. CI runs the suite with `--clients`.
 
 Coil runs the same tests on the commit it pins with `scripts/tests/native-backend.py`. The other tools in [`tools/`](tools/) run from a Coil checkout.
 

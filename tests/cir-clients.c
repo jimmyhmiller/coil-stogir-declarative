@@ -1,0 +1,146 @@
+/* Public C API only. Each successful function also goes through the
+ * independent text tool and the host system linker in tools/check.py. */
+#include "cir.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static CirError error;
+static FILE *sexp;
+
+static void finish(CirBuilder *f, const char *path) {
+    CirFunction *fn = cir_finish(f, &error);
+    if (!fn) {
+        fprintf(stderr, "finish failed for %s: %s\n", path, error.message);
+        exit(1);
+    }
+    const char *text = cir_text(fn);
+    static int count;
+    if (count++) {
+        fputc('\n', stdout);
+        fputc('\n', sexp);
+    }
+    fputs(text, stdout);
+    fputs(cir_sexp(fn), sexp);
+    size_t n = 0;
+    const uint8_t *bytes = cir_object(fn, &n, &error);
+    if (!bytes) {
+        fprintf(stderr, "object failed for %s: %s\n", path, error.message);
+        exit(1);
+    }
+    assert(n > 0 && cir_object(fn, NULL, NULL) == bytes && cir_text(fn) == text);
+    FILE *file = fopen(path, "wb");
+    assert(file && fwrite(bytes, 1, n, file) == n && fclose(file) == 0);
+    cir_function_free(fn);
+}
+
+static void loop(void) {
+    CirBuilder *f = cir_begin("sum_to", CIR_I64, &error);
+    CirValue n = cir_arg(f, CIR_I64);
+    CirBlock head = cir_block(f), body = cir_block(f), done = cir_block(f);
+    CirValue i = cir_param(f, head, CIR_I64);
+    CirValue sum = cir_param(f, head, CIR_I64);
+    CirValue one = cir_iconst(f, 1), zero = cir_iconst(f, 0);
+    cir_br(f, CIR_EDGE(head, one, zero));
+    cir_at(f, head);
+    CirValue more = cir_icmp(f, CIR_ICMP_SLE, i, n);
+    cir_condbr(f, more, cir_to(body), cir_to(done));
+    cir_at(f, body);
+    CirValue next = cir_add_with(f, i, one, (CirAddOptions){.fits = 32});
+    CirValue total = cir_add(f, sum, i);
+    cir_br(f, CIR_EDGE(head, next, total));
+    cir_at(f, done);
+    cir_ret(f, sum);
+    finish(f, "sum.o");
+}
+
+static void dispatch(void) {
+    char name[] = "choose", helper[] = "bump";
+    CirBuilder *f = cir_begin(name, CIR_I64, &error);
+    CirSymbol bump = cir_symbol(f, helper);
+    name[0] = helper[0] = 'x';
+    assert(cir_symbol(f, "bump").raw == bump.raw);
+    CirValue x = cir_arg(f, CIR_I64);
+    CirValue neg = cir_neg(f, x), fortytwo = cir_iconst(f, 42);
+    CirBlock end = cir_block(f);
+    CirValue v = cir_param(f, end, CIR_I64);
+    CirEdge arms[] = {cir_case(0, CIR_EDGE(end, fortytwo)), cir_case(UINT64_MAX, CIR_EDGE(end, neg))};
+    cir_switch(f, x, CIR_EDGE(end, x), arms, 2);
+    cir_at(f, end);
+    CirValue y = cir_call(f, cir_direct(bump, &v, 1), CIR_I64);
+    cir_ret(f, y);
+    finish(f, "choose.o");
+}
+
+static void memory(void) {
+    CirBuilder *f = cir_begin("swap_byte", CIR_I64, &error);
+    CirValue p = cir_arg(f, CIR_I64), value = cir_arg(f, CIR_I64);
+    CirValue old = cir_load_with(f, CIR_I64, p, 1, (CirLoadOptions){
+        .offset = 1, .is_signed = true, .is_volatile = true, .kind = 2});
+    cir_store_with(f, p, value, 1, (CirStoreOptions){.offset = 1, .shown = true});
+    cir_ret(f, old);
+    finish(f, "swap.o");
+}
+
+static void invalid(CirBuilder *f, const char *why) {
+    assert(!cir_finish(f, &error));
+    if (!strstr(error.message, why)) {
+        fprintf(stderr, "expected '%s' in '%s'\n", why, error.message);
+        exit(1);
+    }
+}
+
+static void errors(void) {
+    assert(!cir_begin("", CIR_I64, &error) && strstr(error.message, "nonempty"));
+    assert(!cir_begin("invalid", -7, &error) && strstr(error.message, "type"));
+    assert(!cir_begin_many("invalid", NULL, 1, NULL));
+    CirBuilder *f = cir_begin("invalid", CIR_VOID, &error);
+    assert(!error.message[0] && !cir_error(f));
+    CirValue a = cir_arg(f, CIR_I64);
+    CirValue b = cir_arg(f, CIR_F32);
+    cir_add(f, a, b);
+    assert(strstr(cir_error(f), "does not accept f32"));
+    cir_ret(f, a);
+    invalid(f, "does not accept f32");
+
+    f = cir_begin("foreign", CIR_I64, NULL);
+    cir_arg(f, CIR_I64);
+    cir_ret(f, a);
+    invalid(f, "another function");
+
+    f = cir_begin("missing", CIR_VOID, NULL);
+    CirBlock done = cir_block(f);
+    cir_param(f, done, CIR_I64);
+    cir_br(f, cir_to(done));
+    invalid(f, "expects 1 argument");
+
+    f = cir_begin("bad_list", CIR_VOID, NULL);
+    cir_ret_many(f, NULL, 1);
+    invalid(f, "invalid list");
+
+    f = cir_begin("late", CIR_VOID, NULL);
+    done = cir_block(f);
+    cir_br(f, cir_to(done));
+    cir_param(f, done, CIR_I64);
+    invalid(f, "declare block parameters");
+
+    for (int i = 0; i < 128; ++i) {
+        f = cir_begin("unfinished", CIR_VOID, NULL);
+        cir_arg(f, CIR_I64);
+        if (i % 2) cir_builder_free(f);
+        else invalid(f, "terminator");
+    }
+    cir_builder_free(NULL);
+    cir_function_free(NULL);
+}
+
+int main(void) {
+    errors();
+    sexp = fopen("client.scir", "w");
+    assert(sexp);
+    loop();
+    dispatch();
+    memory();
+    assert(fclose(sexp) == 0);
+    return 0;
+}

@@ -1,0 +1,444 @@
+;;; A native CIR builder behind the generated C and Rust clients. All inputs
+;;; are borrowed for one call. The finished function keeps the builder's
+;;; arena, including copies of names and any diagnostics, until release.
+(module native-backend.cir-ffi)
+(import "coil.alloc" :as alloc :use [Allocator box! malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.atomic" :as atomic)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.string" :as str)
+(import "native.cir" :as cir)
+(import "native.asm" :as asm)
+(import "native-backend.cir.ops" :as ops)
+(import "native-backend.cir.schema" :as schema)
+(import "native-backend.cir-forms" :as forms)
+(import "native-backend.cir-build" :as build)
+(import "native-backend.cir-graph" :as graph)
+(import "native-backend.cir-object" :as object)
+(import "native-backend.cir-write" :as write)
+
+(defstruct CirValue [(raw u64)])
+(defstruct CirBlock [(raw u64)])
+(defstruct CirSymbol [(raw u64)])
+(defstruct CirEdge [(target CirBlock) (args (ptr CirValue)) (count i64) (key u64)])
+
+(defstruct Definition [(value u32) (block i64)])
+(defstruct Use [(value u32) (from i64) (at i64)])
+(defstruct CirBuilder
+  [(arena (ptr ScratchArena)) (a (dyn Allocator)) (owner u64)
+   (f (ptr cir/Func)) (fun (ptr forms/Function)) (symbols forms/Symbols)
+   (flow graph/Flow) (operands (ArrayList u32)) (values (ArrayList Definition)) (uses (ArrayList Use))
+   (error (ptr i8)) (finished bool) (flat (ptr i8)) (sexp (ptr i8)) (object (ArrayList u8))])
+
+(defn fail! [(s (ptr CirBuilder)) (msg String)] (-> void)
+  (when (and (!= msg "") (= (p/cast u64 (.error s)) 0))
+    (set! (.error s) (str/to-cstr (.a s) msg))))
+
+(defn error-message [(s (ptr CirBuilder))] (-> (ptr i8)) (.error s))
+(defn failed? [(s (ptr CirBuilder))] (-> bool) (!= (p/cast u64 (.error s)) 0))
+
+(defn open? [(s (ptr CirBuilder))] (-> bool)
+  (when (.finished s) (fail! s "function is already finished"))
+  (not (failed? s)))
+
+(defn inserting? [(s (ptr CirBuilder))] (-> bool)
+  (when (and (open? s) (cir/terminated? (.f s))) (fail! s "instruction after a terminator"))
+  (not (failed? s)))
+
+(defn value-type? [(s (ptr CirBuilder)) (ty i64)] (-> bool)
+  (block :done
+    (for [t schema/TYPE-IDS]
+      (when (and (= t ty) (!= t ops/T-VOID)) (return-from :done true)))
+    (fail! s (str/format (.a s) "expected a non-void CIR value type, got {}" ty))
+    false))
+
+(defn valid-list? [(s (ptr CirBuilder)) (address u64) (count i64)] (-> bool)
+  (when (or (< count 0) (> count 4294967295) (and (> count 0) (= address 0)))
+    (fail! s "invalid list pointer or length"))
+  (not (failed? s)))
+
+;;; A serial number, independent of the allocator's reuse of addresses,
+;;; occupies the high word. Zero is never a handle. The low word indexes
+;;; only published values, so a void instruction cannot become an operand.
+(defn handle [(s (ptr CirBuilder)) (index i64)] (-> u64)
+  (| (.owner s) (cast u64 index)))
+
+(defn index-of [(s (ptr CirBuilder)) (raw u64) (count i64) (kind String)] (-> i64)
+  (let [i (cast i64 (cast u32 raw))]
+    (if (and (= (handle s i) raw) (< i count)) i
+        (do (fail! s (str/format (.a s) "invalid {} or {} from another function" kind kind)) -1))))
+
+(defn intern! [(s (ptr CirBuilder)) (name (ptr i8))] (-> CirSymbol)
+  (block :done
+    (unless (open? s) (return-from :done (zeroed CirSymbol)))
+    (when (or (= (p/cast u64 name) 0) (= (p/load name) 0))
+      (fail! s "expected a nonempty symbol name")
+      (return-from :done (zeroed CirSymbol)))
+    (let [input (slice::new (p/cast (ptr u8) name) (str/length-of-cstr name))]
+      (match (String::from-utf8 input)
+        (Err [_] (do (fail! s "expected a UTF-8 symbol name") (zeroed CirSymbol)))
+        (Ok [text]
+          (match (get (.ids (.symbols s)) text)
+            (Some [i] (CirSymbol :raw (handle s i)))
+            (None []
+              (let [owned (String::copy (.a s) input) i (.next (.symbols s))]
+                (insert! (mut (.ids (.symbols s))) owned i)
+                (insert! (mut (.names (.symbols s))) i owned)
+                (set! (.next (.symbols s)) (+ i 1))
+                (CirSymbol :raw (handle s i))))))))))
+
+(defn symbol-index [(s (ptr CirBuilder)) (raw u64)] (-> i64)
+  (index-of s raw (.next (.symbols s)) "symbol"))
+
+(defn block-index [(s (ptr CirBuilder)) (target CirBlock)] (-> i64)
+  (index-of s (.raw target) (len (.blocks (.flow s))) "block"))
+
+(defn new-block! [(s (ptr CirBuilder))] (-> CirBlock)
+  (if (not (open? s)) (zeroed CirBlock)
+      (let [b (cast i64 (cir/new-block! (.f s)))]
+        (graph/add-block! (mut (.flow s)) (.a s) b)
+        (CirBlock :raw (handle s b)))))
+
+(defn start [(schema-id u64) (name (ptr i8)) (results (ptr i64)) (count i64)] (-> (ptr CirBuilder))
+  (let [heap (malloc-allocator) arena (box! heap ScratchArena (zeroed ScratchArena))
+        _ (ScratchArena::init-with-capacity arena heap 8192)
+        a (allocator arena) f (box! a cir/Func (cir/Func::new))
+        serial (atomic/add (p/alloc-static i64 1) 1)
+        s (box! a CirBuilder (zeroed CirBuilder))]
+    (set! (.arena s) arena)
+    (set! (.a s) a)
+    (set! (.owner s) (<< (cast u64 serial) 32))
+    (set! (.f s) f)
+    (set! (.fun s) (box! a forms/Function (forms/function f a)))
+    (set! (.symbols s) (forms/symbols a))
+    (set! (.flow s) (graph/create a))
+    (set! (.operands s) (ArrayList::new [u32] a))
+    (set! (.values s) (ArrayList::new [Definition] a))
+    (set! (.object s) (ArrayList::new [u8] a))
+    (set! (.uses s) (ArrayList::new [Use] a))
+    (when (!= schema-id schema/SCHEMA-ID)
+      (fail! s "CIR schema mismatch, regenerate the client and library together"))
+    (when (> serial 4294967295) (fail! s "CIR builder identifiers exhausted"))
+    (intern! s name)
+    (match (get (.names (.symbols s)) 0)
+      (Some [text] (set! (.name f) text))
+      (None [] (do)))
+    (when (valid-list? s (p/cast u64 results) count)
+      (for [i (range 0 count)]
+        (let [ty (p/load (p/index results i))]
+          (unless (value-type? s ty) (break))
+          (push! (mut (.returns (.fun s))) ty))))
+    (unless (failed? s)
+      (new-block! s)
+      (cir/set-block! f 0))
+    s))
+
+(defn release! [(s (ptr CirBuilder))] (-> void)
+  (when (!= (p/cast u64 s) 0)
+    (let [arena (.arena s)]
+      (cir/func-free! (.f s))
+      (ScratchArena::close! arena)
+      (alloc/destroy (malloc-allocator) arena))))
+
+(defn define! [(s (ptr CirBuilder)) (v u32) (b i64)] (-> CirValue)
+  (let [id (len (.values s))]
+    (push! (mut (.values s)) (Definition :value v :block b))
+    (CirValue :raw (handle s id))))
+
+(defn current [(s (ptr CirBuilder))] (-> i64) (cast i64 (cir/cur-block (.f s))))
+
+(defn lookup! [(s (ptr CirBuilder)) (raw u64) (used bool)] (-> u32)
+  (let [i (index-of s raw (len (.values s)) "value")]
+    (if (< i 0) (cir/none)
+        (let [d (get (.values s) i) b (current s)]
+          (when (and used (>= (.block d) 0) (!= (.block d) b))
+            (push! (mut (.uses s)) (Use :value (.value d) :from (.block d) :at b)))
+          (.value d)))))
+
+(defn argument! [(s (ptr CirBuilder)) (ty i64) (flags u32) (sret bool)] (-> CirValue)
+  (when (and (open? s) (> (len (.insts (.f s))) 0))
+    (fail! s "declare arguments before the first instruction"))
+  (if (and (open? s) (value-type? s ty))
+      (define! s (cir/arg-flagged! (.f s) ty sret flags) -1)
+      (zeroed CirValue)))
+
+(defn parameter! [(s (ptr CirBuilder)) (target CirBlock) (ty i64)] (-> CirValue)
+  (block :done
+    (unless (and (open? s) (value-type? s ty)) (return-from :done (zeroed CirValue)))
+    (let [i (block-index s target) b (cast u32 i)]
+      (when (< i 0) (return-from :done (zeroed CirValue)))
+      (let [bb (cir/blk (.f s) b)]
+        (when (or (= i 0) (= i (current s)) (!= (.term bb) (cir/none)) (> (.npred bb) 0))
+          (fail! s "declare block parameters before entering or branching to the block")
+          (return-from :done (zeroed CirValue)))
+        (define! s (cir/block-param! (.f s) b ty) i)))))
+
+(defn at! [(s (ptr CirBuilder)) (target CirBlock)] (-> void)
+  (when (open? s)
+    (let [i (block-index s target) b (cast u32 i) f (.f s)]
+      (when (>= i 0)
+        (cond (not (cir/terminated? f)) (fail! s "terminate the current block before changing blocks")
+              (!= (.term (cir/blk f b)) (cir/none)) (fail! s "block is already terminated")
+              :else (cir/set-block! f b))))))
+
+(defn cold! [(s (ptr CirBuilder)) (target CirBlock)] (-> void)
+  (when (open? s)
+    (let [i (block-index s target)]
+      (when (>= i 0) (cir/mark-cold! (.f s) (cast u32 i))))))
+
+(defn finish! [(s (ptr CirBuilder))] (-> void)
+  (when (open? s)
+    (let [f (.f s)]
+      (for [b (range 0 (len (.blocks (.flow s))))]
+        (when (= (.term (cir/blk f (cast u32 b))) (cir/none))
+          (fail! s (str/format (.a s) "block b{} needs a terminator" b))
+          (break)))
+      (unless (failed? s)
+        (graph/dominators! (mut (.flow s)) (.a s))
+        (for [u (.uses s)]
+          (unless (graph/dominates? (mut (.flow s)) (.from u) (.at u))
+            (fail! s (str/format (.a s) "value {} in b{} does not dominate its use in b{}" (.value u) (.from u) (.at u)))
+            (break))))
+      (unless (failed? s)
+        (cir/finish-explicit! f)
+        (set! (.escape-hint (.fun s)) (.frame-escapes f))
+        (set! (.finished s) true)))))
+
+(defn render [(s (ptr CirBuilder)) (sexp bool)] (-> (ptr i8))
+  (let [out (if sexp (field s sexp) (field s flat))]
+    (when (and (.finished s) (= (p/cast u64 (p/load out)) 0))
+      (let [text (write/function (load (.fun s)) (.symbols s) (p/cast (ptr asm/Asm) 0) sexp (.a s))]
+        (p/store! out (str/to-cstr (.a s) text))))
+    (p/load out)))
+
+(export-c [start :as "cir_raw_start"] [release! :as "cir_raw_free"] [error-message :as "cir_raw_error"]
+          [intern! :as "cir_raw_symbol"] [argument! :as "cir_raw_arg"] [new-block! :as "cir_raw_block"]
+          [parameter! :as "cir_raw_param"] [at! :as "cir_raw_at"] [cold! :as "cir_raw_cold"]
+          [finish! :as "cir_raw_finish"] [render :as "cir_raw_text"])
+
+;;; Operations cross the ABI with named fields in declaration order.
+;;; No client deals with native operand offsets or packs immediates.
+(defn known? [(s (ptr CirBuilder)) (op i64)] (-> bool)
+  (when (or (< op 0) (>= op ops/OPS) (= (.name (get schema/OPERATIONS op)) ""))
+    (fail! s "unknown CIR operation"))
+  (not (failed? s)))
+
+(defn operands! [(s (ptr CirBuilder)) (op i64) (args (ptr CirValue)) (count i64)] (-> void)
+  (clear! (mut (.operands s)))
+  (let [arity (ops/arity op)]
+    (when (and (>= arity 0) (!= count arity))
+      (fail! s (str/format (.a s) "'{}' expects {} operands, got {}" (.name (get schema/OPERATIONS op)) arity count)))
+    (when (valid-list? s (p/cast u64 args) count)
+      (for [i (range 0 count)]
+        (let [v (lookup! s (.raw (p/load (p/index args i))) true)]
+          (when (failed? s) (break))
+          (when (>= arity 0)
+            (fail! s (build/operand-error (.a s) (.f s) op (.operands s) v)))
+          (when (failed? s) (break))
+          (push! (mut (.operands s)) v))))))
+
+(defn emit! [(s (ptr CirBuilder)) (op i64) (stated i64) (args (ptr CirValue)) (count i64)
+             (fields (ptr u64)) (nfields i64) (volatile bool) (shown bool) (reference CirValue)] (-> CirValue)
+  (block :done
+    (unless (and (inserting? s) (known? s op)) (return-from :done (zeroed CirValue)))
+    (let [spec (get schema/OPERATIONS op) role (ops/role op) f (.f s) a (.a s) (mut x) (zeroed build/Slots)]
+      (when (or (forms/call? role) (= role ops/ROLE-PARAM) (= role ops/ROLE-RESULT)
+                (= role ops/ROLE-BLOCK-PARAM) (= role ops/ROLE-BRANCH) (= role ops/ROLE-JUMP) (= role ops/ROLE-SWITCH))
+        (fail! s "this operation requires a structural builder"))
+      (when (or (and volatile (!= role ops/ROLE-STORE) (!= role ops/ROLE-LOAD))
+                (and shown (!= role ops/ROLE-STORE)))
+        (fail! s "invalid memory flags for operation"))
+      (when (!= nfields (- (.end spec) (.begin spec))) (fail! s "wrong number of immediate fields"))
+      (unless (valid-list? s (p/cast u64 fields) nfields) (return-from :done (zeroed CirValue)))
+      (when (and (!= stated -1) (not (value-type? s stated))) (return-from :done (zeroed CirValue)))
+      (operands! s op args count)
+      (when (failed? s) (return-from :done (zeroed CirValue)))
+      (for [i (range 0 nfields)]
+        (let [field (get schema/FIELDS (+ (.begin spec) i)) raw (p/load (p/index fields i))
+              value (if (= (.name field) "symbol") (symbol-index s raw) (cast i64 raw))]
+          (fail! s (build/set-field! a (mut x) field value))
+          (when (failed? s) (return-from :done (zeroed CirValue)))))
+      (if (and (= op ops/SAID) (forms/refers? (.imm x)))
+          (let [ref (lookup! s (.raw reference) false)]
+            (when (or (< (.imm2 x) 0) (> (.imm2 x) 4294967295)) (fail! s "invalid debug value offset"))
+            (set! (.imm2 x) (| (<< (.imm2 x) 32) (cast i64 ref))))
+          (when (!= (.raw reference) 0) (fail! s "unexpected debug value reference")))
+      (when (= role ops/ROLE-RETURN)
+        (let [(mut types) (ArrayList::new [i64] a)]
+          (for [v (.operands s)] (push! (mut types) (build/ty f v)))
+          (fail! s (build/return-error a (.returns (.fun s)) types))))
+      (let [ty (build/result-type f op (.operands s) stated)]
+        (fail! s (build/result-error a spec ty stated))
+        (when (failed? s) (return-from :done (zeroed CirValue)))
+        (let [v (build/ordinary! f op ty x (.operands s))]
+          (when volatile (cir/mark-volatile! f v))
+          (when shown (cir/mark-shown! f v))
+          (if (= ty ops/T-VOID) (zeroed CirValue)
+              (define! s v (if (or (= role ops/ROLE-CONST) (= role ops/ROLE-SYMBOL) (= role ops/ROLE-OBJECT))
+                               -1 (current s)))))))))
+
+(defn edge! [(s (ptr CirBuilder)) (edge CirEdge)] (-> void)
+  (block :done
+    (let [a (.a s) f (.f s) to (block-index s (.target edge)) args (.args edge) n (.count edge)
+          (mut row) (ArrayList::new [u32] a)]
+      (unless (valid-list? s (p/cast u64 args) n) (return-from :done (do)))
+      (fail! s (graph/arity-error a f to (str/format a "b{}" to) n))
+      (when (failed? s) (return-from :done (do)))
+      (for [i (range 0 n)]
+        (let [v (lookup! s (.raw (p/load (p/index args i))) true)
+              ty (build/ty f (cir/block-param f (cast u32 to) (cast u32 i)))]
+          (when (failed? s) (return-from :done (do)))
+          (when (!= (build/ty f v) ty)
+            (fail! s (str/format a "argument {} of block 'b{}' must be {}" (+ i 1) to (ops/type-name ty)))
+            (return-from :done (do)))
+          (push! (mut row) v)))
+      (graph/link! (mut (.flow s)) (current s) (graph/Edge :at -1 :to to :key (.key edge) :args row)))))
+
+(defn branch! [(s (ptr CirBuilder)) (op i64) (selector CirValue)
+               (first CirEdge) (rest (ptr CirEdge)) (count i64)] (-> void)
+  (block :done
+    (unless (and (inserting? s) (known? s op) (valid-list? s (p/cast u64 rest) count))
+      (return-from :done (do)))
+    (let [role (ops/role op) (mut seen) (HashMap::new [u64 bool] (.a s))]
+      (unless (or (and (= role ops/ROLE-JUMP) (= count 0)) (and (= role ops/ROLE-BRANCH) (= count 1))
+                  (= role ops/ROLE-SWITCH))
+        (fail! s "wrong branch operation or number of targets")
+        (return-from :done (do)))
+      (let [(mut value) selector]
+        (operands! s op (mut value) (if (= role ops/ROLE-JUMP) 0 1)))
+      (when (failed? s) (return-from :done (do)))
+      (edge! s first)
+      (for [i (range 0 count)]
+        (when (failed? s) (return-from :done (do)))
+        (let [arm (p/load (p/index rest i))]
+          (when (= role ops/ROLE-SWITCH)
+            (match (get seen (.key arm))
+              (Some [_] (do (fail! s "duplicate switch case") (return-from :done (do))))
+              (None [] (do (insert! (mut seen) (.key arm) true) (do)))))
+          (edge! s arm)))
+      (unless (failed? s)
+        (graph/terminate! (.a s) (.f s) (get (.blocks (.flow s)) (current s)) role (.operands s))))))
+
+(export-c [emit! :as "cir_raw_emit"] [branch! :as "cir_raw_branch"])
+
+;;; Calls bind zero or more values, each with its own type. A null flags
+;;; pointer means all zeroes. Tail calls inherit the enclosing signature.
+(defstruct CirCall
+  [(symbol CirSymbol) (callee CirValue) (args (ptr CirValue)) (count i64)
+   (flags (ptr u32)) (action i64)])
+(defstruct CirShim
+  [(code (ptr u8)) (length i64) (registers (ptr u8)) (clobbers u64) (throws bool)])
+
+(defn shim! [(s (ptr CirBuilder)) (target u32) (values (mut (ArrayList u32))) (flags (mut (ArrayList u32)))
+             (types (ArrayList u8)) (shim CirShim)] (-> u32)
+  (block :done
+    (let [f (.f s) n (len types) regs (.registers shim)]
+      (unless (and (valid-list? s (p/cast u64 (.code shim)) (.length shim))
+                   (valid-list? s (p/cast u64 regs) n))
+        (return-from :done (cir/none)))
+      (for [i (range 0 n)]
+        (when (= (p/load (p/index regs i)) 255)
+          (fail! s "invalid shim result register")
+          (return-from :done (cir/none))))
+      (let [result (if (> n 0) (cast i64 (get types 0)) ops/T-VOID)
+            reg (if (> n 0) (cast u32 (p/load regs)) (: 255 u32))
+            v (cir/shimcall! f target (mut values) (mut flags) reg (.clobbers shim)
+                             (slice::new (.code shim) (.length shim)) result)]
+        (for [i (range 1 n)]
+          (cir/shim-result! f v (cast i64 (get types i)) (cast u32 (p/load (p/index regs i)))))
+        (when (.throws shim) (cir/shim-throws! f v))
+        v))))
+
+(defn call! [(s (ptr CirBuilder)) (op i64) (call CirCall) (results (ptr i64))
+             (count i64) (out (ptr CirValue)) (shim CirShim)] (-> void)
+  (block :done
+    (unless (and (inserting? s) (known? s op)) (return-from :done (do)))
+    (let [role (ops/role op) tail (= role ops/ROLE-TAILCALL) indirect (!= (.raw (.callee call)) 0)
+          direct (!= (.raw (.symbol call)) 0) f (.f s) a (.a s)
+          target (if direct (cast u32 (symbol-index s (.raw (.symbol call)))) (cir/none))
+          callee (if indirect (lookup! s (.raw (.callee call)) true) (cir/none))
+          (mut flags) (ArrayList::new [u32] a) (mut types) (ArrayList::new [u8] a)]
+      (unless (forms/call? role) (fail! s "expected a call operation"))
+      (when (and (= op ops/SHIMCALL) (or indirect (!= (.action call) 0)))
+        (fail! s "a shim requires a direct symbol or inline code and has no action"))
+      (when (and (!= op ops/SHIMCALL) (= direct indirect)) (fail! s "specify one callee for the call"))
+      (when (and (not (failed? s)) indirect (!= (build/ty f callee) ops/T-I64))
+        (fail! s "indirect callee must be i64"))
+      (when (and tail (!= count 0)) (fail! s "tail calls cannot bind results"))
+      (when (> (if tail (len (.returns (.fun s))) count) 255) (fail! s "too many call results"))
+      (unless (and (valid-list? s (p/cast u64 results) count) (valid-list? s (p/cast u64 out) count))
+        (return-from :done (do)))
+      (if tail
+          (for [ty (.returns (.fun s))] (push! (mut types) (cast u8 ty)))
+          (for [i (range 0 count)]
+            (let [ty (p/load (p/index results i))]
+              (unless (value-type? s ty) (return-from :done (do)))
+              (push! (mut types) (cast u8 ty)))))
+      (operands! s op (.args call) (.count call))
+      (when (failed? s) (return-from :done (do)))
+      (for [i (range 0 (.count call))]
+        (push! (mut flags) (if (= (p/cast u64 (.flags call)) 0) (: 0 u32) (p/load (p/index (.flags call) i)))))
+      (let [v (if (= op ops/SHIMCALL)
+                  (shim! s target (mut (.operands s)) (mut flags) types shim)
+                  (let [inst (cir/call! f target callee (mut (.operands s)) (mut flags) (mut types) tail)]
+                    (set! (.imm2 (cir/val f inst)) (.action call))
+                    inst))]
+        (unless (failed? s)
+          (for [i (range 0 count)]
+            (p/store! (p/index out i) (define! s (cir/call-result f v i) (current s)))))))))
+
+(defn fix! [(s (ptr CirBuilder)) (offset u32) (kind u32) (symbol CirSymbol)] (-> void)
+  (when (open? s)
+    (let [f (.f s) n (len (.insts f)) sym (symbol-index s (.raw symbol))]
+      (if (or (= n 0) (!= (cast i64 (.op (cir/val f (get (.insts f) (- n 1))))) ops/SHIMCALL))
+          (fail! s "a code fix must follow a shimcall")
+          (let [call (get (.insts f) (- n 1))]
+            (when (>= offset (.next (cir/val f call))) (fail! s "offset outside inline code"))
+            (unless (failed? s) (cir/shim-fix! f call offset kind (cast u32 sym))))))))
+
+(defstruct CirFunctionOptions
+  [(trace_pc CirSymbol) (needs_low u64) (needs_high u64)
+   (frame_escapes bool) (returns_twice bool) (unkept bool) (elsewhere bool)
+   (no_routines bool) (no_contract bool) (no_lzcnt bool) (no_updates bool)])
+
+(defn configure! [(s (ptr CirBuilder)) (x CirFunctionOptions)] (-> void)
+  (when (open? s)
+    (let [f (.f s) trace (.raw (.trace_pc x))]
+      (if (> (len (.insts f)) 0)
+          (fail! s "set function options before emitting instructions")
+          (do
+            (set! (.trace-pc f) (if (= trace 0) 0 (+ 1 (symbol-index s trace))))
+            (set! (.needs-low f) (.needs_low x))
+            (set! (.needs-high f) (.needs_high x))
+            (set! (.frame-escapes f) (or (.frame-escapes f) (.frame_escapes x)))
+            (set! (.returns-twice f) (.returns_twice x))
+            (set! (.unkept f) (.unkept x))
+            (set! (.elsewhere f) (.elsewhere x))
+            (set! (.no-routines f) (.no_routines x))
+            (set! (.no-contract f) (.no_contract x))
+            (set! (.no-lzcnt f) (.no_lzcnt x))
+            (set! (.no-updates f) (.no_updates x)))))))
+
+(defn location! [(s (ptr CirBuilder)) (loc u64) (marks u16)] (-> void)
+  (when (inserting? s)
+    (let [f (.f s)]
+      (cir/set-loc! f loc)
+      (if (> (+ (.pending-marks f) (cast u32 marks)) 65535)
+          (fail! s "too many debug marks on one instruction")
+          (for [_ (range 0 (cast i64 marks))] (cir/dbg-mark! f))))))
+
+(export-c [call! :as "cir_raw_call"] [fix! :as "cir_raw_fix"]
+          [configure! :as "cir_raw_configure"] [location! :as "cir_raw_location"])
+
+(defn compile! [(s (ptr CirBuilder)) (size (ptr i64))] (-> (ptr u8))
+  (unless (.finished s) (fail! s "finish the function before compiling"))
+  (when (and (not (failed? s)) (= (len (.object s)) 0))
+    (match (object/compile (.f s) (.symbols s) (.a s))
+      (Err [reason] (fail! s reason))
+      (Ok [file] (set! (.object s) file))))
+  (when (!= (p/cast u64 size) 0) (p/store! size (len (.object s))))
+  (if (failed? s) (p/cast (ptr u8) 0) (data (slice (.object s)))))
+
+(export-c [compile! :as "cir_raw_object"])

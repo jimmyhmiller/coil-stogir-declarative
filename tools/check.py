@@ -2,7 +2,7 @@
 """The native backend's own tests (tests/). Coil runs the same as
 scripts/tests/native-backend.py, over its src/native-backend.
 
-    tools/check.py <coil> [--count N]
+    tools/check.py <coil> [--count N] [--clients | --clients-only]
 
 On the host's machine (macOS on AArch64, Linux on x86-64), each test built by
 COIL and run:
@@ -234,7 +234,69 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
-def check_cir_text(coil: str, work: Path, direct: str, optimized: str) -> None:
+def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> None:
+    """Compile and execute public clients before and after extending the same project."""
+    sdk = project / "out" / "cir-sdk"
+    rust = project / "clients" / "rust"
+    env = {**os.environ, "COIL": coil, "CARGO_TARGET_DIR": str(project / "out" / "cargo"),
+           "PYTHON": sys.executable}
+
+    def run(*args: str | Path, text: str = "") -> str:
+        result = subprocess.run(args, cwd=project, env=env, input=text, capture_output=True,
+                                text=True, timeout=300)
+        if result.returncode:
+            fail(f"CIR client command {args} failed:\n{result.stdout[-2000:]}\n{result.stderr[-3000:]}")
+        return result.stdout
+
+    def cc(source: str | Path, name: str) -> Path:
+        exe = project / name
+        run("cc", "-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2", "-I", sdk,
+            source, sdk / "libcir.a", "-lm", "-o", exe)
+        return exe
+
+    if not extended:
+        shutil.copytree(SOURCES / "clients", project / "clients",
+                        ignore=shutil.ignore_patterns("target", "__pycache__", "Cargo.lock"))
+        shutil.copy(SOURCES / "coil", project)
+    run(sys.executable, "clients/build.py")
+    manifest = rust / "Cargo.toml"
+    if extended:
+        # A client compiled before the schema change must fail at creation.
+        run("cc", "stale.o", sdk / "libcir.a", "-lm", "-o", "stale")
+        stale = subprocess.run([project / "stale"], cwd=project, capture_output=True, text=True, timeout=10)
+        if stale.returncode != 1 or "schema mismatch" not in stale.stderr or stale.stdout:
+            fail(f"old C header and new library were not rejected: {stale}")
+        shutil.copy(SOURCES / "tests" / "cir-extension.rs", rust / "examples" / "weighted.rs")
+        flat = run(cc(SOURCES / "tests" / "cir-extension.c", "weighted-c"))
+        generated = run("cargo", "run", "--offline", "--manifest-path", manifest, "--example", "weighted")
+        if generated != flat or "test-weighted %v0, 2 [scale=4, mode=second]" not in flat:
+            fail(f"the clients disagree on the new operation:\nC: {flat}\nRust: {generated}")
+        sexp = run(cli, "--to", "scir", text=flat)
+        if run(cli, "--to", "cir", text=sexp) != flat:
+            fail("the new client operation did not round trip through both text syntaxes")
+        print("ok   CIR clients: one new operation, both bindings, both syntaxes and shared diagnostics")
+        return
+
+    run("cargo", "test", "--offline", "--manifest-path", manifest)
+    run("cc", "-std=c11", "-I", sdk, "-c", "clients/c/max.c", "-o", "stale.o")
+    c = run(cc("clients/c/max.c", "max-c"), "max-c.o")
+    rs = run("cargo", "run", "--offline", "--manifest-path", manifest, "--example", "max", "--", "max-rust.o")
+    if c != rs or run(cli, "--to", "cir", text=rs) != c or "predicate=sgt" not in c:
+        fail(f"public client examples produced unexpected CIR:\nC: {c}\nRust: {rs}")
+    if (project / "max-c.o").read_bytes() != (project / "max-rust.o").read_bytes():
+        fail("the client examples produced different objects")
+    flat = run(cc(SOURCES / "tests" / "cir-clients.c", "client-tests"))
+    sexp = (project / "client.scir").read_text()
+    if run(cli, "--to", "scir", text=flat) != sexp or run(cli, "--to", "cir", text=sexp) != flat:
+        fail("client output changed during text round trips")
+    for language in ("c", "rust"):
+        run("cc", SOURCES / "tests" / "cir-clients-link.c", f"max-{language}.o", "sum.o", "choose.o",
+            "swap.o", "-o", "linked")
+        run(project / "linked")
+    print("ok   CIR clients: C11, Rust, typed edges, diagnostics, text, native objects and external calls")
+
+
+def check_cir_text(coil: str, work: Path, direct: str | None, optimized: str | None, clients: bool) -> None:
     project = work / "cir-text-project"
     project.mkdir()
     shutil.copy(SOURCES / "Coil.toml", project)
@@ -259,10 +321,11 @@ def check_cir_text(coil: str, work: Path, direct: str, optimized: str) -> None:
         return result.stdout
 
     build()
-    if not direct.startswith("fn @triangle(") or not optimized.startswith("(fn @triangle "):
-        fail("a compiler dump omitted the requested function")
-    if convert("--to", "cir", text=optimized) != direct or convert("--to", "scir", text=direct) != optimized:
-        fail("direct and optimized compilation printed different input CIR")
+    if direct is not None and optimized is not None:
+        if not direct.startswith("fn @triangle(") or not optimized.startswith("(fn @triangle "):
+            fail("a compiler dump omitted the requested function")
+        if convert("--to", "cir", text=optimized) != direct or convert("--to", "scir", text=direct) != optimized:
+            fail("direct and optimized compilation printed different input CIR")
     for fixture in sorted((SOURCES / "tests" / "cir-text").glob("*.*cir")):
         opposite = "cir" if fixture.suffix == ".scir" else "scir"
         if convert("--check", str(fixture)) or convert(str(fixture)) != fixture.read_text():
@@ -273,6 +336,8 @@ def check_cir_text(coil: str, work: Path, direct: str, optimized: str) -> None:
     convert("--check", text="fn @bad() { e: ret %missing }", error="undefined value")
     convert("--check", text="(fn @incomplete [] (block e (ret))", error="expected")
 
+    if clients:
+        check_clients(coil, project, exe, extended=False)
     # Rebuild the same project to check the expansion dependency as well.
     flat = "fn @f(%a: i64) -> i64 {\ne:\n    %v = test-weighted %a, 2 [scale=4, mode=second]\n    ret %v\n}\n"
     convert("--check", text=flat, error="unknown CIR operation")
@@ -287,6 +352,8 @@ def check_cir_text(coil: str, work: Path, direct: str, optimized: str) -> None:
     convert("--check", text=sexp.replace("mode second", "mode third"), error="unknown mode")
     convert("--check", text=flat.replace("a: i64", "a: f32"), error="does not accept f32")
     convert("--check", text=flat.replace("%a, 2", "%a, %a"), error="must come from a const")
+    if clients:
+        check_clients(coil, project, exe, extended=True)
     print("ok   CIR text: canonical fixtures, diagnostics and a new operation defined only in cir.ops")
 
 
@@ -307,6 +374,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler")
     parser.add_argument("--count", type=int, default=6000, help="programs each fuzzer runs (default 6000)")
+    parser.add_argument("--clients", action="store_true", help="also build and run the C and Rust clients")
+    parser.add_argument("--clients-only", action="store_true", help="only test CIR clients and text fixtures")
     args = parser.parse_args()
     host = (sys.platform, platform.machine().lower())
     if host not in {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64")}:
@@ -317,6 +386,10 @@ def main() -> int:
     check_split()
     work = Path(tempfile.mkdtemp(prefix="native-backend-tests."))
     (work / "out").mkdir()
+    if args.clients_only:
+        check_cir_text(coil, work, None, None, True)
+        shutil.rmtree(work)
+        return 0
     check_library_boundary(coil, work)
     check_translate_boundary(coil, work)
     check_machine_boundary(coil, work)
@@ -347,7 +420,7 @@ def main() -> int:
     print(f"ok   cir-text: {run([text], 'cir-text').strip()}")
     direct = run([text, "--dump-direct"], "direct CIR dump", {"DECLARATIVE_SHOW": "cir:triangle"})
     optimized = run([text, "--dump-optimized"], "optimized CIR dump", {"DECLARATIVE_SHOW": "scir:triangle"})
-    check_cir_text(coil, work, direct, optimized)
+    check_cir_text(coil, work, direct, optimized, args.clients)
 
     for name in SINGLES:
         exe = build(name)
