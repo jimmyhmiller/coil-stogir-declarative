@@ -305,7 +305,10 @@ replaceable definitions.
 
 The emitter structures reducible loops and forward branches directly.
 A direct self tail call can reuse its frame as a loop when its arguments
-require no new area and the frame stays private and fixed. This also
+require no new area and the frame stays private and fixed. A by-value
+argument can forward another read-only incoming copy if no use exposes
+its address and the complete source range is readable. Mutation, address
+comparisons and shared memory keep the private copy. Loop lowering also
 works for a self-call hint with the tail-call feature disabled. Other
 hints on such hosts can still use a physical call and return.
 Multiple-entry loops use a dispatcher. Switches use jump tables or
