@@ -12,6 +12,8 @@
 (import "native-backend.cir" :as native)
 (import "native-backend.output-target" :as target)
 (import "native-backend.module" :as mod :use [Module])
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.view" :as view)
 (import "native-backend.rt.image" :as image)
 (import "native-backend.x64.elf" :as elf)
 (import "native-backend.a64.macho" :as macho)
@@ -31,6 +33,69 @@
             (= kind asm/R-GOT-PAGE21) arm/ADRP-GOT
             (= kind asm/R-GOT-PAGEOFF12) arm/LDR-GOT
             :else -1)))
+
+(defn narrow? [(flags i64)] (-> bool)
+  (and (not (mod/byval? flags))
+       (or (< (mod/width flags) 8) (!= (& flags mod/RESULT-BIT) 0))))
+
+;;; Native calls deliver machine registers. Only the promised low bits of
+;;; a C return are defined. Give both existing native paths the same CIR
+;;; extension, without changing the borrowed body or its value numbers.
+(defn extend-result! [(e (ptr cir/Edits)) (before i64) (value i64) (flags i64)] (-> u32)
+  (let [width (if (!= (& flags mod/RESULT-BIT) 0) 1 (* 8 (mod/width flags)))
+        id (cir/detached1! (.f e) (if (mod/signed? flags) op/SEXT op/ZEXT)
+                           op/T-I64 (cast u32 value) width 0)]
+    (cir/insert-before! e (cast u32 before) id)
+    id))
+
+(defn adapt? [(m (ptr Module)) (s (ptr mod/Symbol))] (-> bool)
+  (block :found
+    (when (narrow? (.result-flags (.signature s))) (return-from :found true))
+    (for [p (.params (.signature s))]
+      (when (or (narrow? (.flags p)) (!= (& (.flags p) cir/AF-SRET) 0)) (return-from :found true)))
+    (let [f (.body s)]
+      (for [v (range 0 (view/value-count f))]
+        (when (or (= (view/op f v) op/CALL) (= (view/op f v) op/TAILCALL))
+          (when (narrow? (.result-flags (mod/call-abi m s v))) (return-from :found true))
+          (for [i (range 0 (view/nops f v))]
+            (when (narrow? (view/operand-flags f v i)) (return-from :found true))))))
+    false))
+
+(defn adapt! [(m (ptr Module)) (s (ptr mod/Symbol)) (f (ptr cir/Func))] (-> void)
+  (let [(mut edits) (cir/edits-new) e (cast (ptr cir/Edits) (mut edits))
+        (mut replacements) (ArrayList::new [u32] (.a m))
+        n (view/value-count f) own (.result-flags (.signature s))]
+    (defer (cir/edits-free! e))
+    (cir/edit! e f)
+    (extend-zeroed! (mut replacements) n)
+    (for [k (range 0 (view/arg-count f))]
+      (let [flags (.flags (get (.params (.signature s)) k))]
+        (when (!= (& flags cir/AF-SRET) 0) (set! (mut (.arg-sret f)) k true))
+        (when (narrow? flags)
+          (let [attr (if (mod/signed? flags) cir/AF-SEXT cir/AF-ZEXT)]
+            (set! (mut (.arg-flags f)) k (cast u32 (| flags attr)))))))
+    (for [k (range 0 (len (.insts f)))]
+      (let [v (view/inst f k) o (view/op f v)]
+        (when (or (= o op/CALL) (= o op/TAILCALL))
+          (let [flags (.result-flags (mod/call-abi m s v))]
+            (when (and (= o op/CALL) (narrow? flags))
+              (set! (mut replacements) v (extend-result! e (view/inst f (+ k 1)) v flags))))
+          (for [i (range 0 (view/nops f v))]
+            (let [flags (view/operand-flags f v i)]
+              (when (and (narrow? flags) (mod/signed? flags))
+                (set! (mut (.argflags f)) (+ (cast i64 (.opb (view/value f v))) i)
+                      (cast u32 (| flags cir/AF-SIGNED)))))))))
+    ; Rewrite only original value operands. Leave successor labels, phi
+    ; predecessor IDs and the new instructions' inputs alone.
+    (for [v (range 0 n)]
+      (for [i (range 0 (view/nops f v))]
+        (let [k (+ (cast i64 (.opb (view/value f v))) i)
+              old (view/operand f v i) new (if (< old n) (get replacements old) (: 0 u32))
+              x (if (= new (: 0 u32)) old (cast i64 new))]
+          (when (!= new (: 0 u32)) (set! (mut (.operands f)) k new))
+          (when (and (= (view/op f v) op/RET) (narrow? own))
+            (set! (mut (.operands f)) k (extend-result! e v x own))))))
+    (cir/place! e)))
 
 (defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (x64 bool)] (-> void)
   (let [work (native/work-create x64) opts (.options (.target m)) features (.features opts)]
@@ -55,11 +120,14 @@
       (let [s (mod/symbol m i)]
         (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
           ; Options apply to this emission only. Share the read-only columns.
-          (let [(mut f) (load (.body s))]
+          (let [copy (adapt? m s) (mut f) (if copy (zeroed cir/Func) (load (.body s)))
+                fp (cast (ptr cir/Func) (mut f))]
+            (when copy (cir/copy-finished! fp (.body s)) (adapt! m s fp))
             (set! (.name f) (.name s))
             (set! (.no-lzcnt f) (not (target/enabled? features "lzcnt" (not (.no-lzcnt f)))))
             (set! (.no-updates f) (not (target/enabled? features "lse" (not (.no-updates f)))))
-            (native/compile! (cast (ptr cir/Func) (mut f)) ta (cast u32 i) (cast i32 (.level opts)) work)))))
+            (native/compile! fp ta (cast u32 i) (cast i32 (.level opts)) work)
+            (when copy (cir/func-free! fp))))))
     (for [i (range 0 (len (.symbols m)))]
       (when (= (.kind (mod/symbol m i)) mod/ALIAS)
         (let [s (asm/sym-at ta (cast u32 (mod/target-id m i)))]
