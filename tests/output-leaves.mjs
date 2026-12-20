@@ -22,6 +22,20 @@ for (const path of paths) {
     assert.throws(() => e.other_load(left, addr(end)), WebAssembly.RuntimeError);
     assert.throws(() => e.offset_load(right, left), WebAssembly.RuntimeError);
     if (e.memory.buffer instanceof SharedArrayBuffer) continue;
+    for (const n of [0n, 1n, -1n, 0x100000000n, 0x7fffffffffffffffn])
+        assert.equal(e.guard_4(n), BigInt.asIntN(64, (n === 0n ? -99n : n) + 11n), path);
+    for (let mode = 0; mode < 4; mode++) {
+        const f = e["guard_" + mode], bad = addr(end);
+        for (const n of [-4097n, -1n, 0n, 12n, 0x7fffffffffffffffn]) {
+            let expected = n < 0n ? (mode === 0 ? n : n + 128n) : (mode === 1 ? n : 96n);
+            if (mode === 2) expected = BigInt.asIntN(8, expected);
+            if (mode === 3) expected++;
+            const a = n < 0n && mode !== 0 ? left : bad;
+            const b = n >= 0n && mode !== 1 ? right : bad;
+            assert.equal(f(a, b, n), BigInt.asIntN(64, expected + 11n), path);
+            if (a !== bad || b !== bad) assert.throws(() => f(bad, bad, n), WebAssembly.RuntimeError);
+        }
+    }
     for (const x of [0n, 1n, 2n, -1n, -2n, 256n, 0x8000n, 0x80010081n, 0xffff_ffff_0000_0000n]) {
         const arg = BigInt.asIntN(64, x);
         assert.equal(e.predicate(arg), arg > 0n ? 100n : arg, path);
