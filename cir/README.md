@@ -269,6 +269,24 @@ value and these five fields. Add rows once per branch in increasing
 value order. The observations guide optimization only. All targets
 must produce the same results if the annotations are removed.
 
+On the optimizing native path, edge frequencies guide layout and
+weight the work of each arm. The [choice pass](../backend/choices.pass)
+uses a miss rate only with at least 256 samples. Otherwise it uses the
+target estimate. It prices the distinct operations for all incoming
+values together, the selections, the dependence chain and pressure
+above the available caller-saved registers. Costs use sixteenths of
+a cycle. The per-function settings `branch-miss-penalty` (16 through
+1024) and `select-budget` (1 through 512) override the target's miss
+penalty and the cap on speculative work respectively. Zero requests
+the default. Neither setting weakens the checks on faults or effects.
+
+Saving and restoring a complete function remaps the observed site.
+A changed entry, predicate or projection invalidates it. New copies
+created by inlining or loop transforms have no observations. With
+`DECLARATIVE_SHOW` enabled, lines beginning with `; choice` give
+the branch and select estimates. The observed probability and miss
+rate use 1024 as their denominator and -1 for unknown.
+
 ### Optional memory certificates
 
 An ordinary scalar or vector load or store may carry one
