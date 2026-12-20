@@ -1,0 +1,227 @@
+;;; Shared CIR to LLVM translation, extracted from Coil's llvm.loom.
+;;; All temporary storage belongs to the function's scratch allocator.
+;;; Keep declarations separate so a partitioning client can replace a
+;;; first-use declaration with the signature in another partition.
+(module native-backend.llvm-values)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as prim)
+(import "coil.string" :as str :use [StringBuilder format format!])
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.module" :as mod :use [Symbol Module])
+(import "native-backend.output-target" :as target :use [Target])
+(import "native-backend.view" :as view)
+
+(defstruct Need [(id i64) (text String)])
+
+;;; BASE is a known pointer, CANDIDATE a phi which may be a pointer. NAME
+;;; is nonempty exactly for pointer values once the fixed point is reached.
+(defstruct Value
+  [(name String) (base bool) (candidate bool) (pointer bool)
+   (numbered bool) (word-phi bool) (address bool)])
+
+(defstruct Printer
+  [(a (dyn Allocator)) (target Target) (m (ptr Module))
+   (names (slice String)) (id i64) (s (ptr Symbol)) (f (ptr cir/Func))
+   (out StringBuilder) (needs (ArrayList Need)) (error String)
+   (placed (HashMap i64 i64)) (temp i64) (loc i64) (loop-id i64)
+   (exact-tails bool) (thread-mode String)
+   (reachable (ArrayList bool)) (values (ArrayList Value))
+   (strict-fp bool) (split (ArrayList bool))])
+
+(defn printer [(a (dyn Allocator)) (target Target) (names (slice String))
+               (id i64) (s (ptr Symbol))] (-> (ptr Printer))
+  (let [p (box! a Printer (zeroed Printer))]
+    (set! (.a p) a)
+    (set! (.target p) target)
+    (set! (.names p) names)
+    (set! (.id p) id)
+    (set! (.s p) s)
+    (set! (.f p) (.body s))
+    (set! (.out p) (StringBuilder::new a))
+    (set! (.needs p) (ArrayList::new [Need] a))
+    (set! (.placed p) (HashMap::new [i64 i64] a))
+    (set! (.values p) (ArrayList::new [Value] a))
+    (set! (.reachable p) (ArrayList::new [bool] a))
+    (set! (.split p) (ArrayList::new [bool] a))
+    (set! (.loc p) -1)
+    (set! (.loop-id p) -1)
+    (set! (.thread-mode p) (if (= (.abi target) "darwinpcs") "tpidrro" "intrinsic"))
+    p))
+
+(defn error! [(p (ptr Printer)) (message String)] (-> void)
+  (when (= (.error p) "") (set! (.error p) message)))
+
+(defn raw! [(p (ptr Printer)) (text String)] (-> void)
+  (push-str! (mut (.out p)) text)
+  (do))
+
+(defn emit! [(p (ptr Printer)) (line String)] (-> void)
+  (raw! p "  ")
+  (raw! p line)
+  (when (>= (.loc p) 0) (format! (mut (.out p)) ", !dbg !{}" (.loc p)))
+  (raw! p "\n"))
+
+(defn tmp [(p (ptr Printer))] (-> String)
+  (set! (.temp p) (+ (.temp p) 1))
+  (format (.a p) "%t{}" (.temp p)))
+
+(defn need! [(p (ptr Printer)) (id i64) (text String)] (-> void)
+  (push! (mut (.needs p)) (Need :id id :text text))
+  (do))
+
+(defn declare! [(p (ptr Printer)) (text String)] (-> void) (need! p -1 text))
+
+(defn hex [(n i64)] (-> u8) (byte-at "0123456789ABCDEF" (& n 15)))
+
+(defn quoted [(a (dyn Allocator)) (bytes (slice u8))] (-> String)
+  (let [(mut out) (ArrayList::new [u8] a)]
+    (push! (mut out) 34)
+    (for [b bytes]
+      (if (or (= b 34) (= b 92) (< b 32) (>= b 127))
+          (do (push! (mut out) 92)
+              (push! (mut out) (hex (>> (cast i64 b) 4)))
+              (push! (mut out) (hex (cast i64 b))))
+          (push! (mut out) b)))
+    (push! (mut out) 34)
+    (cast String (slice out))))
+
+(defn quote-name [(a (dyn Allocator)) (name String)] (-> String)
+  (quoted a (cast (slice u8) name)))
+
+(defn hex16 [(a (dyn Allocator)) (n i64)] (-> String)
+  (let [(mut digits) (ArrayList::new [u8] a)]
+    (for [k (range 0 16)] (push! (mut digits) (hex (>> n (- 60 (* k 4))))))
+    (cast String (slice digits))))
+
+;;; On LLVM 23 address space 10 is an ordinary linear memory pointer.
+;;; Earlier releases cannot allocate the new target extension type.
+(defn reference-type [(major i64)] (-> String)
+  (if (>= major 23) "target(\"wasm.externref\")" "ptr addrspace(10)"))
+
+(defn llvm-type [(t Target) (ty i64)] (-> String)
+  (cond (= ty op/T-I64) "i64"
+        (= ty op/T-I128) "i128"
+        (= ty op/T-F32) "float"
+        (= ty op/T-F64) "double"
+        (= ty op/T-V128) "<16 x i8>"
+        (= ty op/T-REF) (reference-type (.llvm-major t))
+        :else "void"))
+
+(defn value-type [(p (ptr Printer)) (v i64)] (-> String)
+  (llvm-type (.target p) (view/ty (.f p) v)))
+
+(defn constant [(p (ptr Printer)) (v i64)] (-> String)
+  (let [f (.f p) a (.a p) t (.target p) ty (view/ty f v) x (view/imm f v) y (view/imm2 f v)]
+    (cond (= ty op/T-I128) (format a "u0x{}{}" (hex16 a y) (hex16 a x))
+          (= ty op/T-V128)
+            (format a "bitcast (<2 x i64> <i64 {}, i64 {}> to <16 x i8>)" x y)
+          (= ty op/T-F32) (format a "bitcast (i32 {} to float)" (& x 0xffffffff))
+          (= ty op/T-F64) (format a "bitcast (i64 {} to double)" x)
+          (= ty op/T-REF) (if (>= (.llvm-major t) 23) "zeroinitializer" "%null.extern")
+          :else (format a "{}" x))))
+
+(defn info :inline (Always) [(p (ptr Printer)) (v i64)] (-> (ptr Value))
+  (prim/index (data (slice (.values p))) v))
+
+(defn reachable? :inline (Always) [(p (ptr Printer)) (b i64)] (-> bool) (get (.reachable p) b))
+
+(defn nonnull? [(p (ptr Printer)) (v i64)] (-> bool)
+  (match (get (.nonnull (.s p)) v) (Some [yes] yes) (None [] false)))
+
+(defn abi [(p (ptr Printer)) (v i64)] (-> mod/Call)
+  (mod/call-abi (.m p) (.s p) v))
+
+(defn pointer-name [(p (ptr Printer)) (v i64)] (-> String)
+  (.name (info p v)))
+
+(defn symbol-address [(p (ptr Printer)) (v i64)] (-> String)
+  (let [id (view/imm (.f p) v) offset (view/imm2 (.f p) v) a (.a p)]
+    (match (get (.placed p) id)
+      (Some [at] (format a "inttoptr (i64 {} to ptr)" (+ at offset)))
+      (None []
+        (let [name (quote-name a (get (.names p) id))]
+          (when (= (cast i64 (.m p)) 0)
+            (need! p id (format a "@{} = external global i8" name)))
+          (if (= offset 0) (format a "@{}" name)
+              (format a "getelementptr (i8, ptr @{}, i64 {})" name offset)))))))
+
+(defn ref-value [(p (ptr Printer)) (v i64)] (-> String)
+  (let [o (view/op (.f p) v) a (.a p) i (info p v)]
+    (cond (= o op/CONST) (constant p v)
+          (= o op/SYM) (format a "ptrtoint (ptr {} to i64)" (symbol-address p v))
+          (and (!= (.name i) "") (not (.word-phi i)))
+            (let [t (tmp p)]
+              (emit! p (format a "{} = ptrtoint ptr {} to i64" t (.name i))) t)
+          :else (format a "%v{}" v))))
+
+(defn operand [(p (ptr Printer)) (v i64) (k i64)] (-> String)
+  (ref-value p (view/operand (.f p) v k)))
+
+(defn typed-ref [(p (ptr Printer)) (v i64)] (-> String)
+  (format (.a p) "{} {}" (value-type p v) (ref-value p v)))
+
+(defn pointer-of [(p (ptr Printer)) (v i64)] (-> String)
+  (if (= (view/op (.f p) v) op/SYM) (symbol-address p v) (pointer-name p v)))
+
+(defn pointer [(p (ptr Printer)) (v i64) (offset i64)] (-> String)
+  (let [a (.a p) (mut base) (pointer-of p v)]
+    (when (= base "")
+      (set! base (tmp p))
+      (emit! p (format a "{} = inttoptr i64 {} to ptr" base (ref-value p v))))
+    (if (= offset 0) base
+        (let [t (tmp p)]
+          (emit! p (format a "{} = getelementptr i8, ptr {}, i64 {}" t base offset)) t))))
+
+(defn pointer-made! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [i (info p v)]
+    (when (.word-phi i)
+      (emit! p (format (.a p) "%v{} = ptrtoint ptr {} to i64" v (.name i))))))
+
+(defn define-pointer! [(p (ptr Printer)) (v i64) (ptr-name String)] (-> void)
+  (let [name (pointer-name p v)]
+    (unless (= name ptr-name)
+      (emit! p (format (.a p) "{} = getelementptr i8, ptr {}, i64 0" name ptr-name)))
+    (pointer-made! p v)))
+
+(defn bit-result? [(flags i64)] (-> bool) (!= (& flags mod/RESULT-BIT) 0))
+
+;;; Reuse an existing i1 directly in branches. The name is determined
+;;; independently of the order in which blocks will be printed.
+(defn truth [(p (ptr Printer)) (v i64)] (-> i64)
+  (block :done
+    (let [f (.f p) (mut x) v (mut bit) -1]
+      (while true
+        (let [o (view/op f x)]
+          (cond (or (= o op/ICMP) (= o op/FCMP)
+                    (and (or (= o op/CALL) (= o op/TAILCALL)) (bit-result? (.result-flags (abi p x)))))
+                  (return-from :done x)
+                (and (= o op/ZEXT) (= (view/imm f x) 1) (= (view/ty f x) op/T-I64))
+                  (do (set! bit x) (set! x (view/operand f x 0)))
+                :else (break))))
+      bit)))
+
+(defn condition [(p (ptr Printer)) (v i64)] (-> String)
+  (let [id (truth p v)]
+    (if (>= id 0) (format (.a p) "%c{}" id)
+        (let [t (tmp p)]
+          (emit! p (format (.a p) "{} = icmp ne i64 {}, 0" t (ref-value p v))) t))))
+
+(defn widen-bool! [(p (ptr Printer)) (v i64) (bit String)] (-> void)
+  (when (.numbered (info p v))
+    (emit! p (format (.a p) "%v{} = zext i1 {} to i64" v bit))))
+
+(defn narrow [(p (ptr Printer)) (word String) (bits i64)] (-> String)
+  (if (>= bits 64) word
+      (let [t (tmp p)]
+        (emit! p (format (.a p) "{} = trunc i64 {} to i{}" t word bits)) t)))
+
+(defn widen! [(p (ptr Printer)) (v i64) (x String) (bits i64) (signed bool)] (-> void)
+  (emit! p (if (= bits 64) (format (.a p) "%v{} = add i64 {}, 0" v x)
+               (format (.a p) "%v{} = {} i{} {} to i64" v (if signed "sext" "zext") bits x))))
+
+(defn placed! [(p (ptr Printer)) (id i64) (address i64)] (-> void)
+  (insert! (mut (.placed p)) id address)
+  (do))

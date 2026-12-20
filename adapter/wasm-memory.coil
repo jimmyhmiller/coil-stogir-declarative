@@ -1,0 +1,217 @@
+;;; Linear-memory operations. Odd-sized word accesses use only the bytes
+;;; requested, including at the very end of memory. Atomic instructions
+;;; provide sequential consistency even when CIR permits a weaker order.
+(module native-backend.wasm-memory)
+(import "native.buf" :use [Buf])
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.view" :as view)
+(import "native-backend.wasm-binary" :as w)
+(import "native-backend.wasm-body" :as body :use [Body])
+(import "native-backend.wasm-values" :as val)
+(import "native-backend.wasm-stack" :as stack)
+
+(defn load-op [(size i64) (signed bool)] (-> i64)
+  (if (= size 8) 0x29 (+ (if signed 0x30 0x31) (* 2 (w/log2 size)))))
+
+(defn store-op [(size i64)] (-> i64)
+  (if (= size 8) 0x37 (+ 0x3c (w/log2 size))))
+
+(defn access! [(b (ptr Buf)) (ty i64) (size i64) (signed bool) (store bool) (off i64)] (-> void)
+  (cond (= ty op/T-V128) (w/simd! b (if store 11 0))
+        (= ty op/T-F32) (w/byte! b (if store 0x38 0x2a))
+        (= ty op/T-F64) (w/byte! b (if store 0x39 0x2b))
+        :else (w/byte! b (if store (store-op size) (load-op size signed))))
+  (w/memarg! b (w/log2 size) off))
+
+;;; Leave a single address on the stack. Fold an alloca's displacement
+;;; into the memarg if the whole access is inside its own stack slot.
+(defn address! [(c (ptr Body)) (v i64) (size i64)] (-> i64)
+  (let [b (.b c) f (.f c) ptr (view/operand f v 0) offset (view/imm f v)]
+    (cond (and (>= (.level (.p c)) 1) (= (view/op f ptr) op/ALLOCA)
+               (>= offset 0) (<= offset (- (view/imm f ptr) size)))
+            (do (body/read! c (.base c)) (body/wrap! c) (+ (.number (body/slot c ptr)) offset))
+          (= offset 0) (do (val/address! c ptr) 0)
+          :else (do (val/low! c ptr) (val/plus! b offset) (body/wrap! c) 0))))
+
+(defn split! [(c (ptr Body)) (v i64) (store bool) (size i64) (signed bool)] (-> void)
+  (let [b (.b c) addr (body/temporary! c (.pointer (.p c)) 0) source (body/temp! c 1)
+        off (address! c v size) (mut i) 0]
+    (w/put! b addr)
+    (when store (val/arg! c v 1) (w/put! b source))
+    (while (< i size)
+      (let [n (cond (>= (- size i) 4) 4 (>= (- size i) 2) 2 :else 1)]
+        (w/get! b addr)
+        (if store
+            (do (w/get! b source)
+                (when (> i 0) (w/i64! b (* 8 i)) (w/byte! b 0x88))
+                (access! b op/T-I64 n false true (+ off i)))
+            (do (access! b op/T-I64 n (and signed (= (+ i n) size)) false (+ off i))
+                (when (> i 0)
+                  (w/i64! b (* 8 i)) (w/byte! b 0x86)
+                  (w/byte! b 0x84))))
+        (set! i (+ i n))))))
+
+(defn memory! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) store (= (view/op f v) op/STORE)
+        x (if store (view/operand f v 1) v) ty (view/ty f x)
+        shape (view/imm2 f v) size (& shape 255) signed (> shape 255)]
+    (cond
+      (= ty op/T-I128)
+        (let [addr (body/temporary! c (.pointer (.p c)) 0) off (address! c v 16)]
+          (w/tee! b addr)
+          (when store (val/low! c x))
+          (access! b op/T-I64 8 false store off)
+          (w/get! b addr)
+          (when store (val/high! c x))
+          (access! b op/T-I64 8 false store (+ off 8)))
+      (!= (& size (- size 1)) 0) (split! c v store size signed)
+      :else (let [off (address! c v size)]
+              (when store (val/low! c x))
+              (access! b ty size signed store off)))))
+
+;;; Lower -bulk-memory to a byte loop. Both memcpy and memmove can use
+;;; the overlap-safe form. Advance from the end if the source is lower.
+(defn byte-loop! [(c (ptr Body)) (fill bool) (dst i64) (src i64) (n i64) (back bool)] (-> void)
+  (let [b (.b c) i (body/temp! c 16)]
+    (if back (w/get! b n) (w/i64! b 0))
+    (w/put! b i)
+    (w/loop! b)
+    (when back
+      (w/get! b i) (w/i64! b 1) (w/byte! b 0x7d) (w/put! b i))
+    (w/get! b dst) (w/get! b i) (w/byte! b 0x7c) (body/wrap! c)
+    (w/get! b src)
+    (if fill (w/byte! b 0xa7)
+        (do (w/get! b i) (w/byte! b 0x7c) (body/wrap! c)
+            (w/byte! b 0x2d) (w/memarg! b 0 0)))
+    (w/byte! b 0x3a) (w/memarg! b 0 0)
+    (w/get! b i)
+    (if back
+        (do (w/byte! b 0x50) (w/byte! b 0x45))
+        (do (w/i64! b 1) (w/byte! b 0x7c) (w/tee! b i) (w/get! b n) (w/byte! b 0x54)))
+    (w/br-if! b 0)
+    (w/end! b)))
+
+;;; Input is a destination, source or fill byte, and count, all I64.
+(defn transfer! [(c (ptr Body)) (fill bool)] (-> void)
+  (let [b (.b c) p (.p c) n (body/temp! c 13) src (body/temp! c 14)]
+    (w/put! b n)
+    (w/put! b src)
+    (unless (.wide p)
+      (w/get! b n) (w/i64! b 4294967295) (w/byte! b 0x56) (stack/trap-if! c))
+    (if (.bulk p)
+        (do (set! (.uses-bulk p) true)
+            (body/wrap! c)
+            (w/get! b src) (if fill (w/byte! b 0xa7) (body/wrap! c))
+            (w/get! b n) (body/wrap! c)
+            (w/byte! b 0xfc) (w/u! b (if fill 11 10)) (w/byte! b 0)
+            (unless fill (w/byte! b 0)))
+        (let [dst (body/temp! c 15)]
+          (w/put! b dst)
+          (w/get! b n) (w/byte! b 0x50) (w/byte! b 0x45) (w/if! b)
+          (if fill (byte-loop! c true dst src n false)
+              (do (w/get! b dst) (w/get! b src) (w/byte! b 0x56)
+                  (w/if! b) (byte-loop! c false dst src n true)
+                  (w/else! b) (byte-loop! c false dst src n false)
+                  (w/end! b)))
+          (w/end! b)))))
+
+(defn bulk! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) o (view/op f v) zero (= o op/MEMZERO)
+        fill (or zero (= o op/MEMSETV)) fixed (or zero (= o op/MEMCPY))]
+    (if (and (.bulk (.p c)) fixed (<= (view/imm f v) 4294967295))
+        (do (set! (.uses-bulk (.p c)) true)
+            (val/address! c (view/operand f v 0))
+            (if zero (w/i32! b 0) (val/address! c (view/operand f v 1)))
+            (w/address! b (.wide (.p c)) (view/imm f v))
+            (w/byte! b 0xfc) (w/u! b (if fill 11 10)) (w/byte! b 0)
+            (unless fill (w/byte! b 0)))
+        (do (val/arg! c v 0)
+            (if zero (w/i64! b 0) (val/arg! c v 1))
+            (if fixed (w/i64! b (view/imm f v)) (val/arg! c v 2))
+            (transfer! c fill)))))
+
+(defn atomic-op! [(b (ptr Buf)) (base i64) (size i64)] (-> void)
+  (let [align (w/log2 size)]
+    (w/byte! b 0xfe)
+    (w/u! b (+ base (if (= size 8) 1 (+ 4 align))))
+    (w/memarg! b align 0)))
+
+(defn choose! [(b (ptr Buf)) (arg i64) (old i64) (width i64) (update i64)] (-> void)
+  (let [signed (< update 8) max (= (& update 1) 0)]
+    (w/get! b arg) (w/get! b old)
+    (w/get! b arg) (w/get! b old)
+    (when signed (val/extend! b width true))
+    (w/byte! b (if signed (if max 0x55 0x53) (if max 0x56 0x54)))
+    (w/byte! b 0x1b)))
+
+(defn minmax! [(c (ptr Body)) (v i64) (size i64) (update i64)] (-> void)
+  (let [b (.b c) addr (body/temporary! c (.pointer (.p c)) 0)
+        arg (body/temp! c 1) old (body/temp! c 2) expected (body/temp! c 3)
+        signed (< update 8) width (* 8 size)]
+    (w/tee! b addr)
+    (atomic-op! b 0x10 size)
+    (w/put! b old)
+    (val/arg! c v 1)
+    (val/extend! b width signed)
+    (w/put! b arg)
+    (w/loop! b)
+    (w/get! b addr)
+    (w/get! b old) (w/tee! b expected)
+    (choose! b arg old width update)
+    (atomic-op! b 0x48 size)
+    (w/tee! b old) (w/get! b expected) (w/byte! b 0x52)
+    (w/br-if! b 0)
+    (w/end! b)
+    (w/get! b old)))
+
+;;; Private memory cannot be observed by another thread. Everything from
+;;; the read through the write is straight-line code with no host calls.
+;;; Keep the same natural alignment trap as the threads instructions.
+(defn private! [(c (ptr Body)) (v i64) (o i64) (size i64) (update i64)] (-> void)
+  (let [b (.b c) a (body/temporary! c (.pointer (.p c)) 0)
+        wide (.wide (.p c)) width (* 8 size)]
+    (val/address! c (view/operand (.f c) v 0))
+    (when (> size 1)
+      (w/tee! b a)
+      (w/address! b wide (- size 1)) (w/byte! b (if wide 0x83 0x71))
+      (when wide (w/byte! b 0xa7))
+      (w/if! b) (w/byte! b 0) (w/end! b)
+      (w/get! b a))
+    (cond
+      (= o op/ATOMIC-LOAD) (access! b op/T-I64 size false false 0)
+      (= o op/ATOMIC-STORE) (do (val/arg! c v 1) (access! b op/T-I64 size false true 0))
+      :else
+        (let [old (body/temp! c 1)]
+          (when (= size 1) (w/tee! b a))
+          (access! b op/T-I64 size false false 0)
+          (w/put! b old)
+          (if (= o op/CMPXCHG)
+              (do (w/get! b old) (val/arg! c v 1) (val/extend! b width false)
+                  (w/byte! b 0x51) (w/if! b)
+                  (w/get! b a) (val/arg! c v 2)
+                  (access! b op/T-I64 size false true 0)
+                  (w/end! b))
+              (do (w/get! b a)
+                  (cond (< update 5)
+                          (do (w/get! b old) (val/arg! c v 1)
+                              (w/byte! b (get [0x7c 0x7d 0x83 0x84 0x85] update)))
+                        (= update 5) (val/arg! c v 1)
+                        :else (let [arg (body/temp! c 2)]
+                                (val/arg! c v 1) (val/extend! b width (< update 8))
+                                (w/put! b arg)
+                                (choose! b arg old width update)))
+                  (access! b op/T-I64 size false true 0)))
+          (w/get! b old)))))
+
+(defn atomic! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) o (view/op f v) size (view/imm2 f v) update (& (view/imm f v) 15)]
+    (cond
+        (= o op/FENCE)
+          (when (.shared (.p c)) (w/byte! b 0xfe) (w/u! b 3) (w/byte! b 0))
+        (not (.shared (.p c))) (private! c v o size update)
+        :else (do (val/address! c (view/operand f v 0))
+            (cond (= o op/ATOMIC-LOAD) (atomic-op! b 0x10 size)
+                  (= o op/ATOMIC-STORE) (do (val/arg! c v 1) (atomic-op! b 0x17 size))
+                  (= o op/CMPXCHG) (do (val/arg! c v 1) (val/arg! c v 2) (atomic-op! b 0x48 size))
+                  (< update 6) (do (val/arg! c v 1) (atomic-op! b (+ 0x1e (* update 7)) size))
+                  :else (minmax! c v size update))))))

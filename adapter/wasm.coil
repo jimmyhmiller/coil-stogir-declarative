@@ -1,0 +1,130 @@
+;;; CIR to WebAssembly. This entry imports neither an LLVM package nor
+;;; a tool driver. A module requires no assembler, runtime or linker.
+(module native-backend.wasm)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.string" :use [format])
+(import "native-backend.rt.scratch" :as scratch)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.view" :as view)
+(import "native-backend.output-flow" :as flow)
+(import "native-backend.output-target" :as target :use [Options Target])
+(import "native-backend.output-ops" :as table)
+(import "native-backend.module" :as mod :use [Module Symbol])
+(import "native-backend.verify" :as verify)
+(import "native-backend.wasm-binary" :as w)
+(import "native-backend.wasm-plan" :as plan :use [Plan])
+(import "native-backend.wasm-sections" :as sections)
+(import "native-backend.wasm-body" :as body :use [Body])
+(import "native-backend.wasm-values" :as val)
+(import "native-backend.wasm-flow" :as cfg :use [Structure])
+(import "native-backend.wasm-switch" :as switch)
+(import "native-backend.wasm-calls" :as calls)
+(import "native-backend.wasm-stack" :as stack)
+(import "native-backend.wasm-integer" :as integer)
+(import "native-backend.wasm-wide" :as wide)
+(import "native-backend.wasm-float" :as floats)
+(import "native-backend.wasm-vector" :as vectors)
+(import "native-backend.wasm-math" :as math)
+(import "native-backend.wasm-memory" :as mem)
+
+(defn resolve [(a (dyn Allocator)) (o Options)] (-> (Result Target String))
+  (let [bad (target/diagnose a o)]
+    (cond (!= bad "") (Err bad)
+          (!= (target/backend-for o) "wasm") (Err "WebAssembly requested for a different backend")
+          :else (Ok (target/describe o (target/built-in-layout (target/arch-of (.triple o))) 0)))))
+
+(defn operation! [(c (ptr Body)) (v i64) (o i64)] (-> void)
+  (let [f (.f c) b (.b c)]
+    (cond
+      (or (= o op/LOAD) (= o op/STORE)) (mem/memory! c v)
+      (or (= o op/MEMCPY) (= o op/MEMZERO) (= o op/MEMCPYV)
+          (= o op/MEMMOVEV) (= o op/MEMSETV)) (mem/bulk! c v)
+      (= (table/requires o) "atomics") (mem/atomic! c v)
+      (= o op/STACKSAVE) (stack/pointer! c)
+      (= o op/STACKRESTORE) (stack/restore! c v)
+      (= o op/DYNALLOCA) (stack/allocate! c v)
+      (= o op/SELECT) (val/select! c v)
+      (or (= o op/COPY) (= o op/OBSERVE) (= o op/FRESH)) (val/value! c (view/operand f v 0))
+      (= o op/ISCONST) (w/i64! b (if (.literal (body/slot c (view/operand f v 0))) 1 0))
+      ; No storage is reused at ENDED. SAID is a debug annotation. ORDER
+      ; is a compiler fence (this emitter never moves memory accesses)
+      ; and PREFETCH a non-faulting hint with no Wasm encoding.
+      (or (= o op/ENDED) (= o op/SAID) (= o op/PREFETCH) (= o op/ORDER)) (do)
+      (= (table/requires o) "simd") (vectors/emit! c v)
+      (= o op/BITCAST) (floats/bitcast! c v)
+      (or (= (view/ty f v) op/T-I128)
+          (and (= o op/ICMP) (= (view/ty f (view/operand f v 0)) op/T-I128)))
+        (wide/emit! c v)
+      (and (or (= o op/SITOFP) (= o op/UITOFP)) (= (view/ty f (view/operand f v 0)) op/T-I128))
+        (wide/convert! c v)
+      (and (>= o op/FADD) (<= o op/FPTOUI)) (floats/emit! c v)
+      (or (and (>= o op/ADD) (<= o op/BITREV)) (= o op/ADDI) (= o op/PTRADD))
+        (integer/emit! c v)
+      :else (body/fail! c (format (.a c) "no WebAssembly selection for {}" (op/name o))))))
+
+(defn instruction! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) o (view/op f v) s (body/slot c v)]
+    (cond (or (.literal s) (.expr s)) (do)
+          (= o op/CALL) (calls/call! c v)
+          :else (do (operation! c v o)
+                    (when (!= (view/ty f v) op/T-VOID) (body/save! c v))))))
+
+(defn terminate! [(s (ptr Structure)) (b i64) (term i64)] (-> void)
+  (let [c (.c s) f (.f c) o (view/op f term)]
+    (cond
+      (= o op/RET)
+        (calls/return! c term (and (= (.height s) 0) (not (.dispatch s))
+                                   (= (+ 1 (.rank (cfg/node s b))) (len (.order s)))))
+      (= o op/TAILCALL) (calls/call! c term)
+      (= o op/BR) (cfg/edge! s b term 0 0 true)
+      (= o op/CONDBR) (cfg/condition! s b term)
+      (= o op/SWITCH) (switch/emit! s b term)
+      (or (= o op/UNREACHABLE) (= o op/NEVER) (= o op/TRAP)) (w/byte! (.b c) 0)
+      :else (body/fail! c "unknown Wasm terminator"))))
+
+(defn function! [(p (ptr Plan)) (a (dyn Allocator)) (sym (ptr Symbol))] (-> void)
+  (let [c (body/setup a p sym) f (.body sym)
+        (mut analysis) (flow/analyze f) g (cast (ptr flow/Analysis) (mut analysis))]
+    (defer (body/close! c))
+    (defer (flow/release! g))
+    (flow/flow-dominators! g)
+    (body/allocate! c g)
+    (let [s (cfg/structure c g)]
+      (val/inputs! c)
+      (stack/enter! c)
+      (cfg/begin! s)
+      (for [b (.order s)]
+        (cfg/enter! s b)
+        (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
+          (instruction! c (view/inst f k)))
+        (terminate! s b (view/term f b)))
+      (cfg/finish! s))
+    (body/finish! c)))
+
+(defn write [(m (ptr Module))] (-> (Result (slice u8) String))
+  (block :done
+    (let [storage (scratch/open) work (scratch/open) a (.a m)
+          p (plan/plan m (scratch/allocator storage))]
+      (defer (scratch/close! storage))
+      (defer (scratch/close! work))
+      (defer (plan/free! p))
+      (for [i (range (.imports p) (len (.function-ids p)))]
+        (when (!= (.error p) "") (break))
+        (ScratchArena::recycle! work)
+        (function! p (scratch/allocator work) (mod/symbol m (get (.function-ids p) i))))
+      (for [helper (.helpers p)]
+        (ScratchArena::recycle! work)
+        (let [tmp (scratch/allocator work) c (body/setup tmp p (mod/new-symbol tmp (.name helper)))]
+          (math/emit! c (.key helper))
+          (body/finish! c)
+          (body/close! c)))
+      (when (!= (.error p) "") (return-from :done (Err (format a "wasm: {}" (.error p)))))
+      (Ok (sections/assemble p a)))))
+
+(defn compile [(m (ptr Module))] (-> (Result (slice u8) String))
+  (let [bad (verify/validate m)]
+    (cond (!= bad "") (Err bad)
+          (!= (.backend (.target m)) "wasm") (Err "WebAssembly requested for a different backend")
+          :else (write m))))

@@ -1,0 +1,134 @@
+;;; Floating-point Wasm instructions and bit-preserving conversions.
+;;; FMA and the NaN-sensitive min/max family operate on raw IEEE bits
+;;; using the target's integer arithmetic library in math.wat.
+(module native-backend.wasm-float)
+(import "coil.primitive" :as prim)
+(import "native.buf" :as buf :use [Buf])
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.output-ops" :as table)
+(import "native-backend.view" :as view)
+(import "native-backend.wasm-binary" :as w)
+(import "native-backend.wasm-math" :as math)
+(import "native-backend.wasm-body" :as body :use [Body])
+(import "native-backend.wasm-values" :as val)
+
+(defn word! [(b (ptr Buf)) (single bool)] (-> void)
+  (if single (do (w/byte! b 0xbc) (w/byte! b 0xad)) (w/byte! b 0xbd)))
+
+(defn floating! [(b (ptr Buf)) (single bool)] (-> void)
+  (if single (do (w/byte! b 0xa7) (w/byte! b 0xbe)) (w/byte! b 0xbf)))
+
+(defn bitcast! [(c (ptr Body)) (v i64)] (-> void)
+  (let [b (.b c) f (.f c) x (view/operand f v 0) from (view/ty f x) to (view/ty f v)]
+    (cond (= from to) (val/value! c x)
+          (= from op/T-I64) (do (val/low! c x) (floating! b (= to op/T-F32)))
+          (= to op/T-I64) (do (val/low! c x) (word! b (= from op/T-F32)))
+          (= from op/T-I128)
+            (do (val/low! c x) (w/simd! b 18) (val/high! c x) (w/simd! b 30) (w/byte! b 1))
+          (= from op/T-V128)
+            (for [i (range 0 2)] (val/low! c x) (w/simd! b 29) (w/byte! b i))
+          :else (body/fail! c "unrepresentable bitcast"))))
+
+(defn library! [(c (ptr Body)) (v i64) (o i64) (single bool)] (-> void)
+  (let [b (.b c)]
+    (for [i (range 0 (view/nops (.f c) v))] (val/arg! c v i) (word! b single))
+    (w/i64! b (if single 23 52))
+    (if (= o op/FMA)
+        (math/call-fused! c)
+        (do (w/i64! b (- o op/FMIN)) (math/call-minimum! c)))
+    (floating! b single)))
+
+(defn compare! [(c (ptr Body)) (v i64) (single bool)] (-> void)
+  (let [b (.b c) k (view/imm (.f c) v) eq (if single 0x5b 0x61)]
+    (cond (or (= k 1) (= k 7))
+            (do (val/arg! c v 0) (val/arg! c v 1) (w/byte! b (+ eq 2))
+                (val/arg! c v 0) (val/arg! c v 1) (w/byte! b (+ eq 3))
+                (w/byte! b 0x72)
+                (when (= k 7) (w/byte! b 0x45)))
+          (or (= k 8) (= k 9))
+            (do (val/arg! c v 0) (val/arg! c v 0) (w/byte! b eq)
+                (val/arg! c v 1) (val/arg! c v 1) (w/byte! b eq)
+                (w/byte! b 0x71)
+                (when (= k 9) (w/byte! b 0x45)))
+          :else
+            (do (val/arg! c v 0) (val/arg! c v 1)
+                (w/byte! b (+ eq (get [0 0 2 4 3 5 1 0 0 0 5 3 4 2 2 4] k)))
+                (when (and (>= k 10) (<= k 13)) (w/byte! b 0x45))))
+    (w/byte! b 0xad)))
+
+;;; Encode exact powers of two without using the host floating environment.
+(defn power! [(b (ptr Buf)) (single bool) (exponent i64) (negative bool)] (-> void)
+  (let [e (if single (+ 127 exponent) (+ 1023 exponent))
+        sign (if negative (if single 2147483648 (prim/cast i64 (: 0x8000000000000000 u64))) 0)]
+    (val/constant! b (if single op/T-F32 op/T-F64) (| sign (<< e (if single 23 52))) 0)))
+
+(defn round! [(c (ptr Body)) (v i64) (single bool)] (-> void)
+  (let [b (.b c) mode (view/imm (.f c) v) delta (if single 0 14)]
+    (val/arg! c v 0)
+    (if (< mode 4)
+        (w/byte! b (+ delta (get [0x90 0x8d 0x8e 0x8f] mode)))
+        ; Ties away from zero. Adding 0.5 before truncation can itself
+        ; round the predecessor of 0.5 to 1. Compare the fraction instead.
+        (let [ty (if single w/F32 w/F64) x (body/temporary! c ty 0) t (body/temporary! c ty 1)]
+          (w/tee! b x)
+          (w/byte! b (+ delta 0x8b)) (w/byte! b (+ delta 0x8f)) (w/tee! b t)
+          (power! b single 0 false) (w/byte! b (+ delta 0x92))
+          (w/get! b t)
+          (w/get! b x) (w/byte! b (+ delta 0x8b)) (w/get! b t) (w/byte! b (+ delta 0x93))
+          (power! b single -1 false) (w/byte! b (if single 0x60 0x66))
+          (w/byte! b 0x1b)
+          (w/get! b x) (w/byte! b (+ delta 0x98))))))
+
+(defn extend-result! [(b (ptr Buf)) (narrow bool) (signed bool)] (-> void)
+  (when narrow (w/byte! b (if signed 0xac 0xad))))
+
+;;; On MVP, guard every trapping truncation. Bounds are powers of two,
+;;; including 2^64, rather than the largest representable integers.
+(defn guarded! [(c (ptr Body)) (single bool) (signed bool) (narrow bool)] (-> void)
+  (let [b (.b c) ty (if single w/F32 w/F64) x (body/temporary! c ty 0)
+        n (- (if narrow 32 64) (if signed 1 0))
+        low (if signed (prim/cast i64 (<< (: 1 u64) (cast u64 n))) 0)
+        high (prim/cast i64 (prim/isub (<< (: 1 u64) (cast u64 (if (= n 64) 0 n))) (: 1 u64)))]
+    (w/tee! b x) (w/get! b x) (w/byte! b (if single 0x5c 0x62))
+    (w/byte! b 4) (w/byte! b w/I64)
+    (w/i64! b 0)
+    (w/else! b)
+    (w/get! b x)
+    (if signed (power! b single n true) (val/constant! b (if single op/T-F32 op/T-F64) 0 0))
+    (w/byte! b (if single 0x5f 0x65))
+    (w/byte! b 4) (w/byte! b w/I64)
+    (w/i64! b (if (and narrow signed) -2147483648 low))
+    (w/else! b)
+    (w/get! b x) (power! b single n false)
+    (w/byte! b (if single 0x60 0x66))
+    (w/byte! b 4) (w/byte! b w/I64)
+    (w/i64! b (if (= n 64) -1 high))
+    (w/else! b)
+    (w/get! b x)
+    (w/byte! b (+ (if narrow 0xa8 0xae) (if single 0 2) (if signed 0 1)))
+    (extend-result! b narrow signed)
+    (w/end! b) (w/end! b) (w/end! b)))
+
+(defn truncate! [(c (ptr Body)) (v i64) (signed bool) (single bool)] (-> void)
+  (let [p (.p c) b (.b c) narrow (= (view/imm (.f c) v) 32)]
+    (val/arg! c v 0)
+    (if (.saturating p)
+        (do (set! (.uses-saturating p) true)
+            (w/byte! b 0xfc)
+            (w/u! b (+ (if narrow 0 4) (if single 0 2) (if signed 0 1)))
+            (extend-result! b narrow signed))
+        (guarded! c single signed narrow))))
+
+(defn emit! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) o (view/op f v) single (= (view/ty f v) op/T-F32)
+        from-single (= (view/ty f (view/operand f v 0)) op/T-F32)
+        code (if single (table/wasm o) (table/wide o))]
+    (cond (= o op/BITCAST) (bitcast! c v)
+          (= o op/FCMP) (compare! c v from-single)
+          (= o op/FRINT) (round! c v single)
+          (or (= o op/FMA) (and (>= o op/FMIN) (<= o op/FMAXNM))) (library! c v o single)
+          (or (= o op/FPTOSI) (= o op/FPTOUI)) (truncate! c v (= o op/FPTOSI) from-single)
+          (>= code 0)
+            (do (for [k (range 0 (view/nops f v))] (val/arg! c v k))
+                (w/byte! b code))
+          :else (body/fail! c "unrecognized floating-point operation"))))

@@ -1,0 +1,185 @@
+;;; Function and call prototypes. A CIR word and the value at an ABI
+;;; boundary have distinct types. Grouping an HFA is significant even
+;;; though its members are independent SSA values in the body.
+(module native-backend.llvm-abi)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format format!])
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.module" :as mod :use [Symbol Parameter Signature])
+(import "native-backend.llvm-values" :use [Printer llvm-type value-type tmp emit! bit-result? nonnull?
+                                          pointer-made! quote-name])
+(import "native-backend.view" :as view)
+
+(defn convention [(cc String)] (-> String)
+  (cond (or (= cc "") (= cc "C")) ""
+        (= cc "Fast") "fastcc"
+        (= cc "Cold") "coldcc"
+        (= cc "Tail") "tailcc"
+        (= cc "SwiftTail") "swifttailcc"
+        (= cc "PreserveNone") "preserve_nonecc"
+        :else cc))
+
+(defn prefix [(p (ptr Printer)) (cc String)] (-> String)
+  (let [c (convention cc)] (if (= c "") "" (format (.a p) "{} " c))))
+
+(defn shared? [(cc String)] (-> bool) (= (convention cc) "preserve_nonecc"))
+
+(defn parts-after [(flags i64)] (-> i64)
+  (if (mod/byval? flags) 0 (& (>> flags 16) 255)))
+
+(defn memory? [(flags i64)] (-> bool)
+  (or (!= (& flags (| cir/AF-SRET cir/AF-INDIRECT cir/AF-BYVAL)) 0)
+      (> (parts-after flags) 0)))
+
+;;; The CIR body always gets a canonically extended word. At the LLVM
+;;; boundary these attributes promise what the *other* side of a C call
+;;; already extended. In particular AAPCS64 leaves the high bits undefined,
+;;; Darwin extends to 32 bits, and RV64 sign extends even unsigned i32.
+(defn extension [(p (ptr Printer)) (flags i64)] (-> String)
+  (let [t (.target p) arch (.arch t) bytes (mod/width flags)]
+    (cond (bit-result? flags) "zeroext"
+          (or (= bytes 8) (= (.abi t) "win64")
+              (and (= arch "aarch64") (!= (.abi t) "darwinpcs"))) ""
+          (and (= bytes 4) (or (= arch "riscv64") (= arch "loongarch64")
+                               (starts-with? arch "mips"))) "signext"
+          (and (= bytes 4) (not (or (starts-with? arch "powerpc64") (= arch "s390x")))) ""
+          (mod/signed? flags) "signext"
+          :else "zeroext")))
+
+(defn result-attrs [(p (ptr Printer)) (flags i64)] (-> String)
+  (let [attr (extension p flags)]
+    (cond (!= (& flags mod/NONNULL-RESULT) 0) "nonnull "
+          (= attr "") ""
+          :else (format (.a p) "{} " attr))))
+
+(defn boundary-type [(p (ptr Printer)) (ty i64) (flags i64)] (-> String)
+  (cond (mod/address? flags) "ptr"
+        (bit-result? flags) "i1"
+        (and (= ty op/T-I64) (< (mod/width flags) 8)) (format (.a p) "i{}" (* (mod/width flags) 8))
+        :else (llvm-type (.target p) ty)))
+
+(defn param-type [(p (ptr Printer)) (ty i64) (flags i64) (nonnull bool)] (-> String)
+  (let [plain (boundary-type p ty flags)]
+    (cond (mod/byval? flags) (format (.a p) "ptr byval([{} x i8]) align {}" (>> flags 12) (<< 8 (& flags 7)))
+          (!= (& flags cir/AF-SRET) 0) "ptr sret(i8)"
+          (mod/address? flags) (if nonnull "ptr nonnull" "ptr")
+          (and (= ty op/T-I64) (< (mod/width flags) 8))
+            (let [attr (extension p flags)]
+              (if (= attr "") plain (format (.a p) "{} {}" plain attr)))
+          :else plain)))
+
+(defn result-type [(p (ptr Printer)) (results (slice i64)) (flags i64)] (-> String)
+  (cond (= (len results) 0) "void"
+        (= (len results) 1) (boundary-type p (get results 0) flags)
+        :else
+          (let [(mut b) (StringBuilder::from (.a p) "{")]
+            (for [i (range 0 (len results))]
+              (when (> i 0) (push-str! (mut b) ", "))
+              (push-str! (mut b) (llvm-type (.target p) (get results i))))
+            (push-str! (mut b) "}")
+            (finish! (mut b)))))
+
+(defn result [(p (ptr Printer)) (sig Signature)] (-> String)
+  (format (.a p) "{}{}" (result-attrs p (.result-flags sig))
+          (result-type p (slice (.results sig)) (.result-flags sig))))
+
+(defn part-ty [(p (ptr Printer)) (call i64) (i i64)] (-> i64)
+  (if (< call 0) (.ty (get (.params (.signature (.s p))) i))
+      (view/ty (.f p) (view/operand (.f p) call i))))
+
+(defn group-type [(p (ptr Printer)) (call i64) (first i64) (n i64)] (-> String)
+  (let [ty (part-ty p call first) (mut same) true]
+    (for [k (range 1 n)]
+      (unless (= ty (part-ty p call (+ first k))) (set! same false)))
+    (if same (format (.a p) "[{} x {}]" n (llvm-type (.target p) ty))
+        (let [(mut types) (ArrayList::new [i64] (.a p))]
+          (for [k (range 0 n)] (push! (mut types) (part-ty p call (+ first k))))
+          (result-type p (slice types) 0)))))
+
+(defn group-align [(p (ptr Printer)) (ty i64) (flags i64)] (-> String)
+  (if (and (= (.abi (.target p)) "aapcs64") (!= ty op/T-I64))
+      (format (.a p) " alignstack({})" (<< 8 (& flags 7))) ""))
+
+;;; A single LLVM prototype makes musttail possible between preserve_none
+;;; functions with different numbers of register arguments. A single float
+;;; occupies the low half of a double register. Unused slots are poison.
+(defn shared-params [(p (ptr Printer)) (words (slice String)) (floats (slice String))
+                     (plain bool) (definition bool)] (-> String)
+  (let [(mut b) (StringBuilder::new (.a p)) count (if (= (.arch (.target p)) "x86_64") 6 8)]
+    (for [i (range 0 (+ count 8))]
+      (let [word (< i count) k (if word i (- i count)) vs (if word words floats)]
+        (when (> i 0) (push-str! (mut b) ", "))
+        (push-str! (mut b) (if word "ptr" "double"))
+        (unless plain
+          (cond definition (do (format! (mut b) " {}{}" (if word "%w" "%d") k) (do))
+                (< k (len vs)) (do (push-str! (mut b) " ") (push-str! (mut b) (get vs k)) (do))
+                :else (do (push-str! (mut b) " poison") (do))))))
+    (finish! (mut b))))
+
+(defn parameters [(p (ptr Printer)) (named bool) (plain bool)] (-> String)
+  (let [s (.s p) sig (.signature s) args (.params sig) (mut following) 0
+        (mut b) (StringBuilder::new (.a p))]
+    (if (shared? (.convention sig))
+        (shared-params p (zeroed (slice String)) (zeroed (slice String)) (not named) named)
+        (do
+          (for [k (range 0 (len args))]
+            (when (> following 0) (set! following (- following 1)) (continue))
+            (let [arg (get args k) ty (.ty arg) flags (.flags arg)
+                  x (if named (view/arg (.f p) k) -1)]
+              (when (> k 0) (push-str! (mut b) ", "))
+              (set! following (parts-after flags))
+              (cond (> following 0)
+                      (do (push-str! (mut b) (group-type p -1 k (+ 1 following)))
+                          (unless plain (push-str! (mut b) (group-align p ty flags))) (do))
+                    plain (do (push-str! (mut b) (boundary-type p ty flags)) (do))
+                    :else (do (push-str! (mut b) (param-type p ty flags (and named (nonnull? p x)))) (do)))
+              (when named
+                (format! (mut b) " %{}{}"
+                         (cond (> following 0) "g" (mod/address? flags) "s" (= ty op/T-REF) "v" :else "p") x))))
+          (when (.variadic sig) (push-str! (mut b) (if (= (len args) 0) "..." ", ...")))
+          (finish! (mut b))))))
+
+(defn signature [(p (ptr Printer)) (named bool)] (-> String)
+  (let [s (.s p) sig (.signature s)]
+    (format (.a p) "{}{} @{}({})" (prefix p (.convention sig)) (result p sig)
+            (quote-name (.a p) (.name s)) (parameters p named false))))
+
+(defn take-shared! [(p (ptr Printer))] (-> void)
+  (let [f (.f p) a (.a p) (mut words) 0 (mut floats) 0]
+    (for [k (range 0 (view/arg-count f))]
+      (let [v (view/arg f k) flags (view/arg-flags f k) ty (view/ty f v)]
+        (cond (= ty op/T-F64)
+                (do (emit! p (format a "%p{} = freeze double %d{}" v floats))
+                    (set! floats (+ floats 1)))
+              (= ty op/T-F32)
+                (let [t (tmp p)]
+                  (emit! p (format a "{} = bitcast double %d{} to <2 x float>" t floats))
+                  (emit! p (format a "%p{} = extractelement <2 x float> {}, i32 0" v t))
+                  (set! floats (+ floats 1)))
+              :else
+                (do (emit! p (if (mod/address? flags)
+                                 (format a "%s{} = getelementptr i8, ptr %w{}, i64 0" v words)
+                                 (format a "%p{} = ptrtoint ptr %w{} to i{}" v words (* 8 (mod/width flags)))))
+                    (set! words (+ words 1))))))))
+
+(defn take-params! [(p (ptr Printer))] (-> void)
+  (let [f (.f p) a (.a p) sig (.signature (.s p))
+        (mut group) 0 (mut remaining) 0 (mut ty) ""]
+    (when (shared? (.convention sig)) (take-shared! p))
+    (for [k (range 0 (view/arg-count f))]
+      (let [v (view/arg f k) flags (.flags (get (.params sig) k))]
+        (when (and (= remaining 0) (> (parts-after flags) 0))
+          (set! group k)
+          (set! remaining (+ 1 (parts-after flags)))
+          (set! ty (group-type p -1 k remaining)))
+        (when (> remaining 0)
+          (emit! p (format a "%p{} = extractvalue {} %g{}, {}" v ty (view/arg f group) (- k group)))
+          (set! remaining (- remaining 1)))
+        (cond (mod/address? flags) (pointer-made! p v)
+              (= (view/ty f v) op/T-REF) (do)
+              (and (= (view/ty f v) op/T-I64) (< (mod/width flags) 8))
+                (emit! p (format a "%v{} = {} i{} %p{} to i64" v (if (mod/signed? flags) "sext" "zext")
+                                 (* 8 (mod/width flags)) v))
+              ; A floating-point add would quiet signaling NaNs.
+              :else (emit! p (format a "%v{} = freeze {} %p{}" v (value-type p v) v)))))))

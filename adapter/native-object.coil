@@ -1,0 +1,248 @@
+;;; An object from the same native assembler and machine adapters that
+;;; compile one function for a JIT. Keep the CIR and assembler indices
+;;; identical until all runtime symbols and jump tables have been appended.
+(module native-backend.native-object)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [format])
+(import "coil.primitive" :as primitive)
+(import "native.asm" :as asm)
+(import "native.buf" :as buf)
+(import "native.cir" :as cir)
+(import "native-backend.cir" :as native)
+(import "native-backend.output-target" :as target)
+(import "native-backend.module" :as mod :use [Module])
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.view" :as view)
+(import "native-backend.rt.image" :as image)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.x64.elf" :as elf)
+(import "native-backend.a64.macho" :as macho)
+(import "native-backend.x64.target" :as x)
+(import "native-backend.a64.target" :as arm)
+
+(defn instruction [(x64 bool) (kind i64)] (-> i64)
+  (if x64
+      (cond (= kind asm/R-PLT32) x/CALL
+            (= kind asm/R-PCREL32) x/LEA-SYMBOL
+            (= kind asm/R-GOTPCREL32) x/MOV-GOT
+            (= kind asm/R-ABS32S) x/MOV-SYMBOL
+            :else -1)
+      (cond (= kind asm/R-BRANCH26) arm/BL
+            (= kind asm/R-PAGE21) arm/ADRP
+            (= kind asm/R-PAGEOFF12) arm/ADD-SYMBOL
+            (= kind asm/R-GOT-PAGE21) arm/ADRP-GOT
+            (= kind asm/R-GOT-PAGEOFF12) arm/LDR-GOT
+            :else -1)))
+
+(defn narrow? [(flags i64)] (-> bool)
+  (and (not (mod/byval? flags))
+       (or (< (mod/width flags) 8) (!= (& flags mod/RESULT-BIT) 0))))
+
+;;; Native calls deliver machine registers. Only the promised low bits of
+;;; a C return are defined. Give both existing native paths the same CIR
+;;; extension, without changing the borrowed body or its value numbers.
+(defn extend-result! [(e (ptr cir/Edits)) (before i64) (value i64) (flags i64)] (-> u32)
+  (let [width (if (!= (& flags mod/RESULT-BIT) 0) 1 (* 8 (mod/width flags)))
+        id (cir/detached1! (.f e) (if (mod/signed? flags) op/SEXT op/ZEXT)
+                           op/T-I64 (cast u32 value) width 0)]
+    (cir/insert-before! e (cast u32 before) id)
+    id))
+
+;;; CIR permits a word access of any size from one through eight bytes.
+;;; Both native object targets are little-endian and their machine loads
+;;; and stores use powers of two. Never round up an access to a packed
+;;; field. Keep the original value number, including for phi users.
+(defn packed? [(f (ptr cir/Func)) (v i64)] (-> bool)
+  (and (or (= (view/op f v) op/LOAD) (= (view/op f v) op/STORE))
+       (let [n (& (view/imm2 f v) 255)] (!= (& n (- n 1)) 0))))
+
+(defn before! [(e (ptr cir/Edits)) (v u32) (value u32)] (-> u32)
+  (cir/insert-before! e v value)
+  value)
+
+(defn packed! [(e (ptr cir/Edits)) (v i64)] (-> void)
+  (let [f (.f e) id (cast u32 v) p (cast u32 (view/operand f v 0))
+        writing (= (view/op f v) op/STORE) shape (view/imm2 f v) n (& shape 255)
+        value (if writing (cast u32 (view/operand f v 1)) (cir/none))
+        volatile (cir/volatile? f id) offset (view/imm f v)
+        (mut loaded) (cir/none) (mut at) 0]
+    (cir/set-loc! f (get (.locs f) v))
+    (for [size [4 2 1]]
+      (when (!= (& n size) 0)
+        (let [off (primitive/iadd offset at) shift (cir/iconst! f (* at 8))]
+          (if writing
+              (let [part (if (= at 0) value
+                             (before! e id (cir/detached2! f op/LSHR op/T-I64 value shift 0 0)))]
+                (if (= (+ at size) n)
+                    (let [x (view/value f v)]
+                      (set! (.imm x) off)
+                      (set! (.imm2 x) size)
+                      (set! (mut (.operands f)) (+ (cast i64 (.opb x)) 1) part))
+                    (let [store (before! e id (cir/detached2! f op/STORE op/T-VOID p part off size))]
+                      (when volatile (cir/mark-volatile! f store)))))
+              (let [part (before! e id (cir/detached1! f op/LOAD op/T-I64 p off size))]
+                (when volatile (cir/mark-volatile! f part))
+                (if (= at 0) (set! loaded part)
+                    (let [hi (before! e id (cir/detached2! f op/SHL op/T-I64 part shift 0 0))]
+                      (set! loaded (before! e id (cir/detached2! f op/OR op/T-I64 loaded hi 0 0)))))))
+          (set! at (+ at size)))))
+    (unless writing
+      (let [x (view/value f v)]
+        (set! (.op x) (cast u8 (if (> shape 255) op/SEXT op/ZEXT)))
+        (set! (.imm x) (* n 8))
+        (set! (.imm2 x) 0)
+        (set! (.aux x) (: 0 u8))
+        (set! (.flags x) (& (.flags x) (: 191 u8)))
+        (set! (mut (.operands f)) (cast i64 (.opb x)) loaded)))))
+
+(defn adapt? [(m (ptr Module)) (s (ptr mod/Symbol))] (-> bool)
+  (block :found
+    (when (narrow? (.result-flags (.signature s))) (return-from :found true))
+    (for [p (.params (.signature s))]
+      (when (or (narrow? (.flags p)) (!= (& (.flags p) cir/AF-SRET) 0)) (return-from :found true)))
+    (let [f (.body s)]
+      (for [v (range 0 (view/value-count f))]
+        (when (packed? f v) (return-from :found true))
+        (when (or (= (view/op f v) op/CALL) (= (view/op f v) op/TAILCALL))
+          (when (and (= (view/op f v) op/TAILCALL) (not (.tail-hint (mod/call-abi m s v))))
+            (return-from :found true))
+          (when (narrow? (.result-flags (mod/call-abi m s v))) (return-from :found true))
+          (for [i (range 0 (view/nops f v))]
+            (when (narrow? (view/operand-flags f v i)) (return-from :found true))))))
+    false))
+
+(defn adapt! [(m (ptr Module)) (s (ptr mod/Symbol)) (f (ptr cir/Func))] (-> void)
+  (let [(mut edits) (cir/edits-new) e (cast (ptr cir/Edits) (mut edits))
+        (mut replacements) (ArrayList::new [u32] (.a m))
+        n (view/value-count f) own (.result-flags (.signature s))]
+    (defer (cir/edits-free! e))
+    (cir/edit! e f)
+    (extend-zeroed! (mut replacements) n)
+    (for [k (range 0 (view/arg-count f))]
+      (let [flags (.flags (get (.params (.signature s)) k))]
+        (when (!= (& flags cir/AF-SRET) 0) (set! (mut (.arg-sret f)) k true))
+        (when (narrow? flags)
+          (let [attr (if (mod/signed? flags) cir/AF-SEXT cir/AF-ZEXT)]
+            (set! (mut (.arg-flags f)) k (cast u32 (| flags attr)))))))
+    (for [k (range 0 (len (.insts f)))]
+      (let [v (view/inst f k) o (view/op f v)]
+        (when (or (= o op/CALL) (= o op/TAILCALL))
+          (let [site (mod/call-abi m s v) flags (.result-flags site)]
+            (when (and (= o op/TAILCALL) (not (.tail-hint site)))
+              (let [action (view/value f v)]
+                (set! (.imm2 action) (| (.imm2 action) graph/CALL-LAST))))
+            (when (and (= o op/CALL) (narrow? flags))
+              (set! (mut replacements) v (extend-result! e (view/inst f (+ k 1)) v flags))))
+          (for [i (range 0 (view/nops f v))]
+            (let [flags (view/operand-flags f v i)]
+              (when (and (narrow? flags) (mod/signed? flags))
+                (set! (mut (.argflags f)) (+ (cast i64 (.opb (view/value f v))) i)
+                      (cast u32 (| flags cir/AF-SIGNED)))))))))
+    ; Rewrite only original value operands. Leave successor labels, phi
+    ; predecessor IDs and the new instructions' inputs alone.
+    (for [v (range 0 n)]
+      (for [i (range 0 (view/nops f v))]
+        (let [k (+ (cast i64 (.opb (view/value f v))) i)
+              old (view/operand f v i) new (if (< old n) (get replacements old) (: 0 u32))
+              x (if (= new (: 0 u32)) old (cast i64 new))]
+          (when (!= new (: 0 u32)) (set! (mut (.operands f)) k new))
+          (when (and (= (view/op f v) op/RET) (narrow? own))
+            (set! (mut (.operands f)) k (extend-result! e v x own))))))
+    (for [v (range 0 n)]
+      (when (packed? f v) (packed! e v)))
+    (cir/place! e)))
+
+(defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (x64 bool)] (-> void)
+  (let [work (native/work-create x64) opts (.options (.target m)) features (.features opts)]
+    (defer (native/work-free! work))
+    (for [s (.symbols m)]
+      (let [b (cast u8 (cond (= (.binding s) mod/LOCAL) asm/BIND-LOCAL
+                            (= (.binding s) mod/WEAK) asm/BIND-WEAK :else asm/BIND-GLOBAL))
+            id (asm/sym-add-undef! ta (.name s) b)]
+        (when (= (.binding s) mod/HIDDEN) (set! (.local-address (asm/sym-at ta id)) true))
+        (unless (.imported s)
+          (if (= (.kind s) mod/DATA)
+              (let [bytes (.bytes s)
+                    base (asm/sect-append! ta asm/SEC-DATA (data bytes) (len bytes) (.alignment s))]
+                (asm/sym-def! ta id asm/SEC-DATA base (len bytes))
+                (for [r (.references s)]
+                  (let [off (+ base (.offset r))]
+                    (buf/patch64! (asm/sect-buf ta asm/SEC-DATA) off
+                                  (if x64 (: 0 u64) (primitive/cast u64 (.addend r))))
+                    (asm/reloc! ta asm/SEC-DATA off (cast u32 (.target r)) asm/R-ABS64 (.addend r)))))
+              (asm/sym-def! ta id asm/SEC-TEXT 0 0)))))
+    (for [i (range 0 (len (.symbols m)))]
+      (let [s (mod/symbol m i)]
+        (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
+          ; Options apply to this emission only. Share the read-only columns.
+          (let [copy (adapt? m s) (mut f) (if copy (zeroed cir/Func) (load (.body s)))
+                fp (cast (ptr cir/Func) (mut f))]
+            (when copy (cir/copy-finished! fp (.body s)) (adapt! m s fp))
+            (set! (.name f) (.name s))
+            (set! (.no-lzcnt f) (not (target/enabled? features "lzcnt" (not (.no-lzcnt f)))))
+            (set! (.no-updates f) (not (target/enabled? features "lse" (not (.no-updates f)))))
+            (native/compile! fp ta (cast u32 i) (cast i32 (.level opts)) work)
+            (when copy (cir/func-free! fp))))))
+    (for [i (range 0 (len (.symbols m)))]
+      (when (= (.kind (mod/symbol m i)) mod/ALIAS)
+        (let [s (asm/sym-at ta (cast u32 (mod/target-id m i)))]
+          (asm/sym-def! ta (cast u32 i) (.sect s) (.off s) (.size s)))))))
+
+(defn write [(m (ptr Module))] (-> (Result (slice u8) String))
+  (block :compile
+    (let [x64 (= (.arch (.target m)) "x86_64") a (.a m)
+          (mut assembly) (asm/Asm::new) ta (cast (ptr asm/Asm) (mut assembly))
+          (mut im) (image/create a)
+          (mut bases) (ArrayList::new [i64] a)
+          (mut mapping) (ArrayList::new [i64] a)
+          (mut bindings) (ArrayList::new [i64] a)
+          (mut sizes) (ArrayList::new [i64] a)
+          (mut addends) (ArrayList::new [i64] a)
+          (mut pointers) (ArrayList::new [i64] a)]
+      (defer (asm/asm-free! ta))
+      (assemble! m ta x64)
+      (for [k (range 0 asm/SEC-COUNT)]
+        (let [sec (asm/sect-at ta k) b (.data sec) align (<< 1 (.align sec))]
+          (if (= k asm/SEC-TEXT)
+              (do (push! (mut bases) 0)
+                  (set! (.code-align im) align)
+                  (extend! (mut (.code im)) (.data b) (.len b)))
+              (do (when (and (> (.len b) 0) (> align (.data-align im))) (set! (.data-align im) align))
+                  (while (!= (& (len (.data im)) (- align 1)) 0) (push! (mut (.data im)) 0))
+                  (push! (mut bases) (len (.data im)))
+                  (extend! (mut (.data im)) (.data b) (.len b))))))
+      (for [k (range 0 (.nsyms ta))]
+        (let [entry (asm/sym-at ta (cast u32 k)) sect (.sect entry)
+              from-input (< k (len (.symbols m)))
+              old (if from-input -1 (mod/lookup m (.name entry)))]
+          ; The assembler can request a C helper that was also in the input.
+          (if (>= old 0)
+              (push! (mut mapping) old)
+              (let [name (if (= (.name entry) "") (format a ".L.stogir.{}" k) (.name entry))]
+                (push! (mut mapping) (len (.names im)))
+                (push! (mut (.names im)) name)
+                (push! (mut (.defined im)) (if (< sect 0) -1 (+ (.off entry) (get bases sect))))
+                (push! (mut (.in-data im)) (> sect asm/SEC-TEXT))
+                (push! (mut sizes) (.size entry))
+                (push! (mut bindings) (cond from-input (.binding (mod/symbol m k))
+                                            (= (.name entry) "") mod/LOCAL :else mod/GLOBAL))))))
+      (for [r (.relocs ta)]
+        (let [kind (cast i64 (.kind r)) id (get mapping (cast i64 (.sym r)))
+              off (+ (get bases (.sect r)) (.off r))]
+          (if (= (.sect r) asm/SEC-TEXT)
+              (let [operation (instruction x64 kind)]
+                (when (or (< operation 0) (and (not x64) (!= (.addend r) 0)))
+                  (return-from :compile (Err (format a "native: unrepresentable text relocation {} at {}" kind off))))
+                (push! (mut (.reloc-at im)) off)
+                (push! (mut (.reloc-symbol im)) id)
+                (push! (mut (.reloc-op im)) operation)
+                (push! (mut addends) (.addend r)))
+              (do (unless (= kind asm/R-ABS64)
+                    (return-from :compile (Err (format a "native: unrepresentable data relocation {} at {}" kind off))))
+                  (image/add-pointer! (mut im) off id)
+                  (push! (mut pointers) (.addend r))))))
+      (let [info (image/Metadata :bindings (slice bindings) :extents (slice sizes)
+                                 :addends (slice addends) :pointer-addends (slice pointers))
+            bytes (if x64 (elf/write-with im info a) (macho/write-with im info a))]
+        (Ok (slice bytes))))))

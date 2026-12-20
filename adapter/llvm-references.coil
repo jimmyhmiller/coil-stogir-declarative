@@ -1,0 +1,116 @@
+;;; LLVM's Wasm writer emits untyped select (0x1b) even for externref
+;;; (llvm-project #206650). The optimizer can form these from branching CIR.
+;;; Work on LLVM's canonical assembly *after* optimization, just before
+;;; instruction selection. Both the command-line and in-process drivers use
+;;; this pass. Only the fallthrough edge changes when a block is split, so
+;;; redirect incoming labels in all successor phis, including loop backedges.
+(module native-backend.llvm-references)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :use [StringBuilder format format!])
+
+(defn at [(line String) (start i64) (text String)] (-> i64)
+  (match (find-from line text start) (None [] -1) (Some [i] i)))
+
+;;; An unnamed entry follows the numbered parameters. LLVM prints the
+;;; parameter numbers, even if the original producer omitted their names.
+(defn entry [(a (dyn Allocator)) (line String)] (-> String)
+  (let [(mut count) 0 (mut quoted) false (mut depth) 0]
+    (for [i (range 0 (len line))]
+      (let [c (byte-at line i)]
+        (cond (= c 34) (set! quoted (not quoted))
+              quoted (do)
+              (= c 40) (set! depth (+ depth 1))
+              (= c 41) (do (set! depth (- depth 1)) (when (= depth 0) (break)))
+              (and (= depth 1) (= c 37))
+                (let [(mut end) (+ i 1)]
+                  (while (and (< end (len line)) (>= (byte-at line end) #\0) (<= (byte-at line end) #\9))
+                    (set! end (+ end 1)))
+                  (when (and (> end (+ i 1)) (< end (len line))
+                             (or (= (byte-at line end) 44) (= (byte-at line end) 41)))
+                    (set! count (+ count 1)))))))
+    (format a "{}" count)))
+
+;;; LLVM escapes quotes and newlines inside quoted names as hex.
+(defn label [(line String)] (-> String)
+  (if (or (= line "") (starts-with? line " ") (starts-with? line ";")) ""
+      (let [end (if (starts-with? line "\"")
+                    (+ 1 (at line 1 "\":")) (at line 0 ":"))]
+        (if (> end 0) (sub line 0 end) ""))))
+
+(defn phi! [(out (mut StringBuilder)) (line String) (joins (HashMap String String))] (-> void)
+  (let [(mut start) 0 (mut pos) 0]
+    (while true
+      (let [comma (at line pos ", %")]
+        (when (< comma 0) (break))
+        (let [name (+ comma 3) end (if (starts-with-at? line name "\"")
+                                       (+ 1 (at line (+ name 1) "\"")) (at line name " ]"))]
+          (when (<= end name) (break))
+          (set! pos end)
+          (when (starts-with-at? line end " ]")
+            (match (get joins (sub line name end))
+              (None [] (do))
+              (Some [replacement]
+                (push-str! (mut out) (sub line start name))
+                (push-str! (mut out) replacement)
+                (set! start end)))))))
+    (push-str! (mut out) (sub line start (len line)))
+    (do)))
+
+(defn location [(line String) (start i64)] (-> String)
+  (let [debug (at line start ", !dbg !")]
+    (if (< debug 0) ""
+        (let [end (at line (+ debug 1) ",")]
+          (sub line debug (if (< end 0) (len line) end))))))
+
+(defn branches [(a (dyn Allocator)) (ir String) (reference String)] (-> (Result String String))
+  (block :pass
+    (let [marker " = select i1 " ty (format a ", {} " reference)
+          (mut prefix) "stogir.refsel." (mut out) (StringBuilder::new a)
+          (mut lines) (ArrayList::new [String] a) (mut joins) (HashMap::new [String String] a)
+          (mut inside) false (mut block-name) "" (mut made) 0]
+      (unless (and (!= reference "") (contains? ir ty) (contains? ir marker)) (return-from :pass (Ok ir)))
+      (while (contains? ir prefix) (set! prefix (format a "_{}" prefix)))
+      (for [line (split ir "\n")]
+        (cond
+          (not inside)
+            (do (push-str! (mut out) line)
+                (push-str! (mut out) "\n")
+                (when (and (starts-with? line "define ") (ends-with? line "{"))
+                  (set! inside true)
+                  (set! block-name (entry a line))))
+          (= line "}")
+            (do (for [saved lines]
+                  (if (contains? saved " = phi ") (phi! (mut out) saved joins)
+                      (do (push-str! (mut out) saved) (do)))
+                  (push-str! (mut out) "\n"))
+                (push-str! (mut out) "}\n")
+                (clear! (mut lines))
+                (clear! (mut joins))
+                (set! inside false))
+          :else
+            (let [new-label (label line) mark (at line 0 marker)
+                  cond-start (+ mark (len marker))
+                  one (if (< mark 0) -1 (at line cond-start ty))]
+              (when (!= new-label "") (set! block-name new-label))
+              (if (or (< one 0) (not (starts-with? line "  %")))
+                  (do (push! (mut lines) line) (do))
+                  (let [two (at line (+ one (len ty)) ty) base (format a "{}{}" prefix made)
+                        join (format a "{}.join" base)]
+                    (when (< two 0) (return-from :pass (Err (format a "cannot parse reference select: {}" line))))
+                    (let [start (+ two (len ty)) tail (at line start ", !")
+                          dbg (location line start) name (trim (sub line 0 mark))
+                          test (sub line cond-start one) left (sub line (+ one (len ty)) two)
+                          right (sub line start (if (< tail 0) (len line) tail))]
+                      (push! (mut lines) (format a "  %{}.test = freeze i1 {}{}" base test dbg))
+                      (push! (mut lines) (format a "  br i1 %{}.test, label %{}.then, label %{}.else{}" base base base dbg))
+                      (push! (mut lines) (format a "{}.then:\n  br label %{}{}" base join dbg))
+                      (push! (mut lines) (format a "{}.else:\n  br label %{}{}" base join dbg))
+                      (push! (mut lines) (format a "{}:" join))
+                      (push! (mut lines) (format a "  {} = phi {} [ {}, %{}.then ], [ {}, %{}.else ]{}"
+                                                  name reference left base right base dbg))
+                      (insert! (mut joins) block-name join)
+                      (set! made (+ made 1))))))))
+      (if inside (Err "optimized LLVM IR ended inside a function")
+          (Ok (if (= made 0) ir (finish! (mut out))))))))

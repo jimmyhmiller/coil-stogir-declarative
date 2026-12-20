@@ -1,0 +1,157 @@
+(module native-backend.llvm-memory)
+(import "coil.primitive" :as prim)
+(import "coil.string" :use [format])
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.llvm-values" :use [Printer nonnull? emit! error! tmp declare! pointer pointer-name
+                                          pointer-of pointer-made! define-pointer! quote-name operand
+                                          ref-value typed-ref value-type narrow widen!])
+(import "native-backend.view" :as view)
+
+(defn load! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [f (.f p) a (.a p) shape (view/imm2 f v) bits (* 8 (& shape 255))
+        ptr (pointer p (view/operand f v 0) (view/imm f v))
+        op (if (cir/volatile? f (cast u32 v)) "load volatile" "load")
+        name (pointer-name p v)]
+    (cond (!= name "")
+            (do (emit! p (format a "{} = {} ptr, ptr {}, align 1{}" name op ptr
+                                 (if (nonnull? p v) ", !nonnull !{}" "")))
+                (pointer-made! p v))
+          (and (= (view/ty f v) op/T-I64) (< bits 64))
+            (let [t (tmp p)]
+              (emit! p (format a "{} = {} i{}, ptr {}, align 1" t op bits ptr))
+              (widen! p v t bits (>= shape 256)))
+          :else (emit! p (format a "%v{} = {} {}, ptr {}, align 1" v op (value-type p v) ptr)))))
+
+(defn store-value! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [f (.f p) a (.a p) bytes (view/imm2 f v) x (view/operand f v 1)
+        addr (pointer p (view/operand f v 0) (view/imm f v))
+        op (if (cir/volatile? f (cast u32 v)) "store volatile" "store")
+        q (if (and (= bytes (.pointer-bytes (.target p))) (= (view/ty f x) op/T-I64)) (pointer-of p x) "")
+        source (cond (!= q "") (format a "ptr {}" q)
+                     (and (= (view/ty f x) op/T-I64) (< bytes 8))
+                       (format a "i{} {}" (* 8 bytes) (narrow p (ref-value p x) (* 8 bytes)))
+                     :else (typed-ref p x))]
+    (emit! p (format a "{} {}, ptr {}, align 1" op source addr))))
+
+(defn indexed! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [f (.f p) a (.a p) add (= (view/op f v) op/ADDI) base (view/operand f v 0)
+        name (pointer-name p v) scale (view/imm f v) offset (view/imm2 f v)
+        (mut index) (format a "{}" scale)]
+    (unless add
+      (let [x (view/operand f v 1)]
+        (if (= (view/op f x) op/CONST)
+            (set! index (format a "{}" (prim/iadd (prim/imul scale (view/imm f x)) offset)))
+            (do (set! index (ref-value p x))
+                (when (!= scale 1)
+                  (let [t (tmp p)]
+                    (emit! p (format a "{} = mul i64 {}, {}" t index scale))
+                    (set! index t)))
+                (when (!= offset 0)
+                  (let [t (tmp p)]
+                    (emit! p (format a "{} = add i64 {}, {}" t index offset))
+                    (set! index t)))))))
+    (if (= name "")
+        (emit! p (format a "%v{} = add i64 {}, {}" v (ref-value p base) index))
+        (do (emit! p (format a "{} = getelementptr i8, ptr {}, i64 {}" name (pointer p base 0) index))
+            (pointer-made! p v)))))
+
+(defn bulk! [(p (ptr Printer)) (v i64) (o i64)] (-> void)
+  (let [f (.f p) a (.a p) dst (pointer p (view/operand f v 0) 0)
+        n (if (or (= o op/MEMZERO) (= o op/MEMCPY)) (format a "{}" (view/imm f v)) (operand p v 2))]
+    (if (or (= o op/MEMZERO) (= o op/MEMSETV))
+        (let [byte (if (= o op/MEMZERO) "0" (narrow p (operand p v 1) 8))]
+          (declare! p "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+          (emit! p (format a "call void @llvm.memset.p0.i64(ptr align 1 {}, i8 {}, i64 {}, i1 false)" dst byte n)))
+        (let [src (pointer p (view/operand f v 1) 0)
+              intr (if (= o op/MEMMOVEV) "@llvm.memmove.p0.p0.i64" "@llvm.memcpy.p0.p0.i64")]
+          (declare! p (format a "declare void {}(ptr, ptr, i64, i1)" intr))
+          (emit! p (format a "call void {}(ptr align 1 {}, ptr align 1 {}, i64 {}, i1 false)" intr dst src n))))))
+
+;;; CIR records the guarantees the operation lacks. A load cannot release
+;;; and a store cannot acquire. A failed cmpxchg is only a load.
+(defn ordering [(lacks i64) (o i64)] (-> String)
+  (let [acquire (and (= (& lacks 1) 0) (!= o op/ATOMIC-STORE))
+        release (and (= (& lacks 2) 0) (!= o op/ATOMIC-LOAD))]
+    (cond (= (& lacks 4) 0) "seq_cst"
+          (and acquire release) "acq_rel" acquire "acquire" release "release" :else "monotonic")))
+
+(defn atomic! [(p (ptr Printer)) (v i64) (o i64)] (-> void)
+  (let [f (.f p) a (.a p) how (view/imm f v) bytes (view/imm2 f v) bits (* 8 bytes)
+        lacks (if (= o op/ATOMIC-RMW) (>> how 4) how) order (ordering lacks o)]
+    (if (= o op/FENCE)
+        (emit! p (if (= order "monotonic") "fence syncscope(\"singlethread\") seq_cst" (format a "fence {}" order)))
+        (let [ptr (pointer p (view/operand f v 0) 0) t (tmp p)
+              x (if (= o op/ATOMIC-LOAD) "" (narrow p (operand p v 1) bits))]
+          (cond
+            (= o op/ATOMIC-LOAD)
+              (emit! p (format a "{} = load atomic i{}, ptr {} {}, align {}" t bits ptr order bytes))
+            (= o op/ATOMIC-STORE)
+              (emit! p (format a "store atomic i{} {}, ptr {} {}, align {}" bits x ptr order bytes))
+            (= o op/ATOMIC-RMW)
+              (let [rmw (get ["add" "sub" "and" "or" "xor" "xchg" "max" "min" "umax" "umin"] (& how 15))]
+                (emit! p (format a "{} = atomicrmw {} ptr {}, i{} {} {}, align {}" t rmw ptr bits x order bytes)))
+            :else
+              (let [pair (tmp p) y (narrow p (operand p v 2) bits)]
+                (emit! p (format a "{} = cmpxchg ptr {}, i{} {}, i{} {} {} {}, align {}"
+                                 pair ptr bits x bits y order (ordering lacks op/ATOMIC-LOAD) bytes))
+                (emit! p (format a "{} = extractvalue {{ i{}, i1 }} {}, 0" t bits pair))))
+          (unless (= o op/ATOMIC-STORE) (widen! p v t bits false))))))
+
+(defn lifetime! [(p (ptr Printer)) (v i64) (o i64)] (-> void)
+  (let [f (.f p) a (.a p) x (view/operand f v 0) ptr (pointer p x 0)
+        fresh (= o op/FRESH) intr (if fresh "@llvm.lifetime.start.p0" "@llvm.lifetime.end.p0")]
+    ; The intrinsics can only describe storage allocated by this function.
+    ; A fresh region of a larger allocation still has the original address.
+    (when (= (view/op f x) op/ALLOCA)
+      (declare! p (format a "declare void {}(i64, ptr)" intr))
+      (emit! p (format a "call void {}(i64 {}, ptr {})" intr (view/imm f x) ptr)))
+    (when fresh (define-pointer! p v ptr))))
+
+(defn thread! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [a (.a p) t (tmp p)]
+    (cond (= (.thread-mode p) "tpidrro")
+            (do (emit! p (format a "{} = call i64 asm \"mrs $0, tpidrro_el0\", \"=r\"()" t))
+                (emit! p (format a "%v{} = and i64 {}, -8" v t)))
+          (= (.thread-mode p) "intrinsic")
+            (do (declare! p "declare ptr @llvm.thread.pointer()")
+                (emit! p (format a "{} = call ptr @llvm.thread.pointer()" t))
+                (emit! p (format a "%v{} = ptrtoint ptr {} to i64" v t)))
+          :else (error! p "this target has no supported thread pointer"))))
+
+(defn memory! [(p (ptr Printer)) (v i64)] (-> void)
+  (let [f (.f p) a (.a p) o (view/op f v) imm (view/imm f v)]
+    (cond
+      (= o op/LOAD) (load! p v)
+      (= o op/STORE) (store-value! p v)
+      (or (= o op/PTRADD) (= o op/ADDI)) (indexed! p v)
+      (or (= o op/MEMCPY) (= o op/MEMZERO) (= o op/MEMCPYV) (= o op/MEMMOVEV) (= o op/MEMSETV)) (bulk! p v o)
+      (and (>= o op/ATOMIC-RMW) (<= o op/FENCE)) (atomic! p v o)
+      (= o op/DYNALLOCA)
+        (do (emit! p (format a "{} = alloca i8, i64 {}, align {}" (pointer-name p v)
+                             (operand p v 0) (if (< imm 16) 16 imm)))
+            (pointer-made! p v))
+      (= o op/STACKSAVE)
+        (do (declare! p "declare ptr @llvm.stacksave.p0()")
+            (emit! p (format a "{} = call ptr @llvm.stacksave.p0()" (pointer-name p v)))
+            (pointer-made! p v))
+      (= o op/STACKRESTORE)
+        (do (declare! p "declare void @llvm.stackrestore.p0(ptr)")
+            (emit! p (format a "call void @llvm.stackrestore.p0(ptr {})" (pointer p (view/operand f v 0) 0))))
+      (or (= o op/FRESH) (= o op/ENDED)) (lifetime! p v o)
+      (= o op/FRAMEADDR)
+        (do (declare! p "declare ptr @llvm.frameaddress.p0(i32)")
+            (emit! p (format a "{} = call ptr @llvm.frameaddress.p0(i32 0)" (pointer-name p v)))
+            (pointer-made! p v))
+      (= o op/TLSADDR)
+        (do (declare! p "declare ptr @llvm.threadlocal.address.p0(ptr)")
+            (emit! p (format a "{} = call ptr @llvm.threadlocal.address.p0(ptr @{})"
+                             (pointer-name p v) (quote-name a (get (.names p) imm))))
+            (pointer-made! p v))
+      (= o op/THREAD-POINTER) (thread! p v)
+      (= o op/PREFETCH)
+        (do (declare! p "declare void @llvm.prefetch.p0(ptr, i32, i32, i32)")
+            (emit! p (format a "call void @llvm.prefetch.p0(ptr {}, i32 {}, i32 {}, i32 1)"
+                             (pointer p (view/operand f v 0) 0) (& (>> imm 2) 1) (& imm 3))))
+      (= o op/ORDER) (emit! p "fence syncscope(\"singlethread\") seq_cst")
+      :else (error! p (format a "unsupported LLVM memory operation {}" (op/name o))))))

@@ -1,0 +1,289 @@
+;;; The symbol table shared by the output backends. Build it in an arena
+;;; (native-backend.rt.scratch). Functions, byte spans and strings are
+;;; borrowed through compilation. Symbols and signatures stay at stable
+;;; addresses as the module grows. Every CIR symbol number is an index here.
+(module native-backend.module)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :as str)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.view" :as view)
+(import "native-backend.output-target" :use [Target])
+
+(const UNDEFINED 0)
+(const FUNCTION 1)
+(const DATA 2)
+(const ALIAS 3)
+
+(const GLOBAL 0)
+(const LOCAL 1)
+(const WEAK 2)
+(const HIDDEN 3)
+
+;;; C widths, grouping, signed extension, sret, indirect and byval are
+;;; native.cir's AF-* bits. These additional bits describe a single result.
+(const RESULT-BIT 4294967296)
+(const NONNULL-RESULT 8589934592)
+
+(defstruct Parameter [(ty i64) (flags i64)])
+(defstruct Signature
+  [(params (ArrayList Parameter)) (results (ArrayList i64))
+   (result-flags i64) (convention String) (variadic bool) (returns-twice bool)])
+
+;;; Only the information which is not already on a CIR call. A direct
+;;; call inherits its callee's result ABI and convention if omitted.
+(defstruct Call
+  [(result-flags i64) (convention String) (nonnull (ArrayList i64))
+   (variadic bool) (returns-twice bool) (tail-hint bool)])
+
+(defstruct Reference [(offset i64) (target i64) (addend i64)])
+
+(defstruct Location [(file String) (line i64) (column i64)])
+
+(defstruct Symbol
+  [(name String) (kind i64) (binding i64) (imported bool)
+   (import-module String) (import-name String) (export-name String)
+   (alias i64) (signature Signature)
+   (body (ptr cir/Func)) (calls (HashMap i64 (ptr Call)))
+   (nonnull (HashMap i64 bool)) (section String) (inline String)
+   (source Location) (locations (HashMap u64 Location))
+   (bytes (slice u8)) (alignment i64) (writable bool) (tls bool)
+   (references (ArrayList Reference))])
+
+(defstruct Module
+  [(a (dyn Allocator)) (target Target) (symbols (ArrayList (ptr Symbol)))
+   (by-name (HashMap String i64)) (error String)])
+
+(defn new [(a (dyn Allocator)) (target Target)] (-> (ptr Module))
+  (box! a Module (Module :a a :target target :symbols (ArrayList::new [(ptr Symbol)] a)
+                         :by-name (HashMap::new [String i64] a) :error "")))
+
+(defn symbol [(m (ptr Module)) (id i64)] (-> (ptr Symbol))
+  (get (.symbols m) id))
+
+(defn lookup [(m (ptr Module)) (name String)] (-> i64)
+  (match (get (.by-name m) name) (Some [id] id) (None [] -1)))
+
+(defn target-id [(m (ptr Module)) (id i64)] (-> i64)
+  (let [(mut k) id]
+    (for [_ (range 0 (len (.symbols m)))]
+      (when (or (< k 0) (>= k (len (.symbols m))) (!= (.kind (symbol m k)) ALIAS)) (break))
+      (set! k (.alias (symbol m k))))
+    k))
+
+(defn signature [(a (dyn Allocator))] (-> Signature)
+  (Signature :params (ArrayList::new [Parameter] a) :results (ArrayList::new [i64] a)
+             :result-flags 0 :convention "C" :variadic false :returns-twice false))
+
+(defn new-symbol [(a (dyn Allocator)) (name String)] (-> (ptr Symbol))
+  (let [s (box! a Symbol (zeroed Symbol))]
+    (set! (.name s) name)
+    (set! (.alias s) -1)
+    (set! (.signature s) (signature a))
+    (set! (.calls s) (HashMap::new [i64 (ptr Call)] a))
+    (set! (.nonnull s) (HashMap::new [i64 bool] a))
+    (set! (.locations s) (HashMap::new [u64 Location] a))
+    (set! (.references s) (ArrayList::new [Reference] a))
+    (set! (.import-module s) "env")
+    (set! (.import-name s) name)
+    (set! (.alignment s) 1)
+    s))
+
+;;; Reserve a number, e.g. before building mutually recursive bodies.
+(defn reserve! [(m (ptr Module)) (name String)] (-> i64)
+  (let [a (.a m) id (len (.symbols m)) s (new-symbol a name)]
+    (push! (mut (.symbols m)) s)
+    (match (insert! (mut (.by-name m)) name id)
+      (Some [_] (set! (.error m) (str/format a "duplicate symbol '{}'" name)))
+      (None [] (do)))
+    id))
+
+
+(defn bind! [(m (ptr Module)) (id i64) (kind i64) (binding i64)] (-> (ptr Symbol))
+  ; Keep the builder usable after an invalid number. The first error will
+  ; be reported by validate, before a writer sees the module.
+  (let [valid (and (>= id 0) (< id (len (.symbols m))))
+        s (symbol m (if valid id (reserve! m "")))]
+    (unless valid (set! (.error m) (str/format (.a m) "unreserved symbol number {}" id)))
+    (when (!= (.kind s) UNDEFINED)
+      (set! (.error m) (str/format (.a m) "symbol '{}' defined twice" (.name s))))
+    (set! (.kind s) kind)
+    (set! (.binding s) binding)
+    (when (= binding GLOBAL) (set! (.export-name s) (.name s)))
+    s))
+
+(defn parameter! [(s (ptr Symbol)) (ty i64) (flags i64)] (-> void)
+  (push! (mut (.params (.signature s))) (Parameter :ty ty :flags flags)))
+
+(defn result! [(s (ptr Symbol)) (ty i64)] (-> void)
+  (push! (mut (.results (.signature s))) ty))
+
+;;; Copy only the formal parameters, also useful for a signature built
+;;; from a prototype without emitting a definition.
+(defn parameters! [(s (ptr Symbol)) (f (ptr cir/Func))] (-> void)
+  (when (and (!= (cast i64 f) 0)
+             (or (= (view/block-count f) 0)
+                 (<= (+ (cast i64 (.param-begin (cir/blk f 0))) (view/arg-count f)) (len (.params f))))
+             (= (len (.arg-flags f)) (view/arg-count f))
+             (= (len (.arg-sret f)) (view/arg-count f)))
+    (for [k (range 0 (view/arg-count f))]
+      (let [v (view/arg f k) flags (view/arg-flags f k)]
+        (when (< v (view/value-count f))
+          (parameter! s (view/ty f v)
+                      (if (get (.arg-sret f) k) (| flags cir/AF-SRET) flags))))))
+  (do))
+
+;;; Arguments are taken from the finished Func, including passing flags.
+;;; Supply the ordered CIR results (empty for void), plus any result ABI.
+(defn take-body! [(s (ptr Symbol)) (f (ptr cir/Func))] (-> (ptr Symbol))
+  (set! (.kind s) FUNCTION)
+  (set! (.body s) f)
+  (parameters! s f)
+  s)
+
+(defn define! [(m (ptr Module)) (id i64) (f (ptr cir/Func)) (binding i64)] (-> (ptr Symbol))
+  (take-body! (bind! m id FUNCTION binding) f))
+
+(defn function! [(m (ptr Module)) (name String) (f (ptr cir/Func)) (results (slice i64)) (binding i64)] (-> i64)
+  (let [id (reserve! m name) s (define! m id f binding)]
+    (for [ty results] (result! s ty))
+    id))
+
+(defn external! [(m (ptr Module)) (id i64) (kind i64)] (-> (ptr Symbol))
+  (let [s (bind! m id kind GLOBAL)]
+    (set! (.imported s) true)
+    (set! (.export-name s) "")
+    s))
+
+(defn import-function! [(m (ptr Module)) (name String) (params (slice Parameter)) (results (slice i64))] (-> i64)
+  (let [id (reserve! m name) s (external! m id FUNCTION)]
+    (for [p params] (parameter! s (.ty p) (.flags p)))
+    (for [ty results] (result! s ty))
+    id))
+
+;;; Overrides for indirect calls or a producer which knows more at a call
+;;; site. Arguments are numbered after the callee operand, if any.
+(defn annotate! [(a (dyn Allocator)) (s (ptr Symbol)) (v i64)] (-> (ptr Call))
+  (match (get (.calls s) v)
+    (Some [c] c)
+    (None []
+      (let [c (box! a Call (zeroed Call))]
+        (set! (.result-flags c) -1)
+        (set! (.nonnull c) (ArrayList::new [i64] a))
+        (insert! (mut (.calls s)) v c)
+        c))))
+
+(defn call-site! [(m (ptr Module)) (s (ptr Symbol)) (v i64)] (-> (ptr Call))
+  (annotate! (.a m) s v))
+
+;;; The embedded per-function printer may have no enclosing module and
+;;; supplies the full ABI on each call site.
+(defn call-abi [(m (ptr Module)) (s (ptr Symbol)) (v i64)] (-> Call)
+  (let [id (view/imm (.body s) v)
+        (mut c) (zeroed Call)]
+    (when (and (>= id 0) (!= (cast i64 m) 0))
+      (let [sig (.signature (symbol m (target-id m id)))]
+        (set! (.result-flags c) (.result-flags sig))
+        (set! (.variadic c) (.variadic sig))
+        (set! (.returns-twice c) (.returns-twice sig))
+        (set! (.convention c) (.convention sig))))
+    ; An indirect call has no declaration. Its last operand already
+    ; records a variadic tail, except when no variadic values were passed.
+    (when (and (< id 0) (> (view/nops (.body s) v) 1))
+      (let [last (- (view/nops (.body s) v) 1)]
+        (set! (.variadic c) (!= (& (view/operand-flags (.body s) v last) cir/AF-VARIADIC) 0))))
+    (match (get (.calls s) v)
+      (Some [site]
+        (when (>= (.result-flags site) 0) (set! (.result-flags c) (.result-flags site)))
+        (set! (.variadic c) (or (.variadic c) (.variadic site)))
+        (when (!= (.convention site) "") (set! (.convention c) (.convention site)))
+        (set! (.nonnull c) (.nonnull site))
+        (set! (.returns-twice c) (or (.returns-twice c) (.returns-twice site)))
+        ; The explicit CALL-LAST bit cannot be weakened by a hint.
+        (set! (.tail-hint c) (and (.tail-hint site) (= (& (view/imm2 (.body s) v) 64) 0))))
+      (None [] (do)))
+    c))
+
+(defn define-data! [(m (ptr Module)) (id i64) (bytes (slice u8)) (align i64)
+                    (writable bool) (binding i64)] (-> (ptr Symbol))
+  (let [s (bind! m id DATA binding)]
+    (set! (.bytes s) bytes)
+    (set! (.alignment s) align)
+    (set! (.writable s) writable)
+    s))
+
+(defn data! [(m (ptr Module)) (name String) (bytes (slice u8)) (align i64)
+             (writable bool) (binding i64)] (-> i64)
+  (let [id (reserve! m name)]
+    (define-data! m id bytes align writable binding)
+    id))
+
+;;; Ordered pointer-sized fields, each replacing the bytes at OFFSET.
+(defn reference! [(s (ptr Symbol)) (offset i64) (id i64) (addend i64)] (-> void)
+  (push! (mut (.references s)) (Reference :offset offset :target id :addend addend)))
+
+(defn alias! [(m (ptr Module)) (id i64) (target i64) (binding i64)] (-> void)
+  (set! (.alias (bind! m id ALIAS binding)) target))
+
+(defn width [(flags i64)] (-> i64)
+  (let [code (& (>> flags 24) 7)]
+    (if (or (= code 0) (>= code 4)) 8 (<< 1 (- code 1)))))
+
+(defn byval? [(flags i64)] (-> bool) (!= (& flags cir/AF-BYVAL) 0))
+(defn address? [(flags i64)] (-> bool)
+  (or (byval? flags) (!= (& flags (| cir/AF-ADDRESS cir/AF-SRET)) 0)))
+(defn signed? [(flags i64)] (-> bool)
+  (!= (& flags (| cir/AF-SEXT cir/AF-SIGNED)) 0))
+
+(defn narrow [(bytes i64) (signed bool)] (-> i64)
+  (cond (= bytes 8) 0
+        (or (= bytes 1) (= bytes 2) (= bytes 4))
+          (| (cast i64 (cir/af-size bytes)) (if signed (| cir/AF-SEXT cir/AF-SIGNED) cir/AF-ZEXT))
+        :else 0x7000000)) ; Invalid width, diagnosed at the module boundary.
+
+(defn function-abi! [(s (ptr Symbol)) (flags i64) (convention String)] (-> void)
+  (set! (.result-flags (.signature s)) flags)
+  (set! (.convention (.signature s)) convention))
+
+(defn variadic! [(s (ptr Symbol))] (-> void)
+  (set! (.variadic (.signature s)) true))
+
+;;; Declare a previously reserved external function from a finished direct
+;;; call. Annotate its result and calling convention first. Variadic operands
+;;; are not formals. Set the variadic annotation for calls with no varargs.
+;;; Other uses are checked against the declaration by module validation.
+(defn declare-call! [(m (ptr Module)) (caller (ptr Symbol)) (v i64)] (-> void)
+  (block :done
+    (let [f (.body caller)]
+      (unless (and (!= (cast i64 f) 0) (>= v 0) (< v (view/value-count f))
+                   (or (= (view/op f v) cop/OP-CALL) (= (view/op f v) cop/OP-TAILCALL))
+                   (>= (view/imm f v) 0) (< (view/imm f v) (len (.symbols m)))
+                   (<= (+ (cast i64 (.opb (view/value f v))) (view/nops f v)) (len (.operands f)))
+                   (= (len (.argflags f)) (len (.operands f)))
+                   (<= (+ v (view/aux f v)) (view/value-count f)))
+        (set! (.error m) "declare-call! needs a direct call of a reserved function")
+        (return-from :done (do)))
+      (let [s (external! m (view/imm f v) FUNCTION)
+            abi (call-abi m caller v)]
+        (function-abi! s (.result-flags abi) (.convention abi))
+        (set! (.variadic (.signature s)) (.variadic abi))
+        (set! (.returns-twice (.signature s)) (.returns-twice abi))
+        (for [k (range 0 (view/nops f v))]
+          (let [flags (view/operand-flags f v k) arg (view/operand f v k)]
+            (when (or (< arg 0) (>= arg (view/value-count f)))
+              (set! (.error m) "declare-call! needs finished operands")
+              (return-from :done (do)))
+            (if (!= (& flags cir/AF-VARIADIC) 0)
+                (set! (.variadic (.signature s)) true)
+                (parameter! s (view/ty f arg) flags))))
+        (for [k (range 0 (view/aux f v))] (result! s (view/ty f (+ v k))))))))
+
+(defn nonnull! [(s (ptr Symbol)) (v i64)] (-> void)
+  (insert! (mut (.nonnull s)) v true)
+  (do))
+
+(defn nonnull-arg! [(call (ptr Call)) (k i64)] (-> void)
+  (push! (mut (.nonnull call)) k)
+  (do))

@@ -2,7 +2,11 @@
 """The native backend's own tests (tests/). Coil runs the same as
 scripts/tests/native-backend.py, over its src/native-backend.
 
-    tools/check.py <coil> [--count N] [--clients | --clients-only]
+    tools/check.py <coil> [--count N] [--clients] [--outputs]
+    tools/check.py <coil> --clients-only
+
+With --outputs, also run the module writers' ABI, cross-target,
+WebAssembly execution and interpreter comparisons (tools/outputs.py).
 
 On the host's machine (macOS on AArch64, Linux on x86-64), each test built by
 COIL and run:
@@ -387,7 +391,10 @@ def main() -> int:
     parser.add_argument("--count", type=int, default=6000, help="programs each fuzzer runs (default 6000)")
     parser.add_argument("--clients", action="store_true", help="also build and run the C and Rust clients")
     parser.add_argument("--clients-only", action="store_true", help="only test CIR clients and text fixtures")
+    parser.add_argument("--outputs", action="store_true", help="also run the native, LLVM and direct Wasm module tests")
     args = parser.parse_args()
+    if args.clients_only and (args.clients or args.outputs):
+        parser.error("--clients-only cannot be combined with --clients or --outputs")
     host = (sys.platform, platform.machine().lower())
     if host not in {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64")}:
         fail(f"the backend compiles for macOS on AArch64 and Linux on x86-64 and AArch64, not {host}")
@@ -526,6 +533,8 @@ def main() -> int:
     print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
     shutil.rmtree(work, ignore_errors=True)
     print("native-backend: PASS")
+    if args.outputs:
+        return subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count)])
     return 0
 
 

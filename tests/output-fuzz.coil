@@ -1,0 +1,89 @@
+;;; Generate complete modules of tests.cir-fuzz programs and a binary
+;;; oracle. A row is ten argument words (zero for the memory pointer),
+;;; one result word, then every mutated byte. Both host runners read it.
+(module tests.output-fuzz)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.fs" :as fs)
+(import "coil.string" :use [format])
+(import "coil.primitive" :as prim)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.view" :as view)
+(import "native-backend.rt.scratch" :as scratch)
+(import "native-backend.module" :as mod)
+(import "native-backend.output-target" :as tgt)
+(import "native-backend.output" :as output)
+(import "tests.cir-fuzz" :as gen)
+(import "tests.output" :use [arg save])
+
+(defn number [(s String)] (-> i64) (match (parse-int s) (Some [n] n) (None [] -1)))
+
+(defn append-word! [(out (mut (ArrayList u8))) (w u64)] (-> void)
+  (for [i (range 0 8)] (push! (mut out) (prim/cast u8 (>> w (cast u64 (* i 8)))))))
+
+(defn oracle! [(m (ptr mod/Module)) (f (ptr cir/Func)) (seed u64)
+               (outside (slice u64)) (out (mut (ArrayList u8)))] (-> void)
+  (let [a (.a m) (mut state) (| seed 7) (mut memory) (ArrayList::new [u8] a)]
+    (extend-zeroed! (mut memory) 512)
+    (let [ptr (data (slice memory))]
+      (for [round (range 0 3)]
+        (let [(mut args) (ArrayList::new [u64] a)]
+          (for [i (range 0 10)]
+            (if (= i 4)
+                (do (push! (mut args) (prim/cast u64 ptr)) (append-word! (mut out) 0))
+                (do (set! state (prim/iadd (prim/imul state (: 6364136223846793005 u64))
+                                           (: 1442695040888963407 u64)))
+                    (let [n (if (= round 0) (cast u64 (if (< i 4) (+ i 1) i)) (>> state (if (= round 1) 40 0)))]
+                      (push! (mut args) n)
+                      (append-word! (mut out) n)))))
+          (gen/reset-memory! ptr round)
+          (match (op/interpret f (slice args) outside 1000000)
+            (Some [result] (append-word! (mut out) result))
+            (None [] (panic "CIR interpreter failed to finish seed {}" seed)))
+          (extend! (mut out) ptr 512))))))
+
+(defn generate [(a (dyn Allocator)) (target tgt/Target) (path String) (start i64) (count i64)] (-> i64)
+  (let [m (mod/new a target) (mut expected) (ArrayList::new [u8] a)
+        (mut outside) (gen/addresses)]
+    (defer (free! (mut outside)))
+    ; The three helpers have the same symbol numbers as gen/addresses.
+    ; Slots 2 to 4 are reserved there for memory routines called by the
+    ; native selector itself, never a direct call in the generated CIR.
+    (for [i (range 0 6)]
+      (if (or (< i 2) (= i 5))
+          (let [s (mod/external! m (mod/reserve! m (get gen/SYMBOL-NAMES i)) mod/FUNCTION)]
+            (for [_ (range 0 (get [1 3 0 0 0 12] i))] (mod/parameter! s op/T-I64 0))
+            (mod/result! s op/T-I64))
+          (do (mod/data! m (format a "reserved{}" i) [0] 1 false mod/LOCAL) (do))))
+    (for [seed (range start (+ start count))]
+      (let [f (box! a cir/Func (gen/program (cast u64 seed) false false a))]
+        (set! (mut (.arg-flags f)) 4 (cast u32 cir/AF-ADDRESS))
+        (let [id (mod/function! m (format a "seed{}" seed) f [op/T-I64] mod/GLOBAL)
+              s (mod/symbol m id)]
+          ; This generator's C tails take 1, 3 or 12 words in a function
+          ; with 10 parameters. Ask for a sibling call where the native
+          ; ABI permits one. Wasm can tail transfer across these different
+          ; parameter lists. Exact transfers also have dedicated tests.
+          (when (!= (.backend target) "wasm")
+            (for [v (range 0 (view/value-count f))]
+              (when (= (view/op f v) op/TAILCALL)
+                (set! (.tail-hint (mod/call-site! m s v)) true))))
+          (oracle! m f (cast u64 seed) (slice outside) (mut expected)))))
+    (defer (for [s (.symbols m)] (when (!= (cast i64 (.body s)) 0) (cir/func-free! (.body s)))))
+    (match (fs/write-file-bytes a (format a "{}.expected" path) (slice expected))
+      (Err [e] (println "cannot write oracle: {}" e) 1)
+      (Ok [_]
+        (save a path (output/compile m))))))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (< argc 7) (do (println "usage: output-fuzz TARGET BACKEND LEVEL PATH START COUNT") 2)
+      (let [work (scratch/open) a (scratch/allocator work) (mut opts) (tgt/options (arg argv 1))]
+        (defer (scratch/close! work))
+        (set! (.backend opts) (arg argv 2))
+        (set! (.level opts) (number (arg argv 3)))
+        (when (= (.backend opts) "llvm") (set! (.relocation opts) "pic"))
+        (when (= (tgt/backend-for opts) "wasm") (set! (.output opts) "wasm"))
+        (match (output/resolve a opts)
+          (Err [e] (println "resolve: {}" e) 1)
+          (Ok [t] (generate a t (arg argv 4) (number (arg argv 5)) (number (arg argv 6))))))))

@@ -1,0 +1,136 @@
+;;; Values on the Wasm operand stack. An expression is evaluated only at
+;;; its use. Code outside this file need not know which values have locals.
+(module native-backend.wasm-values)
+(import "coil.primitive" :as prim)
+(import "native.buf" :as buf :use [Buf])
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.view" :as view)
+(import "native-backend.module" :as mod)
+(import "native-backend.output-ops" :as table)
+(import "native-backend.rt.bits" :as bits)
+(import "native-backend.wasm-binary" :as w)
+(import "native-backend.wasm-plan" :as plan)
+(import "native-backend.wasm-body" :as body :use [Body slot])
+
+(defn extend! [(b (ptr Buf)) (width i64) (signed bool)] (-> void)
+  (when (< width 64)
+    (cond signed
+            (do (w/i64! b (- 64 width)) (w/byte! b 0x86)
+                (w/i64! b (- 64 width)) (w/byte! b 0x87))
+          (= width 32) (do (w/byte! b 0xa7) (w/byte! b 0xad))
+          :else (do (w/i64! b (prim/cast i64 (bits/mask width))) (w/byte! b 0x83)))))
+
+(defn plus! [(b (ptr Buf)) (offset i64)] (-> void)
+  (when (!= offset 0) (w/i64! b offset) (w/byte! b 0x7c)))
+
+(defn constant! [(b (ptr Buf)) (ty i64) (lo i64) (hi i64)] (-> void)
+  (cond (= ty op/T-F32) (do (w/byte! b 0x43) (buf/emit32! b (prim/cast u32 lo)))
+        (= ty op/T-F64) (do (w/byte! b 0x44) (buf/emit64! b (prim/cast u64 lo)))
+        (= ty op/T-V128)
+          (do (w/simd! b 12) (buf/emit64! b (prim/cast u64 lo)) (buf/emit64! b (prim/cast u64 hi)))
+        (= ty op/T-REF) (do (w/byte! b 0xd0) (w/byte! b w/EXTERNREF))
+        :else (w/i64! b lo)))
+
+(defn low! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) s (slot c v) o (view/op f v)]
+    (cond (.literal s) (constant! b (view/ty f v) (.number s) (view/imm2 f v))
+          (.expr s) (expression! c v)
+          (= o op/SYM) (do (body/symbol! c v) (body/word! c))
+          (= o op/ALLOCA) (do (body/read! c (.base c)) (plus! b (.number s)))
+          :else (body/read! c (.low s)))))
+
+(defn high! [(c (ptr Body)) (v i64)] (-> void)
+  (if (.literal (slot c v))
+      (w/i64! (.b c) (view/imm2 (.f c) v))
+      (body/read! c (.high (slot c v)))))
+
+(defn value! [(c (ptr Body)) (v i64)] (-> void)
+  (low! c v)
+  (when (= (view/ty (.f c) v) op/T-I128) (high! c v)))
+
+(defn arg! [(c (ptr Body)) (v i64) (i i64)] (-> void)
+  (low! c (view/operand (.f c) v i)))
+
+(defn address! [(c (ptr Body)) (v i64)] (-> void)
+  (let [s (slot c v)]
+    (cond (= (view/op (.f c) v) op/SYM) (body/symbol! c v)
+          (.literal s) (w/address! (.b c) (.wide (.p c)) (.number s))
+          :else (do (low! c v) (body/wrap! c)))))
+
+;;; CIR's signed/unsigned comparisons use the same predicates at both widths.
+(defn predicate [(k i64)] (-> i64)
+  (get [0x51 0x52 0x53 0x57 0x55 0x59 0x54 0x58 0x56 0x5a] k))
+
+(defn compare! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) k (view/imm f v) y (slot c (view/operand f v 1))]
+    (arg! c v 0)
+    (if (and (= k 0) (.literal y) (= (.number y) 0))
+        (w/byte! b 0x50)
+        (do (arg! c v 1) (w/byte! b (predicate k))))))
+
+(defn truth! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) s (slot c v) o (view/op f v)]
+    (cond (.literal s) (w/i32! b (if (= (.number s) 0) 0 1))
+          (and (.expr s) (= o op/ICMP)) (compare! c v)
+          (or (= o op/ICMP) (= o op/FCMP) (= o op/ADDO) (= o op/SUBO) (= o op/MULO))
+            (do (low! c v) (w/byte! b 0xa7))
+          :else (do (low! c v) (w/byte! b 0x50) (w/byte! b 0x45)))))
+
+(defn select! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) ty (view/ty f v) condition (view/operand f v 0)]
+    (arg! c v 1) (arg! c v 2) (truth! c condition)
+    (if (= ty op/T-REF)
+        (do (w/byte! b 0x1c) (w/u! b 1) (w/byte! b w/EXTERNREF))
+        (w/byte! b 0x1b))
+    (when (= ty op/T-I128)
+      (high! c (view/operand f v 1)) (high! c (view/operand f v 2))
+      (truth! c condition)
+      (w/byte! b 0x1b))))
+
+(defn expression! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) b (.b c) o (view/op f v) x (view/imm f v)]
+    (cond (and (>= o op/ADD) (<= o op/ASHR))
+            (do (arg! c v 0) (arg! c v 1) (w/byte! b (table/wasm o)))
+          (= o op/NEG) (do (w/i64! b 0) (arg! c v 0) (w/byte! b 0x7d))
+          (= o op/NOT) (do (arg! c v 0) (w/i64! b -1) (w/byte! b 0x85))
+          (= o op/ICMP) (do (compare! c v) (w/byte! b 0xad))
+          (= o op/ADDI) (do (arg! c v 0) (plus! b x))
+          (= o op/PTRADD)
+            (do (arg! c v 0) (arg! c v 1)
+                (when (!= x 1) (w/i64! b x) (w/byte! b 0x7e))
+                (w/byte! b 0x7c) (plus! b (view/imm2 f v)))
+          (or (= o op/SEXT) (= o op/ZEXT)) (do (arg! c v 0) (extend! b x (= o op/SEXT)))
+          (= o op/SELECT) (select! c v)
+          (= o op/COPY) (arg! c v 0)
+          :else (body/fail! c "invalid Wasm expression"))))
+
+;;; Convert only at function boundaries. For one- and two-byte C values
+;;; both sides extend to the declared signedness even with a JS host.
+(defn from-abi! [(c (ptr Body)) (ty i64) (flags i64)] (-> void)
+  (when (= (plan/abi-type (.p c) ty flags) w/I32)
+    (let [b (.b c) pointer (mod/address? flags) bit (!= (& flags mod/RESULT-BIT) 0)
+          signed (and (not pointer) (mod/signed? flags)) width (* 8 (mod/width flags))]
+      (w/byte! b (if signed 0xac 0xad))
+      (cond bit (extend! b 1 false)
+            (and (not pointer) (< width 32)) (extend! b width signed)))))
+
+(defn to-abi! [(c (ptr Body)) (v i64) (flags i64)] (-> void)
+  (let [b (.b c) ty (view/ty (.f c) v)]
+    (cond (mod/address? flags) (address! c v)
+          (= (plan/abi-type (.p c) ty flags) w/I32)
+            (do (low! c v)
+                (cond (!= (& flags mod/RESULT-BIT) 0) (extend! b 1 false)
+                      (< (mod/width flags) 4) (extend! b (* 8 (mod/width flags)) (mod/signed? flags)))
+                (w/byte! b 0xa7))
+          :else (value! c v))))
+
+(defn inputs! [(c (ptr Body))] (-> void)
+  (let [f (.f c) sig (.signature (.s c)) (mut index) 0]
+    (for [k (range 0 (view/arg-count f))]
+      (let [v (view/arg f k) s (slot c v) ty (view/ty f v)]
+        (when (!= (.low s) index)
+          (w/get! (.b c) index)
+          (from-abi! c ty (.flags (get (.params sig) k)))
+          (body/write! c (.low s)))
+        (set! index (+ index (plan/parts ty)))))))

@@ -1,0 +1,105 @@
+;;; Module-level CIR to LLVM IR. No LLVM library, compiler packages or
+;;; subprocesses required. The output driver verifies this IR with opt.
+(module native-backend.llvm)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.string" :use [StringBuilder format format!])
+(import "native-backend.rt.scratch" :as scratch)
+(import "native-backend.output-target" :as target)
+(import "native-backend.module" :as mod :use [Module Symbol])
+(import "native-backend.llvm-values" :as l :use [Printer quote-name])
+(import "native-backend.llvm-function" :as func)
+(import "native-backend.llvm-data" :as globals)
+(import "native-backend.llvm-debug" :as debug)
+(import "native-backend.llvm-abi" :as abi)
+(import "native-backend.llvm-wasm" :as wasm)
+(import "native-backend.view" :as view)
+(import "native-backend.verify" :as verify)
+
+(defn attributes [(p (ptr Printer))] (-> String)
+  (let [a (.a p) s (.s p) t (.target p) (mut attrs) (StringBuilder::new a)]
+    (when (.returns-twice (.signature s)) (push-str! (mut attrs) " returns_twice"))
+    (when (!= (.inline s) "") (format! (mut attrs) " {}" (.inline s)))
+    (when (target/wasm? (.arch t))
+      (when (.imported s)
+        (format! (mut attrs) " \"wasm-import-module\"={} \"wasm-import-name\"={}"
+                 (quote-name a (.import-module s)) (quote-name a (.import-name s))))
+      (when (and (not (.imported s)) (!= (.export-name s) "") (!= (.export-name s) (.name s)))
+        (format! (mut attrs) " \"wasm-export-name\"={}" (quote-name a (.export-name s)))))
+    (when (!= (.section s) "") (format! (mut attrs) " section {}" (quote-name a (.section s))))
+    (finish! (mut attrs))))
+
+(defn function-text [(p (ptr Printer)) (d (ptr debug/Debug))] (-> String)
+  (let [a (.a p) s (.s p) f (.f p) attrs (attributes p)]
+    (if (.imported s)
+        (format a "declare {}{}\n" (abi/signature p false) attrs)
+        (let [attached (debug/begin! d s (> (.level (.options (.target p))) 0))
+              (mut locations) (HashMap::new [u64 i64] a)]
+          (func/begin! p (globals/linkage s) (format a "{}{}" attrs attached))
+          (for [v (.allocas f)] (func/alloca! p (cast i64 v)))
+          (for [b (range 0 (view/block-count f))]
+            (unless (l/reachable? p b) (continue))
+            (func/block! p b)
+            (for [k (range (view/block-first f b) (view/block-end f b))]
+              (let [v (view/inst f k)]
+                (set! (.loc p) (debug/location d s (mut locations) v))
+                (func/instruction! p v)))
+            (when (< (view/term f b) 0) (l/emit! p "unreachable")))
+          (func/finish-function! p)))))
+
+(defn alias-text [(a (dyn Allocator)) (m (ptr Module)) (names (slice String)) (s (ptr Symbol))] (-> String)
+  (let [id (mod/target-id m (.alias s)) dest (mod/symbol m id)
+        ty (if (= (.kind dest) mod/DATA) "i8"
+               (let [p (l/printer a (.target m) names id dest) sig (.signature dest)]
+                 (format a "{} ({})" (abi/result-type p (slice (.results sig)) (.result-flags sig))
+                         (abi/parameters p false true))))]
+    (format a "@{} = {}alias {}, ptr @{}\n" (quote-name a (.name s)) (globals/linkage s)
+            ty (quote-name a (.name dest)))))
+
+(defn print-module [(m (ptr Module))] (-> (Result String String))
+  (block :module
+    (let [a (.a m) t (.target m) work (scratch/open)
+          (mut names) (ArrayList::new [String] a) (mut declared) (HashMap::new [String bool] a)
+          (mut top) (StringBuilder::new a) (mut body) (StringBuilder::new a) d (debug/create a)]
+      (defer (scratch/close! work))
+      (format! (mut top) "source_filename = \"stogir\"\ntarget datalayout = {}\ntarget triple = {}\n\n"
+               (quote-name a (.layout t)) (quote-name a (.triple (.options t))))
+      (for [s (.symbols m)] (push! (mut names) (.name s)))
+      (when (and (target/wasm? (.arch t)) (wasm/needed? m))
+        (for [entry (wasm/entries a)]
+          (if (< (mod/lookup m (.name entry)) 0)
+              (do (format! (mut top) "{}\n" (.text entry)) (do))
+              (when (starts-with? (.name entry) "stogir.wasm.")
+                (return-from :module (Err (format a "reserved LLVM helper '{}'" (.name entry))))))))
+      (for [i (range 0 (len (.symbols m)))]
+        (ScratchArena::recycle! work)
+        (let [tmp (scratch/allocator work) s (mod/symbol m i) kind (.kind s)]
+          (cond
+            (= kind mod/DATA)
+              (push-str! (mut top) (globals/datum tmp (slice names) (.pointer-bytes t) s (globals/linkage s)))
+            (= kind mod/ALIAS) (push-str! (mut body) (alias-text tmp m (slice names) s))
+            :else
+              (let [p (l/printer tmp t (slice names) i s)]
+                (set! (.m p) m)
+                (push-str! (mut body) (function-text p d))
+                (when (!= (.error p) "")
+                  (return-from :module (Err (format a "{}: {}" (.name s) (.error p)))))
+                (for [need (.needs p)]
+                  (unless (contains? declared (.text need))
+                    ; Copy the key out of this function's temporary storage.
+                    (let [line (format a "{}" (.text need))]
+                      (insert! (mut declared) line true)
+                      (format! (mut top) "{}\n" line))))
+                0))))
+      (push-str! (mut top) "\n")
+      (push-str! (mut top) (finish! (mut body)))
+      (push-str! (mut top) (finish! (mut (.out d))))
+      (Ok (finish! (mut top))))))
+
+(defn ir [(m (ptr Module))] (-> (Result String String))
+  (let [bad (verify/validate m)]
+    (cond (!= bad "") (Err bad)
+          (!= (.backend (.target m)) "llvm") (Err "LLVM IR requested for a non-LLVM target")
+          :else (print-module m))))
