@@ -216,6 +216,8 @@ def wasm_system(arch, level):
 
 
 def numeric(count):
+    run("opt", "-passes=verify", "-disable-output", ROOT / "targets/wasm/builtins.ll")
+    Path("libm.syms").write_text("fma\nfmaf\nround\nroundf\n")
     programs = []
     for level in LEVELS:
         for kind, ext in (("llvm-ir", "ll"), ("object", "o")):
@@ -239,6 +241,10 @@ def numeric(count):
                      linked(arch, emit("object", "numeric.o"), "lib.wasm", "--export-all"),
                      emit("wasm", "legacy.wasm", "-multivalue,-nontrapping-fptoint")]
             validate("legacy.wasm", "--features=-multi-value,-saturating-float-to-int")
+            run(Path.cwd() / "output-numeric", arch, level, "object", "num-llvm.o", "+simd128")
+            validate("num-llvm.o")
+            paths.append(linked(arch, "num-llvm.o", "num-llvm.wasm", "--export-all",
+                                "--allow-undefined-file=libm.syms"))
             for case in ("wide", "float", "vector"):
                 node(case, *paths)
             for precision in (32, 64):
@@ -257,7 +263,8 @@ def words():
             run(sys.executable, oracle, "words.bin", "./words.so")
         for arch in ("wasm32", "wasm64"):
             client("words", arch, "wasm", level, "wasm", "words.wasm")
-            node("words", "words.bin", "words.wasm")
+            client("words", arch, "llvm", level, "object", "words.o")
+            node("words", "words.bin", "words.wasm", linked(arch, "words.o", "words-llvm.wasm", "--export-all"))
         ok(f"O{level} integer widths 1 through 64 and unaligned packed loads and stores")
 
 

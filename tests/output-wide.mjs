@@ -1,6 +1,6 @@
 // An independent BigInt model of each 128-bit operation and rounding.
 import {readFileSync} from "node:fs";
-import {float} from "./numeric.mjs";
+import {float,instanceOf} from "./numeric.mjs";
 import assert from "node:assert/strict";
 
 const mask = n => (1n<<BigInt(n))-1n;
@@ -37,7 +37,7 @@ function check(fn, mem, addr, x, y) {
 }
 
 for (const path of process.argv.slice(2)) {
-    const {instance} = await WebAssembly.instantiate(readFileSync(path));
+    const instance = await instanceOf(path,readFileSync(path));
     const e = instance.exports;
     const addr = typeof e.__heap_base.value === "bigint" ? 128n : 128;
     const mem = new DataView(e.memory.buffer,128,408);

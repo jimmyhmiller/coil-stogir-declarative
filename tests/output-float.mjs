@@ -2,7 +2,7 @@
 // For ordinary floating operations a quiet NaN may have any payload.
 // The min/max family and bitwise negation/abs specify the exact bits.
 import {readFileSync} from "node:fs";
-import {float} from "./numeric.mjs";
+import {float,instanceOf} from "./numeric.mjs";
 import assert from "node:assert/strict";
 
 const view = new DataView(new ArrayBuffer(8));
@@ -61,7 +61,8 @@ function run(e,n) {
         function numeric(want,bits=n) {
             if (Number.isNaN(want)) {
                 const val = out.getBigUint64(8*i++,true);
-                assert.ok(Number.isNaN(decode(val,bits)) && (val & (1n<<(bits===32?22n:51n)))!==0n);
+                assert.ok(Number.isNaN(decode(val,bits)) && (val & (1n<<(bits===32?22n:51n)))!==0n,
+                          `input=${a},${b} operation=${i} expected quiet NaN, got ${val.toString(16)}`);
             } else exact(encode(want,bits));
         }
         function minmax(min,number) {
@@ -88,6 +89,6 @@ function run(e,n) {
     return (edge.length**2+4096)*39;
 }
 for (const path of process.argv.slice(2)) {
-    const {instance} = await WebAssembly.instantiate(readFileSync(path));
+    const instance = await instanceOf(path,readFileSync(path));
     console.log(path, run(instance.exports,32)+run(instance.exports,64), "float results passed");
 }

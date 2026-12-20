@@ -1,3 +1,4 @@
+import {instanceOf} from "./numeric.mjs";
 import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";
 
@@ -51,7 +52,7 @@ function check(e,x,y) {
     assert.equal(offset,624);
 }
 for (const path of process.argv.slice(2)) {
-    const {instance} = await WebAssembly.instantiate(readFileSync(path));
+    const instance = await instanceOf(path,readFileSync(path));
     const e = instance.exports;
     for (const x of [0n,(1n<<128n)-1n,0x80000000800000008000000080000000n]) {
         check(e,x,0n); check(e,x,x);

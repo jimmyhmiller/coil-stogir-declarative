@@ -1,3 +1,4 @@
+import {instanceOf} from "./numeric.mjs";
 import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";
 
@@ -9,7 +10,7 @@ const nan = n => (n&(sign-1n))>inf && (n&(1n<<(p-1n)))!==0n;
 const rows = readFileSync(oracle);
 assert.equal(rows.length%32,0);
 for (const path of modules) {
-    const {instance} = await WebAssembly.instantiate(readFileSync(path));
+    const instance = await instanceOf(path,readFileSync(path));
     const exports = instance.exports;
     const fused = exports["fma"+width] ?? exports.fused;
     for (let k=0; k<rows.length; k+=32) {
