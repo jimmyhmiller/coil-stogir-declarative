@@ -131,6 +131,12 @@ def text_targets(exe):
         return result.stdout
 
     require(invoke("--to", "cir", "-", data=sexpr) == flat, "the compiler changed a text round trip")
+    # Exercise the private copies used by compilation with narrow operations
+    # and memory access facts. Different domains can still alias at runtime.
+    access = TESTS / "cir-text/access.cir"
+    scir = Path("access.scir")
+    require(not invoke("--to", "scir", access, "-o", scir), "text file output also printed on stdout")
+    require(invoke("--to", "cir", scir, "-o", "-") == access.read_bytes(), "lost memory access facts")
     for arch in ("wasm32", "wasm64"):
         triple = f"{arch}-unknown-unknown"
         module = f"text-{arch}.wasm"
@@ -141,12 +147,18 @@ def text_targets(exe):
         require(binary == Path(module).read_bytes(), "file and stdin disagreed on Wasm bytes")
         validate(module)
         node("clients", module)
+        invoke(*args, "-o", "access.wasm", scir)
+        node("access", "access.wasm")
     for requested, name in (("auto", "native"), ("llvm", "llvm")):
         invoke("--backend", requested, "--target", HOST, "-o", "text.o", "--print-backend", "-O0",
                message=f"backend={name} ".encode(), isolated=name == "native")
         flags = [] if DARWIN else ["-no-pie"]
         run("clang", *flags, TESTS / "output-clients.c", "text.o", "-o", "text-caller")
         run("./text-caller")
+        invoke("--backend", requested, "--target", HOST, "-O2", "-o", "access.o", scir,
+               isolated=name == "native")
+        run("clang", *flags, TESTS / "output-access.c", "access.o", "-o", "access-caller")
+        run("./access-caller")
     llvm = Path(shutil.which("opt")).parent
     invoke("--target", HOST, "--to", "llvm-ir", "--llvm-bin", llvm, "-O1", "-o", "text.ll")
     verify_ir("text.ll", HOST)
@@ -158,6 +170,11 @@ def text_targets(exe):
     dest = Path("existing.cir")
     dest.write_bytes(flat)
     opts = ["--target", "wasm32", "--to", "wasm", "-o", dest]
+    invoke("--to", "scir", dest.resolve(), "-o", dest, status=2, message=b"same file")
+    invoke("--check", "-o", dest, status=2, message=b"usage")
+    invoke("--to", "cir", "-o", "", status=2, message=b"empty output path")
+    invalid = access.read_bytes().replace(b"access=(1, 1, 1, 2, 2)", b"access=(1, 1, 1, 8, 2)")
+    invoke("--to", "cir", "-o", dest, data=invalid, status=1, message=b"invalid memory access")
     invoke("--to", "wasm", "-o", dest, status=2, message=b"--target")
     invoke(*opts, "--check", status=2, message=b"usage")
     invoke(*opts, dest.resolve(), status=2, message=b"same file")

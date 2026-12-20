@@ -360,6 +360,9 @@ def check_cir_text(coil: str, work: Path, direct: str | None, optimized: str | N
         if convert("--check", str(fixture)) or convert(str(fixture)) != fixture.read_text():
             fail(f"{fixture.name} is not canonical")
         other = convert("--to", opposite, str(fixture))
+        dest = project / f"converted.{opposite}"
+        if convert("--to", opposite, "-o", str(dest), str(fixture)) or dest.read_text() != other:
+            fail(f"writing {fixture.name} to a file changed the result")
         if convert("--to", fixture.suffix[1:], "-", text=other) != fixture.read_text():
             fail(f"{fixture.name} did not round trip through {opposite}")
     convert("--check", text="fn @bad() { e: ret %missing }", error="undefined value")

@@ -45,13 +45,15 @@ mkdir -p out
 coil build adapter/cir-cli.coil --release -O1 -o out/cir
 out/cir --check tests/cir-text/sum.cir
 out/cir --to scir tests/cir-text/sum.cir | out/cir --to cir
+out/cir --to scir tests/cir-text/access.cir -o out/access.scir
 out/cir --to cir tests/cir-text/abs.scir
 ```
 
 The tool reads a file or standard input. It recognizes the extension or,
 on standard input, the first token. Use `--from cir` or `--from scir` to
 override detection. The default output is canonical text in the input
-syntax. Comments and source formatting are discarded. `--check` runs the
+syntax. Use `-o FILE` to write it to a separate file or `-o -` for standard
+output. Comments and source formatting are discarded. `--check` runs the
 same parser and semantic checks without printing. Errors include a source
 location and the span of the offending text. Exit codes are 0 for success,
 1 for input, target or output errors and 2 for invalid command options.
