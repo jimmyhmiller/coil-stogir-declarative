@@ -1,0 +1,67 @@
+// Compare both implementations of Wasm transfers to an independent byte
+// model, including traps. A range error must leave the destination intact.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const [, , arch, ...paths] = process.argv;
+for (const path of paths) {
+    const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path));
+    const bytes = new Uint8Array(e.memory.buffer);
+    const sample = Uint8Array.from({length: 128}, (_, i) => (i * 19 + 1) & 255);
+    const window = bytes.subarray(-sample.length);
+    const limit = BigInt(bytes.length);
+    const base = limit - 128n;
+    for (let n = 0; n <= 34; ++n) {
+        for (const op of ["copy", "move", "fill", "zero"]) {
+            const fill = op === "fill" || op === "zero";
+            const cases = [[op + n, []]];
+            if (op !== "zero") cases.push([op, [BigInt(n)]]);
+            for (const [name, rest] of cases) {
+                for (const [d, s] of [[0, 72], [45, 48], [48, 45], [51, 51],
+                                      [128-n, 50], [50, 128-n], [129-n, 0], [0, 129-n]]) {
+                    window.set(sample);
+                    const expected = sample.slice();
+                    const dst = base + BigInt(d);
+                    const src = fill ? -391n : base + BigInt(s);
+                    const invoke = () => e[name](dst, src, ...rest);
+                    const label = [path, name, d, s, n].join(" ");
+                    if (d+n > 128 || (!fill && s+n > 128)) {
+                        assert.throws(invoke, WebAssembly.RuntimeError, label);
+                    } else {
+                        if (fill) expected.fill(op === "zero" ? 0 : Number(src), d, d+n);
+                        else expected.copyWithin(d, s, s+n);
+                        invoke();
+                    }
+                    assert.deepEqual(window, expected, label);
+                }
+            }
+        }
+    }
+    // Zero length still checks the start against the one-past address.
+    for (const op of [e.move, e.copy, e.fill]) {
+        op(0n, 0n, 0n);
+        op(limit, limit, 0n);
+        assert.throws(() => op(limit + 1n, 0n, 0n), WebAssembly.RuntimeError);
+        assert.throws(() => op(-1n, 0n, 2n), WebAssembly.RuntimeError);
+        assert.throws(() => op(base, base, -1n), WebAssembly.RuntimeError);
+        assert.throws(() => op(base, base, 1n << 32n), WebAssembly.RuntimeError);
+        if (op !== e.fill) {
+            assert.throws(() => op(base, -2n, 6n), WebAssembly.RuntimeError);
+            if (arch === "wasm32") {
+                window.set(sample);
+                op(base + (1n << 32n) + 2n, base, 79n);
+                assert.deepEqual(window, sample.slice().copyWithin(2, 0, 79));
+            }
+        }
+    }
+    // The bounds check has to use the current size after memory.grow.
+    const old = e.memory.grow(arch === "wasm32" ? 3 : 3n);
+    assert.equal(BigInt(old) * 65536n, limit);
+    const extra = new Uint8Array(e.memory.buffer, Number(limit));
+    e.fill(limit + 65535n, 17n, 65537n);
+    assert.ok(extra.subarray(65535, 131072).every(byte => byte === 17));
+    e.move(limit + 131071n, limit + 65535n, 65537n);
+    assert.ok(extra.subarray(131071).every(byte => byte === 17));
+    assert.throws(() => e.fill(limit + 131071n, 0n, 65538n), WebAssembly.RuntimeError);
+    assert.ok(extra.subarray(131071).every(byte => byte === 17));
+}

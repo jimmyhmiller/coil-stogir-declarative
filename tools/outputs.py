@@ -308,6 +308,23 @@ def wasm_system(arch, level):
     ok(f"{arch} O{level} private and shared atomics, imported memory and four workers")
 
 
+def transfers():
+    for arch in ("wasm32", "wasm64"):
+        for level in LEVELS:
+            for bulk in ("+bulk-memory", "-bulk-memory"):
+                paths = []
+                for kind, path in (("wasm", "transfers.wasm"), ("object", "transfers.o")):
+                    run(Path.cwd() / "wasm-only", arch, level, kind, path, bulk, "transfers", env=ISOLATED)
+                    validate(path)
+                    if kind == "object":
+                        path = linked(arch, path, "transfers-linked.wasm", "--export-all")
+                    if bulk.startswith("-"):
+                        validate(path, "--features=-bulk-memory")
+                    paths.append(path)
+                node("transfers", arch, *paths)
+            ok(f"{arch} O{level} transfers and bounds with and without bulk memory")
+
+
 def optimization():
     for arch in ("wasm32", "wasm64"):
         sizes = []
@@ -476,6 +493,7 @@ def main():
                 for level in LEVELS:
                     wasm_system(arch, level)
             words()
+            transfers()
             optimization()
             numeric(args.count)
             fuzz(args.count)
