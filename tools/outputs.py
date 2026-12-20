@@ -604,6 +604,9 @@ def leaves():
                         body = module.split("  (func $" + prefix + "_load ", 1)[1].split("\n  )", 1)[0]
                         expected = 1 if private and prefix == "same" else 2
                         require(body.count("i64.load8") == expected, f"{prefix} redundant load eligibility")
+                discarded = wat.split("  (func $discard_word ", 1)[1].split("\n  )", 1)[0]
+                require("i64.store" in discarded and "call " not in discarded and "const 257" not in discarded,
+                        "discarded inline result should only retain effects")
                 last = wat.split("  (func $final_field_0 ", 1)[1].split("\n  )", 1)[0]
                 require("i64.load offset=5" in last and "load8" not in last and "call " not in last,
                         "last field load should check the full byval range")
@@ -623,7 +626,9 @@ def leaves():
                     require(f"call $choose_{mode}" in body, f"unexpected conditional expansion {mode} O{level}")
             # A remaining call to modify_edge must not stand in for modify.
             called = set(re.findall(r"\b(?:return_)?call\s+\$([^\s()]+)", wat))
-            for name in ("read", "twice", "offsets", "product", "difference", "assemble"):
+            require("snapshot" in called, "lost a byval snapshot across a nested store")
+            require(("relay" in called) == (level < 3), f"nested store expansion budget at O{level}")
+            for name in ("read", "twice", "offsets", "product", "difference", "assemble", "bump_byte"):
                 require((name in called) == (level < 2), f"{name} expansion missed O{level}")
             require({"write", "compare"} <= called, "byval storage lost its identity")
             require({"straddle", "volatile_record"} <= called,
