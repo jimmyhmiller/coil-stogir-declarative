@@ -38,18 +38,26 @@ of tail recursion to loops. Explicit CIR tail calls retain their semantics.
 
 ## Block arguments in CIR
 
-Each block declares typed parameters. A branch passes arguments to the
-destination in declaration order. The chosen edge binds all the parameters
-at once, so a loop can swap two values and two arms can reach the same
-block with different arguments.
+The function signature declares the entry block's parameters. A call
+supplies the entry arguments. A branch supplies the arguments for its
+chosen destination. Each transfer binds the parameters simultaneously,
+so a loop can swap two values and two arms can reach the same block
+with different arguments.
 
 ```text
-  CONDBR %v2, b1(%v3, %v4), b1(%v4, %v3)
-b1(%v5: i64, %v6: i64):
+fn @difference(%c: i64, %a: i64, %b: i64) -> i64 {
+entry:
+    condbr %c, join(%a, %b), join(%b, %a)
+join(%x: i64, %y: i64):
+    %d = sub %x, %y
+    ret %d
+}
 ```
 
 The [builder](native/README.md#building-blocks) can declare these parameters
-explicitly or infer them from variable definitions and uses. The
+explicitly or infer them from variable definitions and uses. The builder
+and the [text reader](cir/README.md) check that each argument is available
+at the branch that passes it. The
 [executable examples](tests/block-args.coil) cover both forms.
 
 ## Using Stogir with rustc

@@ -298,3 +298,20 @@ fn dominance_is_checked_after_all_edges_exist() -> cir::Result<()> {
     error(f.finish(), "does not dominate");
     Ok(())
 }
+
+#[test]
+fn switch_arguments_must_be_available_at_the_switch() -> cir::Result<()> {
+    let (mut f, [x]) = Builder::new("bad_switch", [I64], I64)?;
+    let (left, [only_left]) = f.block([I64])?;
+    let right = f.create_block()?;
+    let (done, [y]) = f.block([I64])?;
+    f.condbr(x, left.with([x]), right)?;
+    f.at(left)?;
+    f.br(done.with([only_left]))?;
+    f.at(right)?;
+    f.switch(x, done.with([x]), &[(7, done.with([only_left]))])?;
+    f.at(done)?;
+    f.ret(y)?;
+    error(f.finish(), "does not dominate");
+    Ok(())
+}

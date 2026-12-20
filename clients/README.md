@@ -35,8 +35,9 @@ crates. Set `PYTHON` to choose the interpreter for Cargo.
 ## One block, two incoming values
 
 These are the builders from [max.rs](rust/examples/max.rs) and [max.c](c/max.c).
-The entry block is implicit. The two arms of `condbr` enter the same
-block with different values for its one parameter.
+The builder creates the entry block and uses its parameters as the
+function arguments. The two arms of `condbr` enter the same block with
+different values for its one parameter.
 
 ```rust
 use cir::{Builder, Function, Icmp, I64};
@@ -117,7 +118,10 @@ block directly in Rust. C also accepts `cir_edge(block, values, n)`. The
 whose lifetime ends at the end of the enclosing C block. The branch copies
 the arguments. End the current block with a terminator before selecting a
 new block. Each block can be selected once. The builder checks argument
-types at each branch and checks dominance once all edges are known.
+types at each branch. Once all edges are known, the CIR verifier checks
+each operand at its instruction and each edge argument at its source
+terminator. A value computed on one arm can only be passed where that
+definition is available.
 
 Calls take a symbol or a pointer value. In C use
 `cir_call(f, cir_direct(helper, &x, 1), CIR_I64)` or replace `cir_direct`

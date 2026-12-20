@@ -271,7 +271,7 @@ def generate(schema: dict, abi: str, dest: Path) -> None:
     enum(c, rust, "Opcode", "OP_", [(op["name"], op["id"]) for op in ops])
     c.append("#include <stddef.h>\n")
     for op in ops:
-        if op["role"] in ("param", "result", "block-param", "call", "tailcall", "jump", "branch",
+        if op["role"] in ("result", "block-param", "call", "tailcall", "jump", "branch",
                           "switch", "return") or op["name"] == "said":
             continue  # supplied by the structural builders
         if op["arity"] < 0:

@@ -124,6 +124,21 @@ static void errors(void) {
     cir_param(f, done, CIR_I64);
     invalid(f, "declare block parameters");
 
+    f = cir_begin("sibling_edge", CIR_I64, NULL);
+    CirValue cond = cir_arg(f, CIR_I64);
+    CirBlock left = cir_block(f), right = cir_block(f);
+    done = cir_block(f);
+    CirValue result = cir_param(f, done, CIR_I64);
+    cir_condbr(f, cond, cir_to(left), cir_to(right));
+    cir_at(f, left);
+    CirValue local = cir_neg(f, cond);
+    cir_br(f, CIR_EDGE(done, local));
+    cir_at(f, right);
+    cir_br(f, CIR_EDGE(done, local));
+    cir_at(f, done);
+    cir_ret(f, result);
+    invalid(f, "does not dominate");
+
     for (int i = 0; i < 128; ++i) {
         f = cir_begin("unfinished", CIR_VOID, NULL);
         cir_arg(f, CIR_I64);
