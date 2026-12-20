@@ -1,0 +1,115 @@
+;;; Select guard targets before the call graph is ordered. Symbol indices
+;;; never leave the unit whose fingerprint identified the observations.
+(module native-backend.policy-targets)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as prim)
+(import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.policy-profile" :as prof)
+(import "native-backend.rt.policy" :as p)
+
+(defstruct Choice [(rule i64) (one prof/Target) (two prof/Target) (total i64)])
+(defstruct Table [(sites (HashMap i64 Choice)) (names (HashMap String i64))])
+
+(defn create [(a (dyn Allocator))] (-> Table)
+  (Table :sites (HashMap::new [i64 Choice] a) :names (HashMap::new [String i64] a)))
+
+(defn none [] (-> prof/Target) (prof/Target :symbol -1 :count 0))
+
+(defn find [(t Table) (symbol i64) (v i64)] (-> Choice)
+  (match (get (.sites t) (prof/site-key symbol v))
+    (None [] (Choice :rule -1 :one (none) :two (none) :total -1))
+    (Some [c] c)))
+
+(defn index! [(t (ptr Table)) (functions (ArrayList (ptr cir/Func))) (order (ArrayList u32))] (-> void)
+  (for [sym order]
+    (let [id (cast i64 sym) name (.name (get functions id))
+          unique (match (get (.names t) name) (None [] id) (Some [_] -1))]
+      (insert! (mut (.names t)) name unique))))
+
+;;; A named request means precisely that definition. A missing measurement
+;;; does not preclude a static guard, and cannot give the inliner a count.
+(defn named [(t Table) (name String) (site (ptr prof/Site))] (-> prof/Target)
+  (match (get (.names t) name)
+    (None [] (none))
+    (Some [id]
+      (prof/Target :symbol id :count
+        (if (= (prim/cast u64 site) 0) -1
+            (match (get (.by-name site) id)
+              (Some [at] (.count (get (.targets site) at)))
+              (None [] 0)))))))
+
+(defn before? [(a prof/Target) (b prof/Target)] (-> bool)
+  (or (> (.count a) (.count b))
+      (and (= (.count a) (.count b)) (< (.symbol a) (.symbol b)))))
+
+;;; Match the CIR signature before adding edges. The guarded call still
+;;; uses the caller's exact ABI, and inlining has its own final checks.
+(defn eligible? [(ta (ptr asm/Asm)) (functions (ArrayList (ptr cir/Func)))
+                 (caller i64) (v i64) (id i64)] (-> bool)
+  (block :done
+    (unless (and (!= id caller) (prof/defined? functions id) (prof/local? ta id))
+      (return-from :done false))
+    (let [f (get functions caller) callee (get functions id) x (cir/val f (cast u32 v))]
+      (when (or (.elsewhere callee) (.unkept callee) (.returns-twice callee)
+                (!= (.imm2 x) 0) (!= (+ (cir/arg-count callee) 1) (cast i64 (.nops x))))
+        (return-from :done false))
+      (for [i (range 0 (cir/arg-count callee))]
+        (let [arg (cir/operand f x (cast u32 (+ i 1)))
+              flags (get (.argflags f) (+ (cast i64 (.opb x)) (+ i 1)))]
+          (when (or (!= (.ty (cir/val f arg)) (.ty (cir/val callee (cir/arg callee i))))
+                    (!= flags (get (.arg-flags callee) i)))
+            (return-from :done false))))
+      (for [bb (.blocks callee)]
+        (let [ret (cir/val callee (.term bb))]
+          (when (= (cast i64 (.op ret)) cop/OP-RET)
+            (unless (= (cast i64 (.nops ret)) (cast i64 (.aux x)))
+              (return-from :done false))
+            (for [i (range 0 (cast i64 (.aux x)))]
+              (unless (= (.ty (cir/val f (cast u32 (+ v i))))
+                         (.ty (cir/val callee (cir/operand callee ret (cast u32 i)))))
+                (return-from :done false))))))
+      true)))
+
+(defn select! [(t (ptr Table)) (s (ptr p/Program)) (ta (ptr asm/Asm))
+               (functions (ArrayList (ptr cir/Func))) (symbol i64) (v i64)
+               (facts (ptr p/Facts)) (site (ptr prof/Site))] (-> void)
+  (let [x (cir/val (get functions symbol) (cast u32 v))
+        (mut one) (none) (mut two) (none)]
+    (set! (.site facts) v)
+    (set! (.argc facts) (- (cast i64 (.nops x)) 1))
+    ; Unknown and ineligible targets remain in the denominator.
+    (when (!= (prim/cast u64 site) 0)
+      (set! (.available facts) true)
+      (set! (.calls facts) (.total site))
+      (for [target (.targets site)]
+        (when (and (before? target two) (eligible? ta functions symbol v (.symbol target)))
+          (if (before? target one)
+              (do (set! two (load one)) (set! one target))
+              (set! two target))))
+      (set! (.first facts) (.count one))
+      (set! (.second facts) (.count two))
+      (when (>= (.symbol one) 0) (set! (.one facts) (.name (get functions (.symbol one)))))
+      (when (>= (.symbol two) 0) (set! (.two facts) (.name (get functions (.symbol two))))))
+    (let [i (p/choose s p/PROMOTE facts)]
+      (when (>= i 0)
+        (let [r (get (.rules s) i) arg (get (.exprs s) (.x r)) static (= (.type arg) p/STRING)
+              both (if static (= (.argc r) 2) (= (.number arg) 2))]
+          (when static
+            (set! one (named (load t) (.text arg) site))
+            (when both (set! two (named (load t) (.text (get (.exprs s) (.y r))) site))))
+          (unless both (set! two (none)))
+          (cond
+            (or (< (.symbol one) 0) (and both (< (.symbol two) 0)))
+              (p/explain s i facts (if static "skipped, missing or ambiguous local target"
+                                              "skipped, insufficient measured local targets"))
+            (and static (or (not (eligible? ta functions symbol v (.symbol one)))
+                            (and both (not (eligible? ta functions symbol v (.symbol two))))))
+              (p/explain s i facts "skipped, nonlocal or incompatible target")
+            :else
+              (insert! (mut (.sites t)) (prof/site-key symbol v)
+                       (Choice :rule i :one (load one) :two (load two)
+                               :total (if (.available facts) (.calls facts) -1)))))))))
