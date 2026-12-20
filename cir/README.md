@@ -271,6 +271,11 @@ value and these five fields. Add rows once per branch in increasing
 value order. The observations guide optimization only. All targets
 must produce the same results if the annotations are removed.
 
+The LLVM writer attaches `branch_weights` to the conditional branch in
+true, false order. It shifts both counts down together to at most 31
+bits each, keeping at least one visit for each observed edge.
+With only miss samples, it leaves the branch unweighted.
+
 On the optimizing native path, edge frequencies guide layout and
 weight the work of each arm. The [choice pass](../backend/choices.pass)
 uses a miss rate only with at least 256 samples. Otherwise it uses the

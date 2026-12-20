@@ -12,6 +12,7 @@ static CirFunction *dispatch(CirError *err) {
     CirBlock done = cir_block(f);
     CirValue x = cir_param(f, done, CIR_I64);
     cir_condbr(f, cir_icmp(f, CIR_ICMP_SGT, a, b), CIR_EDGE(done, a), CIR_EDGE(done, b));
+    cir_branch_profile(f, 42, 970, 30, 71, 1000);
     cir_at(f, done);
     cir_symbol(f, "unused");
     cir_symbol(f, "unreferenced");

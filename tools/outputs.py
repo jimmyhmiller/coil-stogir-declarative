@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -162,6 +163,7 @@ def text_targets(exe):
     llvm = Path(shutil.which("opt")).parent
     invoke("--target", HOST, "--to", "llvm-ir", "--llvm-bin", llvm, "-O1", "-o", "text.ll")
     verify_ir("text.ll", HOST)
+    profile_weights(invoke, flat)
     invoke("--target", "riscv32-unknown-none-elf", "--features", "+m", "--print-backend",
            "-O3", "-o", "text-cross.o", message=b"backend=llvm ", isolated=False)
     require("Arch: riscv32" in run("llvm-readobj", "--file-header", "text-cross.o"), "wrong cross object")
@@ -185,6 +187,33 @@ def text_targets(exe):
            status=1, message=b"compile:")
     require(dest.read_bytes() == flat, "an unsuccessful compilation changed the destination")
     ok("textual CIR and SCIR to native, LLVM and Wasm, file and pipe I/O and failure handling")
+
+
+def profile_weights(invoke, flat):
+    """The two arms pass different arguments to the same destination."""
+    branch = b"condbr %larger, done(%a), done(%b)"
+    require(flat.count(branch) == 1, "missing profiled dispatch branch")
+    for yes, no, expected in (
+        (970, 30, (970, 30)),
+        (0, 105, (0, 105)),
+        (1, 2**64 - 1, (1, 2**31 - 1)),
+        (2**64 - 1, 2**63, (2**31 - 1, 2**30)),
+        (0, 0, None),  # Miss samples only.
+    ):
+        annotation = f" [profile=(42, {yes:#x}, {no:#x}, 71, 1000)]".encode()
+        data = flat.replace(branch, branch + annotation)
+        ir = invoke("--target", HOST, "--to", "llvm-ir", "-O0", "-o", "-",
+                    data=data, isolated=False).decode()
+        lines = [line for line in ir.splitlines() if line.strip().startswith("br i1 ")]
+        require(len(lines) == 1, "missing conditional branch in unoptimized LLVM IR")
+        if expected is None:
+            require("!prof" not in ir, "inferred edge counts from a branch miss rate")
+            continue
+        ref = re.search(r"!prof !(\d+)", lines[0])
+        require(ref is not None, "lost the profile on a branch with parallel edges")
+        weights = f'!{ref[1]} = !{{!"branch_weights", i32 {expected[0]}, i32 {expected[1]}}}'
+        require(weights in ir.splitlines(), f"wrong branch weights for counts {yes}, {no}")
+    ok("LLVM branch weights, parallel edges, missing frequencies and 64-bit counts")
 
 
 def armv4t(invoke):
