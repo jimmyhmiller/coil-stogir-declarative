@@ -236,9 +236,9 @@ def main() -> int:
     check_machine_boundary(coil, work)
     check_simulator(coil)
 
-    def build(name: str, *, backend: str | None = None, level: int = 1) -> Path:
-        exe = work / (name if backend is None else f"{name}-{backend}-O{level}")
-        flags = ["--release", f"-O{level}"] + (["--backend", backend] if backend else [])
+    def build(name: str, *, backend: str | None = None, level: int = 1, checked: bool = False) -> Path:
+        exe = work / (f"{name}-checked" if checked else name if backend is None else f"{name}-{backend}-O{level}")
+        flags = (["--debug-checks"] if checked else ["--release"]) + [f"-O{level}"] + (["--backend", backend] if backend else [])
         result = subprocess.run([coil, "build", str(SOURCES / "tests" / f"{name}.coil"), *flags,
                                  "-o", str(exe)], cwd=SOURCES / "tests", stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
@@ -289,10 +289,22 @@ def main() -> int:
     for start in range(1, args.count + 1, CHUNK):
         n = min(CHUNK, args.count + 1 - start)
         run([cir_fuzz, n, start], f"cir-fuzz seeds {start}..{start + n - 1}", timeout=300)
-    # A value brought back before a loop kept its register past a call after the loop.
-    if args.count < 5605:
-        run([cir_fuzz, 1, 5605], "cir-fuzz seed 5605", timeout=60)
+    # A value brought back before a loop kept its register past a call after the loop; a loop
+    # whose body goes round within was gone through without end; a choice that depends on
+    # itself was followed without end.
+    for seed in (5605, 6551, 37970):
+        if args.count < seed:
+            run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
     print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
+
+    # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
+    # took a vector made already was weighed by what lies past the end of one.
+    checked = build("cir-fuzz", checked=True)
+    few = min(args.count, 1000)
+    for start in range(1, few + 1, 100):
+        run([checked, min(100, few + 1 - start), start], f"cir-fuzz seeds from {start}, checked", timeout=300)
+    run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
+    print(f"ok   cir-fuzz, checked: {few} CIR programs, 0 failed")
 
     fuzz = build("fuzz")
     # Separate multiply and add rounding changed an integer conversion.
