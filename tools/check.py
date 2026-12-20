@@ -142,6 +142,12 @@ def check_split() -> None:
 
 
 def check_library_boundary(coil: str, work: Path) -> None:
+    # Checking the pass reader on its own catches dependencies that a
+    # sibling reader happens to import when the entire backend is built.
+    standalone = subprocess.run([coil, "check", "lang/pass.coil"], cwd=SOURCES,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if standalone.returncode:
+        fail(f"standalone pass reader did not check:\n{standalone.stdout[-3000:]}")
     boundary = work / "boundary"
     boundary.mkdir()
     (boundary / "Coil.toml").write_text(
