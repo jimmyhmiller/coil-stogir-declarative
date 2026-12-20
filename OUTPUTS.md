@@ -1,0 +1,331 @@
+# Compiling CIR modules
+
+A client chooses a target **before** it lays out data and classifies calls.
+Stogir accepts finished `native.cir/Func` values and a symbol table. The
+module API lives in this repository. No part of it imports Coil's compiler.
+
+The [cir command](cir/README.md#compile-a-program) compiles a text file
+directly. The [C and Rust builders](clients/README.md#choose-a-target)
+can emit one or more functions with this same target selection. Use the
+module API below for data definitions, linkage and explicit ABI details.
+
+## Try a complete client
+
+Build [tests/output.coil](tests/output.coil) with a Coil as recent as
+[the pinned compiler](coil). It defines two arithmetic functions, a loop,
+a memory update, an alias and data containing addresses. The C and JavaScript
+callers check 5,121 inputs each. From the repository root on Linux x86-64 run
+
+```sh
+work=$(mktemp -d)
+(cd tests && coil build output.coil --backend native -O0 -o "$work/output")
+"$work/output" x86_64-unknown-linux-gnu auto 2 object "$work/native.o"
+cc -no-pie tests/output-main.c "$work/native.o" -o "$work/caller"
+"$work/caller"
+"$work/output" riscv32-unknown-linux-gnu auto 2 object "$work/rv.o" +m
+llvm-readobj --file-headers "$work/rv.o"
+"$work/output" x86_64-unknown-linux-gnu llvm 2 llvm-ir "$work/example.ll"
+opt -passes=verify -disable-output "$work/example.ll"
+
+PATH=/nonexistent "$work/output" wasm32 auto 2 wasm "$work/direct.wasm"
+"$work/output" wasm64 wasm 2 object "$work/linked.o"
+wasm-ld -mwasm64 --no-entry --export-all --export-table "$work/linked.o" -o "$work/linked.wasm"
+wasm-tools validate "$work/direct.wasm"
+node tests/output.mjs "$work/direct.wasm" "$work/linked.wasm"
+```
+
+On Apple silicon use `arm64-apple-macosx11.0.0` and omit `-no-pie`.
+Only the RISC-V and IR commands above need the LLVM backend. The
+`wasm-ld` command demonstrates a separate link step for relocatable output.
+Node 24 or newer supports memory64 and table64.
+
+## Build a module
+
+In a sibling client's `Coil.toml` add the dependency below. For a release
+use a Git dependency pinned to the Stogir commit you tested, as Coil does.
+
+```toml
+[dependencies]
+native-backend = { path = "../coil-stogir-declarative" }
+```
+
+The following library function emits a module with one exported function.
+Start with `(target/options "wasm32-unknown-unknown")` and set `.output` to
+`"wasm"` for a complete module. The default output is a linkable object.
+
+```coil
+(module example)
+(import "coil.alloc" :use [Allocator])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+(import "native-backend.module" :as mod)
+(import "native-backend.output-target" :as target)
+(import "native-backend.output" :as output)
+
+(defn generate [(a (dyn Allocator)) (opts target/Options)]
+  (-> (Result (slice u8) String))
+  (match (output/resolve a opts)
+    (Err [reason] (Err reason))
+    (Ok [t]
+      (let [m (mod/new a t) (mut body) (cir/Func::new)
+            f (cast (ptr cir/Func) (mut body))]
+        (defer (cir/func-free! f))
+        (cir/set-block! f (cir/new-block! f))
+        (let [x (cir/arg! f op/T-I64 false)]
+          (cir/ret1! f (cir/op2! f op/OP-MUL op/T-I64 x x 0 0)))
+        (cir/finish! f)
+        (mod/function! m "square" f [op/T-I64] mod/GLOBAL)
+        (output/compile m)))))
+```
+
+Allocate `a` from `native-backend.rt.scratch/open` using `scratch/allocator`.
+Use the returned bytes or copy them out before `scratch/close!`. Names, data,
+source locations and CIR bodies are borrowed until compilation completes.
+Keep bodies at stable addresses. `cir/func-free!` releases each body's own
+storage. Use a separate arena for each concurrent compilation.
+
+Entry block parameters are the function arguments. Inside the body,
+[typed block parameters and narrow integers](cir/README.md#integer-widths)
+are preserved when the function is reused across targets. Convert narrow
+values to and from words at calls, returns and memory operations. Describe
+the external C width separately with the ABI flags below.
+
+## Target selection
+
+[Options and Target](adapter/output-target.coil) are public records.
+`target/backend-for` predicts the route without starting any tools.
+`output/resolve` checks the request and returns `(Result Target String)`.
+Use `.pointer-bytes`, `.pointer-align`, `.little-endian`, `.layout`,
+`.arch` and `.abi` to choose offsets and ABI pieces. `.options` retains
+the request, `.backend` names the selected writer and `.llvm-major` is zero
+on the two in-process non-LLVM routes.
+
+| Requested backend | Targets and selection | Output |
+| --- | --- | --- |
+| `auto` | Native for x86-64 Linux GNU/musl and arm64 macOS/Darwin. Direct for wasm32 and wasm64. LLVM for other triples or an explicit IR request. | By selected backend |
+| `native` | x86-64 Linux System V LP64, Apple arm64. A versioned Apple triple sets the Mach-O deployment minimum, with a floor of macOS 11. | `object` |
+| `llvm` | Targets registered with the selected LLVM, including native targets and both Wasm widths. Requires a 32- or 64-bit default address space. | `object` or `llvm-ir` |
+| `wasm` | wasm32 or wasm64, including triples with a host suffix | `object` or `wasm` |
+
+`.level` accepts 0 through 3. Set `.features` to comma-separated tokens
+such as `"+m,+a"` or `"-bulk-memory,-sign-ext"`. Native accepts `lzcnt`
+on x86-64 and `lse` on arm64. LLVM accepts `.cpu`, target-specific
+features and `.relocation` values `"default"`, `"pic"` and `"static"`.
+Direct Wasm features are listed below. A failure in verification or a
+selected backend is returned to the client without retrying another route.
+
+Use [verify/validate](adapter/verify.coil) to preflight an assembled module.
+`output/compile` calls it automatically. A nonempty diagnostic names the
+error. The module boundary checks symbols and their types, call and return
+signatures, operand ranges, dominance, CFG edges, target features, immediates
+and stack requirements. `verify/capability` gives the per-opcode check
+before building a body. [cir/cir.output](cir/cir.output) lists result and
+operand patterns, requirements and instruction names. Its reader checks
+coverage against [cir/cir.ops](cir/cir.ops).
+
+## Symbols and calling conventions
+
+Use [native-backend.module](adapter/module.coil) as `mod`. Every CIR symbol
+number indexes this module. The builder records duplicate names, invalid IDs
+and conflicting definitions for verification.
+
+* `mod/reserve!` allocates a number before building a recursive function
+  or a forward initializer. `mod/define!` takes a finished body and binding.
+  Call `mod/result!` once per result in return order. `mod/function!` does
+  all three when the number is not needed in advance. `mod/symbol` returns
+  a stable pointer to the symbol. Linkage is `GLOBAL`, `LOCAL`, `WEAK` or
+  `HIDDEN`. `mod/alias!` names a definition in this module.
+* `mod/external!` declares an imported `FUNCTION` or `DATA`. Add each fixed
+  parameter with `mod/parameter!` and each result with `mod/result!`.
+  `mod/import-function!` accepts slices of parameters and results.
+  Wasm function imports default to `env` and the symbol name. Set
+  `.import-module` and `.import-name` for other hosts. Global definitions
+  default to exporting their names. `.export-name` can rename a Wasm
+  function. Use an alias when another object needs a second linker name.
+* `mod/data!` or `mod/define-data!` takes initial bytes, power-of-two
+  alignment, writability and binding. `mod/reference!` replaces a
+  pointer-sized field at a byte offset with a symbol address plus a signed
+  byte addend. Supply fields in ascending order, without overlap. The
+  producer writes other bytes in target byte order. Mark Linux ELF TLS via
+  `.tls` and use `TLSADDR` for its address. The initial-exec model requires
+  storage assigned at program load. A static initializer cannot take a
+  thread-local address.
+* Set `.source` on a definition and `.locations` for CIR location IDs to
+  emit LLVM source and line information. `.inline` and `.section` request
+  LLVM inlining policy and an explicit object section. Direct Wasm writes
+  a name section. The existing native assembler API remains available for
+  JIT code, platform-specific relocations and native debug records.
+
+The contract is **ABI-lowered CIR**. Stogir cannot recover a source struct
+from already flattened arguments or retarget field offsets. Rebuild
+target-dependent CIR when switching targets. The `.abi` field distinguishes
+`sysv64`, `x32`, `win64`, `darwinpcs`, `aapcs64`, `winarm64`, `riscv32`,
+`riscv64` and `wasm`. With `target-c` consult that triple's C ABI.
+[tests/output-abi.coil](tests/output-abi.coil) and its
+[C peer](tests/output-abi.c) exercise both directions.
+
+| Source or lowered piece | CIR representation |
+| --- | --- |
+| Word, f32, f64, 128-bit integer or SIMD | `T-I64`, `T-F32`, `T-F64`, `T-I128` or `T-V128`. A word always has 64 bits inside CIR. |
+| Pointer | `T-I64` with `cir/AF-ADDRESS`. The ABI and memory fields use the target width. |
+| C integer | `mod/narrow bytes signed` for 1, 2, 4 or 8 bytes. Keep the word extended in the body. `mod/RESULT-BIT` describes an i1 result. |
+| Result returned in caller storage | First pointer parameter with `cir/AF-SRET`, no register results. |
+| Aggregate passed by value | Use `cir/af-byval` for an ABI-managed copy. For caller-managed copies pass the copy with `AF-ADDRESS \| AF-INDIRECT`. For a register aggregate, put the remaining piece count in bits 16–23 of each piece. |
+| Multiple register results | Supply ordered types. A call's following `CALLRES` values carry subsequent pieces. The native return-register budget and Wasm multivalue requirement are checked. |
+
+Use matching flags on `cir/arg-flagged!` and each `cir/call!` operand.
+`mod/function-abi!` sets a single result's flags and the calling convention.
+C is the default. LLVM also accepts `Fast`, `Cold`, `Tail`, `SwiftTail`
+and the restricted `PreserveNone` register prototype. Direct Wasm accepts
+`Tail` as well as C. Direct calls inherit their declaration. An indirect
+call uses `cir/none` as the symbol and the function address as the callee.
+Use `mod/call-site!` for result flags, a nondefault convention or variadic
+status missing from an indirect call. Only set nonnull annotations when
+the producer can guarantee them.
+
+For a variadic import call `mod/variadic!` on the declaration, apply C default
+promotions and mark each trailing operand `AF-VARIADIC`. CIR has no
+`va_start` instruction for a variadic definition. Explicit tail transfers
+must be possible with the selected ABI, stack and result convention. Set
+`.tail-hint` for an optional sibling call. An explicit `CALL-LAST` cannot
+be weakened by this hint.
+
+## LLVM
+
+The [shared printer](adapter/llvm.coil) lowers CIR directly. The optional
+[tool driver](adapter/llvm-tools.coil) runs `opt` and `llc` using argument
+vectors and private temporary files. Put matching LLVM 21 or newer tools
+on `PATH` or set `.llvm-bin` to their directory. Only `opt` is needed for
+IR. `llvm-tools/targets a opts` returns the registered-target banner.
+Resolution obtains the target machine layout from `opt` before the client
+builds any functions. Compilation runs `verify,default<Olevel>,verify` and
+then `llc` for object output. A tool warning such as an ignored CPU or
+feature, a missing tool, a version mismatch, a nonzero exit, a timeout or
+empty output fails the request. The default deadline is 300,000 ms per
+tool invocation. Set `.llvm-timeout-ms` to zero to remove that deadline.
+
+An embedder with an LLVM TargetMachine can set the backend to `"llvm"`,
+use `target/describe opts layout major`, then `llvm/ir m`. This returns
+validated CIR translated to text. The embedder must verify and optimize
+that text with its own LLVM. Coil uses the same function printer with
+its in-process machine and richer debug metadata. For LLVM Wasm, keep
+the reference legalization pass after optimization when using externref.
+See [llvm-references.coil](adapter/llvm-references.coil) and
+[the runtime definitions](targets/wasm/builtins.ll). Linking may still
+require target compiler-rt, libc or libm, just as for a C object.
+
+Portable operations include CFG and parallel transfers, total integer
+division, shifts, overflow, i128 arithmetic, saturating float conversion,
+vector operations, unaligned and packed accesses, atomic updates, stack
+save/restore, dynamic allocation and memory intrinsics. Target-dependent
+instructions are checked separately. For example, `FRAMEADDR` needs a
+physical frame, `THREAD-POINTER` needs a supported platform mapping,
+and x87 and ISA-specific SIMD operations require the matching native
+writer. The module API rejects arbitrary `MACHINE` fragments, pinned
+`SHIMCALL` operations, exception landing-pad contracts and the reserved
+`VLOAD-LANE` opcode whose CIR declaration supplies no lane information.
+
+## Direct WebAssembly
+
+For a Wasm-only binary import [native-backend.wasm](adapter/wasm.coil).
+`wasm/resolve` and `wasm/compile` have the same signatures as their
+`output` counterparts. They require neither the LLVM adapter nor a process
+launcher. [tests/wasm-only.coil](tests/wasm-only.coil) is a runnable client.
+
+`.output = "wasm"` writes an instantiable binary in one pass through the
+module API. It has no implicit start function. Supply a host object for
+each declared import. Calls through function pointers use the function
+table, with index zero reserved for null. Function address fields have
+zero addend. Data exports are globals holding linear-memory addresses.
+Pass i64 values to JavaScript as BigInt. WebAssembly pointers and table
+indices use i32 on wasm32 and i64 on wasm64. `T-REF` is an opaque externref
+value and cannot reside in memory. A CIR i128 is two i64s, low word first.
+For C, lower indirect and aggregate returns according to the target ABI
+before constructing the signature.
+
+| Standalone option | Default and contract |
+| --- | --- |
+| `.data-base` | 1,024. Data segments are placed at aligned addresses. |
+| `.stack-size` | 1 MiB, a multiple of 16. The linear stack grows down above static data. Allocation checks for underflow. |
+| `.memory-max` | Zero omits a private maximum or uses 4 GiB for shared memory. Explicit maxima are in bytes, multiples of 65,536. |
+| `.import-memory` | False. Set true to supply `env.memory` of matching width, limits and sharing mode. |
+| `.export-memory`, `.export-stack` | True. Exports `memory` and `__stack_pointer`. `__heap_base` is the first address available for allocation. |
+| `.export-table` | False. Set true for host access to a used `__indirect_function_table`. |
+
+For concurrent instances over one imported shared memory, arrange
+initialization before workers start and assign disjoint stacks. An active
+data segment is written on each instantiation. A shared-memory object link
+can instead use the linker's passive initialization. See
+[output-workers.mjs](tests/output-workers.mjs).
+
+`.output = "object"` writes a relocatable Wasm binary including `linking`,
+segment information, symbols, relocations and `target_features`. Use this
+form for imported data and separate compilation. The linker controls
+memory layout, stack, exports and resolving runtime symbols. Example for an
+object using atomics at the 32-bit width, with a one MiB stack, is
+
+```sh
+wasm-ld -mwasm32 --no-entry --export-all --shared-memory --max-memory=4294967296 \
+  -z stack-size=1048576 input.o -o linked.wasm
+```
+
+`.features` selects proposals. Prefix a name with `+` or `-`. A consumer
+must support the instructions and memory/table widths present in the file.
+
+| Feature | Direct behavior |
+| --- | --- |
+| `memory64` | Follows the triple. A conflicting setting is rejected. |
+| `simd128`, `reference-types` | Available by default. Disabling the required proposal rejects vectors or host references respectively. |
+| `multivalue` | Available by default. Required for several Wasm results, including a direct i128 result. Internal arithmetic also has a single-result fallback. |
+| `tail-call` | Available by default. Explicit transfers require it and a compatible stack and signature. Optional hints can emit a call and return. |
+| `bulk-memory`, `nontrapping-fptoint`, `sign-ext` | Available by default. Disabling selects equivalent loops, range checks or shifts. |
+| `atomics` | Off by default. Enable for shared memory. Shared object linking requires bulk memory. Alternatively promise private memory with `.single-thread = true`, which permits private lowering. |
+
+O0 keeps distinct locals. O1 reuses typed locals and fuses adjacent
+stores and reads into `local.tee`. Short whole-word by-value arguments use
+overlap-safe loads and stores. O2 and O3 also fold scalar expressions,
+eliminate dead computations and emit single-use trees on the operand
+stack. The emitter structures reducible loops and forward branches
+directly. Multiple-entry loops use a dispatcher. Switches use jump tables
+or comparisons. Edge values are read before any destination local changes.
+[Arithmetic helpers](targets/wasm/math.wat) implement wide division and
+single-rounding fused multiply-add inside the module.
+
+## Validation
+
+The native suite remains independent. The output gate builds seven Coil
+clients, the command-line driver and the C and Rust target examples. It
+checks dynamic dependencies, empties the tool path for native and direct
+emission, runs C and JavaScript callers, verifies IR and debug information,
+and compares random return bits, stack restoration and mutated memory.
+Run from a checkout on x86-64 Linux or Apple silicon with the pinned Coil, Cargo,
+LLVM 21+ including `clang`, `opt`, `llc`, `llvm-readobj` and `llvm-dwarfdump`,
+`wasm-ld`, `wasm-tools` and Node 24+. Linux also needs `ld.lld`,
+`ld64.lld`, `lld-link` and QEMU user emulation for AArch64, big-endian
+AArch64 and RV32/RV64. The [CI workflow](.github/workflows/check.yml)
+shows tool setup.
+
+```sh
+python3 tools/check.py "$(command -v coil)" --outputs --count 6000
+# Just the module gate
+python3 tools/outputs.py "$(command -v coil)" --count 6000
+# Extended Linux runs
+python3 tools/outputs.py "$(command -v coil)" --count 6000 --cross-fuzz --wine
+```
+
+The last command adds execution of the same interpreter corpus on
+little-endian cross targets. Set `WINE` to the Wine runner and `ZIG` to
+Zig for compiler-rt or supply absolute `WIN64_BUILTINS`, `RV32_BUILTINS`
+and `RV64_BUILTINS` archive paths. Cross fuzzing uses C23 `#embed`.
+On Linux the Apple harness runs linked freestanding Mach-O segments at
+their linked addresses under QEMU with a Linux exit shim. Run the hosted
+suite on macOS for system linker and OS integration. The Windows runner
+executes freestanding x64 PE binaries under Wine.
+
+For inspection use `wasm-tools print` and `llvm-readobj --sections --symbols
+--relocations`. The output gate reports random-corpus bytes and separate
+generation and Node times. The generation figure includes the reference
+oracle. In Coil, `python3 scripts/tests/wasm-emitter.py --compiler PATH
+--measure` checks that both guest widths emit the same binaries as a native
+client, then compares end-to-end builds, sizes and execution of a JSON
+parser on all three targets.
