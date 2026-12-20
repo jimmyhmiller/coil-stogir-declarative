@@ -9,6 +9,13 @@ for (const path of paths) {
     assert.equal(e.interposed(100n), path === paths[0] ? 107n : 1n, path);
     for (const x of [21n, -1n, 0n, 0x7fffffffffffffffn]) {
         assert.equal(e.nested_pair(x, -13n), BigInt.asIntN(64, x * x - 169n), path);
+        for (const y of [0n, -4n, 0x815661de11n, 0x0013714556n]) {
+            const field = BigInt.asIntN(24, y >> 16n);
+            const cross = BigInt.asIntN(24, (y << 8n) | (BigInt.asUintN(64, x) >> 56n));
+            assert.equal(e.within(x, y), field, path);
+            assert.equal(e.marked(x, y), field, path);
+            assert.equal(e.crossing(x, y), cross, path);
+        }
     }
     // With a stack-first link the initial memory can end at the top of
     // the stack. Keep the source at the very end of a fresh page so it

@@ -544,10 +544,14 @@ def leaves():
                    "--export=__stack_pointer", "replace.o")
             node("leaves", arch, "leaves.wasm", "leaves-linked.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
-            for name in ("read", "twice", "offsets", "product", "difference"):
-                require((f"call ${name}" in wat) == (level < 2), f"{name} expansion missed O{level}")
-            require("call $write" in wat and "call $compare" in wat, "byval storage lost its identity")
-            require("call $alternate" not in wat and "call $modify" in wat and "call $identity" in wat,
+            # A remaining call to modify_edge must not stand in for modify.
+            called = set(re.findall(r"\b(?:return_)?call\s+\$([^\s()]+)", wat))
+            for name in ("read", "twice", "offsets", "product", "difference", "assemble"):
+                require((name in called) == (level < 2), f"{name} expansion missed O{level}")
+            require({"write", "compare"} <= called, "byval storage lost its identity")
+            require({"straddle", "volatile_record"} <= called,
+                    "invalid word forwarding for a straddling read or volatile store")
+            require("alternate" not in called and {"modify", "identity", "modify_edge"} <= called,
                     "byval tail recursion needs read-only copies without observable addresses")
         ok(f"{arch} O0..3 scalar calls, byval source bounds, isolation and address identity")
 
