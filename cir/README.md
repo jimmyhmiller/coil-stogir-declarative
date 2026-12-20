@@ -288,7 +288,9 @@ penalty and the cap on speculative work respectively. Zero requests
 the default. Neither setting weakens the checks on faults or effects.
 
 Saving and restoring a complete function remaps the observed site.
-A changed entry, predicate or projection invalidates it. New copies
+An equivalent value substitution preserves the observed predicate.
+A changed entry, a different predicate or a detached projection
+invalidates the mapping. New copies
 created by inlining or loop transforms have no observations. With
 `DECLARATIVE_SHOW` enabled, lines beginning with `; choice` give
 the branch and select estimates. The observed probability and miss
