@@ -1,0 +1,206 @@
+# Textual CIR
+
+A file holds one or more functions. Both syntaxes build `native.cir/Func`.
+The function below returns its argument's absolute value. The `done` block
+takes one parameter. The incoming branch supplies either `x` or its negation.
+
+```cir
+fn @abs(%x: i64) -> i64 {
+entry:
+    %negative = icmp %x, 0 [predicate=slt]
+    condbr %negative, flip, done(%x)
+
+flip:
+    %y = neg %x
+    br done(%y)
+
+done(%result: i64):
+    ret %result
+}
+```
+
+Here is the [same function in the S-expression syntax](../tests/cir-text/abs.scir).
+
+```scir
+(fn @abs [x i64] -> i64
+  (block entry
+    (let negative (icmp x 0 :predicate slt))
+    (condbr negative flip (done x)))
+
+  (block flip
+    (let y (neg x))
+    (br (done y)))
+
+  (block done [result i64]
+    (ret result)))
+```
+
+## Try it
+
+Run these commands at the project root with the Coil version in [`coil`](../coil)
+or a compatible newer version.
+
+```sh
+mkdir -p out
+coil build adapter/cir-cli.coil --release -O1 -o out/cir
+out/cir --check tests/cir-text/sum.cir
+out/cir --to scir tests/cir-text/sum.cir | out/cir --to cir
+out/cir --to cir tests/cir-text/abs.scir
+```
+
+The tool reads a file or standard input. It recognizes the extension or,
+on standard input, the first token. Use `--from cir` or `--from scir` to
+override detection. The default output is canonical text in the input
+syntax. Comments and source formatting are discarded. `--check` runs the
+same parser and semantic checks without printing. Errors include a source
+location and the span of the offending text. Exit codes are 0 for success,
+1 for invalid input and 2 for invalid command options.
+
+To capture a function as it enters the backend, set
+`DECLARATIVE_SHOW=cir:NAME` or `DECLARATIVE_SHOW=scir:NAME` in a compiler
+built with this revision. Use an exact function name or quote
+`DECLARATIVE_SHOW='cir:*'` for all functions. The existing
+`DECLARATIVE_SHOW=NAME` and `DECLARATIVE_SHOW=?` diagnostic modes still work.
+The dump goes to standard output.
+
+## Functions and blocks
+
+- In flat CIR, instructions end at a newline, a semicolon or the closing
+  brace. `#` and `//` start comments. S-expression CIR ignores line breaks
+  and accepts `;` and `#` comments.
+- Function arguments are typed. The result after `->` defaults to `void`.
+  Write multiple results as `-> (i64, f64)` or `-> [i64 f64]`.
+- The first block is the entry. Declare its arguments on the function.
+  Every block needs one final terminator. A block may appear before its
+  predecessors. Branches can refer to later labels, including loop headers.
+- Value names are unique within a function. Block labels have their own
+  namespace. A value must dominate its uses in reachable code. Use a block
+  parameter when incoming paths supply different values.
+- A branch supplies the destination's parameters in order, with the exact
+  count and types. They are bound simultaneously, so `br loop(%b, %a)` can
+  swap values. Two arms can pass different arguments to the same block.
+  See [the sum loop](../tests/cir-text/sum.cir).
+- `switch` takes a selector, a default and distinct integer cases.
+  `switch %x, other, -1: end(%v), 0: zero` becomes
+  `(switch x other (-1 (end v)) (0 zero))`.
+
+## Values and calls
+
+Use the lowercase names in [cir.ops](cir.ops). In flat CIR, `%` introduces
+a value and `@` introduces a symbol. S-expressions allow bare locals.
+Keep the `%` on numeric locals to distinguish them from integers.
+Quote unusual global names as `@"a b"`. Quoted strings support `\\`, `\"`,
+`\n`, `\r`, `\t` and `\xHH` byte escapes.
+
+| Flat CIR | S-expression CIR |
+| --- | --- |
+| `%v = add %a, 1 [fits=32]` | `(let v (add a 1 :fits 32))` |
+| `%f: f64 = const [low=0x3ff0000000000000]` | `(let f:f64 (const :low 0x3ff0000000000000))` |
+| `%p = alloca [size=16, align=8]` | `(let p (alloca :size 16 :align 8))` |
+| `%v: i64 = load %p [bytes=4, signed=true]` | `(let v:i64 (load p :bytes 4 :signed true))` |
+| `store %p, %v [bytes=8]` | `(store p v :bytes 8)` |
+| `%old = atomic-rmw %p, %v [how=exchange, lacks=7, bytes=8]` | `(let old (atomic-rmw p v :how exchange :lacks 7 :bytes 8))` |
+| `%g = sym [symbol=@object, addend=8]` | `(let g (sym :symbol @object :addend 8))` |
+| `%r = call %g(%v) -> i64` | `(let r (call g v -> i64))` |
+| `%a, %b = call @pair(%v!0x200) -> (i64, i64)` | `(let [a b] (call @pair v!0x200 -> [i64 i64]))` |
+| `tailcall @other(%a) -> i64` | `(tailcall @other a -> i64)` |
+| `ret %a, %b` | `(ret a b)` |
+
+An inline integer is an `i64` word. Decimal and hexadecimal literals can
+specify all 64 bits. A negative literal must fit in a signed word. Use
+`const` for a different type, a named constant or a high word. Floating
+constants are their bit patterns. A bare symbol as a value denotes its
+address. `@17` refers to an existing symbol table slot. `@"17"` is a named
+symbol. The reader reserves numeric slots before interning names.
+
+The reader infers results when the operation fixes the type or takes it
+from an operand. State the type on the binding when needed. For calls,
+state the return types after `->` or type every binding. A call with
+neither has no results. A tail call can use the enclosing function's
+result signature. `!N` on a call argument preserves its ABI flags.
+
+The semantic checks cover the declared operation constraints, SSA,
+control flow and returns. A well-formed function may still require a
+particular target, ABI or external symbol. The tool does not link or
+execute the input.
+
+## Native metadata
+
+See [calls.cir](../tests/cir-text/calls.cir) for a switch with arguments,
+several results, an indirect call and a shim with inline code and a relocation.
+
+- Use `trace-pc=@callback` to name a block coverage callback. Other
+  function attributes include `needs-low`, `needs-high`,
+  `frame-escapes`, `returns-twice`, `unkept`, `elsewhere`, `no-routines`,
+  `no-contract`, `no-lzcnt` and `no-updates`. The native builder can also
+  infer that a frame address escapes. The program printer preserves the
+  original hint even when the builder infers additional escapes.
+- Function parameters support `flags` and `sret`. Mark an infrequent block
+  with `cold=true` or `:cold true`.
+- Loads and stores support `volatile`. A `shown` store is also volatile.
+  `loc` is an opaque native source location token. `marks` is the number
+  of debugger marks on an instruction. A producer may use a process-local
+  address for `loc`. The token survives a round trip, but can differ
+  between runs of that compiler.
+- When `said` describes a value or its memory, use a name for `of`, as in
+  `said [what=65, of=%v!4, loc=1]`. The optional suffix is the starting
+  byte within the variable. The reader resolves these references after
+  binding the function's values. A value eliminated before printing is
+  described as unavailable.
+- A `shimcall` takes a symbol or `-1` for inline code. `code` is a string
+  of hex byte pairs. `fixes` contains triples of byte offset, relocation
+  kind and symbol. `result` names the first return register and `registers`
+  lists additional return registers.
+
+## Using the library
+
+Import [`native-backend.cir-read`](../adapter/cir-read.coil),
+[`native-backend.cir-write`](../adapter/cir-write.coil) and
+[`native-backend.cir-forms`](../adapter/cir-forms.coil) as `read`, `write`
+and `forms`. Pass `false` for flat syntax and `true` for S-expressions.
+
+- `(read/parse text sexp arena)` returns a `Result` holding a
+  `forms/Program` or a LangKit `source/Diagnostic`. Each entry in
+  `(.functions program)` has an `.f` pointer to a native CIR function.
+  `(.symbols program)` maps between symbol names and numeric slots.
+- `(write/program program sexp arena)` keeps the source's names and
+  result signatures. Named constants, symbols and stack slots are
+  printed together at the start of the entry block.
+- `(write/native f sexp arena)` works on a finished native function.
+  It generates missing names and infers return types from a return or
+  tail call. A function with neither defaults to `void`. Use
+  `(write/with-symbols f table sexp arena)` with a native assembler to
+  print known symbol names. Unknown slots print as numeric symbols.
+- Keep the input and arena alive through `(forms/release! program)`,
+  which frees the separate native allocations. The caller owns the arena
+  and any native functions it passed directly to the printer.
+
+[The execution tests](../tests/cir-text.coil) show how to interpret and
+compile a parsed function.
+
+## Extending CIR
+
+The [flat grammar](cir.syntax) and [S-expression grammar](scir.syntax)
+describe punctuation and capture the same kinds of forms. Neither lists
+operation names, predicates or types. [The operation reader](../lang/ops.coil)
+expands [cir.ops](cir.ops) into the native numeric definitions, interpreter
+and [text schema](schema.numbers) at compile time.
+
+```text
+op ADD 10 (a:I64|I128, b:a) : a imm fits = a + b
+op LOAD 80 (p:I64) yields I64|I128|F32|F64|V128 imm offset imm2 shape pack(bytes:8 power(1,16), signed:1) aux kind role load = load(p + offset, bytes, signed)
+```
+
+An operand may name allowed types or the type of an earlier operand.
+`: a` uses the type of operand `a` for the result. A list such as
+`: I64|I128` defaults to the first type. `yields F32|F64` requires an
+explicit result type. `range` and `power` have inclusive bounds.
+`enum` gives the labels in numeric order. `pack` lays out subfields
+from the low bit upward. Fields default to zero where that value is
+allowed. Calls, branches and result bindings express their structural
+fields directly in the syntax.
+
+For a new ordinary operation, edit `cir.ops`. The reader, checker and both
+printers pick it up together. [The test runner](../tools/check.py) verifies
+this by adding an operation to a temporary copy and rebuilding. New target
+lowerings and new structural forms require their own implementation.

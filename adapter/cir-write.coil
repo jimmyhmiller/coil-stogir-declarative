@@ -1,0 +1,395 @@
+;;; The two printers walk the very same native function. A program from
+;;; the reader carries source names; other producers need only a Func.
+(module native-backend.cir-write)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :as str)
+(import "coil.primitive" :as primitive)
+(import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as ops)
+(import "native-backend.cir.schema" :as schema)
+(import "native-backend.cir-forms" :as forms)
+(import "native-backend.view" :as view)
+
+(defstruct Output
+  [(a (dyn Allocator)) (out str/StringBuilder) (sexp bool) (attributes bool)
+   (symbols forms/Symbols) (table (ptr asm/Asm)) (fun forms/Function) (f (ptr cir/Func))
+   (marks (HashMap i64 i64)) (named (HashMap i64 bool)) (names (ArrayList String)) (blocks (ArrayList String))])
+
+(defn put [(w (ptr Output)) (s String)] (-> void) (push-str! (mut (.out w)) s))
+(defn choose [(w (ptr Output)) (flat String) (sexp String)] (-> void) (put w (if (.sexp w) sexp flat)))
+(defn decimal [(w (ptr Output)) (v i64)] (-> void) (str/format! (mut (.out w)) "{}" v))
+(defn hex [(w (ptr Output)) (v i64)] (-> void) (str/format! (mut (.out w)) "0x{:x}" (cast u64 v)))
+(defn separator [(w (ptr Output))] (-> void) (choose w ", " " "))
+
+(defn simple? [(s String)] (-> bool)
+  (block :done
+    (let [(mut digit-only) true]
+      (for [c (bytes s)]
+        (unless (and (>= c #\0) (<= c #\9))
+          (set! digit-only false)
+          (unless (or (and (>= c #\a) (<= c #\z)) (and (>= c #\A) (<= c #\Z))
+                      (= c #\_) (= c #\$) (= c #\.) (= c #\-))
+            (return-from :done false))))
+      (not digit-only))))
+
+(defn global [(w (ptr Output)) (name String)] (-> void)
+  (put w "@")
+  (if (simple? name)
+      (put w name)
+      (do
+        (put w "\"")
+        (for [c (bytes name)]
+          (cond (= c #\") (put w "\\\"")
+                (= c #\\) (put w "\\\\")
+                (or (< c 32) (> c 126)) (str/format! (mut (.out w)) "\\x{:02x}" c)
+                :else (push! (mut (.out w)) c)))
+        (put w "\""))))
+
+(defn symbol [(w (ptr Output)) (n i64)] (-> void)
+  (let [table (.table w)
+        name (if (and (!= (primitive/cast u64 table) 0) (>= n 0) (< n (.nsyms table)))
+                 (.name (asm/sym-at table (cast u32 n)))
+                 (match (get (.names (.symbols w)) n) (Some [v] v) (None [] "")))]
+    (if (= name "") (do (put w "@") (decimal w n)) (global w name))))
+
+(defn defined-name [(w (ptr Output)) (v i64)] (-> String)
+  (match (get (.names (.fun w)) v) (Some [name] name) (None [] "")))
+
+(defn literal? [(w (ptr Output)) (v i64)] (-> bool)
+  (let [f (.f w)]
+    (and (or (= (view/op f v) ops/CONST) (= (view/op f v) ops/SYM))
+         (= (view/ty f v) ops/T-I64) (= (view/imm2 f v) 0)
+         (= (defined-name w v) "") (= (get (.locs f) v) 0)
+         (match (get (.named w) v) (Some [_] false) (None [] true)))))
+
+(defn described-value [(f (ptr cir/Func)) (v i64)] (-> i64)
+  (let [raw (& (view/imm2 f v) 0x7fffffff)]
+    (if (>= raw (view/value-count f)) -1
+        (let [ref (cir/resolve f (cast u32 raw))]
+          (if (cir/dead? f ref) -1 (cast i64 ref))))))
+
+;;; Reserve all source names before inventing any. This is important for
+;;; imported functions which have named values as well as anonymous ones.
+(defn fresh [(w (ptr Output)) (used (mut (HashMap String bool))) (prefix String) (i i64)] (-> String)
+  (let [(mut name) (str/format (.a w) "{}{}" prefix i)]
+    (while (match (get (load used) (load name)) (Some [_] true) (None [] false))
+      (set! name (str/format (.a w) "_{}" (load name))))
+    (insert! (mut used) name true)
+    (load name)))
+
+(defn name-values! [(w (ptr Output))] (-> void)
+  (let [f (.f w) a (.a w) (mut used) (HashMap::new [String bool] a)]
+    ; Inline constants in indirect calls and debug references need a
+    ; binding so a numeric value cannot be mistaken for a symbol or ID.
+    (for [inst (.insts f)]
+      (let [v (cast i64 inst) op (view/op f v)]
+        (cond (and (= op ops/SAID) (forms/refers? (view/imm f v)))
+                (insert! (mut (.named w)) (described-value f v) true)
+              (and (forms/call? (ops/role op)) (!= op ops/SHIMCALL) (= (view/imm f v) -1))
+                (insert! (mut (.named w)) (view/operand f v 0) true)
+              :else (do))))
+    (for [name (.blocks (.fun w))]
+      (insert! (mut used) name true)
+      (push! (mut (.blocks w)) name))
+    (for [b (range (len (.blocks w)) (view/block-count f))]
+      (push! (mut (.blocks w)) (fresh w (mut used) "b" b)))
+    (for [v (range 0 (view/value-count f))]
+      (let [name (defined-name w v)]
+        (when (!= name "") (insert! (mut used) name true))))
+    (for [v (range 0 (view/value-count f))]
+      (let [name (defined-name w v)]
+        (push! (mut (.names w)) (cond (!= name "") name
+                                      (or (= (view/ty f v) ops/T-VOID) (literal? w v)) ""
+                                      :else (fresh w (mut used) "v" v)))))
+    (for [mark (.mark-insts f)]
+      (let [v (cast i64 mark) n (match (get (.marks w) v) (Some [m] m) (None [] 0))]
+        (insert! (mut (.marks w)) v (+ n 1))))))
+
+(defn local [(w (ptr Output)) (v i64)] (-> void)
+  (let [name (get (.names w) v)]
+    (if (= name "")
+        (if (= (view/op (.f w) v) ops/SYM)
+            (symbol w (view/imm (.f w) v))
+            (decimal w (view/imm (.f w) v)))
+        (let [c (get name 0)]
+          (when (or (not (.sexp w)) (and (>= c #\0) (<= c #\9)) (= c #\-)) (put w "%"))
+          (put w name)))))
+
+(defn typed [(w (ptr Output)) (v i64)] (-> void)
+  (local w v)
+  (choose w ": " " ")
+  (put w (forms/type-name (view/ty (.f w) v))))
+
+(defn key [(w (ptr Output)) (name String)] (-> void)
+  (if (.sexp w) (put w " :") (put w (if (.attributes w) ", " " [")))
+  (set! (.attributes w) true)
+  (put w name)
+  (choose w "=" " "))
+
+(defn end-fields [(w (ptr Output))] (-> void)
+  (when (and (.attributes w) (not (.sexp w))) (put w "]"))
+  (set! (.attributes w) false))
+
+(defn flag [(w (ptr Output)) (name String) (value bool)] (-> void)
+  (when value (key w name) (put w "true")))
+
+(defn number-attribute [(w (ptr Output)) (name String) (value i64)] (-> void)
+  (when (!= value 0) (key w name) (hex w value)))
+
+(defn header-attributes [(w (ptr Output))] (-> void)
+  (let [f (.f w)]
+    (when (> (.trace-pc f) 0) (key w "trace-pc") (symbol w (- (.trace-pc f) 1)))
+    (number-attribute w "needs-low" (cast i64 (.needs-low f)))
+    (number-attribute w "needs-high" (cast i64 (.needs-high f)))
+    (flag w "frame-escapes" (.escape-hint (.fun w)))
+    (flag w "returns-twice" (.returns-twice f))
+    (flag w "unkept" (.unkept f))
+    (flag w "elsewhere" (.elsewhere f))
+    (flag w "no-routines" (.no-routines f))
+    (flag w "no-contract" (.no-contract f))
+    (flag w "no-lzcnt" (.no-lzcnt f))
+    (flag w "no-updates" (.no-updates f))
+    (end-fields w)))
+
+(defn field-value [(w (ptr Output)) (v i64) (field schema/Field)] (-> void)
+  (let [f (.f w) slot (.slot field) name (.name field)
+        raw (cond (= slot 0) (view/imm f v) (= slot 1) (view/imm2 f v) :else (view/aux f v))
+        n (forms/extract field raw)
+        labels (- (.end field) (.begin field))]
+    (when (or (!= n 0) (> labels 0) (= name "symbol") (= name "low"))
+      (key w name)
+      (cond
+        (= name "symbol") (symbol w n)
+        (and (>= n 0) (< n labels)) (put w (get schema/LABELS (+ (.begin field) n)))
+        (= (.bits field) 1) (put w (if (= n 0) "false" "true"))
+        (or (= name "high") (= name "clobbers")
+            (and (= name "low") (!= (view/ty f v) ops/T-I64))) (hex w n)
+        :else (decimal w n)))))
+
+(defn shim-fields [(w (ptr Output)) (v i64)] (-> void)
+  (let [f (.f w) n (view/pinned-results f v) bytes (view/inline-count f v)]
+    (when (> n 1)
+      (key w "registers") (choose w "(" "[")
+      (for [i (range 1 n)]
+        (when (> i 1) (separator w))
+        (decimal w (view/pinned-result f v i)))
+      (choose w ")" "]"))
+    (when (> bytes 0)
+      (key w "code") (put w "\"")
+      (for [k (range 0 bytes)] (str/format! (mut (.out w)) "{:02x}" (view/inline-byte f v k)))
+      (put w "\"")
+      (let [(mut any) false]
+        (for [i (range 0 (len (.code-fixes f)))]
+          (let [at (- (cast i64 (.at (get (.code-fixes f) i))) (cast i64 (.block (view/value f v))))]
+            (when (and (>= at 0) (< at bytes))
+              (if any (separator w) (do (key w "fixes") (choose w "(" "[")))
+              (set! any true)
+              (decimal w at) (separator w)
+              (decimal w (view/inline-fix-kind f i)) (separator w)
+              (symbol w (view/inline-fix-symbol f i)))))
+        (when any (choose w ")" "]"))))
+    (flag w "throws" (cir/shim-throws? f (cast u32 v)))))
+
+;;; Rebind debug references by name. A value eliminated by the native
+;;; builder is unavailable, just as it is to the optimizer's debugger.
+(defn description [(w (ptr Output)) (v i64)] (-> void)
+  (let [f (.f w) what (view/imm f v) ref (described-value f v)
+        from (cast i64 (>> (cast u64 (view/imm2 f v)) 32))]
+    (key w "what")
+    (if (< ref 0)
+        (do (decimal w (& what -8)) (number-attribute w "of" (<< from 32)))
+        (do (decimal w what)
+            (key w "of") (local w ref)
+            (when (!= from 0) (put w "!") (decimal w from))))))
+
+(defn fields [(w (ptr Output)) (v i64)] (-> void)
+  (let [f (.f w) op (view/op f v) spec (get schema/OPERATIONS op) role (ops/role op)]
+    (if (and (= op ops/SAID) (forms/refers? (view/imm f v)))
+        (description w v)
+        (for [i (range (.begin spec) (.end spec))]
+          (let [field (get schema/FIELDS i)]
+            (unless (forms/implicit? op field) (field-value w v field)))))
+    (when (or (= role ops/ROLE-LOAD) (= role ops/ROLE-STORE))
+      (if (and (= role ops/ROLE-STORE) (cir/shown? f (cast u32 v)))
+          (flag w "shown" true)
+          (flag w "volatile" (cir/volatile? f (cast u32 v)))))
+    (when (= op ops/SHIMCALL) (shim-fields w v))
+    (number-attribute w "loc" (cast i64 (get (.locs f) v)))
+    (match (get (.marks w) v) (Some [n] (do (key w "marks") (decimal w n))) (None [] (do)))
+    (end-fields w)))
+
+(defn result-count [(f (ptr cir/Func)) (v i64)] (-> i64)
+  (let [op (view/op f v)]
+    (cond (= op ops/SHIMCALL) (view/pinned-results f v)
+          (forms/call? (ops/role op)) (view/aux f v)
+          (= (view/ty f v) ops/T-VOID) 0
+          :else 1)))
+
+(defn results [(w (ptr Output)) (types (ArrayList i64))] (-> void)
+  (put w " -> ")
+  (when (= (len types) 0) (put w "void"))
+  (when (> (len types) 1) (choose w "(" "["))
+  (for [i (range 0 (len types))]
+    (when (> i 0) (separator w))
+    (put w (forms/type-name (get types i))))
+  (when (> (len types) 1) (choose w ")" "]")))
+
+(defn call-types [(a (dyn Allocator)) (f (ptr cir/Func)) (v i64)] (-> (ArrayList i64))
+  (let [(mut result) (ArrayList::new [i64] a)]
+    (for [i (range 0 (result-count f v))] (push! (mut result) (view/ty f (+ v i))))
+    result))
+
+(defn call-arguments [(w (ptr Output)) (v i64)] (-> void)
+  (let [f (.f w) callee (view/imm f v)
+        indirect (and (= callee -1) (!= (view/op f v) ops/SHIMCALL))
+        start (if indirect 1 0)]
+    (put w " ")
+    (cond indirect (local w (view/operand f v 0))
+          (= callee -1) (put w "-1")
+          :else (symbol w callee))
+    (choose w "(" "")
+    (for [i (range start (view/nops f v))]
+      (if (= i start) (choose w "" " ") (separator w))
+      (local w (view/operand f v i))
+      (let [flags (view/operand-flags f v i)]
+        (when (!= flags 0) (put w "!") (hex w flags))))
+    (choose w ")" "")
+    (when (> (result-count f v) 0) (results w (call-types (.a w) f v)))))
+
+(defn target [(w (ptr Output)) (v i64) (k i64)] (-> void)
+  (let [f (.f w) to (view/target f v k) n (view/target-arg-count f v k)]
+    (when (> n 0) (choose w "" "("))
+    (put w (get (.blocks w) to))
+    (when (> n 0)
+      (choose w "(" " ")
+      (for [i (range 0 n)]
+        (when (> i 0) (separator w))
+        (local w (view/target-arg f v k i)))
+      (put w ")"))))
+
+(defn operands [(w (ptr Output)) (v i64)] (-> void)
+  (let [f (.f w) role (ops/role (view/op f v)) n (view/nops f v)]
+    (for [i (range 0 n)]
+      (if (= i 0) (put w " ") (separator w))
+      (local w (view/operand f v i)))
+    (for [k (range 0 (view/targets f v))]
+      (if (= (+ n k) 0) (put w " ") (separator w))
+      (let [arm (and (= role ops/ROLE-SWITCH) (> k 0))]
+        (when arm
+          (choose w "" "(")
+          (decimal w (cast i64 (view/case-value f v (- k 1))))
+          (choose w ": " " "))
+        (target w v k)
+        (when arm (choose w "" ")"))))))
+
+(defn instruction [(w (ptr Output)) (v i64)] (-> void)
+  (let [f (.f w) op (view/op f v) role (ops/role op) spec (get schema/OPERATIONS op)
+        call (forms/call? role)
+        n (if (= role ops/ROLE-TAILCALL) 0 (result-count f v))]
+    (put w "    ")
+    (when (> n 0)
+      (choose w "" "(let ")
+      (when (> n 1) (choose w "" "["))
+      (for [i (range 0 n)]
+        (when (> i 0) (separator w))
+        (local w (+ v i)))
+      (when (> n 1) (choose w "" "]"))
+      (when (and (not call) (< (.like spec) 0) (!= (.result spec) (view/ty f v)))
+        (choose w ": " ":")
+        (put w (forms/type-name (view/ty f v))))
+      (choose w " = " " "))
+    (choose w "" "(")
+    (put w (.name spec))
+    (if call (call-arguments w v) (operands w v))
+    (fields w v)
+    (choose w "" ")")
+    (when (> n 0) (choose w "" ")"))))
+
+;;; Constants, symbols and slots aren't instructions. Declare them just
+;;; once at the start of the function, irrespective of which blocks use them.
+(defn declarations [(w (ptr Output))] (-> void)
+  (let [f (.f w)]
+    (for [v (range 0 (view/value-count f))]
+      (let [role (ops/role (view/op f v))]
+        (when (and (or (= role ops/ROLE-CONST) (= role ops/ROLE-SYMBOL))
+                   (not (literal? w v)) (not (cir/dead? f (cast u32 v))))
+          (put w "\n")
+          (instruction w v))))
+    (for [v (.allocas f)] (put w "\n") (instruction w (cast i64 v)))))
+
+(defn block-text [(w (ptr Output)) (b i64)] (-> void)
+  (let [f (.f w) count (view/param-count f b)]
+    (choose w "" "  (block ")
+    (put w (get (.blocks w) b))
+    (when (> count 0)
+      (choose w "(" " [")
+      (for [k (range 0 count)]
+        (when (> k 0) (separator w))
+        (typed w (view/block-param f b k)))
+      (choose w ")" "]"))
+    (flag w "cold" (view/block-cold? f b))
+    (end-fields w)
+    (choose w ":" "")
+    (when (= b 0) (declarations w))
+    (for [k (range (view/block-first f b) (view/block-end f b))]
+      (put w "\n")
+      (instruction w (view/inst f k)))
+    (choose w "" ")")))
+
+(defn function [(fun forms/Function) (symbols forms/Symbols) (table (ptr asm/Asm)) (sexp bool) (a (dyn Allocator))] (-> String)
+  (let [f (.f fun)
+        w (box! a Output (Output :a a :out (str/StringBuilder::new a) :sexp sexp :attributes false
+                                 :symbols symbols :table table :fun fun :f f :marks (HashMap::new [i64 i64] a)
+                                 :named (HashMap::new [i64 bool] a)
+                                 :names (ArrayList::new [String] a) :blocks (ArrayList::new [String] a)))]
+    (name-values! w)
+    (choose w "fn " "(fn ")
+    (if (>= (.symbol fun) 0)
+        (symbol w (.symbol fun))
+        (global w (if (= (.name f) "") "anonymous" (.name f))))
+    (choose w "(" " [")
+    (for [k (range 0 (view/arg-count f))]
+      (when (> k 0) (separator w))
+      (typed w (view/arg f k))
+      (number-attribute w "flags" (view/arg-flags f k))
+      (flag w "sret" (get (.arg-sret f) k))
+      (end-fields w))
+    (choose w ")" "]")
+    (results w (.returns fun))
+    (header-attributes w)
+    (choose w " {\n" "\n")
+    (for [b (range 0 (view/block-count f))]
+      (when (> b 0) (put w "\n\n"))
+      (block-text w b))
+    (choose w "\n}\n" ")\n")
+    (finish! (mut (.out w)))))
+
+(defn program [(p forms/Program) (sexp bool) (a (dyn Allocator))] (-> String)
+  (let [(mut out) (str/StringBuilder::new a)]
+    (for [fun (.functions p)]
+      (when (> (len out) 0) (push-str! (mut out) "\n"))
+      (push-str! (mut out) (function fun (.symbols p) (primitive/cast (ptr asm/Asm) 0) sexp a)))
+    (finish! (mut out))))
+
+;;; A native function has no separate result signature. Its returning
+;;; terminators carry it. Non-returning functions default to void.
+(defn with-symbols [(f (ptr cir/Func)) (table (ptr asm/Asm)) (sexp bool) (a (dyn Allocator))] (-> String)
+  (let [(mut fun) (forms/function f a)]
+    (for [b (range 0 (view/block-count f))]
+      (let [v (view/term f b)]
+        (when (>= v 0)
+          (let [role (ops/role (view/op f v))]
+            (when (= role ops/ROLE-RETURN)
+              (for [i (range 0 (view/nops f v))]
+                (push! (mut (.returns fun)) (view/ty f (view/operand f v i))))
+              (break))
+            (when (= role ops/ROLE-TAILCALL)
+              (set! (.returns fun) (call-types a f v))
+              (break))))))
+    (function fun (forms/symbols a) table sexp a)))
+
+(defn native [(f (ptr cir/Func)) (sexp bool) (a (dyn Allocator))] (-> String)
+  (with-symbols f (primitive/cast (ptr asm/Asm) 0) sexp a))

@@ -1,0 +1,214 @@
+;;; Resolve the CFG before building instructions. Visit dominators first
+;;; even when the file lists blocks out of order. Keep successor indices:
+;;; two arms can go to the same block with different arguments.
+(module native-backend.cir-blocks)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :as str)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as ops)
+(import "native-backend.cir-forms" :as forms)
+(import "native-backend.cir-source" :as src)
+
+(defstruct Definition [(value u32) (block i64)])
+(defstruct Reference [(at i64) (inst u32)])
+(defstruct Edge [(at i64) (to i64) (key u64) (args (ArrayList u32))])
+(defstruct Block
+  [(at i64) (preds (ArrayList i64)) (edges (ArrayList Edge))
+   (next i64) (rank i64) (idom i64) (needed i64) (users (ArrayList i64))])
+(defstruct State
+  [(r (ptr src/Input)) (fun (ptr forms/Function)) (f (ptr cir/Func))
+   (values (HashMap String Definition)) (labels (HashMap String i64))
+   (blocks (ArrayList (ptr Block))) (order (ArrayList i64)) (references (ArrayList Reference))])
+
+(defn create [(r (ptr src/Input)) (fun (ptr forms/Function))] (-> State)
+  (let [a (.a r)]
+    (State :r r :fun fun :f (.f fun)
+           :values (HashMap::new [String Definition] a) :labels (HashMap::new [String i64] a)
+           :blocks (ArrayList::new [(ptr Block)] a) :order (ArrayList::new [i64] a) :references (ArrayList::new [Reference] a))))
+
+(defn add-block! [(s (ptr State)) (id i64)] (-> void)
+  (let [r (.r s) a (.a r) name (src/token r (+ id 1)) b (len (.blocks s))]
+    (match (get (.labels s) name)
+      (Some [_] (src/error! r (+ id 1) (str/format a "duplicate block '{}'" name)))
+      (None []
+        (do
+          (cir/new-block! (.f s))
+          (insert! (mut (.labels s)) name b)
+          (push! (mut (.blocks (.fun s))) name)
+          (push! (mut (.blocks s))
+                 (box! a Block
+                       (Block :at id :preds (ArrayList::new [i64] a)
+                              :edges (ArrayList::new [Edge] a) :next -1 :rank -1 :idom -1
+                              :needed 0 :users (ArrayList::new [i64] a)))))))))
+
+(defn target! [(s (ptr State)) (from i64) (id i64) (key u64)] (-> void)
+  (let [r (.r s) a (.a r) name (src/token r (+ id 1))]
+    (if (or (= (src/tag r id) "target")
+            (and (.sexp r) (= (src/tag r id) "value") (= (src/tag r (+ id 1)) "name") (= (src/count r id) 1)))
+        (match (get (.labels s) name)
+          (None [] (src/error! r (+ id 1) (str/format a "unknown block '{}'" name)))
+          (Some [to]
+            (let [dest (get (.blocks s) to) pred (get (.blocks s) from)
+                  expected (cast i64 (cir/block-param-count (.f s) (cast u32 to)))
+                  given (- (src/count r id) 1)]
+              (when (= to 0) (src/error! r id "cannot branch to the function entry block"))
+              (when (!= given expected)
+                (src/error! r id (str/format a "block '{}' expects {} {}, got {}" name expected
+                                            (if (= expected 1) "argument" "arguments") given)))
+              (push! (mut (.preds dest)) from)
+              (push! (mut (.edges pred)) (Edge :at id :to to :key key :args (ArrayList::new [u32] a))))))
+        (src/error! r id "expected a block target"))))
+
+(defn successors! [(s (ptr State)) (b i64)] (-> void)
+  (let [r (.r s) a (.a r) bb (get (.blocks s) b) (mut last) -1]
+    (for [id (src/children r (.at bb))]
+      (when (= (src/tag r id) "inst")
+        (when (and (>= last 0) (forms/terminator? (ops/role (src/opcode r (src/find r last "op")))))
+          (src/error! r id "instruction after a terminator"))
+        (set! last id)))
+    (if (< last 0)
+        (src/error! r (+ (.at bb) 1) "empty block needs a terminator")
+        (let [at (src/find r last "op") op (src/opcode r at) role (ops/role op)
+              args (src/children r (src/find r last "args"))
+              n (ops/arity op)]
+          (cond
+            (not (forms/terminator? role)) (src/error! r at "block needs a terminator after this instruction")
+            (or (= role ops/ROLE-JUMP) (= role ops/ROLE-BRANCH))
+              (let [targets (if (= role ops/ROLE-JUMP) 1 2)]
+                (if (!= (len args) (+ n targets))
+                    (src/error! r at (str/format a "'{}' expects {} values and {} block targets" (src/token r at) n targets))
+                    (for [i (range n (len args))] (target! s b (get args i) 0))))
+            (= role ops/ROLE-SWITCH)
+              (if (<= (len args) n)
+                  (src/error! r at "switch needs a selector and a default target")
+                  (let [(mut seen) (HashMap::new [u64 bool] a)]
+                    (target! s b (get args n) 0)
+                    (for [k (range (+ n 1) (len args))]
+                      (let [arm (get args k)]
+                        (if (!= (src/tag r arm) "case")
+                            (src/error! r arm "expected a case value and a target")
+                            (let [key (cast u64 (src/number r (+ arm 1)))]
+                              (match (get seen key)
+                                (Some [_] (src/error! r (+ arm 1) "duplicate switch case"))
+                                (None [] (do (insert! (mut seen) key true) (target! s b (+ arm 2) key))))))))))
+            :else (do))))))
+
+;;; A native producer can leave disconnected blocks, including loops. No
+;;; walk from the entry orders their definitions. Order them by actual SSA
+;;; dependencies, excluding block parameters (already bound) and labels.
+(defn order-unreachable! [(s (ptr State))] (-> void)
+  (let [r (.r s) a (.a r) (mut defs) (HashMap::new [String i64] a)
+        (mut targets) (HashMap::new [i64 bool] a)
+        (mut next) (len (.order s))]
+    (for [b (range 0 (len (.blocks s)))]
+      (let [bb (get (.blocks s) b)]
+        (when (< (.rank bb) 0)
+          (for [edge (.edges bb)] (insert! (mut targets) (.at edge) true))
+          (for [id (range (.at bb) (src/end r (.at bb)))]
+            (when (= (src/tag r id) "bind") (insert! (mut defs) (src/token r (+ 1 id)) b))))))
+    (for [b (range 0 (len (.blocks s)))]
+      (let [bb (get (.blocks s) b)]
+        (when (< (.rank bb) 0)
+          (for [id (range (.at bb) (src/end r (.at bb)))]
+            (when (and (= (src/tag r id) "value") (= (src/tag r (+ id 1)) "name")
+                       (match (get targets id) (Some [_] false) (None [] true)))
+              (match (get defs (src/token r (+ id 1)))
+                (Some [other]
+                  (when (!= b other)
+                    (push! (mut (.users (get (.blocks s) other))) b)
+                    (set! (.needed bb) (+ (.needed bb) 1))))
+                (None [] (do)))))
+          (when (= (.needed bb) 0) (push! (mut (.order s)) b)))))
+    (while (< next (len (.order s)))
+      (for [user (.users (get (.blocks s) (get (.order s) next)))]
+        (let [bb (get (.blocks s) user)]
+          (set! (.needed bb) (- (.needed bb) 1))
+          (when (= (.needed bb) 0) (push! (mut (.order s)) user))))
+      (set! next (+ next 1)))
+    (for [bb (.blocks s)]
+      (when (> (.needed bb) 0)
+        (src/error! r (+ (.at bb) 1) "cyclic value definitions require block parameters")))))
+
+;;; Iterative DFS. Reachable blocks have ranks in reverse postorder.
+(defn order! [(s (ptr State))] (-> void)
+  (let [a (.a (.r s)) (mut stack) (ArrayList::new [i64] a) (mut post) (ArrayList::new [i64] a)]
+    (push! (mut stack) 0)
+    (set! (.next (get (.blocks s) 0)) 0)
+    (while (> (len stack) 0)
+      (let [b (get stack (- (len stack) 1)) bb (get (.blocks s) b)]
+        (if (< (.next bb) (len (.edges bb)))
+            (let [to (.to (get (.edges bb) (.next bb))) dest (get (.blocks s) to)]
+              (set! (.next bb) (+ (.next bb) 1))
+              (when (< (.next dest) 0)
+                (set! (.next dest) 0)
+                (push! (mut stack) to)))
+            (do (pop! (mut stack)) (push! (mut post) b)))))
+    (for [i (range 0 (len post))]
+      (let [b (get post (- (- (len post) 1) i))]
+        (set! (.rank (get (.blocks s) b)) i)
+        (push! (mut (.order s)) b)))
+    (when (< (len (.order s)) (len (.blocks s))) (order-unreachable! s))))
+
+(defn intersect [(s (ptr State)) (a i64) (b i64)] (-> i64)
+  (let [(mut x) a (mut y) b]
+    (while (!= x y)
+      (let [left (get (.blocks s) x) right (get (.blocks s) y)]
+        (if (> (.rank left) (.rank right)) (set! x (.idom left)) (set! y (.idom right)))))
+    (load x)))
+
+(defn dominators! [(s (ptr State))] (-> void)
+  (order! s)
+  (set! (.idom (get (.blocks s) 0)) 0)
+  (let [(mut changed) true]
+    (while changed
+      (set! changed false)
+      (for [b (.order s)]
+        (let [bb (get (.blocks s) b)]
+          (when (> (.rank bb) 0)
+            (let [(mut dom) -1]
+              (for [p (.preds bb)]
+                (when (>= (.idom (get (.blocks s) p)) 0)
+                  (set! dom (if (< dom 0) p (intersect s dom p)))))
+              (when (!= dom (.idom bb))
+                (set! (.idom bb) dom)
+                (set! changed true)))))))))
+
+(defn dominates? [(s (ptr State)) (def i64) (use i64)] (-> bool)
+  (if (or (< def 0) (= def use) (< (.rank (get (.blocks s) use)) 0))
+      true
+      (let [rank (.rank (get (.blocks s) def)) (mut b) use]
+        (when (>= rank 0)
+          (while (> (.rank (get (.blocks s) b)) rank)
+            (set! b (.idom (get (.blocks s) b)))))
+        (= b def))))
+
+(defn define! [(s (ptr State)) (id i64) (v u32) (block i64)] (-> void)
+  (let [r (.r s) name (src/token r id)]
+    (match (get (.values s) name)
+      (Some [_] (src/error! r id (str/format (.a r) "duplicate value '{}'" name)))
+      (None []
+        (do (insert! (mut (.values s)) name (Definition :value v :block block))
+            (insert! (mut (.names (.fun s))) (cast i64 v) name)
+            (do))))))
+
+(defn lookup [(s (ptr State)) (id i64) (b i64)] (-> u32)
+  (let [r (.r s) name (src/token r id)]
+    (match (get (.values s) name)
+      (None [] (do (src/error! r id (str/format (.a r) "undefined value '{}'" name)) (cir/none)))
+      (Some [d]
+        (do
+          (unless (dominates? s (.block d) b)
+            (src/error! r id (str/format (.a r) "value '{}' does not dominate this use" name)))
+          (.value d))))))
+
+;;; Debug descriptions are metadata. Their values may be defined later
+;;; in the file and they impose no dominance constraints.
+(defn references! [(s (ptr State))] (-> void)
+  (let [r (.r s)]
+    (for [ref (.references s)]
+      (let [name (src/token r (.at ref)) inst (cir/val (.f s) (.inst ref))]
+        (match (get (.values s) name)
+          (None [] (src/error! r (.at ref) (str/format (.a r) "undefined value '{}'" name)))
+          (Some [d] (set! (.imm2 inst) (| (.imm2 inst) (cast i64 (.value d))))))))))

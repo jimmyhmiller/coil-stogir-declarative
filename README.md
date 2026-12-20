@@ -81,12 +81,31 @@ publish the sum before the overlap, run the conflicting group in scalar
 order and resume vector work. The target descriptions set the minimum
 number of groups needed to justify the setup.
 
+## Reading and writing CIR
+
+[Textual CIR](cir/README.md) has a flat SSA syntax (`.cir`) and an
+S-expression syntax (`.scir`). Both use typed block parameters and pass
+values on branches. LangKit parses each syntax. The shared reader builds
+the same native CIR functions as the compiler frontends.
+
+```sh
+mkdir -p out
+coil build adapter/cir-cli.coil --release -O1 -o out/cir
+out/cir --check tests/cir-text/sum.cir
+out/cir --to scir tests/cir-text/sum.cir
+out/cir --to cir tests/cir-text/abs.scir
+```
+
+Set `DECLARATIVE_SHOW=cir:sum` or `DECLARATIVE_SHOW=scir:sum` when running
+a compiler built with this backend to inspect the function named `sum`.
+
 ## The DSLs
 
 | File | What you describe |
 | --- | --- |
 | [`.ir`](backend/nodes.ir) | Graph node types, operands, results, and semantics. The node definitions give the optimizer and rule tests a shared definition of what an operation means. |
-| [`.ops`](cir/cir.ops) | The linear CIR instruction set, including opcode numbers, operands, immediates, and operation semantics. The same descriptions feed instruction selection and the reference interpreter. |
+| [`.ops`](cir/cir.ops) | CIR types, operations, operand and result constraints, named immediates and semantics. These declarations also drive the text reader, printer and reference interpreter. |
+| [`.syntax`](cir/cir.syntax) | LangKit grammars for the flat and [S-expression](cir/scir.syntax) spellings of CIR. |
 | [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions. |
 | [`.flow`](backend/facts.flow) | Facts about values and how to derive them from inputs. Rewrite guards can use facts such as a value’s upper bound on bit width. |
 | [`.pass`](backend/alloc.pass) | Compiler algorithms that work over entities such as nodes and blocks. A pass declares typed columns for its data, while the language implementation handles the columns’ storage. |

@@ -1,0 +1,339 @@
+;;; Both LangKit grammars name the same forms. Resolve names, check the
+;;; operation schema and build a native function here, once for both.
+(module native-backend.cir-read)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.string" :as str)
+(import "coil.langkit.peg" :as peg)
+(import "coil.langkit.source" :as source)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as ops)
+(import "native-backend.cir.schema" :as schema)
+(import "native-backend.cir.flat" :as flat)
+(import "native-backend.cir.sexp" :as sexp)
+(import "native-backend.cir-forms" :as forms)
+(import "native-backend.cir-source" :as src)
+(import "native-backend.cir-blocks" :as cfg)
+(import "native-backend.cir-fields" :as fields)
+
+(defn params! [(s (ptr cfg/State)) (id i64) (b i64)] (-> void)
+  (let [r (.r s) f (.f s)]
+    (for [at (src/children r (src/find r id "params"))]
+      (let [ty (src/value-type r (+ at 2))]
+        (when (= b 0) (src/error! r at "entry parameters belong in the function signature"))
+        (when (and (>= b 0) (>= (src/find r at "attrs") 0))
+          (src/error! r at "block parameters do not have ABI flags"))
+        (unless (src/failed? r)
+          (let [v (if (< b 0) (fields/argument! r f at ty) (cir/block-param! f (cast u32 b) ty))]
+            (cfg/define! s (+ at 1) v b)))))))
+
+(defn ty [(f (ptr cir/Func)) (v u32)] (-> i64) (cast i64 (.ty (cir/val f v))))
+
+(defn value! [(s (ptr cfg/State)) (id i64) (b i64) (flags bool)] (-> u32)
+  (let [r (.r s) f (.f s) at (+ id 1) tag (src/tag r at)]
+    (when (and (not flags) (> (src/count r id) 1))
+      (src/error! r id "only a call argument may carry ABI flags"))
+    (cond (!= (src/tag r id) "value")
+            (do (src/error! r id "expected a value operand") (cir/none))
+          (= tag "name") (cfg/lookup s at b)
+          :else
+            (let [saved (.cur-loc f)]
+              (cir/set-loc! f 0)
+              (let [v (if (= tag "number")
+                           (cir/iconst! f (src/number r at))
+                           (cir/sym! f (cast u32 (src/symbol r at)) 0))]
+                (cir/set-loc! f saved)
+                v)))))
+
+(defstruct Operands
+  [(values (ArrayList u32)) (flags (ArrayList u32)) (symbol u32) (callee u32)])
+
+(defn operands! [(s (ptr cfg/State)) (b i64) (id i64) (op i64)] (-> Operands)
+  (let [r (.r s) a (.a r) f (.f s) spec (get schema/OPERATIONS op)
+        role (ops/role op) call (forms/call? role)
+        args (src/children r (src/find r id "args"))
+        (mut out) (Operands :values (ArrayList::new [u32] a) :flags (ArrayList::new [u32] a)
+                            :symbol (cir/none) :callee (cir/none))
+        first (if call 1 0)
+        targets (len (.edges (get (.blocks s) b)))
+        last (- (len args) (if (or (= role ops/ROLE-BRANCH) (= role ops/ROLE-JUMP) (= role ops/ROLE-SWITCH)) targets 0))
+        arity (ops/arity op)]
+    (when call
+      (cond (= (len args) 0) (src/error! r id "call needs a callee")
+            :else
+              (let [at (get args 0) wrapped (= (src/tag r at) "callee") callee (if wrapped (+ at 1) at)]
+                (cond
+                  (or (and (not (.sexp r)) (not wrapped)) (!= (src/tag r callee) "value")
+                      (!= (src/count r callee) 1))
+                    (src/error! r at "expected a callee with its argument list")
+                  (= (src/tag r (+ callee 1)) "symbol")
+                    (set! (.symbol out) (cast u32 (src/symbol r (+ callee 1))))
+                  (= (src/tag r (+ callee 1)) "name")
+                    (let [v (value! s callee b false)]
+                      (when (and (not (src/failed? r)) (!= (ty f v) ops/T-I64))
+                        (src/error! r at "indirect callee must be i64"))
+                      (set! (.callee out) v))
+                  (and (= op ops/SHIMCALL) (= (src/number r (+ callee 1)) -1)) (do)
+                  :else (src/error! r at "expected a function symbol or a function pointer")))))
+    (when (and (>= arity 0) (!= (- last first) arity))
+      (src/error! r (src/find r id "op")
+                  (str/format a "'{}' expects {} {}, got {}" (.name spec) arity
+                              (if (= arity 1) "operand" "operands") (- last first))))
+    (for [i (range first last)]
+      (when (src/failed? r) (break))
+      (let [at (get args i) v (value! s at b call)]
+        (when (src/failed? r) (break))
+        (when (>= arity 0)
+          (let [formal (get schema/OPERANDS (+ (.first-operand spec) i))
+                actual (ty f v)]
+            (when (or (not (forms/type-allowed? (.mask formal) actual))
+                      (and (>= (.like formal) 0) (!= (ty f (get (.values out) (.like formal))) actual)))
+              (src/error! r at (str/format a "'{}' does not accept {} for '{}'"
+                                         (.name spec) (forms/type-name actual) (.name formal))))))
+        (push! (mut (.values out)) v)
+        (push! (mut (.flags out))
+               (if (= (src/count r at) 2) (cast u32 (src/unsigned r (+ at 2) 4294967295)) (: 0 u32)))))
+    out))
+
+(defn result-type [(s (ptr cfg/State)) (id i64) (op i64) (args Operands) (defs (ArrayList i64))] (-> i64)
+  (let [r (.r s) a (.a r) spec (get schema/OPERATIONS op) role (ops/role op)
+        known (cond (forms/terminator? role) ops/T-VOID
+                    (>= (.like spec) 0) (ty (.f s) (get (.values args) (.like spec)))
+                    :else (.result spec))
+        at (src/find r id "op")
+        annotation (if (= (len defs) 1) (src/find r (get defs 0) "type") -1)
+        stated (if (>= annotation 0) (src/value-type r annotation) -1)
+        result (if (and (>= stated 0) (or (< known 0) (!= (.mask spec) 0))) stated known)]
+    (cond
+      (>= (src/find r id "returns") 0) (src/error! r at "only calls have a result list")
+      (and (= known ops/T-VOID) (!= (len defs) 0))
+        (src/error! r at (str/format a "'{}' has no result" (.name spec)))
+      (and (!= known ops/T-VOID) (!= (len defs) 1))
+        (src/error! r at (str/format a "'{}' needs one result binding" (.name spec)))
+      (< result 0) (src/error! r at (str/format a "specify the result type of '{}'" (.name spec)))
+      (and (>= stated 0) (!= stated result))
+        (src/error! r annotation (str/format a "'{}' returns {}" (.name spec) (forms/type-name result)))
+      (not (forms/type-allowed? (.mask spec) result))
+        (src/error! r at (str/format a "'{}' cannot produce {}" (.name spec) (forms/type-name result)))
+      :else (do))
+    result))
+
+(defn check-return! [(s (ptr cfg/State)) (id i64) (types (ArrayList i64))] (-> void)
+  (let [r (.r s) expected (.returns (.fun s))]
+    (if (!= (len types) (len expected))
+        (src/error! r id (str/format (.a r) "function returns {} {}, got {}" (len expected)
+                                     (if (= (len expected) 1) "value" "values") (len types)))
+        (for [i (range 0 (len types))]
+          (when (!= (get types i) (get expected i))
+            (src/error! r id (str/format (.a r) "return value {} must be {}" (+ i 1) (forms/type-name (get expected i)))))))))
+
+(defn collect-edge-values! [(s (ptr cfg/State)) (b i64)] (-> void)
+  (let [r (.r s) f (.f s) bb (get (.blocks s) b)]
+    (for [i (range 0 (len (.edges bb)))]
+      (let [edge (elem (mut (.edges bb)) i) target (cast u32 (.to edge)) (mut k) (: 0 u32)]
+        (for [id (src/children r (.at edge))]
+          (when (= (src/tag r id) "value")
+            (let [v (value! s id b false) expected (ty f (cir/block-param f target k))]
+              (when (src/failed? r) (break))
+              (when (!= (ty f v) expected)
+                (src/error! r id (str/format (.a r) "argument {} of block '{}' must be {}" (+ k 1)
+                                            (get (.blocks (.fun s)) (.to edge)) (forms/type-name expected))))
+              (push! (mut (.args edge)) v)
+              (set! k (+ k 1)))))))))
+
+(defn branch! [(s (ptr cfg/State)) (b i64) (role i64) (args Operands)] (-> u32)
+  (let [r (.r s) f (.f s) bb (get (.blocks s) b)]
+    (collect-edge-values! s b)
+    (unless (src/failed? r)
+      (let [first (get (.edges bb) 0) target (cast u32 (.to first))]
+        (cond
+          (= role ops/ROLE-JUMP) (cir/br-args! f target (slice (.args first)))
+          (= role ops/ROLE-BRANCH)
+            (let [other (get (.edges bb) 1)]
+              (cir/condbr-args! f (get (.values args) 0) target (slice (.args first))
+                                (cast u32 (.to other)) (slice (.args other))))
+          :else
+            (let [(mut keys) (ArrayList::new [u64] (.a r)) (mut targets) (ArrayList::new [u32] (.a r))
+                  (mut rows) (ArrayList::new [(slice u32)] (.a r))]
+              (push! (mut rows) (slice (.args first)))
+              (for [k (range 1 (len (.edges bb)))]
+                (let [arm (get (.edges bb) k)]
+                  (push! (mut keys) (.key arm))
+                  (push! (mut targets) (cast u32 (.to arm)))
+                  (push! (mut rows) (slice (.args arm)))))
+              (cir/switch-args! f (get (.values args) 0) target (mut keys) (mut targets) (slice rows))))))
+    (.term (cir/blk f (cast u32 b)))))
+
+;;; Use the native insertion primitives. Optimizing builder conveniences
+;;; such as op1!'s constant folding would change the program being read.
+(defn ordinary! [(s (ptr cfg/State)) (b i64) (op i64) (ty i64) (x fields/Fields) (args Operands)] (-> u32)
+  (let [f (.f s) role (ops/role op)]
+    (cond
+      (= role ops/ROLE-CONST) (cir/const! f ty (cast u64 (.imm x)) (cast u64 (.imm2 x)))
+      (= role ops/ROLE-SYMBOL) (cir/sym! f (cast u32 (.imm x)) (.imm2 x))
+      (= role ops/ROLE-OBJECT) (cir/alloca! f (.imm x) (.imm2 x))
+      (or (= role ops/ROLE-JUMP) (= role ops/ROLE-BRANCH) (= role ops/ROLE-SWITCH)) (branch! s b role args)
+      :else
+        (let [v (cir/inst! f op ty (.imm x) (.imm2 x)) n (cast u32 (len (.values args)))]
+          (for [operand (.values args)] (cir/push-operand! f operand 0))
+          (cir/set-ops! f v n)
+          (set! (.aux (cir/val f v)) (cast u8 (.aux x)))
+          (when (forms/terminator? role) (cir/terminate! f (cast u32 b) v))
+          v))))
+
+(defn shim! [(s (ptr cfg/State)) (id i64) (x fields/Fields) (args Operands) (types (ArrayList u8))] (-> u32)
+  (let [r (.r s) a (.a r) f (.f s) code (.code x)
+        (mut bytes) (ArrayList::new [u8] a)
+        regs (src/children r (if (= (.registers x) 0) -1 (.registers x)))
+        fixes (src/children r (if (= (.fixes x) 0) -1 (.fixes x)))
+        n (len types)]
+    (block :done
+      (when (!= (.callee args) (cir/none))
+        (src/error! r id "a shim call needs a direct symbol or -1 for inline code"))
+      (when (or (and (> n 0) (= (.aux x) 255)) (and (= n 0) (!= (.aux x) 0) (!= (.aux x) 255)))
+        (src/error! r id "invalid shim result register"))
+      (when (!= (len regs) (if (> n 0) (- n 1) 0))
+        (src/error! r id "specify a register for each additional shim result"))
+      (when (or (!= (% (len code) 2) 0) (!= (% (len fixes) 3) 0))
+        (src/error! r id "expected hex byte pairs and (offset, relocation kind, symbol) triples"))
+      (when (src/failed? r) (return-from :done (cir/none)))
+      (for [i (range 0 (/ (len code) 2))]
+        (let [hi (src/digit (get code (* i 2))) lo (src/digit (get code (+ (* i 2) 1)))]
+          (when (or (< hi 0) (< lo 0))
+            (src/error! r id "expected hexadecimal machine code")
+            (return-from :done (cir/none)))
+          (push! (mut bytes) (cast u8 (+ (* 16 hi) lo)))))
+      (let [(mut values) (.values args) (mut flags) (.flags args)
+            result (if (> n 0) (cast i64 (get types 0)) ops/T-VOID)
+            v (cir/shimcall! f (.symbol args) (mut values) (mut flags)
+                             (cast u32 (if (> n 0) (.aux x) 255)) (cast u64 (.imm2 x)) (slice bytes) result)]
+        (for [i (range 0 (len regs))]
+          (cir/shim-result! f v (cast i64 (get types (+ i 1))) (cast u32 (src/unsigned r (get regs i) 254))))
+        (for [i (range 0 (/ (len fixes) 3))]
+          (let [k (* i 3) at (src/unsigned r (get fixes k) 4294967295)
+                kind (src/unsigned r (get fixes (+ k 1)) 4294967295) symbol (get fixes (+ k 2))]
+            (if (or (>= at (len bytes)) (!= (src/tag r symbol) "symbol"))
+                (src/error! r (get fixes k) "expected an inline code offset, relocation kind and symbol")
+                (cir/shim-fix! f v (cast u32 at) (cast u32 kind) (cast u32 (src/symbol r symbol))))))
+        (when (.throws x) (cir/shim-throws! f v))
+        v))))
+
+(defn call! [(s (ptr cfg/State)) (id i64) (op i64) (x fields/Fields)
+             (args Operands) (defs (ArrayList i64))] (-> u32)
+  (let [r (.r s) f (.f s) tail (= (ops/role op) ops/ROLE-TAILCALL)
+        at (src/find r id "returns")
+        (mut result) (if (and tail (< at 0)) (.returns (.fun s)) (src/types r at))
+        (mut types) (ArrayList::new [u8] (.a r))]
+    (block :done
+      (when (and tail (> (len defs) 0)) (src/error! r id "tail calls cannot bind results"))
+      (when (and (not tail) (< at 0))
+        (for [binding defs]
+          (let [ann (src/find r binding "type")]
+            (if (< ann 0) (src/error! r binding "specify the call's result types")
+                (push! (mut result) (src/value-type r ann))))))
+      (when tail (check-return! s id result))
+      (when (and (not tail) (!= (len defs) (len result)))
+        (src/error! r id "call result count does not match its bindings"))
+      (when (> (len result) 255) (src/error! r id "too many call results"))
+      (when (src/failed? r) (return-from :done (cir/none)))
+      (for [i (range 0 (len defs))]
+        (let [ann (src/find r (get defs i) "type")]
+          (when (and (>= ann 0) (!= (src/value-type r ann) (get result i)))
+            (src/error! r ann "binding and call result types disagree"))))
+      (for [ty result] (push! (mut types) (cast u8 ty)))
+      (if (= op ops/SHIMCALL)
+          (shim! s id x args types)
+          (let [(mut values) (.values args) (mut flags) (.flags args)
+                v (cir/call! f (.symbol args) (.callee args) (mut values) (mut flags) (mut types) tail)]
+            (set! (.imm2 (cir/val f v)) (.imm2 x))
+            v)))))
+
+(defn instruction! [(s (ptr cfg/State)) (b i64) (id i64)] (-> void)
+  (let [r (.r s) f (.f s) at (src/find r id "op") op (src/opcode r at) role (ops/role op)]
+    (block :stop
+      (when (cir/terminated? f) (src/error! r at "instruction after a terminator"))
+      (when (or (= role ops/ROLE-PARAM) (= role ops/ROLE-RESULT) (= role ops/ROLE-BLOCK-PARAM))
+        (src/error! r at "this value must be introduced by a parameter or result binding"))
+      (when (src/failed? r) (return-from :stop (do)))
+      (let [defs (src/children r (src/find r id "defs"))
+            x (fields/read-fields r id op)
+            args (operands! s b id op)]
+        (when (src/failed? r) (return-from :stop (do)))
+        (when (= role ops/ROLE-RETURN)
+          (let [(mut result) (ArrayList::new [i64] (.a r))]
+            (for [v (.values args)] (push! (mut result) (ty f v)))
+            (check-return! s at result)))
+        (when (and (> (.marks x) 0) (or (= role ops/ROLE-CONST) (= role ops/ROLE-OBJECT) (= role ops/ROLE-SYMBOL)))
+          (src/error! r at "debug marks require an instruction"))
+        (cir/set-loc! f (.loc x))
+        (for [_ (range 0 (.marks x))] (cir/dbg-mark! f))
+        (let [v (if (forms/call? role)
+                     (call! s id op x args defs)
+                     (let [result (result-type s id op args defs)]
+                       (when (src/failed? r) (return-from :stop (do)))
+                       (ordinary! s b op result x args)))]
+          (when (src/failed? r) (return-from :stop (do)))
+          (when (> (.ref x) 0)
+            (push! (mut (.references s)) (cfg/Reference :at (.ref x) :inst v)))
+          (when (.volatile x) (cir/mark-volatile! f v))
+          (when (.shown x) (cir/mark-shown! f v))
+          (for [i (range 0 (len defs))]
+            (cfg/define! s (+ 1 (get defs i)) (cir/call-result f v i) b)))))))
+
+(defn read-function! [(s (ptr cfg/State)) (id i64)] (-> void)
+  (let [r (.r s) f (.f s)]
+    (block :stop
+      (fields/header! r f id)
+      ; Rebuilding explicit edges can infer more frame escapes than the
+      ; original producer. Retain its hint without undoing the inference.
+      (set! (.escape-hint (.fun s)) (.frame-escapes f))
+      (params! s id -1)
+      (set! (.returns (.fun s)) (src/types r (src/find r id "returns")))
+      (for [node (src/children r id)]
+        (when (= (src/tag r node) "block") (cfg/add-block! s node)))
+      (when (src/failed? r) (return-from :stop (do)))
+      (for [b (range 0 (len (.blocks s)))]
+        (let [bb (get (.blocks s) b)]
+          (fields/block! r f (.at bb) b)
+          (params! s (.at bb) b)))
+      (when (src/failed? r) (return-from :stop (do)))
+      (for [b (range 0 (len (.blocks s)))] (cfg/successors! s b))
+      (when (src/failed? r) (return-from :stop (do)))
+      (cfg/dominators! s)
+      (when (src/failed? r) (return-from :stop (do)))
+      (for [b (.order s)]
+        (cir/set-block! f (cast u32 b))
+        (for [at (src/children r (.at (get (.blocks s) b)))]
+          (when (= (src/tag r at) "inst") (instruction! s b at))
+          (when (src/failed? r) (return-from :stop (do)))))
+      (cfg/references! s)
+      (unless (src/failed? r) (cir/finish-explicit! f)))))
+
+(defn resolve [(r (ptr src/Input))] (-> (Result forms/Program source/Diagnostic))
+  (let [a (.a r) (mut defined) (HashMap::new [i64 bool] a)
+        (mut functions) (ArrayList::new [forms/Function] a)]
+    (src/reserve! r)
+    (for [id (src/children r (src/find r 0 "file"))]
+      (let [name (src/spelling r (+ id 1)) slot (src/symbol r (+ id 1))
+            f (box! a cir/Func (cir/Func::new))
+            fun (box! a forms/Function (forms/function f a)) s (box! a cfg/State (cfg/create r fun))]
+        (match (get defined slot)
+          (Some [_] (src/error! r (+ id 1) (str/format a "duplicate function '{}'" name)))
+          (None [] (do (insert! (mut defined) slot true) (do))))
+        (set! (.symbol fun) slot)
+        (set! (.name f) name)
+        (unless (src/failed? r) (read-function! s id))
+        (push! (mut functions) (load fun))
+        (when (src/failed? r) (break))))
+    (let [p (forms/Program :symbols (.symbols r) :functions functions)]
+      (match (.error r)
+        (Some [diagnostic] (do (forms/release! p) (Err diagnostic)))
+        (None [] (Ok p))))))
+
+;;; The caller provides an arena and owns the input through release!.
+(defn parse [(text String) (sexpr bool) (a (dyn Allocator))] (-> (Result forms/Program source/Diagnostic))
+  (let [grammar (if sexpr (sexp/grammar a) (flat/grammar a))]
+    (match (peg/parse grammar text a)
+      (Err [err] (Err err))
+      (Ok [tree] (resolve (box! a src/Input (src/input a text tree sexpr)))))))

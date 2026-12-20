@@ -27,6 +27,8 @@ COIL and run:
     not compile; and every instruction of a64.isa and x64.isa is read as what it
     was written as;
   - variadic, results, passing: calls, several results, arguments;
+  - cir-text: both LangKit syntaxes, round trips, diagnostics, execution and
+    an operation added only to cir.ops;
   - cir-interp, direct: CIR's reference interpreter (made from cir.ops), and
     hand-built functions compiled straight from CIR;
   - block-args: repeated destinations, parallel moves, SSA and edits,
@@ -232,6 +234,61 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
+def check_cir_text(coil: str, work: Path, direct: str, optimized: str) -> None:
+    project = work / "cir-text-project"
+    project.mkdir()
+    shutil.copy(SOURCES / "Coil.toml", project)
+    for name in ("lang", "rt", "native", "adapter", "cir", "backend", "direct", "targets", "sim"):
+        shutil.copytree(SOURCES / name, project / name)
+    exe = project / "cir-tool"
+
+    def build() -> None:
+        result = subprocess.run([coil, "build", "adapter/cir-cli.coil", "--debug-checks", "-o", str(exe)],
+                                cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode:
+            fail(f"CIR tool did not build:\n{result.stdout[-3000:]}")
+
+    def convert(*args: str, text: str = "", error: str | None = None) -> str:
+        result = subprocess.run([exe, *args], cwd=project, input=text, capture_output=True, text=True, timeout=10)
+        if error is None:
+            if result.returncode or result.stderr:
+                fail(f"CIR tool exited {result.returncode}: {result.stderr}")
+        elif (result.returncode != 1 or error not in result.stderr or "<stdin>:" not in result.stderr
+              or "^" not in result.stderr or result.stdout):
+            fail(f"expected a located error containing {error!r}, got {result}")
+        return result.stdout
+
+    build()
+    if not direct.startswith("fn @triangle(") or not optimized.startswith("(fn @triangle "):
+        fail("a compiler dump omitted the requested function")
+    if convert("--to", "cir", text=optimized) != direct or convert("--to", "scir", text=direct) != optimized:
+        fail("direct and optimized compilation printed different input CIR")
+    for fixture in sorted((SOURCES / "tests" / "cir-text").glob("*.*cir")):
+        opposite = "cir" if fixture.suffix == ".scir" else "scir"
+        if convert("--check", str(fixture)) or convert(str(fixture)) != fixture.read_text():
+            fail(f"{fixture.name} is not canonical")
+        other = convert("--to", opposite, str(fixture))
+        if convert("--to", fixture.suffix[1:], "-", text=other) != fixture.read_text():
+            fail(f"{fixture.name} did not round trip through {opposite}")
+    convert("--check", text="fn @bad() { e: ret %missing }", error="undefined value")
+    convert("--check", text="(fn @incomplete [] (block e (ret))", error="expected")
+
+    # Rebuild the same project to check the expansion dependency as well.
+    flat = "fn @f(%a: i64) -> i64 {\ne:\n    %v = test-weighted %a, 2 [scale=4, mode=second]\n    ret %v\n}\n"
+    convert("--check", text=flat, error="unknown CIR operation")
+    with (project / "cir" / "cir.ops").open("a") as ops:
+        ops.write("\nop TEST-WEIGHTED 240 (a:I64, b:a) : a imm scale range(1,16) "
+                  "imm2 mode enum TEST(first, second) = a + b * scale + mode\n")
+    build()
+    sexp = convert("--to", "scir", text=flat)
+    if "(let v (test-weighted a 2 :scale 4 :mode second))" not in sexp or convert("--to", "cir", text=sexp) != flat:
+        fail("an operation added to cir.ops did not round trip")
+    convert("--check", text=flat.replace("scale=4", "scale=17"), error="between 1 and 16")
+    convert("--check", text=sexp.replace("mode second", "mode third"), error="unknown mode")
+    convert("--check", text=flat.replace("a: i64", "a: f32"), error="does not accept f32")
+    print("ok   CIR text: canonical fixtures, diagnostics and a new operation defined only in cir.ops")
+
+
 def check_simulator(coil: str) -> None:
     result = subprocess.run([coil, "check", str(SOURCES / "adapter" / "sim-cli.coil")], cwd=SOURCES,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -284,6 +341,12 @@ def main() -> int:
         if result.returncode != 0:
             fail(f"{label} exited {result.returncode}:\n{result.stdout[-3000:]}")
         return result.stdout
+
+    text = build("cir-text")
+    print(f"ok   cir-text: {run([text], 'cir-text').strip()}")
+    direct = run([text, "--dump-direct"], "direct CIR dump", {"DECLARATIVE_SHOW": "cir:triangle"})
+    optimized = run([text, "--dump-optimized"], "optimized CIR dump", {"DECLARATIVE_SHOW": "scir:triangle"})
+    check_cir_text(coil, work, direct, optimized)
 
     for name in SINGLES:
         exe = build(name)

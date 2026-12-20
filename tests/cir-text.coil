@@ -1,0 +1,317 @@
+;;; Start with text and run the result through all three paths. Start
+;;; with a native function as well, where the printer gets no source names.
+(module tests.cir-text)
+(import "tests.direct" :as direct)
+(import "tests.cir-fuzz" :as fuzz)
+(import "coil.alloc" :use [Allocator malloc-allocator alloc-bytes])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.langkit.source" :as source)
+(import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.cir.ops" :as ops)
+(import "native-backend.cir.schema" :as schema)
+(import "native-backend.cir-forms" :as forms)
+(import "native-backend.cir-read" :as read)
+(import "native-backend.cir-write" :as write)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.machine-a64" :as machine) (import "native-backend.machine-x64" :as machine))
+
+(defn parse [(text String) (sexp bool) (a (dyn Allocator))] (-> forms/Program)
+  (match (read/parse text sexp a)
+    (Err [d] (panic "{}\n{}" text (source/render a "CIR" text d)))
+    (Ok [program] program)))
+
+(defn reject [(a (dyn Allocator)) (text String) (sexp bool) (why String)] (-> void)
+  (match (read/parse text sexp a)
+    (Err [d]
+      (unless (contains? (.message d) why)
+        (panic "expected '{}' for {}\n{}" why text (source/render a "CIR" text d))))
+    (Ok [program] (do (forms/release! program) (panic "accepted {}" text)))))
+
+(defn optimized [(f (ptr cir/Func)) (x u64) (y u64)] (-> u64)
+  (let [(mut out) (machine/compiled-none)]
+    (machine/compile-to! (p/cast (ptr machine/Module) 0) (machine/settings-read) f (p/cast (ptr asm/Asm) 0)
+                         0 (: 2 i32) -1 false (mut out))
+    (when (!= (len (.reloc-at out)) 0) (panic "unexpected reference to a symbol"))
+    (let [mapped (jit/map-bytes (.code out))
+          code (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (.base mapped))
+          got (code x y)]
+      (jit/release! mapped)
+      (machine/compiled-free! (mut out))
+      got)))
+
+(defn execute [(a (dyn Allocator)) (program forms/Program) (x u64) (y u64) (expected u64)] (-> void)
+  (let [f (.f (get (.functions program) 0)) symbols (ArrayList::new [u64] a)
+        i (match (ops/interpret f [x y] (slice symbols) 100000)
+            (Some [value] value) (None [] (panic "interpreter did not finish")))
+        d (direct/compiled f x y false)
+        o (optimized f x y)]
+    (unless (and (= i expected) (= d expected) (= o expected))
+      (panic "{}({}, {}) expected {}, interpreter {}, direct {}, optimized {}" (.name f) x y expected i d o))))
+
+(defn run [(a (dyn Allocator)) (text String) (sexp bool) (x u64) (y u64) (expected u64)] (-> void)
+  (let [first (parse text sexp a) canonical (write/program first sexp a)
+        second (parse (write/program first (not sexp) a) (not sexp) a)
+        again (write/program second sexp a)]
+    (when (!= canonical again) (panic "unstable print\n{}\n{}" canonical again))
+    (execute a first x y expected)
+    (execute a second x y expected)
+    (forms/release! first)
+    (forms/release! second)))
+
+(defn programs [(a (dyn Allocator))] (-> void)
+  (run a "fn @sum(%n: i64) -> i64 {
+            entry: br loop(1, 0)
+            loop(%i: i64, %s: i64):
+              %go = icmp %i, %n [predicate=sle]
+              condbr %go, body, exit
+            body:
+              %j = add %i, 1
+              %t = add %s, %i
+              br loop(%j, %t)
+            exit: ret %s
+          }" false 10 0 55)
+  ; Parallel assignment on the back edge. The exit precedes the definition of x.
+  (run a "(fn @swap [a i64 b i64] -> i64
+            (block entry (br (loop a b 3)))
+            (block exit (ret x))
+            (block loop [x i64 y i64 n i64]
+              (let m (sub n 1))
+              (condbr n (loop y x m) exit)))" true 12 34 34)
+  (let [choose "fn @choose(%p: i64) -> i64 {
+                  entry: condbr %p, done(10), done(20)
+                  done(%x: i64): ret %x }"]
+    (run a choose false 1 0 10)
+    (run a choose false 0 0 20))
+  (let [switch "(fn @switch [k i64] -> i64
+                  (block entry (switch k (end 7) (-1 (end 8)) (2 (end 9))))
+                  (block end [v i64] (ret v)))"]
+    (run a switch true 2 0 9)
+    (run a switch true 3 0 7)
+    (run a switch true 0xffffffffffffffff 0 8))
+  ; The reference interpreter operates on a single word. Exercise the
+  ; wide result overrides, including the high halves, on both compilation paths.
+  (let [wide (parse "fn @wide(%a: i64) -> i64 {
+                      entry:
+                        %sx: i128 = sext %a [bits=64]
+                        %zx: i128 = zext %a [bits=64]
+                        %sum = add %sx, %zx
+                        %n = not %sum
+                        %lo = lo %n
+                        %hi = hi %n
+                        %v = xor %lo, %hi
+                        ret %v
+                    }" false a)
+        round (parse (write/program wide true a) true a)
+        f (.f (get (.functions round) 0))
+        x (: 0xffffffffffffffff u64)
+        want (: 0xfffffffffffffffe u64)]
+    (unless (and (= (direct/compiled f x 0 false) want) (= (optimized f x 0) want))
+      (panic "wrong wide extension, addition or complement"))
+    (forms/release! wide)
+    (forms/release! round))
+  ; Exercise a named field inside a packed immediate on both native paths.
+  (let [exchange (parse "(fn @exchange [p i64 x i64] -> i64
+                           (block e
+                             (let old (atomic-rmw p x :how exchange :lacks 7 :bytes 8))
+                             (ret old)))" true a)
+        flat (write/program exchange false a)
+        round (parse flat false a)
+        f (.f (get (.functions round) 0)) slot (p/alloc-stack u64) addr (p/cast u64 slot)]
+    (unless (contains? flat "[how=exchange, lacks=7, bytes=8]") (panic "wrong fields in {}" flat))
+    (p/store! slot (: 41 u64))
+    (unless (and (= (direct/compiled f addr 53 false) 41) (= (p/load slot) 53)
+                 (= (optimized f addr 67) 53) (= (p/load slot) 67))
+      (panic "wrong return value or memory from exchange"))
+    (forms/release! exchange)
+    (forms/release! round))
+  (run a "fn @detached() -> i64 {
+            entry: ret 1
+            later: ret %dead
+            earlier: %dead = neg 2; br later
+          }" false 0 0 1)
+  (run a "fn @mem(%x: i64) -> i64 {
+            entry:
+              %p = alloca [size=16, align=8]
+              store %p, %x [offset=4, bytes=4]
+              %v: i64 = load %p [offset=4, bytes=4, signed=true]
+              ret %v
+          }" false 0x80000001 0 0xffffffff80000001))
+
+(defn errors [(a (dyn Allocator))] (-> void)
+  (reject a "fn @f() { e: br done; ret; done: ret }" false "after a terminator")
+  (reject a "fn @f() { e: %x = add 0, 1 }" false "needs a terminator")
+  (reject a "(fn @f [] (block e (br missing)))" true "unknown block")
+  (reject a "fn @f() { e: br b; b(%x: i64): ret }" false "expects 1 argument")
+  (reject a "(fn @f [] (block e (br (b 1))) (block b [x f32] (ret)))" true "must be f32")
+  (reject a "fn @f() { e: switch 0, b, -1: b, 0xffffffffffffffff: b; b: ret }" false "duplicate switch case")
+  (reject a "fn @f() { e: br e }" false "entry block")
+  (reject a "fn @f() { e: ret; e: ret }" false "duplicate block")
+  (reject a "(fn @f [x i64] (block e (let x (neg x)) (ret)))" true "duplicate value")
+  (reject a "fn @f() -> i64 {e: ret %missing}" false "undefined value")
+  (reject a "fn @f(%x:i64) -> i64 { e: condbr %x, a, b; a: %v = neg %x; br b; b: ret %v }" false "does not dominate")
+  (reject a "fn @f() -> i64 { e: ret }" false "returns 1 value")
+  (reject a "fn @f() { e: %v = typo 1; ret }" false "unknown CIR operation")
+  (reject a "(fn @f [] (block e (let x (add 1)) (ret)))" true "expects 2 operands")
+  (reject a "fn @f(%x:f64) { e: %v = add %x, 1; ret }" false "does not accept f64")
+  (reject a "fn @f() { e: %v:f64 = add 1, 2; ret }" false "returns i64")
+  (reject a "(fn @f [] (block e (let x (icmp 0 1 :predicate foo)) (ret)))" true "unknown predicate")
+  (reject a "fn @f() { e: %v = add 1, 2 [w=4]; ret }" false "unknown add attribute")
+  (reject a "fn @f() { e: %v = add 1, 2 [fits=1, fits=2]; ret }" false "duplicate attribute")
+  (reject a "fn @f() { e: %v:i64 = load 1 [bytes=3]; ret }" false "power of two")
+  (reject a "fn @f() { e: %v:ref = load 1 [bytes=8]; ret }" false "cannot produce ref")
+  (reject a "fn @f(%x:ref) { e: store 1, %x [bytes=8]; ret }" false "does not accept ref")
+  (reject a "fn @f() { e: %v = atomic-rmw 0, 1 [how=10, bytes=8]; ret }" false "between 0 and 9")
+  (reject a "(fn @f [] (block e (let x (atomic-rmw 0 1 :lacks 8 :bytes 8)) (ret)))" true "fit in 3 bits")
+  (reject a "fn @f() { e: fence [lacks=8]; ret }" false "between 0 and 7")
+  (reject a "fn @f() { e: %v:i64 = load 1; ret }" false "requires 'bytes'")
+  (reject a "fn @f() { e: %v = call @s(1) -> (i64, f64); ret }" false "result count")
+  (reject a "fn @f() { e: ret; a: %x = copy %y; ret; b: %y = neg %x; ret }" false "cyclic value")
+  (reject a "fn @f() [trace-pc=3] { e: ret }" false "expected a symbol")
+  (reject a "fn @f() { e: %v = sym [symbol=-1]; ret }" false "expected a symbol")
+  (reject a "fn @f() { e: %v = tlsaddr; ret }" false "requires 'symbol'")
+  (reject a "fn @f() { e: %v = add 1, 2 [fits=@4]; ret }" false "expected an integer")
+  (reject a "fn @f() { e: said [what=65, of=%missing]; ret }" false "undefined value")
+  (reject a "fn @f() { e: said [what=65, of=0]; ret }" false "expected a value name")
+  (reject a "fn @f() -> i64 { e: ret 18446744073709551616 }" false "does not fit")
+  (reject a "fn @f() -> i64 { e: ret -9223372036854775809 }" false "does not fit"))
+
+;;; Construct one statement for every ordinary operation from the schema.
+;;; Choose the first allowed type and the smallest allowed immediates.
+;;; The machine-specific instructions are only read and written.
+(defn first-type [(mask i64)] (-> i64)
+  (block :done
+    (for [t schema/TYPES]
+      (when (and (!= (.number t) ops/T-VOID) (forms/type-allowed? mask (.number t)))
+        (return-from :done (.number t))))
+    (panic "no possible value type")))
+
+(defn ordinary [(a (dyn Allocator))] (-> void)
+  (let [(mut text) (str/StringBuilder::new a)]
+    (push-str! (mut text) "fn @ordinary(")
+    (for [t schema/TYPES]
+      (when (!= (.number t) ops/T-VOID)
+        (when (!= (.number t) (first-type 0)) (push-str! (mut text) ", "))
+        (str/format! (mut text) "%arg{}: {}" (.number t) (.name t))))
+    (push-str! (mut text) ") -> void {\nentry:\n    %call = call @other() -> i64\n")
+    (for [op (range 0 ops/OPS)]
+      (let [role (ops/role op) spec (get schema/OPERATIONS op)]
+        (when (or (= role ops/ROLE-VALUE) (= role ops/ROLE-EFFECT) (= role ops/ROLE-LOAD)
+                  (= role ops/ROLE-STORE) (= role ops/ROLE-OBJECT) (= role ops/ROLE-CONST) (= role ops/ROLE-SYMBOL))
+          (unless (= (.result spec) ops/T-VOID)
+            (str/format! (mut text) "%v{}" op)
+            (when (and (< (.result spec) 0) (< (.like spec) 0))
+              (str/format! (mut text) ": {}" (forms/type-name (first-type (.mask spec)))))
+            (push-str! (mut text) " = "))
+          (push-str! (mut text) (.name spec))
+          (let [(mut types) (ArrayList::new [i64] a)]
+            (for [k (range 0 (ops/arity op))]
+              (let [operand (get schema/OPERANDS (+ (.first-operand spec) k))
+                    ty (if (>= (.like operand) 0) (get types (.like operand)) (first-type (.mask operand)))]
+                (push! (mut types) ty)
+                (push-str! (mut text) (if (= k 0) " " ", "))
+                (if (= op ops/CAUGHT) (push-str! (mut text) "%call") (str/format! (mut text) "%arg{}" ty)))))
+          (for [i (range (.begin spec) (.end spec))]
+            (let [field (get schema/FIELDS i)]
+              (push-str! (mut text) (if (= i (.begin spec)) " [" ", "))
+              (str/format! (mut text) "{}=" (.name field))
+              (cond (= (.name field) "symbol") (push-str! (mut text) "@global")
+                    (> (.end field) (.begin field)) (push-str! (mut text) (get schema/LABELS (- (.end field) 1)))
+                    :else (str/format! (mut text) "{}" (.low field)))))
+          (when (< (.begin spec) (.end spec)) (push-str! (mut text) "]"))
+          (push-str! (mut text) "\n"))))
+    (push-str! (mut text) "ret\n}\n")
+    (let [first (parse (finish! (mut text)) false a)
+          second (parse (write/program first true a) true a)]
+      (unless (= (write/program first false a) (write/program second false a))
+        (panic "an ordinary operation did not round trip"))
+      (forms/release! first)
+      (forms/release! second))))
+
+(defn round-trip [(f (ptr cir/Func)) (a (dyn Allocator))] (-> forms/Program)
+  (let [flat (write/native f false a) first (parse flat false a)
+        alt (write/program first true a) second (parse alt true a)
+        again (write/program second false a)]
+    (when (!= flat again) (panic "native CIR changed\n{}\n{}" flat again))
+    (unless (= alt (write/native f true a)) (panic "native SCIR changed\n{}" alt))
+    (forms/release! first)
+    second))
+
+(defn native [(f (ptr cir/Func)) (a (dyn Allocator))] (-> void)
+  (forms/release! (round-trip f a))
+  (cir/func-free! f))
+
+;;; Check behavior too. Shared memory must have the same address on both
+;;; runs, as its address can reach the result. SAID is debugger-only.
+(defn observe [(f (ptr cir/Func)) (memory (ptr u8)) (outside (slice u64))] (-> u64)
+  (fuzz/reset-memory! memory 0)
+  (match (ops/interpret f [(: 1 u64) 2 3 4 (p/cast u64 memory) 5 6 7 8 9] outside 1000000)
+    (Some [v] v) (None [] (panic "generated function did not finish"))))
+
+(defn generated [(a (dyn Allocator)) (seed i64) (outside (slice u64))] (-> void)
+  (let [saying (= (% seed 2) 0) (mut f) (fuzz/program (cast u64 seed) false saying a)
+        p (round-trip (mut f) a)]
+    (unless saying
+      (let [memory (match (alloc-bytes a fuzz/MEMORY 16)
+                      (Some [storage] (data storage)) (None [] (panic "out of memory")))
+            want (observe (mut f) memory outside)
+            sum (fuzz/memory-sum memory)
+            got (observe (.f (get (.functions p) 0)) memory outside)]
+        (unless (and (= want got) (= sum (fuzz/memory-sum memory)))
+          (panic "CIR round trip changed the result or memory at seed {}" seed))))
+    (forms/release! p)
+    (cir/func-free! (mut f))))
+
+;;; Feed the same native function through the two compiler entry points.
+;;; The test runner compares the captured dumps using the standalone tool.
+(defn dump [(quick bool)] (-> i64)
+  (let [(mut f) (direct/triangle) (mut table) (asm/Asm::new)]
+    (set! (.name f) "triangle")
+    (if quick
+        (let [work (machine/work-create)]
+          (machine/compile-quick! work (mut f) (mut table) false)
+          (machine/work-free! work))
+        (unless (= (optimized (mut f) 10 0) 55) (panic "wrong result from triangle")))
+    (asm/asm-free! (mut table))
+    (cir/func-free! (mut f))
+    0))
+
+(defn suite [(count i64)] (-> i64)
+  (let [arena (p/alloc-stack ScratchArena) (mut outside) (fuzz/addresses)]
+    (ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
+    (let [a (allocator arena) (mut f) (direct/triangle)]
+      (programs a)
+      (let [(mut table) (asm/Asm::new) (mut calls) (direct/many-args)]
+        (asm/sym-add-undef! (mut table) "callee" (: 1 u8))
+        (let [text (write/with-symbols (mut calls) (mut table) false a)]
+          (unless (contains? text "call @callee(") (panic "missing callee name in {}" text))
+          (forms/release! (parse text false a)))
+        (asm/asm-free! (mut table))
+        (native (mut calls) a))
+      (ordinary a)
+      (errors a)
+      (native (mut f) a)
+      (for [op [cop/OP-ADD cop/OP-SHL cop/OP-NEG cop/OP-ICMP]]
+        (let [(mut g) (direct/wide-op op cir/P-ULT)] (native (mut g) a))))
+    (ScratchArena::close! arena)
+    (for [i (range 1 (+ count 1))]
+      (ScratchArena::init-with-capacity arena (malloc-allocator) 65536)
+      (generated (allocator arena) i (slice outside))
+      (ScratchArena::close! arena))
+    (free! (mut outside))
+    (println "both syntaxes, interpreter, direct and optimized code, {} generated functions and diagnostics" count))
+  0)
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [arg (if (> argc 1) (str/from-cstr (p/load (p/index argv 1))) "64")]
+    (cond (= arg "--dump-direct") (dump true)
+          (= arg "--dump-optimized") (dump false)
+          :else (match (parse-int arg)
+                  (Some [count] (suite count))
+                  (None [] (panic "expected a count of generated functions"))))))

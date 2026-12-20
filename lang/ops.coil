@@ -2,9 +2,9 @@
 ;;;
 ;;;   ops read through native-backend.view, functions are Func of native.cir
 ;;;   type I64 = 1 : 64
-;;;   op ADD 10 (a, b) = a + b
+;;;   op ADD 10 (a:I64|I128, b:a) : a = a + b
 ;;;   op SEXT 29 (a) imm bits = sext(a, bits)
-;;;   op LOAD 80 (p) imm offset imm2 shape role load = load(p + offset, shape & 255, (shape >> 8) & 1)
+;;;   op LOAD 80 (p:I64) imm offset imm2 shape pack(bytes:8, signed:1) role load = load(p + offset, bytes, signed)
 ;;;   op CONDBR 111 (c) role branch = c == 0
 ;;;
 ;;; An IR of this kind is a function of blocks, each a run of instructions
@@ -31,12 +31,19 @@
 ;;; `piecewise` that it does so to each 128 bits. What has several names, for
 ;;; vectors of different lengths, has them one after another in the quotes.
 ;;;
+;;; Operand constraints name a set of types or refer to an earlier operand.
+;;; `yields` limits the result types when the caller must choose. An immediate
+;;; may have a range, a power-of-two range or named enum members. Packed
+;;; fields are named in meanings just like whole immediates. `schema of FILE`
+;;; exposes the same constraints and bit layout for text readers and writers.
+;;;
 ;;; An IR read by no accessors of this kind is `ops` alone, with no interpreter.
 ;;;
 ;;; From it: the numbers and names, tables of each operation's role and
 ;;; operand count, and a reference interpreter, so that compiled code can be
 ;;; checked against the meanings.
 (module lang.ops)
+(import "coil.string" :as str)
 (import "coil.meta" :use [expansion-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.fs" :as fs)
@@ -45,12 +52,23 @@
 
 (defstruct OpsType [(name String) (number i64) (bits i64) (float bool)])
 
+;;; Source constraints belong to the same declarations that give the
+;;; interpreter its operands. A mask of zero leaves the type open.
+(defstruct Constraint [(mask i64) (like i64)])
+(defstruct Field
+  [(name String) (slot i64) (shift i64) (bits i64)
+   (prefix String) (choices (ArrayList String))
+   (low i64) (high i64) (power bool)])
+
 ;;; immediates: the names given to imm, imm2 and aux, or "".
 (defstruct Op
   [(name String)
    (number i64)
    (operands (ArrayList String))
    (variadic bool)
+   (constraints (ArrayList Constraint))
+   (result-mask i64)
+   (fields (ArrayList Field))
    (imm String)
    (imm2 String)
    (aux String)
@@ -116,17 +134,39 @@
 
 ;; ---------------------------------------------------------------- meanings
 
+(defn slot-name [(op Op) (slot i64)] (-> String)
+  (cond (= slot 0) (.imm op) (= slot 1) (.imm2 op) :else (.aux op)))
+
+(defn field-mask [(bits i64)] (-> String)
+  (t/int-text (cast i64 (>> (: 0xffffffffffffffff u64) (cast u64 (- 64 bits))))))
+
+;;; The interpreter reads u64 words. Memory analysis and native readers
+;;; read i64 words. Use the same unpacking expression for all three.
+(defn unpack-expr [(field Field) (var String)] (-> String)
+  (if (= (.bits field) 64) var
+      (str/format (expansion-allocator) "(& (>> {} {}) {})" var (.shift field) (field-mask (.bits field)))))
+
+(defn field-expr [(field Field) (suffix String)] (-> String)
+  (let [slot (.slot field)
+        var (t/cat2 (cond (= slot 0) "imm" (= slot 1) "imm2" :else "aux") suffix)]
+    (unpack-expr field var)))
+
+(defn immediates [(op Op)] (-> (ArrayList effects/Immediate))
+  (let [(mut result) (ArrayList::new [effects/Immediate] (expansion-allocator))]
+    (for [f (.fields op)]
+      (push! (mut result) (effects/Immediate :name (.name f) :text (field-expr f ""))))
+    result))
+
 ;;; What a name in a meaning stands for in the evaluator.
 (defn meaning-name [(c (mut t/Cur)) (op Op) (tok t/Tok)] (-> String)
   (let [name (.text tok)
         (mut found) ""]
     (for [i (range 0 (len (.operands op)))]
       (when (= (get (.operands op) i) name) (set! found (t/cat3 "(operand* (mut r) v " (t/int-text i) ")"))))
+    (for [field (.fields op)]
+      (when (= name (.name field)) (set! found (field-expr field "*"))))
     (cond
       (!= found "") found
-      (= name (.imm op)) "imm*"
-      (= name (.imm2 op)) "imm2*"
-      (= name (.aux op)) "aux*"
       (= name "width") "(cast u64 width*)"
       :else (t/die (mut c) tok (t/cat4 "a meaning of " (.name op) " names nothing: " name)))))
 
@@ -294,6 +334,9 @@
               (let [number (cast i64 (t/num! (mut c) "the type's number"))
                     bits (if (t/accept! (mut c) ":") (cast i64 (t/num! (mut c) "the type's bits")) 0)
                     float (t/accept! (mut c) "float")]
+                (for [existing (.types spec)]
+                  (when (or (= (.name existing) name) (= (.number existing) number))
+                    (t/die (mut c) tok (t/cat2 "duplicate type name or number: " name))))
                 (push! (mut (.types spec)) (OpsType :name name :number number :bits bits :float float))))
           (t/tok-is? tok "op") (parse-ops! (mut c) (mut spec) tok)
           :else (t/die (mut c) tok (t/cat2 "expected type or op, found " (.text tok))))))
@@ -349,33 +392,129 @@
     (unless said (t/die (mut c) at "the name several operations are known by has no `*`"))
     text))
 
+(defn type-mask! [(c (mut t/Cur)) (spec Ops)] (-> i64)
+  (let [(mut mask) 0 (mut more) true]
+    (while more
+      (let [at (t/peek (mut c)) name (t/name! (mut c) "a type") ty (type-number spec name)]
+        (unless (and (>= ty 0) (< ty 63)) (t/die (mut c) at (t/cat2 "unknown or out-of-range type: " name)))
+        (set! mask (| mask (<< 1 ty))))
+      (set! more (t/accept! (mut c) "|")))
+    mask))
+
+(defn constraint! [(c (mut t/Cur)) (spec Ops) (op Op)] (-> Constraint)
+  (if (t/accept! (mut c) ":")
+      (let [i (t/index-of (.operands op) (.text (t/peek (mut c))))]
+        (if (>= i 0)
+            (do (t/advance! (mut c)) (Constraint :mask 0 :like i))
+            (Constraint :mask (type-mask! (mut c) spec) :like -1)))
+      (Constraint :mask 0 :like -1)))
+
+;;; A named field can be a complete immediate, or part of a packed
+;;; immediate. The enumeration order also gives the native constants.
+(defn field! [(c (mut t/Cur)) (op (mut Op)) (name String) (slot i64) (shift i64) (bits i64)] (-> void)
+  (let [at (t/peek (mut c))
+        (mut names) (ArrayList::new [String] (expansion-allocator))
+        (mut prefix) ""
+        (mut lo) 0 (mut hi) -1 (mut power) false]
+    (when (>= (t/index-of (.operands op) name) 0)
+      (t/die (mut c) at (t/cat2 "an immediate repeats an operand name: " name)))
+    (for [f (.fields op)]
+      (when (= (.name f) name) (t/die (mut c) at (t/cat2 "duplicate immediate field: " name))))
+    (cond
+      (t/accept! (mut c) "enum")
+        (do
+          (set! prefix (t/name! (mut c) "an enum prefix"))
+          (t/expect! (mut c) "(")
+          (loop
+            (let [key (t/name! (mut c) "an enum member")]
+              (when (>= (t/index-of names key) 0) (t/die (mut c) at (t/cat2 "duplicate enum member: " key)))
+              (push! (mut names) key))
+            (unless (t/accept! (mut c) ",") (break)))
+          (t/expect! (mut c) ")")
+          (set! hi (- (len names) 1)))
+      (or (t/at? (mut c) "range") (t/at? (mut c) "power"))
+        (do
+          (set! power (= (.text (t/advance! (mut c))) "power"))
+          (t/expect! (mut c) "(")
+          (set! lo (cast i64 (t/num! (mut c) "the minimum")))
+          (t/expect! (mut c) ",")
+          (set! hi (cast i64 (t/num! (mut c) "the maximum")))
+          (t/expect! (mut c) ")")
+          (when (or (< lo 0) (< hi lo) (and power (= lo 0)))
+            (t/die (mut c) at "invalid immediate range")))
+      :else (do))
+    (when (and (< bits 63) (>= hi (<< 1 bits))) (t/die (mut c) at "immediate range exceeds its field"))
+    (push! (mut (.fields op)) (Field :name name :slot slot :shift shift :bits bits
+                                    :prefix prefix :choices names :low lo :high hi :power power))))
+
+(defn immediate! [(c (mut t/Cur)) (op (mut Op)) (slot i64)] (-> String)
+  (let [at (t/peek (mut c)) name (t/name! (mut c) "an immediate name")
+        width (if (= slot 2) 8 64)]
+    (for [f (.fields op)] (when (= (.slot f) slot) (t/die (mut c) at "duplicate immediate")))
+    (if (t/accept! (mut c) "pack")
+        (let [(mut shift) 0]
+          (t/expect! (mut c) "(")
+          (loop
+            (let [part (t/name! (mut c) "a field name")
+                  _ (t/expect! (mut c) ":")
+                  bits (cast i64 (t/num! (mut c) "a field width"))]
+              (when (or (< bits 1) (> bits (- width shift))) (t/die (mut c) at "invalid packed field width"))
+              (field! (mut c) (mut op) part slot shift bits)
+              (set! shift (+ shift bits)))
+            (unless (t/accept! (mut c) ",") (break)))
+          (t/expect! (mut c) ")")
+          0)
+        (do (field! (mut c) (mut op) name slot 0 width) 0))
+    name))
+
 (defn parse-op [(c (mut t/Cur)) (spec Ops) (at t/Tok) (name String) (known String)] (-> Op)
   (let [
         number (if (= known "") (cast i64 (t/num! (mut c) "the operation's number")) (max 256 (+ (max-op spec) 1)))
         (mut op) (Op :name name :number number :operands (ArrayList::new [String] (expansion-allocator))
-                     :variadic false :imm "" :imm2 "" :aux "" :role "value" :known known :result "" :lanewise false :piecewise false :meaning "" :memory ""
-                     :effects (effects/Analysis :operands (ArrayList::new [String] (expansion-allocator)) :imm "" :imm2 "" :aux ""
+                     :variadic false :constraints (ArrayList::new [Constraint] (expansion-allocator))
+                     :fields (ArrayList::new [Field] (expansion-allocator)) :result-mask 0
+                     :imm "" :imm2 "" :aux "" :role "value" :known known :result "" :lanewise false :piecewise false :meaning "" :memory ""
+                     :effects (effects/Analysis :operands (ArrayList::new [String] (expansion-allocator))
+                                                :immediates (ArrayList::new [effects/Immediate] (expansion-allocator))
                                                 :effects (ArrayList::new [effects/Effect] (expansion-allocator)) :clobbers false
                                                 :carries 0 :stores 0 :allocates false)
                      :line (.line at))]
     (when (>= (op-index spec name) 0) (t/die (mut c) at (t/cat2 "an operation said twice: " name)))
+    (when (>= (op-index-of spec number) 0) (t/die (mut c) at (t/cat2 "duplicate operation number: " (t/int-text number))))
     (when (t/accept! (mut c) "(")
       (unless (t/at? (mut c) ")")
         (let [(mut more) true]
           (while more
-            (push! (mut (.operands op)) (t/name! (mut c) "an operand name"))
+            (let [operand (t/name! (mut c) "an operand name")
+                  rule (constraint! (mut c) spec op)]
+              (when (>= (t/index-of (.operands op) operand) 0)
+                (t/die (mut c) at (t/cat2 "duplicate operand: " operand)))
+              (push! (mut (.constraints op)) rule)
+              (push! (mut (.operands op)) operand))
             (when (t/accept! (mut c) "...") (set! (.variadic op) true))
             (set! more (and (not (.variadic op)) (t/accept! (mut c) ","))))))
       (t/expect! (mut c) ")"))
     (let [(mut going) true]
       (while going
         (cond
-          (t/accept! (mut c) ":") (set! (.result op) (t/name! (mut c) "a type or an operand"))
+          (or (t/at? (mut c) ":") (t/at? (mut c) "yields"))
+            (let [explicit (t/accept! (mut c) "yields")]
+              (when (or (!= (.result op) "") (!= (.result-mask op) 0))
+                (t/die (mut c) at "duplicate operation result"))
+              (if explicit
+                  (set! (.result-mask op) (type-mask! (mut c) spec))
+                  (do
+                    (t/expect! (mut c) ":")
+                    (let [begin (.pos c)]
+                      (set! (.result op) (t/name! (mut c) "a type or an operand"))
+                      (when (t/at? (mut c) "|")
+                        (set! (.pos c) begin)
+                        (set! (.result-mask op) (type-mask! (mut c) spec)))))))
           (t/accept! (mut c) "lanewise") (set! (.lanewise op) true)
           (t/accept! (mut c) "piecewise") (set! (.piecewise op) true)
-          (t/accept! (mut c) "imm") (set! (.imm op) (t/name! (mut c) "a name for imm"))
-          (t/accept! (mut c) "imm2") (set! (.imm2 op) (t/name! (mut c) "a name for imm2"))
-          (t/accept! (mut c) "aux") (set! (.aux op) (t/name! (mut c) "a name for aux"))
+          (t/accept! (mut c) "imm") (set! (.imm op) (immediate! (mut c) (mut op) 0))
+          (t/accept! (mut c) "imm2") (set! (.imm2 op) (immediate! (mut c) (mut op) 1))
+          (t/accept! (mut c) "aux") (set! (.aux op) (immediate! (mut c) (mut op) 2))
           (t/accept! (mut c) "role")
             (let [tok (t/peek (mut c))
                   role (t/name! (mut c) "a role")]
@@ -391,12 +530,12 @@
               (set! (.meaning op) (meaning-expr (mut c) op 0))
               (let [end (.pos c)]
                 (set! (.pos c) begin)
-                (set! (.effects op) (effects/analyze (mut c) true (.operands op) (.imm op) (.imm2 op) (.aux op) (.role op) (.memory op) (.variadic op)))
+                (set! (.effects op) (effects/analyze (mut c) true (.operands op) (immediates op) (.role op) (.memory op) (.variadic op)))
                 (set! (.pos c) end))
               (set! going false))
           :else (set! going false))))
     (when (= (.meaning op) "")
-      (set! (.effects op) (effects/analyze (mut c) false (.operands op) (.imm op) (.imm2 op) (.aux op) (.role op) (.memory op) (.variadic op))))
+      (set! (.effects op) (effects/analyze (mut c) false (.operands op) (immediates op) (.role op) (.memory op) (.variadic op))))
     op))
 
 ;; ---------------------------------------------------------------- the module
@@ -474,13 +613,87 @@
     (when (!= (.view spec) "") (t/emit! (mut o) (interpreter-text spec)))
     (t/text-of (mut o))))
 
+;;; `schema of ...` emits the descriptors used by readers and printers.
+;;; Keep this separate from the small numeric module native.cir depends on.
+(defn schema-text [(spec Ops) (path String)] (-> String)
+  (let [(mut out) (t/out-new) (mut args) (t/out-new) (mut fields) (t/out-new)
+        (mut names) (t/out-new) (mut arg) 0 (mut field) 0 (mut label) 0]
+    (for [op (.ops spec)]
+      (when (and (= (.func-module spec) "native.cir") (or (< (.number op) 0) (> (.number op) 255)))
+        (t/fail-at path (.line op) 1 "a native CIR opcode must fit in one byte")))
+    (t/line! (mut out) "(defstruct Type [(name String) (number i64)])")
+    (t/line! (mut out) "(defstruct Operation [(name String) (first-operand i64) (begin i64) (end i64) (result i64) (like i64) (mask i64)])")
+    (t/line! (mut out) "(defstruct Operand [(name String) (mask i64) (like i64)])")
+    (t/line! (mut out) "(defstruct Field [(name String) (slot i64) (shift i64) (bits i64) (begin i64) (end i64) (low i64) (high i64) (power bool)])")
+    (t/line! (mut out) "(def TYPES [")
+    (for [ty (.types spec)]
+      (str/format! (mut (.buf out)) " (Type :name \"{}\" :number {})\n" (t/lower (.name ty)) (.number ty)))
+    (t/line! (mut out) "])")
+    (t/line! (mut out) "(def OPERATIONS [")
+    (t/line! (mut args) "(def OPERANDS [")
+    (t/line! (mut fields) "(def FIELDS [")
+    (t/line! (mut names) "(def LABELS [")
+    (for [n (range 0 (+ (max-op spec) 1))]
+      (let [i (op-index-of spec n)]
+        (if (< i 0)
+            (t/line! (mut out) " (Operation :name \"\" :first-operand 0 :begin 0 :end 0 :result -1 :like -1 :mask 0)")
+            (let [op (get (.ops spec) i)
+                  result (type-number spec (.result op))
+                  like (t/index-of (.operands op) (.result op))]
+              (when (and (!= (.result op) "") (< result 0) (< like 0))
+                (t/fail-at path (.line op) 1 (t/cat2 "unknown result type or operand: " (.result op))))
+              (str/format! (mut (.buf out)) " (Operation :name \"{}\" :first-operand {} :begin {} :end {} :result {} :like {} :mask {})\n"
+                           (t/lower (.name op)) arg field (+ field (len (.fields op))) result like (.result-mask op))
+              (for [k (range 0 (len (.operands op)))]
+                (let [constraint (get (.constraints op) k)]
+                  (str/format! (mut (.buf args)) " (Operand :name \"{}\" :mask {} :like {})\n"
+                               (get (.operands op) k) (.mask constraint) (.like constraint))
+                  (set! arg (+ arg 1))))
+              (for [f (.fields op)]
+                (str/format! (mut (.buf fields)) " (Field :name \"{}\" :slot {} :shift {} :bits {} :begin {} :end {} :low {} :high {} :power {})\n"
+                             (.name f) (.slot f) (.shift f) (.bits f) label (+ label (len (.choices f))) (.low f) (.high f) (.power f))
+                (for [choice (.choices f)]
+                  (str/format! (mut (.buf names)) " \"{}\"" choice)
+                  (set! label (+ label 1)))
+                (set! field (+ field 1)))))))
+    (t/line! (mut out) "])")
+    (t/emit! (mut out) (t/text-of (mut args)))
+    ; A completely empty array would have no element type in Coil.
+    (when (= arg 0) (t/line! (mut out) " (Operand :name \"\" :mask 0 :like -1)"))
+    (t/line! (mut out) "])")
+    (t/emit! (mut out) (t/text-of (mut fields)))
+    (when (= field 0)
+      (t/line! (mut out) " (Field :name \"\" :slot 0 :shift 0 :bits 0 :begin 0 :end 0 :low 0 :high 0 :power false)"))
+    (t/line! (mut out) "])")
+    (t/emit! (mut out) (t/text-of (mut names)))
+    (when (= label 0) (t/line! (mut out) " \"\""))
+    (t/line! (mut out) "])")
+    (t/text-of (mut out))))
+
+(defn packers! [(out (mut t/Out)) (op Op)] (-> void)
+  (for [slot (range 0 3)]
+    (let [name (slot-name op slot) (mut args) (t/out-new) (mut expr) (t/out-new) (mut packed) false]
+      (for [f (.fields op)]
+        (when (= slot (.slot f))
+          (when (!= name (.name f)) (set! packed true))
+          (str/format! (mut (.buf args)) "({} i64) " (.name f))
+          (str/format! (mut (.buf expr)) " (<< (& {} {}) {})" (.name f) (field-mask (.bits f)) (.shift f))))
+      (when packed
+        (str/format! (mut (.buf out)) "(defn pack-{}-{} :inline (Always) [{}] (-> i64) (| 0{}))\n"
+                     (t/lower (.name op)) name (t/text-of (mut args)) (t/text-of (mut expr)))
+        (for [f (.fields op)]
+          (when (= slot (.slot f))
+            (str/format! (mut (.buf out)) "(defn unpack-{}-{} :inline (Always) [(raw i64)] (-> i64) {})\n"
+                         (t/lower (.name op)) (.name f) (unpack-expr f "raw"))))))))
+
 ;;; A `.numbers` file: `numbers of FILE` names an `.ops` file, from its own
 ;;; directory, and is the IR's own module of its types' and operations' numbers
 ;;; (T-I64, OP-ADD), so that the IR and everything that builds it number them as
 ;;; the `.ops` file says, which is said nowhere else.
 (defn numbers-text [(src String) (path String)] (-> String)
-  (let [(mut c) (t/cursor src path)]
-    (t/expect! (mut c) "numbers")
+  (let [(mut c) (t/cursor src path)
+        schema (t/accept! (mut c) "schema")]
+    (unless schema (t/expect! (mut c) "numbers"))
     (t/expect! (mut c) "of")
     (let [(mut file) (t/name! (mut c) "the .ops file")]
       (while (and (t/at? (mut c) ".") (.glued (t/peek (mut c))))
@@ -494,11 +707,19 @@
             spec (parse ops-src ops-path)
             (mut o) (t/out-new)]
         (t/line! (mut o) (t/cat4 "(depends-on \"" path "\" \"" (t/cat2 ops-path "\")")))
-        (for [ty (.types spec)]
-          (t/line! (mut o) (t/cat4 "(const T-" (.name ty) " " (t/cat2 (t/int-text (.number ty)) ")"))))
-        (for [op (.ops spec)]
-          (t/line! (mut o) (t/cat4 "(const OP-" (.name op) " " (t/cat3 (t/int-text (.number op)) ")" (signature op)))))
-        (t/emit! (mut o) (effects-text spec))
+        (if schema
+            (t/emit! (mut o) (schema-text spec ops-path))
+            (do
+              (for [ty (.types spec)]
+                (t/line! (mut o) (t/cat4 "(const T-" (.name ty) " " (t/cat2 (t/int-text (.number ty)) ")"))))
+              (for [op (.ops spec)]
+                (t/line! (mut o) (t/cat4 "(const OP-" (.name op) " " (t/cat3 (t/int-text (.number op)) ")" (signature op)))))
+              (for [op (.ops spec)]
+                (packers! (mut o) op)
+                (for [f (.fields op)]
+                  (for [i (range 0 (len (.choices f)))]
+                    (str/format! (mut (.buf o)) "(const ENUM-{}-{} {})\n" (.prefix f) (t/upper (get (.choices f) i)) i))))
+              (t/emit! (mut o) (effects-text spec))))
         (t/text-of (mut o))))))
 
 ;;; Each operation's memory effects (lang/effects), as `memory-effect`: what
