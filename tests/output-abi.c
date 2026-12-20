@@ -1,6 +1,5 @@
 /* Independent peers for the target C ABI. For Wasm, link this entire file
    into the module and call check_abi from JavaScript. */
-#include <stdarg.h>
 #include <stdint.h>
 typedef int64_t word;
 struct Big { word a, b, c; };
@@ -16,19 +15,10 @@ __attribute__((noinline)) word host_take(struct Big input) {
     *(volatile word *)&input.a = 999;
     return sum;
 }
-__attribute__((noinline)) word host_mix(int count, ...) {
-    if (count == 0) return 11;
-    va_list arguments;
-    va_start(arguments, count);
-    int small = va_arg(arguments, int);
-    double number = va_arg(arguments, double);
-    const word *p = va_arg(arguments, const word *);
-    word value = va_arg(arguments, word);
-    va_end(arguments);
-    union { double d; uint64_t u; } bits = {.d = number};
-    if (bits.u != UINT64_C(0x400c000000000000)) return -1;
-    return small + 7 + *p + value;
-}
+#ifndef STOGIR_EXTERNAL_VARARGS
+#include "output-varargs.c"
+#endif
+
 extern word extended(int8_t, uint16_t);
 extern char *advance(char *);
 extern word widen_byte(word);

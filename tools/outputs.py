@@ -188,6 +188,79 @@ def cross():
     apple()
 
 
+# Triple, QEMU user CPU, data pointer width, byte order. All of these
+# run the same independently compiled C tests. A return-code mismatch or
+# failure to execute is an error, including on optional architectures.
+PORTS = (
+    ("i386-unknown-linux-gnu", "i386", 4, "e"),
+    ("i686-linux-musl", "i386", 4, "e"),
+    ("armv7-unknown-linux-gnueabihf", "arm", 4, "e"),
+    ("thumbv7-linux-gnueabi", "arm", 4, "e"),
+    ("armebv7-linux-gnueabi", "armeb", 4, "E"),
+    ("powerpc-unknown-linux-gnu", "ppc", 4, "E"),
+    ("powerpc64-unknown-linux-gnu", "ppc64", 8, "E"),
+    ("powerpc64le-unknown-linux-gnu", "ppc64le", 8, "e"),
+    ("s390x-unknown-linux-gnu", "s390x", 8, "E"),
+    ("sparc-linux-gnu", "sparc", 4, "E"),
+    ("sparcv9-linux-gnu", "sparc64", 8, "E"),
+    ("mips-linux-gnu", "mips", 4, "E"),
+    ("mipsel-linux-gnu", "mipsel", 4, "e"),
+    ("mips64-linux-gnuabi64", "mips64", 8, "E"),
+    ("mips64el-linux-gnuabin32", "mipsn32el", 4, "e"),
+    ("loongarch64-linux-gnu", "loongarch64", 8, "e"),
+    ("m68k-linux-gnu", "m68k", 4, "E"),
+    ("hexagon-unknown-linux-musl", "hexagon", 4, "e"),
+)
+
+
+def ports():
+    for triple, cpu, size, endian in PORTS:
+        flags = ["-ffreestanding", "-fno-builtin", "-fomit-frame-pointer", "-fno-pic", "-fno-stack-protector"]
+        linker = ["ld.lld"]
+        libraries = []
+        if cpu == "ppc64":
+            # Big-endian Linux uses ELFv1 function descriptors.
+            linker = ["powerpc64-linux-gnu-ld"]
+        elif cpu == "sparc":
+            linker = ["sparc64-linux-gnu-ld", "-m", "elf32_sparc"]
+            flags.append("-mcpu=v8")
+        elif cpu == "mips64":
+            # There is no dynamic loader to initialize t9 at _start.
+            flags.append("-mno-abicalls")
+        elif cpu == "hexagon":
+            # LLD cannot resolve the default GP-relative small-data relocations.
+            flags.append("-G0")
+        elif cpu == "m68k":
+            linker = ["m68k-linux-gnu-ld"]
+            gcc = shlex.split(os.environ.get("M68K_CC", "m68k-linux-gnu-gcc"))
+            runtime = Path(run(*gcc, "-print-libgcc-file-name").strip())
+            require(runtime.is_file(), "m68k libgcc.a is required for __muldi3")
+            libraries.append(runtime)
+        for case in ("main", "abi"):
+            extra = []
+            opt = "-O2"
+            if cpu == "m68k" and case == "abi":
+                # Clang's m68k va_arg aligns a double differently from a
+                # caller, even for C -> C. Use GCC for that reader. Clang
+                # may also reuse a live outgoing slot across __muldi3 at O2.
+                run(*gcc, *flags, "-O2", "-c", TESTS / "output-varargs.c", "-o", "varargs.o")
+                extra.append("varargs.o")
+                opt = "-O0"
+                flags.append("-DSTOGIR_EXTERNAL_VARARGS")
+            run("clang", "-target", triple, *flags, opt, "-c", TESTS / f"output-{case}.c", "-o", "peer.o")
+            for level in LEVELS:
+                if case == "main":
+                    header = run("./output", triple, "auto", level, "object", "cross.o")
+                    require("backend=llvm " in header and f"pointer={size} layout={endian}-" in header,
+                            f"incorrect data model for {triple}: {header}")
+                else:
+                    reloc = "pic" if cpu == "hexagon" else "default"
+                    run("./output-system", case, triple, "auto", level, "object", "cross.o", "", reloc)
+                run(*linker, "-static", "-e", "_start", "-o", "application", "peer.o", *extra, "cross.o", *libraries)
+                run(f"qemu-{cpu}", "./application", timeout=30)
+        ok(f"{triple} O0/O2 C ABI, varargs, calls, data and aliases via QEMU")
+
+
 def target_models():
     # Ask the real target machines for their layouts. Check that the ABI
     # chosen before lowering agrees with the resulting object's format.
@@ -644,10 +717,12 @@ def main():
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--count", type=int, default=6000)
     parser.add_argument("--wine", action="store_true", help="also run the C tests under Wine with Zig or WIN64_BUILTINS")
+    parser.add_argument("--cross-ports", action="store_true",
+                        help="exercise 18 additional Linux ABIs with QEMU, cross binutils and m68k GCC")
     parser.add_argument("--cross-fuzz", action="store_true",
                         help="also run the interpreter corpus via QEMU and optionally --wine (requires Zig or builtins)")
     args = parser.parse_args()
-    require(not args.cross_fuzz or not DARWIN, "--cross-fuzz needs Linux with QEMU user mode")
+    require(not (args.cross_fuzz or args.cross_ports) or not DARWIN, "cross tests need Linux with QEMU user mode")
     require(args.count > 0, "--count must be positive")
     tools()
     compiler = args.compiler.resolve(strict=True)
@@ -667,6 +742,8 @@ def main():
             deployment_targets()
             if not DARWIN:
                 cross()
+            if args.cross_ports:
+                ports()
             if args.wine:
                 windows()
             for arch in ("wasm32", "wasm64"):
