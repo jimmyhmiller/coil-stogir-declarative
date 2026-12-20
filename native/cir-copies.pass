@@ -85,7 +85,7 @@ record State {
   modified: bool;
   changed: bool;
   edits: cir::Edits = cir::edits-new() drop cir::edits-free!;
-  sunk-phis: list[u32];
+  sunk-params: list[u32];
 }
 
 fn none() -> u32 = cir::none();
@@ -135,8 +135,11 @@ facts Uses(st: ref[State]) in uses {
     if from b in range(0, cir::i64-of(cir::block-count(st.f))), let bb = cir::blk(st.f, cir::u32-of(b)),
        from j in range(cir::i64-of(bb.ibegin), cir::i64-of(bb.iend));
   rule users(cir::operand(st.f, x, cir::u32-of(k))) = make Use { user = user; index = cir::u32-of(k); }
-    if from i in range(0, len(st.f.insts) + len(st.f.phis)), let user = cir::user-at(st.f, i),
-       let x = cir::val(st.f, user), from k in range(0, cir::i64-of(x.nops));
+    if from user in st.f.insts, let x = cir::val(st.f, user), from k in range(0, cir::i64-of(x.nops));
+  # A use on an edge binds the target parameter. Its index addresses the
+  # edge argument array directly, even for two arms of one branch.
+  rule users(st.f.edge-args[j]) = make Use { user = cir::block-param(st.f, e.to, cir::u32-of(k)); index = cir::u32-of(j); }
+    if from e in st.f.edges, from k in range(0, cir::i64-of(e.arg-count)), let j = cir::i64-of(e.arg-begin) + k;
 }
 
 # Where every address points: a slot (an alloca or an sret argument) and an
@@ -320,10 +323,16 @@ predicate write-before-source-safe?(st: ref[State], write: u32, s: u32) {
 }
 
 # Every operand naming slot `old` names `new` instead; the copy is dead.
-scatter redirect-root-uses!(st: ref[State], old: u32, new: u32) {
+scatter redirect-operands!(st: ref[State], old: u32, new: u32) {
   from u in users(st, old);
   let x = cir::val(st.f, u.user);
+  where as[i64](x.op) != cop::OP-BLOCK-PARAM;
   write st.f.operands at cir::i64-of(x.opb + u.index) = new;
+}
+scatter redirect-arguments!(st: ref[State], old: u32, new: u32) {
+  from u in users(st, old);
+  where opcode(st.f, u.user) == cop::OP-BLOCK-PARAM;
+  write st.f.edge-args at cir::i64-of(u.index) = new;
 }
 
 scatter touch-root!(st: ref[State], root: u32) {
@@ -331,7 +340,8 @@ scatter touch-root!(st: ref[State], root: u32) {
   write st.touched at cir::i64-of(root) = true;
 }
 rewrite replace-root!(st: ref[State], old: u32, new: u32, c: u32, other: u32) {
-  apply redirect-root-uses!(st, old, new);
+  apply redirect-operands!(st, old, new);
+  apply redirect-arguments!(st, old, new);
   apply cir::retire!(st.f, c);
   apply cir::retire!(st.f, old);
   apply touch-root!(st, old);
@@ -340,9 +350,14 @@ rewrite replace-root!(st: ref[State], old: u32, new: u32, c: u32, other: u32) {
 }
 
 
-# ---- sinking copies out of PHIs ----
-# MEMCPY(dst <- PHI) as the first instruction of the PHI's block becomes one
-# copy before each predecessor's branch. dst must be an alloca or argument.
+# A copy from a block parameter at the start of its block can move to
+# each incoming edge if every such edge is an unconditional jump.
+follow only-jumps?(f: ref[cir::Func], b: u32) -> bool {
+  start = (cir::blk(f, b)).pred-first; view = node;
+  stop = item == none() or not(cir::branches-to?(f, (cir::edge(f, item)).from, b));
+  next = (cir::edge(f, item)).next;
+  result = item == none();
+}
 rewrite sink-copy!(st: ref[State], b: u32) {
   let f = st.f;
   let bb = cir::blk(f, b);
@@ -354,44 +369,45 @@ rewrite sink-copy!(st: ref[State], b: u32) {
   require cir::invariant?(f, dst);
   let src = cir::operand(f, x, typed[u32](1));
   let y = cir::val(f, src);
-  require as[i64](y.op) == cop::OP-PHI and y.block == b and src != dst;
-  require all k in range(0, cir::i64-of(y.nops)):
-    cir::branches-to?(f, cir::operand(f, y, y.nops + cir::u32-of(k)), b);
-  apply sink-into-predecessors!(st, dst, src, x.imm);
+  require as[i64](y.op) == cop::OP-BLOCK-PARAM and y.block == b and src != dst;
+  require only-jumps?(f, b);
+  apply sink-into-predecessors!(st, dst, b, cir::u32-of(y.imm), x.imm);
   apply cir::retire!(f, c);
-  apply note-sunk-phi!(st, src);
+  apply note-sunk-param!(st, src);
 }
-sweep sink-into-predecessors!(st: ref[State], dst: u32, phi: u32, size: i64) {
-  rows { from k in range(0, cir::i64-of((cir::val(st.f, phi)).nops)); yield = cir::u32-of(k); }
-  apply = sink-into-predecessor!(st, dst, phi, size, row);
+sweep sink-into-predecessors!(st: ref[State], dst: u32, b: u32, index: u32, size: i64) {
+  rows {
+    chain e from (cir::blk(st.f, b)).pred-first until none() next (cir::edge(st.f, e)).next;
+    yield = e;
+  }
+  apply = sink-into-predecessor!(st, dst, index, size, row);
 }
-rewrite sink-into-predecessor!(st: ref[State], dst: u32, phi: u32, size: i64, k: u32) -> void {
-  let y = cir::val(st.f, phi);
-  let incoming = cir::operand(st.f, y, k);
-  let branch = (cir::blk(st.f, cir::operand(st.f, y, y.nops + k))).term;
+rewrite sink-into-predecessor!(st: ref[State], dst: u32, index: u32, size: i64, e: u32) -> void {
+  let incoming = cir::edge-arg(st.f, e, index);
+  let branch = (cir::blk(st.f, (cir::edge(st.f, e)).from)).term;
   create v = cir::detached2!(st.f, cop::OP-MEMCPY, cop::T-VOID, dst, incoming, size, 0);
   apply cir::insert-before!(address(st, edits), branch, v);
 }
-insert note-sunk-phi!(st: ref[State], phi: u32) -> void inline { column st.sunk-phis = phi; }
+insert note-sunk-param!(st: ref[State], param: u32) -> void inline { column st.sunk-params = param; }
 count-rewrites sink-copies!(st: ref[State]) {
   rows { from b in range(0, cir::i64-of(cir::block-count(st.f))); yield = cir::u32-of(b); }
   apply = sink-copy!(st, row);
   changed = result;
 }
 
-# A PHI whose one use was a copy sunk out of it goes with it. Its uses are
-# counted with the copies sunk in its place, which may use other PHIs.
-sweep retire-sunk-phis!(st: ref[State]) {
-  rows { from p in st.sunk-phis; where len(users(st, p)) == 0; yield = p; }
+# A block parameter whose one use was a copy sunk out of it goes with it. Its uses are
+# counted with the copies sunk in its place, which may use other block parameters.
+sweep retire-sunk-params!(st: ref[State]) {
+  rows { from p in st.sunk-params; where len(users(st, p)) == 0; yield = p; }
   apply = cir::retire!(st.f, row);
 }
 rewrite finish-sinking!(st: ref[State], sunk: i64) -> void {
   require sunk > 0;
   apply cir::place!(address(st, edits));
   apply Uses-derive!(st);
-  apply retire-sunk-phis!(st);
+  apply retire-sunk-params!(st);
   apply cir::commit!(address(st, edits));
-  apply clear!(borrow(st.sunk-phis));
+  apply clear!(borrow(st.sunk-params));
 }
 
 # ---- rounds ----
@@ -564,7 +580,7 @@ rewrite report-weakened-argument!(row: Weakened) -> void {
 
 # Module-wide forwarding in two rounds. Each round forwards every function's
 # copies with argument summaries of the module as it stands, then summarizes
-# again: rewrites may only strengthen facts (copies sunk out of PHIs remove
+# again: rewrites may only strengthen facts (copies sunk out of block parameters remove
 # uses that looked retaining), and a weakened fact is reported as an error.
 #
 # The work is three phases of per-function steps, each followed by a join:

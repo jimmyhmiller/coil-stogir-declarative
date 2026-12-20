@@ -1,0 +1,481 @@
+;;; One edge per branch arm, including when several arms enter the same
+;;; block. Exercise the public builder, interpreter and both compilers.
+(module tests.block-args)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.cir-copies" :as copies)
+(import "native.asm" :as asm)
+(import "native-backend.cir.ops" :as ops)
+(import "native-backend.dump" :as dump)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.backend.nodes" :as ir)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.a64-direct.unit" :as dst) (import "native-backend.x64-direct.unit" :as dst))
+(target/machine-pick (import "native-backend.a64-direct.plans" :as dplans) (import "native-backend.x64-direct.plans" :as dplans))
+(target/machine-pick (import "native-backend.machine-a64" :as machine) (import "native-backend.machine-x64" :as machine))
+
+(defn expect [(f (ptr cir/Func)) (how String) (arg u64) (got u64) (want u64)] (-> void)
+  (when (!= got want)
+    (dump/cir f)
+    (println "{}({}) via {} gave {}, expected {}" (.name f) arg how got want)
+    (panic "wrong block argument")))
+
+(defn run [(f (ptr cir/Func)) (how String) (code (ArrayList u8)) (answers (slice u64))] (-> void)
+  (let [m (jit/map-bytes code)
+        invoke (primitive/cast (fnptr (cc/NativeCc::C) [u64] u64) (.base m))]
+    (for [i (range 0 (len answers))]
+      (let [x (cast u64 i)] (expect f how x (invoke x) (get answers i))))
+    (jit/release! m)))
+
+(defn native [(f (ptr cir/Func)) (answers (slice u64))] (-> void)
+  (let [(mut cx) (dst/create (malloc-allocator))]
+    (set! (.f cx) f)
+    (dst/begin! (mut cx))
+    (dplans/quick (mut cx))
+    (when (!= (.refusal cx) 0) (panic "direct compiler refused a block argument"))
+    (run f "direct" (.code cx) answers)
+    (dst/release! (mut cx)))
+  (for [level (range 2 4)]
+    (let [(mut out) (machine/compiled-none)]
+      (machine/compile-to! (primitive/cast (ptr machine/Module) 0) (machine/settings-read) f
+                           (primitive/cast (ptr asm/Asm) 0) 0 (cast i32 level) -1 false (mut out))
+      (run f (if (= level 2) "O2" "O3") (.code out) answers)
+      (machine/compiled-free! (mut out)))))
+
+(defn check [(f (ptr cir/Func)) (answers (slice u64))] (-> void)
+  (let [(mut symbols) (ArrayList::new [u64] (malloc-allocator))]
+    (for [i (range 0 (len answers))]
+      (let [x (cast u64 i)]
+        (match (ops/interpret f [x] (slice symbols) 500)
+          (Some [v] (expect f "interpreter" x v (get answers i)))
+          (None [] (panic "block argument test did not terminate")))))
+    (free! (mut symbols)))
+  (native f answers))
+
+(defn pair [(f (ptr cir/Func)) (a u32) (b u32)] (-> u32)
+  (cir/op2! f cop/OP-ADD cop/T-I64 (cir/op2! f cop/OP-MUL cop/T-I64 a (cir/iconst! f 100) 0 0) b 0 0))
+
+;;; The add is live only through the two edge argument lists.
+(defn same-target [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        join (cir/new-block! f)
+        x (cir/block-param! f join cop/T-I64)
+        y (cir/block-param! f join cop/T-I64)]
+    (cir/set-block! f entry)
+    (let [n (cir/arg! f cop/T-I64 false)
+          a (cir/op2! f cop/OP-ADD cop/T-I64 n (cir/iconst! f 5) 0 0)
+          b (cir/iconst! f 12)
+          c (cir/op2! f cop/OP-ICMP cop/T-I64 n (cir/iconst! f 0) cir/P-EQ 0)]
+      (cir/condbr-args! f c join [a b] join [b a])
+      (cir/set-block! f join)
+      (cir/ret1! f (pair f x y))
+      (cir/finish! f)
+      (let [yes (cir/successor-edge f entry 0) no (cir/successor-edge f entry 1)]
+        (when (or (= yes no) (!= (cir/edge-arg f yes 0) a) (!= (cir/edge-arg f no 0) b)
+                  (!= (cir/block-param f join 1) y) (!= (.npred (cir/blk f join)) 2))
+          (panic "lost a successor occurrence"))))))
+
+;;; Case order is independent of case value. Each arm uses its own
+;;; destination's signature, including the default and repeated cases.
+(defn switched [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        join (cir/new-block! f)
+        other (cir/new-block! f)
+        x (cir/block-param! f join cop/T-I64)
+        y (cir/block-param! f other cop/T-I64)
+        z (cir/block-param! f other cop/T-I64)
+        (mut values) (ArrayList::new [u64] (malloc-allocator))
+        (mut targets) (ArrayList::new [u32] (malloc-allocator))]
+    (cir/set-block! f entry)
+    (let [n (cir/arg! f cop/T-I64 false)
+          fallback (cir/iconst! f 99) a (cir/iconst! f 7) b (cir/iconst! f 42) c (cir/iconst! f 13)]
+      (push! (mut values) 2) (push! (mut values) 1) (push! (mut values) 0) (push! (mut values) 3)
+      (push! (mut targets) join) (push! (mut targets) other)
+      (push! (mut targets) join) (push! (mut targets) other)
+      (cir/switch-args! f n join (mut values) (mut targets) [[fallback] [a] [n c] [b] [c n]]))
+    (free! (mut values))
+    (free! (mut targets))
+    (cir/set-block! f join)
+    (cir/ret1! f x)
+    (cir/set-block! f other)
+    (cir/ret1! f (pair f y z))
+    (cir/finish! f)
+    (check f [(: 42 u64) 113 7 1303 99])))
+
+;;; A dense switch with shared destinations also exercises the indexed
+;;; setter and its ownership of the array passed by the caller.
+(defn dense-switch [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        join (cir/new-block! f)
+        x (cir/block-param! f join cop/T-I64)
+        (mut values) (ArrayList::new [u64] (malloc-allocator))
+        (mut targets) (ArrayList::new [u32] (malloc-allocator))
+        (mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut answers) (ArrayList::new [u64] (malloc-allocator))]
+    (cir/set-block! f entry)
+    (for [i (range 0 40)]
+      (push! (mut values) (cast u64 i))
+      (push! (mut targets) join))
+    (cir/switch! f (cir/arg! f cop/T-I64 false) join (mut values) (mut targets))
+    (push! (mut args) (cir/iconst! f 77))
+    (cir/set-successor-args! f entry 0 (slice args))
+    (for [i (range 0 40)]
+      (let [k (% (* (+ i 43) i) 79)]
+        (push! (mut answers) (cast u64 k))
+        (set! (mut args) 0 (cir/iconst! f k))
+        (cir/set-successor-args! f entry (cast u32 (+ i 1)) (slice args))))
+    (push! (mut answers) 77)
+    (free! (mut args))
+    (free! (mut values))
+    (free! (mut targets))
+    (cir/set-block! f join)
+    (cir/ret1! f x)
+    (cir/finish! f)
+    (check f (slice answers))
+    (free! (mut answers))))
+
+;;; The backedge swaps both explicit parameters in parallel and supplies
+;;; the next value of the variable inferred by sealed SSA.
+(defn swapping [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        head (cir/new-block! f)
+        out (cir/new-block! f)
+        a (cir/block-param! f head cop/T-I64)
+        b (cir/block-param! f head cop/T-I64)
+        x (cir/block-param! f out cop/T-I64)
+        y (cir/block-param! f out cop/T-I64)
+        counter (cir/new-var! f cop/T-I64)]
+    (cir/set-block! f entry)
+    (let [n (cir/arg! f cop/T-I64 false)]
+      (cir/def-var! f counter (cir/iconst! f 0))
+      (cir/br-args! f head [(cir/iconst! f 2) (cir/iconst! f 7)])
+      (cir/set-block! f head)
+      (let [i (cir/use-var! f counter)
+            more (cir/op2! f cop/OP-ICMP cop/T-I64 i n cir/P-SLT 0)]
+        (cir/def-var! f counter (cir/op2! f cop/OP-ADD cop/T-I64 i (cir/iconst! f 1) 0 0))
+        (cir/condbr-args! f more head [b a] out [a b])
+        (cir/set-block! f out)
+        (cir/ret1! f (cir/op2! f cop/OP-ADD cop/T-I64 (pair f x y) i 0 0))))
+    (cir/finish! f)
+    (when (!= (.param-count (cir/blk f head)) 3) (panic "lost an inferred parameter"))
+    (check f [(: 207 u64) 703 209 705 211 707])))
+
+;;; Rotate more parameters than there are registers. Each input has to
+;;; survive until the last move of the cycle, including across spills.
+(defn rotating [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        head (cir/new-block! f)
+        out (cir/new-block! f)
+        counter (cir/new-var! f cop/T-I64)
+        count 32
+        (mut initial) (ArrayList::new [u32] (malloc-allocator))
+        (mut next) (ArrayList::new [u32] (malloc-allocator))
+        (mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut answers) (ArrayList::new [u64] (malloc-allocator))]
+    (cir/set-block! f entry)
+    (for [k (range 0 count)]
+      (push! (mut initial) (cir/iconst! f (+ k 1)))
+      (push! (mut args) (cir/block-param! f head cop/T-I64))
+      (cir/block-param! f out cop/T-I64))
+    (for [k (range 0 count)] (push! (mut next) (get args (% (+ k 1) count))))
+    (let [n (cir/arg! f cop/T-I64 false)]
+      (cir/def-var! f counter (cir/iconst! f 0))
+      (cir/br-args! f head (slice initial))
+      (cir/set-block! f head)
+      (let [i (cir/use-var! f counter)
+            more (cir/op2! f cop/OP-ICMP cop/T-I64 i n cir/P-SLT 0)]
+        (cir/def-var! f counter (cir/op2! f cop/OP-ADD cop/T-I64 i (cir/iconst! f 1) 0 0))
+        (cir/condbr-args! f more head (slice next) out (slice args))))
+    (cir/set-block! f out)
+    (let [(mut sum) (cir/iconst! f 0)]
+      (for [k (range 0 count)]
+        (let [p (cir/block-param f out (cast u32 k))
+              term (cir/op2! f cop/OP-MUL cop/T-I64 p (cir/iconst! f (+ k 1)) 0 0)]
+          (set! sum (cir/op2! f cop/OP-ADD cop/T-I64 sum term 0 0))))
+      (cir/ret1! f sum))
+    (cir/finish! f)
+    (for [n (range 0 (+ count 2))]
+      (let [(mut sum) 0]
+        (for [k (range 0 count)]
+          (set! sum (+ sum (* (+ k 1) (+ 1 (% (+ k n) count))))))
+        (push! (mut answers) (cast u64 sum))))
+    (check f (slice answers))
+    (free! (mut answers))
+    (free! (mut initial))
+    (free! (mut next))
+    (free! (mut args))))
+
+;;; Removing a middle parameter drops precisely that column on both arms.
+;;; A variable supplied identically on both arms adds a temporary parameter
+;;; forwarded during sealing. Finishing or committing again is idempotent.
+(defn editing [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        join (cir/new-block! f)
+        x (cir/block-param! f join cop/T-I64)
+        unused (cir/block-param! f join cop/T-I64)
+        y (cir/block-param! f join cop/T-I64)
+        v (cir/new-var! f cop/T-I64)
+        (mut edits) (cir/edits-new)]
+    (when (!= (cir/block-param f join 2) y) (panic "parameter not visible while building"))
+    (cir/set-block! f entry)
+    (let [n (cir/arg! f cop/T-I64 false)
+          a (cir/iconst! f 3) b (cir/iconst! f 5) c (cir/iconst! f 8)
+          test (cir/op2! f cop/OP-ICMP cop/T-I64 n (cir/iconst! f 0) cir/P-EQ 0)]
+      (cir/def-var! f v n)
+      (cir/condbr-args! f test join [a b c] join [b c a])
+      (cir/set-block! f join)
+      (cir/ret1! f (cir/op2! f cop/OP-ADD cop/T-I64 (pair f x y) (cir/use-var! f v) 0 0))
+      (dump/cir f) ; the inferred argument is still pending
+      (cir/finish! f)
+      (cir/finish! f)
+      (cir/edit! (mut edits) f)
+      (cir/retire! f unused)
+      (cir/commit! (mut edits))
+      (cir/commit! (mut edits))
+      (cir/edits-free! (mut edits))
+      (when (or (!= (len (.params f)) 2) (!= (len (.edge-args f)) 4)
+                (!= (cir/block-param f join 1) y) (!= (.imm (cir/val f y)) 1)
+                (!= (cir/edge-arg f (cir/successor-edge f entry 0) 1) c)
+                (!= (cir/edge-arg f (cir/successor-edge f entry 1) 1) a))
+        (panic "incorrect signature after removing a parameter")))
+    (check f [(: 308 u64) 504 505])))
+
+;;; Copy forwarding can move a copy onto two unconditional incoming
+;;; edges. On a repeated conditional destination it must wait until the
+;;; chosen arm is known. The following argument stays live either way.
+(defn copying [(f (ptr cir/Func)) (split bool)] (-> void)
+  (let [entry (cir/new-block! f)
+        join (cir/new-block! f)
+        source (cir/block-param! f join cop/T-I64)
+        tag (cir/block-param! f join cop/T-I64)]
+    (cir/set-block! f entry)
+    (let [n (cir/arg! f cop/T-I64 false)
+          a (cir/alloca! f 8 8) b (cir/alloca! f 8 8) dst (cir/alloca! f 8 8)
+          one (cir/iconst! f 1) two (cir/iconst! f 2)
+          test (cir/op2! f cop/OP-ICMP cop/T-I64 n (cir/iconst! f 0) cir/P-EQ 0)]
+      (cir/store-mem! f a (cir/iconst! f 21) 0 8)
+      (cir/store-mem! f b (cir/iconst! f 42) 0 8)
+      (if split
+          (let [left (cir/new-block! f) right (cir/new-block! f)]
+            (cir/condbr! f test left right)
+            (cir/set-block! f left)
+            (cir/br-args! f join [a one])
+            (cir/set-block! f right)
+            (cir/br-args! f join [b two]))
+          (cir/condbr-args! f test join [a one] join [b two]))
+      (cir/set-block! f join)
+      (cir/op2! f cop/OP-MEMCPY cop/T-VOID dst source 8 0)
+      (cir/ret1! f (cir/op2! f cop/OP-ADD cop/T-I64 (cir/load-mem! f cop/T-I64 dst 0 8 false) tag 0 0)))
+    (cir/finish! f)
+    (copies/forward-copies! f)
+    (when (or (!= (cast i64 (cir/block-param-count f join)) (if split 1 2))
+              (!= (cir/block-param f join (if split (: 0 u32) (: 1 u32))) tag))
+      (panic "copy forwarding damaged a block signature"))
+    (check f [(: 22 u64) 44 44])))
+
+;;; The graph compiler expands one wide parameter to two machine words.
+;;; A floating-point argument after it must still arrive in the right slot.
+(defn mixed [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        join (cir/new-block! f)
+        wide (cir/block-param! f join cop/T-I128)
+        real (cir/block-param! f join cop/T-F64)]
+    (cir/set-block! f entry)
+    (let [n (cir/arg! f cop/T-I64 false)
+          a (cir/iconst! f 8) b (cir/iconst! f 9)
+          ab (cir/op2! f cop/OP-PAIR cop/T-I128 a b 0 0)
+          ba (cir/op2! f cop/OP-PAIR cop/T-I128 b a 0 0)
+          fa (cir/op1! f cop/OP-BITCAST cop/T-F64 a 0 0)
+          fb (cir/op1! f cop/OP-BITCAST cop/T-F64 b 0 0)
+          test (cir/op2! f cop/OP-ICMP cop/T-I64 n (cir/iconst! f 0) cir/P-EQ 0)]
+      (cir/condbr-args! f test join [ab fa] join [ba fb])
+      (cir/set-block! f join)
+      (let [lo (cir/op1! f cop/OP-LO cop/T-I64 wide 0 0)
+            hi (cir/op1! f cop/OP-HI cop/T-I64 wide 0 0)
+            bits (cir/op1! f cop/OP-BITCAST cop/T-I64 real 0 0)]
+        (cir/ret1! f (cir/op2! f cop/OP-ADD cop/T-I64 (pair f lo hi) bits 0 0))))
+    (cir/finish! f)
+    (native f [(: 817 u64) 917 917])))
+
+;;; Demand a definition across a long chain after all edges are known.
+;;; No forwarding parameters or recursive stack space are needed.
+(defn sealed-chain [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        v (cir/new-var! f cop/T-I64)
+        value (cir/iconst! f 42)]
+    (cir/set-block! f entry)
+    (cir/def-var! f v value)
+    (for [_ (range 0 4096)]
+      (let [b (cir/new-block! f)]
+        (cir/br! f b)
+        (cir/seal! f b)
+        (cir/set-block! f b)))
+    (let [x (cir/use-var! f v)]
+      (when (or (!= x value) (!= (len (.params f)) 0))
+        (panic "a sealed single-predecessor chain lost its definition"))
+      (cir/ret1! f x))
+    (cir/finish! f)))
+
+;;; Reading after sealing can encounter a closed cycle with no definition.
+;;; There is no entry edge from which a parameter could get a value.
+(defn unreachable-cycle [(f (ptr cir/Func))] (-> void)
+  (let [entry (cir/new-block! f)
+        a (cir/new-block! f)
+        b (cir/new-block! f)
+        v (cir/new-var! f cop/T-I64)]
+    (cir/set-block! f entry)
+    (cir/ret1! f (cir/iconst! f 42))
+    (cir/set-block! f a)
+    (cir/br! f b)
+    (cir/set-block! f b)
+    (cir/br! f a)
+    (cir/seal! f a)
+    (cir/seal! f b)
+    (let [x (cir/read-var! f v a) y (cir/read-var! f v b)]
+      (when (or (!= x y) (!= (cast i64 (.op (cir/val f x))) cop/OP-CONST) (!= (.imm (cir/val f x)) 0))
+        (panic "undefined variable in an unreachable cycle")))
+    (cir/finish! f)))
+
+;;; The optimizing IR has its own reference evaluator. Its incoming
+;;; arguments must also read the previous iteration's values together.
+(defn graph-loop [] (-> void)
+  (let [(mut g) (graph/create (malloc-allocator))
+        start (ir/start! (mut g))
+        n (ir/param! (mut g) ir/T-U64 0)
+        head (ir/loop! (mut g) 2)
+        a (ir/block-param! (mut g) ir/T-U64 head)
+        b (ir/block-param! (mut g) ir/T-U64 head)
+        i (ir/block-param! (mut g) ir/T-U64 head)
+        next (ir/add! (mut g) ir/T-U64 i (ir/const! (mut g) ir/T-U64 1))
+        branch (ir/if! (mut g) head (ir/ult! (mut g) i n))
+        back (ir/true! (mut g) branch)
+        out (ir/return! (mut g) (ir/false! (mut g) branch) 1)]
+    (graph/set-input! (mut g) head 0 start)
+    (graph/set-input! (mut g) head 1 back)
+    (graph/pass-arg! (mut g) head 0 0 (ir/const! (mut g) ir/T-U64 2))
+    (graph/pass-arg! (mut g) head 0 1 (ir/const! (mut g) ir/T-U64 7))
+    (graph/pass-arg! (mut g) head 0 2 (ir/const! (mut g) ir/T-U64 0))
+    (graph/pass-arg! (mut g) head 1 0 b)
+    (graph/pass-arg! (mut g) head 1 1 a)
+    (graph/pass-arg! (mut g) head 1 2 next)
+    (graph/set-input! (mut g) out 1 a)
+    (when (!= (ir/verify g) "") (panic "graph loop did not verify"))
+    (for [k (range 0 12)]
+      (match (ir/interpret g [(cast u64 k)] 200)
+        (Some [v] (when (!= v (if (= (% k 2) 0) (: 2 u64) (: 7 u64)))
+                    (panic "the graph evaluator clobbered a block argument")))
+        (None [] (panic "the graph loop did not terminate"))))
+    (graph/release! (mut g))))
+
+;;; Delete the middle row and column in the optimizer. Check the remaining
+;;; bindings in both directions, including renumbered use slots.
+(defn graph-edits [] (-> void)
+  (let [(mut g) (graph/create (malloc-allocator))]
+    (for [_ (range 0 2)]
+      (let [start (ir/start! (mut g))
+            a (ir/const! (mut g) ir/T-U64 2)
+            b (ir/const! (mut g) ir/T-U64 7)
+            extra (ir/add! (mut g) ir/T-U64 a b)
+            join (ir/region! (mut g) 3)
+            x (ir/block-param! (mut g) ir/T-U64 join)
+            unused (ir/block-param! (mut g) ir/T-U64 join)
+            y (ir/block-param! (mut g) ir/T-U64 join)]
+        (when (graph/valid-param? g x) (panic "missing arguments passed verification"))
+        (for [i (range 0 3)]
+          (graph/set-input! (mut g) join i start)
+          (graph/pass-arg! (mut g) join i 0 (if (= i 0) a b))
+          (graph/pass-arg! (mut g) join i 1 extra)
+          (graph/pass-arg! (mut g) join i 2 (if (= i 0) b a)))
+        (graph/remove-input! (mut g) join 1)
+        (when (or (!= (graph/use-count g extra) 2) (!= (graph/kill! (mut g) unused ir/PURE) 2)
+                  (!= (graph/arity g join) 2) (!= (graph/block-param-count g join) 2)
+                  (!= (graph/block-param g join 1) y) (!= (graph/param-index g y) 1)
+                  (!= (graph/arity g y) 1) (!= (graph/argument g y 0) b)
+                  (!= (graph/argument g y 1) a) (not (graph/valid-param? g y)))
+          (panic "deleting an edge or parameter damaged the signature"))
+        (let [e (graph/arg-use g join 1 1)]
+          (when (or (!= (graph/user g e) y) (!= (graph/slot g e) 2)
+                    (!= (graph/dependency g y (graph/slot g e)) a)
+                    (!= (graph/use-site g y (graph/slot g e)) start))
+            (panic "argument use is stale")))
+        (graph/replace-uses! (mut g) a b)
+        (when (or (!= (graph/edge-arg g join 1 1) b) (!= (graph/argument g x 0) b)
+                  (!= (graph/use-count g b) 4) (!= (graph/use-count g a) 0))
+          (panic "replacing uses missed an edge"))
+        (graph/set-argument! (mut g) x 0 (ir/const! (mut g) ir/T-F64 0))
+        (when (graph/valid-param? g x) (panic "wrong argument type passed verification")))
+      (graph/reset! (mut g)))
+    (graph/release! (mut g))))
+
+;;; Negative cases run in their own processes. The test runner checks the
+;;; diagnostic so that an unintentional bounds failure cannot pass the test.
+(defn malformed [(f (ptr cir/Func)) (which String)] (-> void)
+  (let [entry (cir/new-block! f)
+        join (cir/new-block! f)
+        x (cir/block-param! f join cop/T-I64)
+        a (cir/iconst! f 1)]
+    (cir/set-block! f entry)
+    (cond (= which "missing") (cir/br! f join)
+          (= which "extra") (cir/br-args! f join [a a])
+          (= which "type") (cir/br-args! f join [(cir/const! f cop/T-F64 0 0)])
+          (= which "value") (cir/br-args! f join [(cir/none)])
+          (= which "entry") (do (cir/block-param! f entry cop/T-I64) (do))
+          (= which "index") (do (cir/br! f join) (cir/set-successor-args! f entry 1 [a]))
+          (= which "target") (cir/br! f (cir/none))
+          (= which "sealed") (do (cir/seal! f join) (cir/br-args! f join [a]))
+          (= which "sealed-args") (do (cir/br-args! f join [a])
+                                       (cir/seal! f join)
+                                       (cir/set-successor-args! f entry 0 [a]))
+          (= which "late") (do (cir/read-var! f (cir/new-var! f cop/T-I64) join)
+                                (cir/block-param! f join cop/T-I64)
+                                (do))
+          :else (panic "unknown negative case"))
+    (cir/set-block! f join)
+    (cir/ret1! f x)
+    (cir/finish! f)
+    (panic "accepted malformed block arguments")))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [(mut storage) (cir/Func::new)
+        f (primitive/cast (ptr cir/Func) (mut storage))
+        saved (primitive/alloc-stack cir/Func)]
+    (when (> argc 1)
+      (cir/reset! f "malformed")
+      (malformed f (str/from-cstr (primitive/load (primitive/index argv 1)))))
+    (graph-loop)
+    (graph-edits)
+    (cir/reset! f "same-target")
+    (same-target f)
+    (dump/cir f)
+    (cir/copy-finished! saved f)
+    (cir/reset! f "switch")
+    (switched f)
+    (check saved [(: 512 u64) 1206 1207 1208])
+    (cir/func-free! saved)
+    (cir/reset! f "dense-switch")
+    (dense-switch f)
+    (cir/reset! f "rotate")
+    (rotating f)
+    (cir/reset! f "swap")
+    (swapping f)
+    (cir/reset! f "editing")
+    (editing f)
+    (cir/reset! f "copy-at-join")
+    (copying f false)
+    (cir/reset! f "copy-on-edges")
+    (copying f true)
+    (cir/reset! f "sealed-chain")
+    (sealed-chain f)
+    (cir/reset! f "unreachable-cycle")
+    (unreachable-cycle f)
+    (cir/reset! f "mixed")
+    (mixed f)
+    (cir/func-free! f)
+    (println "block arguments passed in the interpreter and native code")
+    0))

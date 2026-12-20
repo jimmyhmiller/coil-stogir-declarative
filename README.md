@@ -36,6 +36,22 @@ frame live if an address into it escaped, even for a call without arguments.
 Set `Asm.no-sibling-calls` to keep ordinary calls and disable conversion
 of tail recursion to loops. Explicit CIR tail calls retain their semantics.
 
+## Block arguments in CIR
+
+Each block declares typed parameters. A branch passes arguments to the
+destination in declaration order. The chosen edge binds all the parameters
+at once, so a loop can swap two values and two arms can reach the same
+block with different arguments.
+
+```text
+  CONDBR %v2, b1(%v3, %v4), b1(%v4, %v3)
+b1(%v5: i64, %v6: i64):
+```
+
+The [builder](native/README.md#building-blocks) can declare these parameters
+explicitly or infer them from variable definitions and uses. The
+[executable examples](tests/block-args.coil) cover both forms.
+
 ## Using Stogir with rustc
 
 [stogir-rustc](https://github.com/jimmyhmiller/stogir-rustc) is an experimental

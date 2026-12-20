@@ -32,7 +32,7 @@ def fails(cuts):
     said = run(cuts)
     return kind in said and (kind != "optimized round" or "quick round" not in said) and "the interpreter did not finish" not in said
 
-cuts = ["."] * len(re.findall(r"^  v\d+ = (?!PHI)", first.split("; f as CIR")[-1] if "; f as CIR" in first else first, re.M))
+cuts = ["."] * len(re.findall(r"^  (?:%v\d+ = |(?:BR|CONDBR|SWITCH) )", first.split("; f as CIR")[-1] if "; f as CIR" in first else first, re.M))
 if kind == "no end":
     cuts += ["."] * (2 * len(cuts))  # not all of it had been printed
 size = max(1, len(cuts) // 4)

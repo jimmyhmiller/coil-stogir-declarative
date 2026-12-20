@@ -129,7 +129,9 @@ record Value {
   flags: u8;
   aux: u8;
   nops: u32;
-  ntotal: u32;
+  # A terminator owns one edge per successor, in syntactic order.
+  edge-begin: u32;
+  edge-count: u32;
   opb: u32 = opb;
   imm: i64 = imm;
   imm2: i64 = imm2;
@@ -141,13 +143,15 @@ construct Value as make-value(op: i64, ty: i64, imm: i64, imm2: i64, opb: u32) i
 record Block {
   ibegin: u32;
   iend: u32;
-  phi-first: u32 = none();
-  phi-begin: u32;
-  phi-count: u32;
+  # An ordered slice of Func.params, including during construction.
+  param-begin: u32;
+  param-count: u32;
+  param-capacity: u32;
+  explicit-count: u32;
   term: u32 = none();
   pred-first: u32 = none();
   npred: u32;
-  # Until the block is sealed: the last of its PHIs still without operands.
+  # The last variable read in this open block that needs arguments.
   incomplete: u32 = none();
   sealed: bool;
   # Seldom reached, as whoever builds the function says (mark-cold!).
@@ -157,17 +161,21 @@ record Block {
 }
 construct Block as empty-block() inline;
 
+# One occurrence of a successor, even when another arm names the same
+# block. The target threads these edges through its predecessor list.
 record Edge {
   from: u32;
+  to: u32;
   next: u32;
+  arg-begin: u32;
+  arg-count: u32;
+  capacity: u32;
 }
 
-# A PHI created in an unsealed block, completed when the block is sealed, and
-# the block's one before it.
-record IncompletePhi {
+record PendingParam {
   next: u32;
   var: u32;
-  phi: u32;
+  param: u32;
 }
 
 record VarDef {
@@ -205,7 +213,9 @@ record Func {
   arg-sret: list[bool];
   arg-flags: list[u32];
   allocas: list[u32];
-  phis: list[u32];
+  params: list[u32];
+  edge-args: list[u32];
+  scratch-args: list[u32] snapshot fresh reset keep;
   case-values: list[u64];
   fwd: list[u32];
   bytes: list[u8];
@@ -247,7 +257,7 @@ record Func {
   def-slots: list[DefSlot] snapshot fresh reset keep;
   def-gen: u32 = typed[u32](1) snapshot fresh reset keep;
   def-count: i64 = 0 snapshot fresh reset keep;
-  incomplete: list[IncompletePhi] snapshot fresh;
+  incomplete: list[PendingParam] snapshot fresh;
   undef-i64: u32 = none();
   small-consts: list[u32] = repeat[u32](64, none()) reset fill none();
   scratch-uses: list[u32] snapshot fresh reset keep;
@@ -276,7 +286,7 @@ fn list-copy[T](xs: ref[list[T]]) -> list[T] = copy-list[T](read(xs));
 # next function: a client that keeps every function lowers each into one
 # reused Func, whose lists have long since grown to size, and keeps this
 # copy, instead of growing a fresh Func's twenty lists from nothing every
-# time. The copy has SRC's values, instructions, blocks and PHIs, and none
+# time. The copy has SRC's values, instructions, blocks and edge arguments, and none
 # of its SSA variables: after finish! no variable is read or written again,
 # and the definition table belongs to SRC's storage (it is sized for the
 # largest function SRC has held). A variable made in the copy is a new one.
@@ -444,7 +454,10 @@ fn cur-block(f: ref[Func]) -> u32 = f.cur;
 fn terminated?(f: ref[Func]) -> bool = ((f.cur == none()) or ((blk(f, f.cur)).term != none()));
 
 insert append-edge!(f: ref[Func], from: u32, to: u32) -> u32 inline {
-  column f.edges = make Edge { from = from; next = (blk(f, to)).pred-first; };
+  column f.edges = make Edge {
+    from = from; to = to; next = (blk(f, to)).pred-first;
+    arg-begin = typed[u32](0); arg-count = typed[u32](0); capacity = typed[u32](0);
+  };
 }
 scatter link-predecessor!(f: ref[Func], to: u32, edge: u32) inline {
   let target = blk(f, to);
@@ -452,6 +465,9 @@ scatter link-predecessor!(f: ref[Func], to: u32, edge: u32) inline {
   field target.npred = target.npred + typed[u32](1);
 }
 rewrite add-edge!(f: ref[Func], from: u32, to: u32) -> void {
+  apply panic("invalid branch target") when to >= block-count(f);
+  # A sealed block may already reuse a predecessor's definition directly.
+  apply panic("cannot add an edge to a sealed block") when (blk(f, to)).sealed;
   create edge = append-edge!(f, from, to);
   apply link-predecessor!(f, to, edge);
 }
@@ -480,10 +496,9 @@ rewrite inst!(f: ref[Func], op: i64, ty: i64, imm: i64, imm2: i64) -> u32 {
   result = v;
 }
 
-scatter set-counts!(f: ref[Func], v: u32, nops: u32, ntotal: u32) inline {
+scatter set-counts!(f: ref[Func], v: u32, nops: u32) inline {
   let x = val(f, v);
   field x.nops = nops;
-  field x.ntotal = ntotal;
 }
 # An instruction's operands are in place: what it does with frame addresses
 # follows from the meaning of its operation (cir.ops). Its result is one when
@@ -509,8 +524,8 @@ scatter note-dynamic-stack!(f: ref[Func], v: u32) inline {
   where as[i64]((val(f, v)).op) == OP-DYNALLOCA;
   field f.has-dynamic-alloca = true;
 }
-pipeline set-ops!(f: ref[Func], v: u32, nops: u32, ntotal: u32) inline {
-  run set-counts!(f, v, nops, ntotal);
+pipeline set-ops!(f: ref[Func], v: u32, nops: u32) inline {
+  run set-counts!(f, v, nops);
   run note-frame-flow!(f, v);
   run note-frame-escape!(f, v);
   run note-dynamic-stack!(f, v);
@@ -530,7 +545,7 @@ rewrite op1!(f: ref[Func], op: i64, ty: i64, a: u32, imm: i64, imm2: i64) -> u32
 rewrite op1-inst!(f: ref[Func], op: i64, ty: i64, a: u32, imm: i64, imm2: i64) -> u32 {
   create v = inst!(f, op, ty, imm, imm2);
   apply push-operand!(f, a, typed[u32](0));
-  apply set-ops!(f, v, typed[u32](1), typed[u32](1));
+  apply set-ops!(f, v, typed[u32](1));
   result = v;
 }
 
@@ -538,7 +553,7 @@ rewrite op2!(f: ref[Func], op: i64, ty: i64, a: u32, b: u32, imm: i64, imm2: i64
   create v = inst!(f, op, ty, imm, imm2);
   apply push-operand!(f, a, typed[u32](0));
   apply push-operand!(f, b, typed[u32](0));
-  apply set-ops!(f, v, typed[u32](2), typed[u32](2));
+  apply set-ops!(f, v, typed[u32](2));
   result = v;
 }
 
@@ -547,7 +562,7 @@ rewrite op3!(f: ref[Func], op: i64, ty: i64, a: u32, b: u32, c: u32, imm: i64, i
   apply push-operand!(f, a, typed[u32](0));
   apply push-operand!(f, b, typed[u32](0));
   apply push-operand!(f, c, typed[u32](0));
-  apply set-ops!(f, v, typed[u32](3), typed[u32](3));
+  apply set-ops!(f, v, typed[u32](3));
   result = v;
 }
 
@@ -580,45 +595,40 @@ rewrite addi!(f: ref[Func], p: u32, off: i64) -> u32 else p {
 }
 
 # Terminators.
-scatter terminate-block!(f: ref[Func], b: u32, v: u32) inline { field (blk(f, b)).term = v; }
-# Block b ends with v: its edges are v's distinct targets (the operands after
-# its values), in order.
-sweep link-targets!(f: ref[Func], b: u32, v: u32) inline {
-  rows {
-    let x = val(f, v);
-    from i in range(i64-of(x.nops), i64-of(x.ntotal));
-    let target = f.operands[i64-of(x.opb) + i];
-    where not(any j in range(i64-of(x.nops), i): f.operands[i64-of(x.opb) + j] == target);
-    yield = target;
-  }
-  apply = add-edge!(f, b, row);
+scatter terminate!(f: ref[Func], b: u32, v: u32) inline { field (blk(f, b)).term = v; }
+
+# Branch targets and arguments belong to edges. Only the selector (if
+# any) is an ordinary instruction operand.
+scatter begin-edges!(f: ref[Func], v: u32, count: u32) inline {
+  let x = val(f, v);
+  field x.edge-begin = u32-of(len(f.edges));
+  field x.edge-count = count;
 }
-pipeline terminate!(f: ref[Func], b: u32, v: u32) inline {
-  run terminate-block!(f, b, v);
-  run link-targets!(f, b, v);
-}
+
 rewrite br!(f: ref[Func], target: u32) -> void {
   let b = f.cur;
   create v = inst!(f, OP-BR, T-VOID, 0, 0);
-  apply push-operand!(f, target, typed[u32](0));
-  apply set-ops!(f, v, typed[u32](0), typed[u32](1));
+  apply begin-edges!(f, v, typed[u32](1));
+  apply add-edge!(f, b, target);
   apply terminate!(f, b, v);
 }
 
 rewrite condbr!(f: ref[Func], c: u32, t: u32, e: u32) -> void {
   let b = f.cur;
-  create v = inst!(f, OP-CONDBR, T-VOID, 0, 0);
-  apply push-operand!(f, c, typed[u32](0));
-  apply push-operand!(f, t, typed[u32](0));
-  apply push-operand!(f, e, typed[u32](0));
-  apply set-ops!(f, v, typed[u32](1), typed[u32](3));
+  create v = op1!(f, OP-CONDBR, T-VOID, c, 0, 0);
+  apply begin-edges!(f, v, typed[u32](2));
+  apply add-edge!(f, b, t);
+  apply add-edge!(f, b, e);
   apply terminate!(f, b, v);
 }
 
-# A switch on `x` (I64): `values[i]` goes to `targets[i]`, anything else to
-# `default`. Values must be distinct.
-insert append-switch-case!(f: ref[Func], value: u64, target: u32) -> void inline {
-  column f.case-values = value; column f.operands = target; column f.argflags = typed[u32](0);
+# Default first, then one edge per case in the order of the case values.
+insert append-case-value!(f: ref[Func], value: u64) -> void inline {
+  column f.case-values = value;
+}
+pipeline append-switch-case!(f: ref[Func], value: u64, target: u32) inline {
+  run append-case-value!(f, value);
+  run add-edge!(f, f.cur, target);
 }
 sweep append-switch-cases!(f: ref[Func], values: ref[list[u64]], targets: ref[list[u32]], n: i64) inline {
   rows { from i in range(0, n); yield = i; }
@@ -627,12 +637,63 @@ sweep append-switch-cases!(f: ref[Func], values: ref[list[u64]], targets: ref[li
 rewrite switch!(f: ref[Func], x: u32, default: u32, values: ref[list[u64]], targets: ref[list[u32]]) -> void {
   let b = f.cur;
   let n = len(read(values));
-  create v = inst!(f, OP-SWITCH, T-VOID, len(f.case-values), 0);
-  apply push-operand!(f, x, typed[u32](0));
-  apply push-operand!(f, default, typed[u32](0));
+  apply panic("each switch case needs a target") when n != len(read(targets));
+  create v = op1!(f, OP-SWITCH, T-VOID, x, len(f.case-values), 0);
+  apply begin-edges!(f, v, u32-of(n + 1));
+  apply add-edge!(f, b, default);
   apply append-switch-cases!(f, values, targets, n);
-  apply set-ops!(f, v, typed[u32](1), u32-of(n + 2));
   apply terminate!(f, b, v);
+}
+
+fn edge(f: ref[Func], e: u32) -> ref[Edge] = element(address(f, edges), i64-of(e));
+fn edge-arg(f: ref[Func], e: u32, i: u32) -> u32 = f.edge-args[i64-of((edge(f, e)).arg-begin + i)];
+fn block-param-count(f: ref[Func], b: u32) -> u32 = (blk(f, b)).param-count;
+fn block-param(f: ref[Func], b: u32, i: u32) -> u32 = f.params[i64-of((blk(f, b)).param-begin + i)];
+
+scatter set-arg-range!(f: ref[Func], e: u32, begin: u32, count: u32) inline {
+  let row = edge(f, e);
+  field row.arg-begin = begin;
+  field row.arg-count = count;
+  field row.capacity = count;
+}
+
+# The builder copies the slice, so the caller can reuse it immediately.
+insert append-arg!(f: ref[Func], value: u32) -> void inline { column f.edge-args = value; }
+rewrite pass-arg!(f: ref[Func], value: u32) -> void inline {
+  apply panic("invalid block argument") when value >= value-count(f);
+  apply note-escape!(f, value);
+  apply append-arg!(f, value);
+}
+sweep append-args!(f: ref[Func], args: span[u32]) inline {
+  rows { from x in args; yield = x; }
+  apply = pass-arg!(f, row);
+}
+rewrite set-successor-args!(f: ref[Func], b: u32, k: u32, args: span[u32]) -> void {
+  apply panic("invalid source block") when b >= block-count(f);
+  apply panic("invalid successor index") when k >= successor-count(f, b);
+  create e = successor-edge(f, b, k);
+  create target = blk(f, (edge(f, e)).to);
+  apply panic("cannot change arguments of a sealed block") when target.sealed;
+  apply set-arg-range!(f, e, u32-of(len(f.edge-args)), u32-of(len(args)));
+  apply append-args!(f, args);
+}
+pipeline br-args!(f: ref[Func], target: u32, args: span[u32]) {
+  run br!(f, target);
+  run set-successor-args!(f, f.cur, typed[u32](0), args);
+}
+pipeline condbr-args!(f: ref[Func], c: u32, t: u32, yes: span[u32], e: u32, no: span[u32]) {
+  run condbr!(f, c, t, e);
+  run set-successor-args!(f, f.cur, typed[u32](0), yes);
+  run set-successor-args!(f, f.cur, typed[u32](1), no);
+}
+sweep pass-switch-args!(f: ref[Func], args: span[span[u32]]) inline {
+  rows { from i in range(0, len(args)); yield = u32-of(i); }
+  apply = set-successor-args!(f, f.cur, row, args[i]);
+}
+rewrite switch-args!(f: ref[Func], x: u32, default: u32, values: ref[list[u64]], targets: ref[list[u32]], args: span[span[u32]]) -> void {
+  apply panic("expected arguments for the default and every switch case") when len(args) != len(read(values)) + 1;
+  apply switch!(f, x, default, values, targets);
+  apply pass-switch-args!(f, args);
 }
 
 sweep append-return-values!(f: ref[Func], vals: ref[list[u32]], n: i64) inline {
@@ -644,7 +705,7 @@ rewrite ret!(f: ref[Func], vals: ref[list[u32]]) -> void {
   let n = len(read(vals));
   create v = inst!(f, OP-RET, T-VOID, 0, 0);
   apply append-return-values!(f, vals, n);
-  apply set-ops!(f, v, u32-of(n), u32-of(n));
+  apply set-ops!(f, v, u32-of(n));
   apply terminate!(f, b, v);
 }
 
@@ -658,7 +719,7 @@ rewrite ret1!(f: ref[Func], x: u32) -> void {
   let b = f.cur;
   create v = inst!(f, OP-RET, T-VOID, 0, 0);
   apply push-operand!(f, x, typed[u32](0));
-  apply set-ops!(f, v, typed[u32](1), typed[u32](1));
+  apply set-ops!(f, v, typed[u32](1));
   apply terminate!(f, b, v);
 }
 
@@ -667,7 +728,7 @@ rewrite ret1-half!(f: ref[Func], x: u32) -> void {
   let b = f.cur;
   create v = inst!(f, OP-RET, T-VOID, 1, 0);
   apply push-operand!(f, x, typed[u32](0));
-  apply set-ops!(f, v, typed[u32](1), typed[u32](1));
+  apply set-ops!(f, v, typed[u32](1));
   apply terminate!(f, b, v);
 }
 
@@ -719,7 +780,7 @@ rewrite call!(f: ref[Func], target: u32, callee: u32, args: ref[list[u32]], flag
   apply push-operand!(f, callee, typed[u32](0)) when callee != none();
   apply append-call-arguments!(f, args, flags, n);
   create nops = u32-of(n) + if(callee == none(), typed[u32](0), typed[u32](1));
-  apply set-ops!(f, v, nops, nops);
+  apply set-ops!(f, v, nops);
   apply set-call-results!(f, v, nr);
   apply append-call-results!(f, v, rtypes, nr);
   apply terminate!(f, f.cur, v) when tail;
@@ -748,7 +809,7 @@ rewrite shimcall!(f: ref[Func], target: u32, args: ref[list[u32]], regs: ref[lis
   create v = inst!(f, OP-SHIMCALL, rty, if(target == none(), -1, i64-of(target)), as[i64](clobber));
   create n = len(read(args));
   apply append-call-arguments!(f, args, regs, n);
-  apply set-ops!(f, v, u32-of(n), u32-of(n));
+  apply set-ops!(f, v, u32-of(n));
   apply configure-shim!(f, v, ret-reg, len(bytes));
   apply append-code-bytes!(f, bytes);
   result = v;
@@ -815,17 +876,57 @@ pipeline def-var!(f: ref[Func], var: u32, v: u32) {
 
 fn lookup-def(f: ref[Func], var: u32, block: u32) -> u32 = let ld = f.last-def[i64-of(var)] in if(ld.block == block, ld.value, defs-get(f, def-key(var, block)));
 
-rewrite new-phi!(f: ref[Func], block: u32, ty: i64) -> u32 {
+# Declare explicit parameters before reading variables in a block. The
+# sealed SSA builder appends its own parameters after that public prefix.
+rewrite block-param!(f: ref[Func], block: u32, ty: i64) -> u32 {
+  apply panic("invalid block for parameter") when block >= block-count(f);
+  create bb = blk(f, block);
+  apply panic("entry arguments must be declared with arg!") when block == typed[u32](0);
+  apply panic("declare block parameters before reading variables") when bb.explicit-count != bb.param-count;
+  apply panic("invalid block parameter type") when ty <= T-VOID or ty > T-REF;
+  create p = append-param!(f, block, ty);
+  apply declare-param!(bb);
+  result = p;
+}
+scatter declare-param!(bb: ref[Block]) inline { field bb.explicit-count = bb.param-count; }
+
+# A signature and each incoming edge grow independently. Recursive SSA
+# reads can add more parameters while an earlier one is being filled.
+# Copy the entire old capacity because slots may be filled out of order.
+fn row-capacity(current: u32, needed: u32) -> u32 =
+  let twice = current * typed[u32](2) in if(twice > needed, twice, needed);
+
+scatter copy-row!(items: mut[list[u32]], old: u32, count: u32, begin: u32) inline {
+  from i in range(0, i64-of(count));
+  write items at i64-of(begin) + i = items[i64-of(old) + i];
+}
+rewrite grow-row!(items: mut[list[u32]], old: u32, count: u32, capacity: u32) -> u32 {
+  let begin = u32-of(len(items));
+  apply extend-zeroed!(borrow(items), i64-of(capacity));
+  apply copy-row!(borrow(items), old, count, begin);
+  result = begin;
+}
+scatter move-params!(bb: ref[Block], begin: u32, capacity: u32) inline {
+  field bb.param-begin = begin;
+  field bb.param-capacity = capacity;
+}
+rewrite reserve-param!(f: ref[Func], bb: ref[Block]) -> void {
+  require bb.param-count == bb.param-capacity;
+  let capacity = row-capacity(bb.param-capacity, bb.param-count + typed[u32](1));
+  create begin = grow-row!(borrow(f.params), bb.param-begin, bb.param-count, capacity);
+  apply move-params!(bb, begin, capacity);
+}
+rewrite append-param!(f: ref[Func], block: u32, ty: i64) -> u32 {
   let bb = blk(f, block);
-  create v = push-value!(f, OP-PHI, ty, 0, 0);
-  apply attach-phi!(f, bb, v, block);
+  create v = push-value!(f, OP-BLOCK-PARAM, ty, i64-of(bb.param-count), 0);
+  apply reserve-param!(f, bb);
+  apply attach-param!(f, bb, v, block);
   result = v;
 }
-scatter attach-phi!(f: ref[Func], bb: ref[Block], v: u32, block: u32) inline {
-  let x = val(f, v);
-  field x.block = block;
-  field x.next = bb.phi-first;
-  field bb.phi-first = v;
+scatter attach-param!(f: ref[Func], bb: ref[Block], v: u32, block: u32) inline {
+  field (val(f, v)).block = block;
+  write f.params at i64-of(bb.param-begin + bb.param-count) = v;
+  field bb.param-count = bb.param-count + typed[u32](1);
 }
 
 follow resolve(f: ref[Func], v0: u32) -> u32 {
@@ -839,61 +940,73 @@ rewrite undef!(f: ref[Func], ty: i64) -> u32 else create iconst!(f, 0) {
   result = v;
 }
 
-# A PHI is trivial precisely when its nonself resolved operands agree.
-# The agreement aggregate has no client accumulator or conflict state.
-consensus phi-agreement(f: ref[Func], phi: u32) -> u32 {
+# Every edge supplies a value at the same position. A variable can use
+# that value directly when all non-self arguments agree.
+consensus param-agreement(f: ref[Func], param: u32) -> u32 {
   initial = none();
   rows {
-    let x = val(f, phi);
-    from i in range(0, i64-of(x.nops));
-    let value = resolve(f, operand(f, x, u32-of(i)));
-    where value != phi;
+    let x = val(f, param);
+    chain e from (blk(f, x.block)).pred-first until none() next (edge(f, e)).next;
+    let value = resolve(f, edge-arg(f, e, u32-of(x.imm)));
+    where value != param;
     yield = value;
   }
 }
-scatter forward-phi!(f: ref[Func], phi: u32, replacement: u32) {
-  write f.fwd at i64-of(phi) = replacement;
+scatter forward-param!(f: ref[Func], param: u32, replacement: u32) {
+  write f.fwd at i64-of(param) = replacement;
 }
-rewrite try-remove-trivial-phi!(f: ref[Func], phi: u32) -> u32 else phi {
-  let agreement = phi-agreement(f, phi);
+rewrite simplify-param!(f: ref[Func], param: u32) -> u32 else param {
+  let agreement = param-agreement(f, param);
   require agreement.valid;
-  create replacement = if(agreement.value == none(), undef!(f, as[i64]((val(f, phi)).ty)), agreement.value);
-  apply forward-phi!(f, phi, replacement);
+  create replacement = if(agreement.value == none(), undef!(f, as[i64]((val(f, param)).ty)), agreement.value);
+  apply forward-param!(f, param, replacement);
   result = replacement;
 }
 
-# The value plane and predecessor plane form one reserved merge-input row.
-# Resolution may recursively build other PHIs; its reserved offsets stay valid.
-gather add-phi-operands!(f: ref[Func], var: u32, phi: u32) -> u32 {
-  data = f.operands;
-  zero = f.argflags;
-  count = (blk(f, (val(f, phi)).block)).npred;
-  configure = configure-phi-inputs!(f, phi, base, count, width);
-  rows {
-    chain e from (blk(f, (val(f, phi)).block)).pred-first until none() next f.edges[i64-of(e)].next;
-    yield = f.edges[i64-of(e)].from;
-  }
-  resolve = read-var!(f, var, row);
-  column = value;
-  column = row;
-  finish = try-remove-trivial-phi!(f, phi);
+scatter move-args!(row: ref[Edge], begin: u32, capacity: u32) inline {
+  field row.arg-begin = begin;
+  field row.capacity = capacity;
 }
-scatter configure-phi-inputs!(f: ref[Func], phi: u32, base: u32, count: u32, width: u32) inline {
-  let x = val(f, phi);
-  field x.opb = base;
-  field x.nops = count;
-  field x.ntotal = count * width;
+rewrite reserve-args!(f: ref[Func], e: u32, count: u32) -> void {
+  let row = edge(f, e);
+  require row.capacity < count;
+  let capacity = row-capacity(row.capacity, count);
+  create begin = grow-row!(borrow(f.edge-args), row.arg-begin, row.capacity, capacity);
+  apply move-args!(row, begin, capacity);
+}
+scatter bind-arg!(f: ref[Func], e: u32, i: u32, v: u32) inline {
+  let row = edge(f, e);
+  write f.edge-args at i64-of(row.arg-begin + i) = v;
+  field row.arg-count = row.arg-count + typed[u32](1);
+}
+rewrite pass-var!(f: ref[Func], var: u32, param: u32, e: u32) -> void {
+  create v = read-var!(f, var, (edge(f, e)).from);
+  create p = val(f, param);
+  apply reserve-args!(f, e, (blk(f, p.block)).param-count);
+  apply bind-arg!(f, e, u32-of(p.imm), v);
+}
+sweep pass-var-on-edges!(f: ref[Func], var: u32, param: u32) inline {
+  rows {
+    chain e from (blk(f, (val(f, param)).block)).pred-first until none() next (edge(f, e)).next;
+    yield = e;
+  }
+  apply = pass-var!(f, var, param, row);
+}
+rewrite complete-param!(f: ref[Func], var: u32, param: u32) -> u32 {
+  apply pass-var-on-edges!(f, var, param);
+  create v = simplify-param!(f, param);
+  result = v;
 }
 
 # Demand-driven SSA is specified by definition and predecessor constraints.
-# Open blocks defer merges; the solver publishes a cyclic merge before reading
-# its inputs. Sealing discharges all deferred merges for that block.
+# An open block declares parameters as variables are read. Sealing fills
+# the corresponding positions on all incoming edges, including backedges.
 sealed-ssa read-var!(f: ref[Func]) {
   recursive = read-var-recursive!;
   seal = seal!;
   use = use-var!;
   pending = f.incomplete;
-  pending-type = IncompletePhi;
+  pending-type = PendingParam;
   waiting = (blk(f, block)).incomplete;
   wait = note-incomplete!(f, block, entry);
   current = f.cur;
@@ -905,8 +1018,8 @@ sealed-ssa read-var!(f: ref[Func]) {
   predecessor-count = (blk(f, block)).npred;
   only-predecessor = f.edges[i64-of((blk(f, block)).pred-first)].from;
   publish = write-var!(f, var, block, value);
-  merge = new-phi!(f, block, ty);
-  complete = add-phi-operands!(f, var, phi);
+  merge = append-param!(f, block, ty);
+  complete = complete-param!(f, var, param);
   undefined = undef!(f, ty);
   close = seal-block!(f, block);
 }
@@ -918,8 +1031,6 @@ scatter seal-block!(f: ref[Func], block: u32) inline {
   field (blk(f, block)).sealed = true;
 }
 
-# Finish construction: seal every block, remove trivial PHIs to a fixpoint,
-# rewrite operands through forwards and lay out each block's PHIs.
 # Instructions with no effect besides their result.
 fn pure-op?(op: i64) -> bool = (((op >= OP-ADD) and (op <= OP-ASHR)) or ((op >= OP-ROTL) and (op <= OP-SELECT)) or ((op >= OP-ADDO) and (op <= OP-BITREV)) or ((op >= OP-FADD) and (op <= OP-COPY)) or (op == OP-PTRADD) or (op == OP-ADDI));
 
@@ -971,7 +1082,10 @@ prune drop-dead!(f: ref[Func]) {
     from k in range(0, i64-of(x.nops));
     yield = f.operands[i64-of(x.opb) + k];
   }
-  roots { from arg in f.args; yield = arg; }
+  roots {
+    from i in range(0, len(f.args) + len(f.edge-args));
+    yield = if(i < len(f.args), f.args[i], f.edge-args[i - len(f.args)]);
+  }
   operands {
     from k in range(0, i64-of(item.nops));
     yield = f.operands[i64-of(item.opb) + k];
@@ -1027,12 +1141,17 @@ tally snapshot-use-counts!(f: ref[Func]) inline {
   count = len(f.values);
   output = f.scratch-uses;
   rows {
-    from vi in range(0, len(f.values));
-    let x = val(f, u32-of(vi));
-    where f.fwd[vi] == none();
-    from k in range(0, i64-of(x.nops));
-    yield = f.operands[i64-of(x.opb) + k];
+    from i in range(0, len(f.values));
+    where f.fwd[i] == none();
+    from k in range(0, i64-of(f.values[i].nops));
+    yield = f.operands[i64-of(f.values[i].opb) + k];
   }
+}
+scatter count-edge-uses!(f: ref[Func]) inline {
+  from e in f.edges;
+  from k in range(0, i64-of(e.arg-count));
+  let i = i64-of(f.edge-args[i64-of(e.arg-begin) + k]);
+  write f.scratch-uses at i = f.scratch-uses[i] + typed[u32](1);
 }
 count-rewrites fuse-adjacent-snapshots!(f: ref[Func], uses: mut[list[u32]]) inline {
   rows {
@@ -1071,12 +1190,10 @@ scatter replace-snapshot-values!(f: ref[Func], first: u32, second: u32, op: i64,
   field replacement.op = as[u8](if(op == OP-MEMZERO, OP-MEMSETV, OP-MEMMOVEV));
   field replacement.opb = begin;
   field replacement.nops = typed[u32](3);
-  field replacement.ntotal = typed[u32](3);
   field replacement.imm = 0;
   field replacement.imm2 = 0;
   field dead.flags = dead.flags | typed[u8](8);
   field dead.nops = typed[u32](0);
-  field dead.ntotal = typed[u32](0);
 }
 scatter mark-fused-slot!(uses: mut[list[u32]], temporary: u32) inline {
   write uses at i64-of(temporary) = none();
@@ -1085,6 +1202,7 @@ scatter note-has-calls!(f: ref[Func]) inline { field f.has-calls = true; }
 rewrite fuse-snapshots!(f: ref[Func]) -> void {
   require len(f.allocas) > 0;
   apply snapshot-use-counts!(f);
+  apply count-edge-uses!(f);
   create removed = fuse-adjacent-snapshots!(f, borrow(f.scratch-uses));
   apply note-has-calls!(f) when removed > 0;
   apply compact-dead!(f) when removed > 0;
@@ -1095,14 +1213,16 @@ sweep seal-all-blocks!(f: ref[Func]) inline {
   rows { from b in range(0, len(f.blocks)); yield = u32-of(b); }
   apply = seal!(f, row);
 }
-saturate simplify-phis!(f: ref[Func]) inline {
+saturate simplify-params!(f: ref[Func]) inline {
   rows {
     from b in range(0, len(f.blocks));
-    chain p from (blk(f, u32-of(b))).phi-first until none() next (val(f, p)).next;
+    let bb = blk(f, u32-of(b));
+    from i in range(i64-of(bb.explicit-count), i64-of(bb.param-count));
+    let p = block-param(f, u32-of(b), u32-of(i));
     where f.fwd[i64-of(p)] == none();
     yield = p;
   }
-  apply = try-remove-trivial-phi!(f, row);
+  apply = simplify-param!(f, row);
   changed = result != row;
 }
 scatter rewrite-forwarded-operands!(f: ref[Func]) inline {
@@ -1114,34 +1234,110 @@ scatter rewrite-forwarded-operands!(f: ref[Func]) inline {
   where f.fwd[i64-of(old)] != none();
   write f.operands at at = resolve(f, old);
 }
-materialize layout-phis!(f: ref[Func]) inline {
-  target = f.phis;
+# First pack the surviving declarations. Each still has its old ordinal,
+# so the very same selection packs every incoming argument list.
+fn kept-param?(f: ref[Func], p: u32) -> bool = f.fwd[i64-of(p)] == none() and not(dead?(f, p));
+
+reduce retained-explicit(f: ref[Func], b: u32) -> u32 {
+  initial = typed[u32](0);
+  rows {
+    from i in range(0, i64-of((blk(f, b)).explicit-count));
+    where kept-param?(f, block-param(f, b, u32-of(i)));
+    yield = typed[u32](1);
+  }
+  step = acc + row;
+}
+materialize layout-params!(f: ref[Func]) inline {
+  target = f.scratch-args;
   groups { from b in range(0, len(f.blocks)); yield = u32-of(b); }
   rows {
-    chain p from (blk(f, group)).phi-first until none() next (val(f, p)).next;
-    where f.fwd[i64-of(p)] == none();
+    from i in range(0, i64-of(block-param-count(f, group)));
+    let p = block-param(f, group, u32-of(i));
+    where kept-param?(f, p);
     yield = p;
   }
-  order = reverse;
-  configure = configure-phi-range!(f, group, begin, count);
+  order = forward;
+  configure = configure-param-range!(f, group, begin, count);
 }
-scatter configure-phi-range!(f: ref[Func], group: u32, begin: u32, count: u32) inline {
+scatter configure-param-range!(f: ref[Func], group: u32, begin: u32, count: u32) inline {
   let block = blk(f, group);
-  field block.phi-begin = begin;
-  field block.phi-count = count;
+  field block.explicit-count = retained-explicit(f, group);
+  field block.param-begin = begin;
+  field block.param-count = count;
+  field block.param-capacity = count;
+}
+scatter publish-params!(f: ref[Func]) inline {
+  let old = f.params;
+  field f.params = f.scratch-args;
+  field f.scratch-args = old;
+}
+materialize layout-args!(f: ref[Func]) inline {
+  target = f.scratch-args;
+  groups { from e in range(0, len(f.edges)); yield = u32-of(e); }
+  rows {
+    let to = (edge(f, group)).to;
+    from k in range(0, i64-of((blk(f, to)).param-count));
+    let param = val(f, block-param(f, to, u32-of(k)));
+    yield = resolve(f, edge-arg(f, group, u32-of(param.imm)));
+  }
+  order = forward;
+  configure = set-arg-range!(f, group, begin, count);
+}
+scatter publish-args!(f: ref[Func]) inline {
+  let old = f.edge-args;
+  field f.edge-args = f.scratch-args;
+  field f.scratch-args = old;
+}
+scatter number-params!(f: ref[Func]) inline {
+  from b in range(0, len(f.blocks));
+  from i in range(0, i64-of(f.blocks[b].param-count));
+  field (val(f, block-param(f, u32-of(b), u32-of(i)))).imm = i;
+}
+pipeline pack-params!(f: ref[Func]) {
+  run layout-params!(f);
+  run publish-params!(f);
+  run layout-args!(f);
+  run publish-args!(f);
+  run number-params!(f);
+}
+# Validate even arguments that will disappear through forwarding.
+rewrite check-edge!(f: ref[Func], e: u32) -> void {
+  let row = edge(f, e);
+  let b = blk(f, row.to);
+  apply panic("wrong number of block arguments") when row.arg-count != b.param-count;
+}
+sweep check-edges!(f: ref[Func]) inline {
+  rows { from e in range(0, len(f.edges)); yield = u32-of(e); }
+  apply = check-edge!(f, row);
+}
+rewrite check-param!(f: ref[Func], e: u32, p: u32) -> void inline {
+  let x = val(f, p);
+  let v = edge-arg(f, e, u32-of(x.imm));
+  apply panic("block argument type mismatch") when (val(f, v)).ty != x.ty;
+}
+sweep check-arg-types!(f: ref[Func]) inline {
+  rows {
+    from e in range(0, len(f.edges));
+    let target = f.edges[e].to;
+    from i in range(0, i64-of(block-param-count(f, target)));
+    yield = block-param(f, target, u32-of(i));
+  }
+  apply = check-param!(f, u32-of(e), row);
 }
 pipeline finish!(f: ref[Func]) {
   run seal-all-blocks!(f);
-  run simplify-phis!(f);
+  run check-edges!(f);
+  run check-arg-types!(f);
+  run simplify-params!(f);
   run rewrite-forwarded-operands!(f);
+  run pack-params!(f);
   run drop-dead!(f);
-  run layout-phis!(f);
 }
 
 # ---- edits ----
 # What a transformation does to a function's instructions, said as edits and
 # applied at once by commit!: retire values (they leave with compaction: an
-# instruction, a PHI, an alloca), hoist values to the start of the entry block
+# instruction, a block parameter, an alloca), hoist values to the start of the entry block
 # (each where it was hoisted last, the latest first), and insert detached
 # values before an instruction. A retired value has no operands any more.
 fn dead?(f: ref[Func], v: u32) -> bool = ((val(f, v)).flags & typed[u8](8)) != typed[u8](0);
@@ -1150,7 +1346,6 @@ scatter retire!(f: ref[Func], v: u32) inline {
   let x = val(f, v);
   field x.flags = x.flags | typed[u8](8);
   field x.nops = typed[u32](0);
-  field x.ntotal = typed[u32](0);
 }
 
 # A value of two operands, placed nowhere yet.
@@ -1158,7 +1353,7 @@ rewrite detached2!(f: ref[Func], op: i64, ty: i64, a: u32, b: u32, imm: i64, imm
   create v = push-value!(f, op, ty, imm, imm2);
   apply push-operand!(f, a, typed[u32](0));
   apply push-operand!(f, b, typed[u32](0));
-  apply set-ops!(f, v, typed[u32](2), typed[u32](2));
+  apply set-ops!(f, v, typed[u32](2));
   result = v;
 }
 
@@ -1170,7 +1365,6 @@ record Edits {
   insertions: list[Insertion];
   placement: Placement = Placement-new() drop Placement-free!;
   out: list[u32];
-  kept: list[u32];
 }
 construct Edits as edits-new();
 release Edits as edits-free!(e);
@@ -1213,14 +1407,6 @@ rewrite place!(e: ref[Edits]) -> void {
   apply publish-layout!(e);
   apply clear-edits!(e);
 }
-compact compact-dead-phis!(e: ref[Edits]) {
-  input = e.f.phis; output = e.kept;
-  groups { from b in range(0, len(e.f.blocks)); yield = u32-of(b); }
-  begin = (blk(e.f, group)).phi-begin;
-  end = (blk(e.f, group)).phi-begin + (blk(e.f, group)).phi-count;
-  view = v; keep = not(dead?(e.f, v));
-  configure = configure-phi-range!(e.f, group, begin, end - begin);
-}
 retain drop-dead-allocas!(f: ref[Func]) {
   data = f.allocas;
   keep = not(dead?(f, v));
@@ -1235,23 +1421,21 @@ scatter edit!(e: ref[Edits], f: ref[Func]) inline { field e.f = f; }
 # consumes those edits), then compact away whatever is retired.
 pipeline commit!(e: ref[Edits]) {
   run place!(e);
-  run compact-dead-phis!(e);
+  run pack-params!(e.f);
   run compact-dead!(e.f);
   run drop-dead-allocas!(e.f);
 }
 
 # ---- control flow ----
 fn successor-count(f: ref[Func], b: u32) -> u32 =
-  let term = (blk(f, b)).term in if(term == none(), typed[u32](0), let x = val(f, term) in x.ntotal - x.nops);
+  let term = (blk(f, b)).term in if(term == none(), typed[u32](0), (val(f, term)).edge-count);
 
-fn successor(f: ref[Func], b: u32, i: u32) -> u32 = let x = val(f, (blk(f, b)).term) in operand(f, x, x.nops + i);
+fn successor-edge(f: ref[Func], b: u32, i: u32) -> u32 = (val(f, (blk(f, b)).term)).edge-begin + i;
+fn successor(f: ref[Func], b: u32, i: u32) -> u32 = (edge(f, successor-edge(f, b, i))).to;
 
 # Whether block b ends in an unconditional branch to `target`.
 fn branches-to?(f: ref[Func], b: u32, target: u32) -> bool =
   let term = (blk(f, b)).term in term != none() and as[i64]((val(f, term)).op) == OP-BR and successor(f, b, typed[u32](0)) == target;
-
-# The i-th of the function's users: its instructions, then its PHIs.
-fn user-at(f: ref[Func], i: i64) -> u32 = if(i < len(f.insts), f.insts[i], f.phis[i - len(f.insts)]);
 
 # ---- values usable anywhere ----
 # Allocas and arguments are no instruction: they are usable anywhere.

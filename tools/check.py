@@ -29,6 +29,8 @@ COIL and run:
   - variadic, results, passing: calls, several results, arguments;
   - cir-interp, direct: CIR's reference interpreter (made from cir.ops), and
     hand-built functions compiled straight from CIR;
+  - block-args: repeated destinations, parallel moves, SSA and edits,
+    interpreted and compiled directly and through O2 and O3;
   - optimized: hand-built functions through the optimizer (level 2), each run
     and, on AArch64, its code checked for what the optimizer must leave out;
   - memory: ordering across barriers and temporary records selected by a branch;
@@ -56,6 +58,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -72,11 +75,36 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "direct", "optimized", "kept", "loaded", "memory", "products", "narrow", "far", "scale"]
+SINGLES = ["rules", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
     raise SystemExit(f"native-backend: FAIL — {message}")
+
+
+def check_block_arguments(exe: Path, output: str, work: Path) -> None:
+    # The same two values in opposite orders on distinct arms. Ignore
+    # numbering and the dump's inline constant annotations.
+    text = re.sub(r"\[CONST [^\]]+\]", "", output)
+    if not re.search(r"CONDBR %v\d+, b1\((%v\d+), (%v\d+)\), b1\(\2, \1\)\n"
+                     r"b1\(%v\d+: i64, %v\d+: i64\):", text):
+        fail(f"the CIR dump lost a branch argument or a typed parameter:\n{output}")
+    for case, expected in (
+        ("missing", "wrong number of block arguments"),
+        ("extra", "wrong number of block arguments"),
+        ("type", "block argument type mismatch"),
+        ("value", "invalid block argument"),
+        ("entry", "entry arguments must be declared with arg!"),
+        ("index", "invalid successor index"),
+        ("target", "invalid branch target"),
+        ("sealed", "cannot add an edge to a sealed block"),
+        ("sealed-args", "cannot change arguments of a sealed block"),
+        ("late", "declare block parameters before reading variables"),
+    ):
+        result = subprocess.run([exe, case], cwd=work, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, timeout=10)
+        if result.returncode == 0 or expected not in result.stdout:
+            fail(f"invalid block argument case {case}: expected {expected!r}, got:\n{result.stdout}")
 
 
 def check_split() -> None:
@@ -261,6 +289,8 @@ def main() -> int:
         exe = build(name)
         out = run([exe], name)
         print(f"ok   {name}: {out.strip().splitlines()[-1] if out.strip() else ''}")
+        if name == "block-args":
+            check_block_arguments(exe, out, work)
         if name == "optimized":
             report = run([exe], "optimized timing", {"DECLARATIVE_TIMES": "1", "DECLARATIVE_THREADS": "2"})
             for step in ("optimized: 2 functions", ".simplify.run ", ".alloc.run ", ".emit.run "):

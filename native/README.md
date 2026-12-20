@@ -8,10 +8,10 @@ so there is one implementation for both uses and nothing generated.
   definition-table generations, function reuse, debug positions, snapshots,
   control-flow helpers, and CIR's edits: `retire!`, `hoist!`, `insert-before!`,
   `detached2!`, `make-anywhere!`, and `commit!`, which places what is pending
-  and compacts away retired instructions, PHIs and allocas.
+  and compacts away retired instructions, block parameters and allocas.
 - `cir-copies.pass`: aggregate copy forwarding: facts about where addresses
   point and what touches them, the two rewrites they allow, sinking copies out
-  of PHIs, argument summaries, and module forwarding phases.
+  of block parameters, argument summaries, and module forwarding phases.
 - `asm.pass`: sections, relocations, symbols and their stable chunked storage.
   The symbol lock still protects insertion after `share!`; readers' symbol
   addresses remain stable as later chunks are added.
@@ -20,6 +20,56 @@ so there is one implementation for both uses and nothing generated.
   encoding declaration and accept unaligned offsets. Native and LLVM builds
   use a width-specific memory operation with alignment 1; the portable wasm
   backend uses byte operations selected at expansion, without a runtime branch.
+
+## Building blocks
+
+`cir/block-param!` declares a typed parameter of a non-entry block and
+returns its value ID. Function arguments still use `cir/arg!`. The example
+below returns either `a - b` or `b - a` depending on the condition. Both
+arms enter the same block.
+
+```clojure
+(let [entry (cir/new-block! f)
+      join (cir/new-block! f)
+      x (cir/block-param! f join cop/T-I64)
+      y (cir/block-param! f join cop/T-I64)]
+  (cir/set-block! f entry)
+  (let [condition (cir/arg! f cop/T-I64 false)
+        a (cir/arg! f cop/T-I64 false)
+        b (cir/arg! f cop/T-I64 false)]
+    (cir/condbr-args! f condition join [a b] join [b a]))
+  (cir/set-block! f join)
+  (cir/ret1! f (cir/op2! f cop/OP-SUB cop/T-I64 x y 0 0))
+  (cir/finish! f))
+```
+
+- `br-args!` takes a destination and a slice of values. `condbr-args!`
+  takes the condition and two destination/slice pairs. `switch-args!`
+  takes the usual selector, default, case values and targets, followed by
+  a slice of argument lists. The default comes first, then one list per
+  case in the order supplied.
+- `br!`, `condbr!` and `switch!` start with empty argument lists.
+  `set-successor-args!` sets one list by source block and zero-based
+  successor index before sealing. All these builders copy the values.
+- Explicit parameters come first. Declare them before reading variables
+  in the block. The sealed SSA builder appends parameters on demand for
+  `use-var!` and fills those positions from `def-var!` on every incoming
+  edge. A caller supplies only the explicit arguments. Seal a block once
+  all incoming edges and their explicit arguments are known, or let
+  `finish!` seal it. Sealing fixes the incoming edges and arguments.
+- `finish!` checks the number and types of arguments on each edge. When
+  an inferred parameter simplifies to a single value, its position also
+  disappears from every incoming edge. Retiring a parameter and calling
+  `commit!` removes the same column while preserving declaration order.
+
+Use `block-param-count` and `block-param` to read the signature. Use
+`successor-edge` and `edge-arg` to read a specific branch arm. All indices
+start at zero. A terminator's ordinary operands include its selector, if
+any. Targets and their arguments live on the edges. See
+[the block argument tests](../tests/block-args.coil) for loops, switches
+and edits.
+
+## Library declarations
 
 Library mode in `.pass` has explicit function parameters instead of an implicit
 graph state. `record` declares storage. List fields default to empty owned
@@ -75,7 +125,7 @@ The declarations already used by the native sources are:
 - `epoch-map`: key/value storage, a hash equation, initial capacity and load
   policy. The language derives probing, growth, rehashing and epoch-wrap clearing.
 - `consensus`: agreement over a pure row query, with an explicit empty identity.
-  Trivial-PHI removal uses this aggregate and a typed guarded rewrite.
+  The SSA builder uses it to eliminate redundant block parameters.
 - `predicate` and `rewrite`: named bindings, requirements, derived row views and
   path queries. All constraints precede effects. Typed rewrites specify a rejection value and result; `create`
   bindings execute only after constraints succeed. `resource` binds mutable

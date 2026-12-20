@@ -5,10 +5,11 @@
 ;;; `addresses` is for whoever runs the graph without linking it: the address
 ;;; of each symbol a node names by number.
 ;;;
-;;; A node is a positive i32; 0 is "no node". An edge is an input slot: edge e of
-;;; user U refers to definition D. The uses of D are a doubly linked list threaded
-;;; through its edges, so writing or clearing an input costs the same few stores
-;;; whether or not anything reads the uses afterwards.
+;;; A node is a positive i32. Zero means no node. A use identifies the
+;;; definition read by an ordinary input or a control edge argument. The
+;;; uses of each definition form a doubly linked list, so replacing any
+;;; one of them is constant time. Each control edge carries its own row of
+;;; arguments, indexed by the destination block's parameter declarations.
 (module native-backend.rt.graph)
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :use [Allocator malloc-allocator])
@@ -27,7 +28,7 @@
 (const ROLE-IF 5)
 (const ROLE-TRUE 6)
 (const ROLE-FALSE 7)
-(const ROLE-PHI 8)
+(const ROLE-BLOCK-PARAM 8)
 (const ROLE-PARAM 9)
 (const ROLE-CONST 10)
 (const ROLE-CALL 11)
@@ -101,6 +102,12 @@
   (let [low (address-past l at)]
     (and (< low (len (.addresses l))) (< (get (.addresses l) low) end))))
 
+;;; A join declares an ordered signature. Row zero in `bindings` holds
+;;; its parameter nodes. Each following row holds the use IDs of the
+;;; arguments passed on one control edge, in the same order. Growing the
+;;; signature moves only those IDs. Def-use chains stay valid.
+(defstruct BlockSignature [(head i32) (base i64) (width i64) (stride i64)])
+
 ;;; The lists over nodes and over edges are longer than the graph: `count`
 ;;; nodes and `edge-count` edges are in use, and the rest is room to grow into,
 ;;; so that making a node is a few stores.
@@ -114,6 +121,12 @@
    (n-in (ArrayList i32))
    (edges (ArrayList i32))
    (edge-user (ArrayList i32))
+   (use-slot (ArrayList i32))
+   ; Per node: 0 for an ordinary node, 1 + signature ID for its owner,
+   ; or -1 - parameter index for a block parameter.
+   (block-index (ArrayList i32))
+   (block-signatures (ArrayList BlockSignature))
+   (bindings (ArrayList i32))
    (use-next (ArrayList i32))
    (use-prev (ArrayList i32))
    (use-head (ArrayList i32))
@@ -187,6 +200,10 @@
                   :n-in (ArrayList::new [i32] a)
                   :edges (ArrayList::new [i32] a)
                   :edge-user (ArrayList::new [i32] a)
+                  :use-slot (ArrayList::new [i32] a)
+                  :block-index (ArrayList::new [i32] a)
+                  :block-signatures (ArrayList::new [BlockSignature] a)
+                  :bindings (ArrayList::new [i32] a)
                   :use-next (ArrayList::new [i32] a)
                   :use-prev (ArrayList::new [i32] a)
                   :use-head (ArrayList::new [i32] a)
@@ -242,6 +259,7 @@
         (extend-zeroed! (mut (.payload g)) (- n have))
         (extend-zeroed! (mut (.first-in g)) (- n have))
         (extend-zeroed! (mut (.n-in g)) (- n have))
+        (extend-zeroed! (mut (.block-index g)) (- n have))
         (extend-zeroed! (mut (.use-head g)) (- n have))
         (extend-zeroed! (mut (.use-count g)) (- n have))
         (extend-zeroed! (mut (.filed g)) (- n have))))))
@@ -253,6 +271,7 @@
       (let [n (if (< edges (* have 2)) (* have 2) (if (< edges 64) 64 edges))]
         (extend-zeroed! (mut (.edges g)) (- n have))
         (extend-zeroed! (mut (.edge-user g)) (- n have))
+        (extend-zeroed! (mut (.use-slot g)) (- n have))
         (extend-zeroed! (mut (.use-next g)) (- n have))
         (extend-zeroed! (mut (.use-prev g)) (- n have))))))
 
@@ -264,6 +283,10 @@
   (free! (mut (.n-in g)))
   (free! (mut (.edges g)))
   (free! (mut (.edge-user g)))
+  (free! (mut (.use-slot g)))
+  (free! (mut (.block-index g)))
+  (free! (mut (.block-signatures g)))
+  (free! (mut (.bindings g)))
   (free! (mut (.use-next g)))
   (free! (mut (.use-prev g)))
   (free! (mut (.use-head g)))
@@ -306,6 +329,8 @@
       (clear! (mut (.table g)))
       (extend-zeroed! (mut (.table g)) n)))
   (set! (.interned g) 0)
+  (clear! (mut (.block-signatures g)))
+  (clear! (mut (.bindings g)))
   (set! (.start g) 0)
   (clear! (mut (.addresses g)))
   (clear! (mut (.signature g)))
@@ -359,6 +384,7 @@
   (cast i64 (get (.n-in g) (cast i64 n))))
 
 (defn input :inline (Always) [(g Graph) (n i32) (i i64)] (-> i32)
+  (when (and (> i 0) (block-param? g n)) (panic "a block parameter only has an owner"))
   (get (.edges g) (+ (cast i64 (get (.first-in g) (cast i64 n))) i)))
 
 (defn use-count :inline (Always) [(g Graph) (n i32)] (-> i64)
@@ -370,7 +396,7 @@
   (= (get (.ops g) (cast i64 n)) 0))
 
 ;;; The first edge that uses `n`, or -1. Walk with `next-use`; `user` and
-;;; `slot` say whose input an edge is.
+;;; `slot` identify the dependency that the use supplies.
 (defn first-use :inline (Always) [(g Graph) (n i32)] (-> i32)
   (get (.use-head g) (cast i64 n)))
 
@@ -380,8 +406,69 @@
 (defn user :inline (Always) [(g Graph) (e i32)] (-> i32)
   (get (.edge-user g) (cast i64 e)))
 
+;;; The position in the user's dependency walk. An argument is used
+;;; by its receiving parameter, after that parameter's ownership link.
 (defn slot :inline (Always) [(g Graph) (e i32)] (-> i64)
-  (- (cast i64 e) (cast i64 (get (.first-in g) (cast i64 (get (.edge-user g) (cast i64 e)))))))
+  (cast i64 (get (.use-slot g) (cast i64 e))))
+
+(defn block-index :inline (Always) [(g Graph) (n i32)] (-> i64)
+  (cast i64 (get (.block-index g) (cast i64 n))))
+
+(defn block-param? :inline (Always) [(g Graph) (n i32)] (-> bool)
+  (< (block-index g n) 0))
+
+(defn param-index :inline (Always) [(g Graph) (p i32)] (-> i64)
+  (- -1 (block-index g p)))
+
+(defn block-signature :inline (Always) [(g Graph) (head i32)] (-> BlockSignature)
+  (get (.block-signatures g) (- (block-index g head) 1)))
+
+(defn block-param-count [(g Graph) (head i32)] (-> i64)
+  (if (> (block-index g head) 0) (.width (block-signature g head)) 0))
+
+(defn block-param [(g Graph) (head i32) (k i64)] (-> i32)
+  (get (.bindings g) (+ (.base (block-signature g head)) k)))
+
+(defn binding-at :inline (Always) [(s BlockSignature) (way i64) (k i64)] (-> i64)
+  (+ (.base s) (* (+ way 1) (.stride s)) k))
+
+(defn arg-use :inline (Always) [(g Graph) (head i32) (way i64) (k i64)] (-> i32)
+  (get (.bindings g) (binding-at (block-signature g head) way k)))
+
+(defn edge-arg [(g Graph) (head i32) (way i64) (k i64)] (-> i32)
+  (get (.edges g) (cast i64 (arg-use g head way k))))
+
+(defn argument [(g Graph) (p i32) (way i64)] (-> i32)
+  (when (or (not (block-param? g p)) (< way 0) (>= way (argument-count g p))) (panic "invalid block argument read"))
+  (edge-arg g (input g p 0) way (param-index g p)))
+
+(defn argument-count [(g Graph) (p i32)] (-> i64)
+  (arity g (input g p 0)))
+
+(defn valid-param? [(g Graph) (p i32)] (-> bool)
+  (let [head (input g p 0)
+        k (param-index g p)
+        (mut valid) (and (>= k 0) (< k (block-param-count g head)) (= (block-param g head k) p))]
+    (when valid
+      (for [way (range 0 (arity g head))]
+        (let [a (edge-arg g head way k)]
+          (when (or (= a 0) (dead? g a) (!= (ty g a) (ty g p))) (set! valid false)))))
+    valid))
+
+;;; Generic dataflow walks visit a parameter's owner and the arguments
+;;; reaching it. Its only node input is the owner, regardless of fan-in.
+(defn dependency-count [(g Graph) (n i32)] (-> i64)
+  (if (block-param? g n) (+ 1 (arity g (input g n 0))) (arity g n)))
+
+(defn dependency [(g Graph) (n i32) (i i64)] (-> i32)
+  (if (and (> i 0) (block-param? g n)) (argument g n (- i 1)) (input g n i)))
+
+;;; The place where a dependency is consumed. An argument must be live
+;;; at the end of the incoming control edge, before entering the block.
+(defn use-site :inline (Always) [(g Graph) (user i32) (slot i64)] (-> i32)
+  (if (and (> slot 0) (block-param? g user))
+      (input g (input g user 0) (- slot 1))
+      user))
 
 ;;; `n` reads something else than it did.
 (defn changed! :inline (Always) [(g (mut Graph)) (n i32)] (-> void)
@@ -433,12 +520,14 @@
     (set! (mut (.payload g)) n data)
     (set! (mut (.first-in g)) n (cast i32 first))
     (set! (mut (.n-in g)) n (cast i32 count))
+    (set! (mut (.block-index g)) n 0)
     (set! (mut (.use-head g)) n -1)
     (set! (mut (.use-count g)) n 0)
     (set! (mut (.filed g)) n false)
     (for [k (range first (+ first count))]
       (set! (mut (.edges g)) k 0)
       (set! (mut (.edge-user g)) k (cast i32 n))
+      (set! (mut (.use-slot g)) k (cast i32 (- k first)))
       (set! (mut (.use-next g)) k -1)
       (set! (mut (.use-prev g)) k -1))
     (set! (.count g) (+ n 1))
@@ -451,14 +540,131 @@
     (cast i32 n)))
 
 (defn set-input! [(g (mut Graph)) (n i32) (i i64) (d i32)] (-> void)
+  (when (block-param? g n) (panic "a block parameter cannot change owner"))
   (when (or (<= n 0) (< i 0) (>= i (arity g n))) (panic "an input is set that no node has"))
   (let [e (+ (cast i64 (get (.first-in g) (cast i64 n))) i)]
     (unlink! (mut g) e)
     (link! (mut g) e d)
     (changed! (mut g) n)))
 
+(defn reserve-block-signature! [(g (mut Graph)) (head i32) (needed i64)] (-> BlockSignature)
+  (let [idx (block-index g head)
+        old (if (= idx 0) (BlockSignature :head head :base 0 :width 0 :stride 0) (block-signature g head))]
+    (if (<= needed (.stride old))
+        old
+        (let [stride (if (> (* 2 (.stride old)) needed) (* 2 (.stride old)) needed)
+              rows (+ 1 (arity g head))
+              base (len (.bindings g))
+              s (BlockSignature :head head :base base :width (.width old) :stride stride)]
+          (extend-zeroed! (mut (.bindings g)) (* rows stride))
+          (when (> (.width old) 0)
+            (for [row (range 0 rows)]
+              (for [k (range 0 (.width old))]
+                (set! (mut (.bindings g)) (+ base (* row stride) k)
+                      (get (.bindings g) (+ (.base old) (* row (.stride old)) k))))))
+          (if (= idx 0)
+              (do (push! (mut (.block-signatures g)) s)
+                  (set! (mut (.block-index g)) (cast i64 head) (cast i32 (len (.block-signatures g)))))
+              (set! (mut (.block-signatures g)) (- idx 1) s))
+          s))))
+
+(defn set-width! [(g (mut Graph)) (s BlockSignature) (width i64)] (-> void)
+  (set! (mut (.block-signatures g)) (- (block-index g (.head s)) 1)
+        (BlockSignature :head (.head s) :base (.base s) :width width :stride (.stride s))))
+
+(defn name-param! [(g (mut Graph)) (s BlockSignature) (k i64) (p i32)] (-> void)
+  (set! (mut (.bindings g)) (+ (.base s) k) p)
+  (set! (mut (.block-index g)) (cast i64 p) (cast i32 (- -1 k))))
+
+;;; Declare a parameter and give every control edge a fresh argument
+;;; position. Values may be filled in later, including on loop backedges.
+(defn attach-param! [(g (mut Graph)) (p i32)] (-> void)
+  (let [head (input g p 0)
+        k (block-param-count g head)
+        s (reserve-block-signature! (mut g) head (+ k 1))
+        ways (arity g head)
+        first (.edge-count g)]
+    (name-param! (mut g) s k p)
+    (set-width! (mut g) s (+ k 1))
+    (when (< (len (.edges g)) (+ first ways)) (edge-room! (mut g) (+ first ways)))
+    (for [way (range 0 ways)]
+      (let [e (+ first way)]
+        (set! (mut (.bindings g)) (binding-at s way k) (cast i32 e))
+        (set! (mut (.edges g)) e 0)
+        (set! (mut (.edge-user g)) e p)
+        (set! (mut (.use-slot g)) e (cast i32 (+ 1 way)))
+        (set! (mut (.use-next g)) e -1)
+        (set! (mut (.use-prev g)) e -1)))
+    (set! (.edge-count g) (+ first ways))))
+
+(defn pass-arg! [(g (mut Graph)) (head i32) (way i64) (k i64) (value i32)] (-> void)
+  (when (or (< k 0) (>= k (block-param-count g head)) (< way 0) (>= way (arity g head)))
+    (panic "invalid block argument position"))
+  (let [e (cast i64 (arg-use g head way k))]
+    (unlink! (mut g) e)
+    (link! (mut g) e value)
+    (changed! (mut g) (get (.edge-user g) e))))
+
+(defn set-argument! [(g (mut Graph)) (p i32) (way i64) (value i32)] (-> void)
+  (pass-arg! (mut g) (input g p 0) way (param-index g p) value))
+
+(defn set-dependency! [(g (mut Graph)) (n i32) (i i64) (d i32)] (-> void)
+  (if (and (> i 0) (block-param? g n))
+      (set-argument! (mut g) n (- i 1) d)
+      (set-input! (mut g) n i d)))
+
+;;; Retire a parameter and its column together. Parameter nodes are the
+;;; stable identities in the optimizer. Move the last column into the hole.
+(defn detach-param! [(g (mut Graph)) (p i32)] (-> void)
+  (let [head (input g p 0)
+        s (block-signature g head)
+        k (param-index g p)
+        last (- (.width s) 1)]
+    (for [way (range 0 (arity g head))]
+      (let [at (binding-at s way k)]
+        (unlink! (mut g) (cast i64 (get (.bindings g) at)))
+        (when (!= k last)
+          (set! (mut (.bindings g)) at (get (.bindings g) (binding-at s way last))))))
+    (when (!= k last) (name-param! (mut g) s k (block-param g head last)))
+    (set-width! (mut g) s last)
+    (set! (mut (.block-index g)) (cast i64 p) 0)))
+
+;;; A control edge leaves the graph with all its arguments. Order matters
+;;; for the distinction between a loop's entry and its backedges.
+(defn remove-arguments! [(g (mut Graph)) (head i32) (way i64)] (-> void)
+  (let [s (block-signature g head)]
+    (for [k (range 0 (.width s))]
+      (unlink! (mut g) (cast i64 (arg-use g head way k)))
+      (changed! (mut g) (block-param g head k)))
+    (for [j (range (+ way 1) (arity g head))]
+      (for [k (range 0 (.width s))]
+        (let [e (arg-use g head j k)]
+          (set! (mut (.bindings g)) (binding-at s (- j 1) k) e)
+          (set! (mut (.use-slot g)) (cast i64 e) (cast i32 j)))))))
+
+;;; Read-only graphs retained for inlining have no reverse use lists.
+;;; Pack their signatures and edge arguments with the same renumbering
+;;; as their ordinary inputs, leaving no unused capacity.
+(defn keep-blocks! [(g (mut Graph)) (src Graph) (number (ArrayList i32))] (-> void)
+  (extend-zeroed! (mut (.block-index g)) (size g))
+  (for [old (.block-signatures src)]
+    (let [original (.head old)
+          head (get number (cast i64 original))
+          width (.width old)]
+      (when (and (> head 0) (> width 0))
+        (let [s (reserve-block-signature! (mut g) head width)]
+          (set-width! (mut g) s width)
+          (for [k (range 0 width)]
+            (name-param! (mut g) s k (get number (cast i64 (block-param src original k)))))
+          (for [way (range 0 (arity g head))]
+            (for [k (range 0 width)]
+              (set! (mut (.bindings g)) (binding-at s way k) (cast i32 (len (.edges g))))
+              (push! (mut (.edges g)) (get number (cast i64 (edge-arg src original way k))))))))))
+  (set! (.edge-count g) (len (.edges g))))
+
 ;;; Every use of `old` becomes a use of `new`.
 (defn replace-uses! [(g (mut Graph)) (old i32) (new i32)] (-> void)
+  (when (> (block-param-count g old) 0) (panic "substitute block parameters before replacing a block"))
   (when (said/any? (.said g))
     (said/became! (mut (.said g)) old new)
     (said/carry! (mut (.said g)) old new false))
@@ -486,6 +692,14 @@
       (let [x (get stack (- (len stack) 1))]
         (pop! (mut stack))
         (when (and (not (dead? g x)) (= (use-count g x) 0))
+          (when (block-param? g x)
+            ; A value can arrive on several edges. Test its use count when
+            ; popped, after removing the whole column.
+            (for [way (range 0 (argument-count g x))]
+              (let [d (argument g x way)]
+                (when (and (!= d 0) (get pure (cast i64 (op g d))))
+                  (push! (mut stack) d))))
+            (detach-param! (mut g) x))
           (let [first (cast i64 (get (.first-in g) (cast i64 x)))]
             (for [i (range 0 (arity g x))]
               (let [d (get (.edges g) (+ first i))]
@@ -608,17 +822,29 @@
 ;;; A new node that is `n` over again: the same operation, type, payload and
 ;;; inputs. Whoever asks changes some input next; a copy left as it is should
 ;;; have been `n`.
-(defn copy! [(g (mut Graph)) (n i32)] (-> i32)
-  (let [count (arity g n)
-        c (node! (mut g) (op g n) (ty g n) (payload g n) count)
+(defn copy-node! [(g (mut Graph)) (n i32)] (-> i32)
+  (let [c (node! (mut g) (op g n) (ty g n) (payload g n) (arity g n))
         place (origin g n)]
-    (for [i (range 0 count)] (set-input! (mut g) c i (input g n i)))
     ; A copy comes from where what it copies came from.
     (when (!= place 0)
       (while (<= (len (.origins g)) (cast i64 c)) (push! (mut (.origins g)) 0))
       (set! (mut (.origins g)) (cast i64 c) (cast u32 place)))
     (when (cold? g n) (cold! (mut g) c))
     (keeps! (mut g) c (kept g n))
+    c))
+
+(defn copy! [(g (mut Graph)) (n i32)] (-> i32)
+  (when (block-param? g n) (panic "a copied block parameter needs an owner"))
+  (let [c (copy-node! (mut g) n)]
+    (for [i (range 0 (arity g n))] (set-input! (mut g) c i (input g n i)))
+    c))
+
+;;; Allocate parameters with the cloned block. Its argument values may
+;;; depend on nodes in the copy that have yet to be made.
+(defn copy-param! [(g (mut Graph)) (p i32) (head i32)] (-> i32)
+  (let [c (copy-node! (mut g) p)]
+    (set-input! (mut g) c 0 head)
+    (attach-param! (mut g) c)
     c))
 
 ;;; What was said of where load or store `n` touches memory, as `kind-of` in native/cir.pass
@@ -1097,6 +1323,7 @@
 ;;; Take input `i` out of `n`: the inputs after it move down one and `n` has
 ;;; one input fewer.
 (defn remove-input! [(g (mut Graph)) (n i32) (i i64)] (-> void)
+  (when (> (block-index g n) 0) (remove-arguments! (mut g) n i))
   (let [count (arity g n)]
     (for [j (range i (- count 1))] (set-input! (mut g) n j (input g n (+ j 1))))
     (set-input! (mut g) n (- count 1) 0)
@@ -1109,6 +1336,7 @@
 ;;; Detach `n` from everything it reads and mark it gone. What used it must
 ;;; already have let go, or be about to go the same way.
 (defn drop! [(g (mut Graph)) (n i32)] (-> void)
+  (when (block-param? g n) (detach-param! (mut g) n))
   (when (said/any? (.said g))
     (cond (> (arity g n) 0) (said/going! (mut (.said g)) n (cast i64 (op g n)) (input g n 0))
           :else (note-number! (mut g) n)))
