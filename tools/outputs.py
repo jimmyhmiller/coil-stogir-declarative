@@ -519,7 +519,9 @@ def leaves():
         for level in range(4):
             client("leaves", arch, "wasm", level, "wasm", "leaves.wasm")
             client("leaves", arch, "wasm", level, "object", "leaves.o")
-            linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all", "replace.o")
+            # LLD 20 omits the synthetic stack pointer from --export-all.
+            linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all",
+                   "--export=__stack_pointer", "replace.o")
             node("leaves", arch, "leaves.wasm", "leaves-linked.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
             require(("call $read" in wat) == (level < 2), "leaf expansion did not follow optimization level")
