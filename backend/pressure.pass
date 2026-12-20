@@ -1,0 +1,457 @@
+# The graph order is useful before instruction selection. Here we see
+# the actual uses: a fused operation does not materialize its parts, a
+# pair defines two registers, and a destructive operation may first copy
+# its input. Work on those instructions after liveness but before ranges.
+pass in unit
+use cfg as cfg
+use mach as mach
+use room as room
+use frames as frames
+import target as isa
+
+# A window can move register arithmetic past ordinary memory operations.
+# Keep all memory operations in order. A call, control transfer, flag
+# dependency, observed operation or physical operand ends a window.
+entity Job
+column first-at: Job -> Int
+column end-at: Job -> Int
+column latency: Job -> Int
+column sources: Job -> [Vreg]
+column results: Job -> [Vreg]
+column issued-at: Job -> Int
+column ready-at: Job -> Int
+column copied: Job -> Vreg
+
+# Live in the backwards walk, and remaining consumers in one window.
+column live-block: Vreg -> Block
+column issue-window: Vreg -> Int
+column producer: Vreg -> Job
+column consumers: Vreg -> Int
+column uses-left: Vreg -> Int
+state issue-values: [Vreg]
+state issue-start: Int
+state issue-order: [Job]
+state issue-positions: [Int]
+
+state free-general: Int
+state free-simd: Int
+state cheap-general: Int
+state cheap-simd: Int
+state live-general: Int
+state live-simd: Int
+state live-wide: Int
+state peak-general: Int
+state peak-simd: Int
+state peak-wide: Int
+state wait-cost: Int
+state reg-cost: Int
+state fixed-at: [Word]
+state general-mask: Word
+state pressure-changed: Bool
+tally windows-ordered: Int
+
+fn register?(k: Int) -> Bool = k == isa.K-USE or k == isa.K-DEF or k == isa.K-MOD
+
+fn count-value(v: Vreg, delta: Int) {
+  if v.class == 0 { live-general = live-general + delta }
+  else {
+    live-simd = live-simd + delta
+    if v.wide { live-wide = live-wide + delta }
+  }
+}
+
+fn want(v: Vreg, b: Block) {
+  if v.live-block != b { v.live-block = b  count-value(v, 1) }
+}
+
+fn live-out(b: Block) {
+  live-general = 0
+  live-simd = 0
+  live-wide = 0
+  for s in b.succs { for v in s.live-in { want(v, b) } }
+}
+
+# A value tied to its destination is read before it is overwritten.
+# Values live through calls count on both sides. Calls themselves never
+# move. Registers reserved all the way through a window reduce its room.
+fn backwards(i: Inst, b: Block) {
+  let op = i.inst-op
+  for k in 0..isa.operand-count(op) {
+    if isa.operand-kind(op, k) == isa.K-DEF and mach.arg(i, k) > 0 {
+      let v: Vreg = id(mach.arg(i, k))
+      if v.live-block == b { v.live-block = none  count-value(v, 0 - 1) }
+    }
+  }
+  for k in 0..isa.operand-count(op) {
+    let kind = isa.operand-kind(op, k)
+    if (kind == isa.K-MOD or kind == isa.K-USE) and mach.arg(i, k) > 0 { want(id(mach.arg(i, k)), b) }
+  }
+}
+
+fn constrained?(i: Inst) -> Bool =
+  i.exact or i.moving or i.calling or i.invoke-action != 0 or
+  (i.also-reads | i.also-writes | isa.implicit-reads(i.inst-op) | isa.implicit-writes(i.inst-op)) != word(0)
+
+# Accept only virtual data dependencies with a unique definition.
+# A definition followed immediately by its read-modify-write is one
+# scheduling unit. No intermediate value can escape that pair.
+fn span(at: Int, limit: Int) -> Int {
+  let i: Inst = id(at)
+  let op = i.inst-op
+  if i.kind != 0 or constrained?(i) or room.issue-latency(op) < 0 { return 0 }
+  var size = 1
+  for k in 0..isa.operand-count(op) {
+    let kind = isa.operand-kind(op, k)
+    if register?(kind) {
+      let a = mach.arg(i, k)
+      if a <= 0 { return 0 }
+      let v: Vreg = id(a)
+      if kind == isa.K-DEF and v.writes.len != 1 { return 0 }
+      if kind == isa.K-MOD {
+        if size != 1 or at == limit or v.writes.len != 2 { return 0 }
+        let c: Inst = id(at - 1)
+        if c.kind != 1 or c.copy-to != a or c.copy-from <= 0 or constrained?(c) or
+            v.writes[0] != at - 1 or v.writes[1] != at { return 0 }
+        size = 2
+      }
+    }
+  }
+  size
+}
+
+fn note(v: Vreg, b: Block) {
+  if v.issue-window != issue-start {
+    v.issue-window = issue-start
+    v.producer = none
+    v.consumers = if v.live-block == b then 1 else 0
+    issue-values.push(v)
+  }
+}
+
+fn reads(job: Job, v: Vreg, b: Block) {
+  note(v, b)
+  if not (any x in job.sources: x == v) {
+    job.sources.push(v)
+    v.consumers = v.consumers + 1
+  }
+}
+
+fn record-job(at: Int, size: Int, b: Block) {
+  let job = Job.new()
+  let i: Inst = id(at)
+  job.end-at = at
+  job.first-at = at - size + 1
+  job.latency = room.issue-latency(i.inst-op)
+  if size == 2 {
+    let c: Inst = id(at - 1)
+    job.copied = id(c.copy-from)
+    reads(job, job.copied, b)
+  }
+  for k in 0..isa.operand-count(i.inst-op) {
+    let kind = isa.operand-kind(i.inst-op, k)
+    if register?(kind) {
+      let v: Vreg = id(mach.arg(i, k))
+      if kind == isa.K-USE { reads(job, v, b) }
+      else {
+        note(v, b)
+        v.producer = job
+        job.results.push(v)
+      }
+    }
+  }
+}
+
+# Price opening a preserved register once, even if several instructions
+# use it. Actual pressure above all usable registers implies a store
+# and a later reload. Full vectors cannot live in a register for which
+# only the low half is preserved by the ABI.
+fn observe() {
+  peak-general = max(peak-general, live-general)
+  peak-simd = max(peak-simd, live-simd)
+  peak-wide = max(peak-wide, live-wide)
+  let over = max(0, live-general - free-general) + max(0, max(live-simd - free-simd, live-wide - cheap-simd))
+  reg-cost = reg-cost + over
+}
+
+fn begin-order(from: Int, stop: Int, g: Int, f: Int, w: Int) {
+  live-general = g
+  live-simd = f
+  live-wide = w
+  peak-general = 0
+  peak-simd = 0
+  peak-wide = 0
+  reg-cost = 0
+  wait-cost = 0
+  for v in issue-values { v.uses-left = v.consumers }
+  for pos in reverse from..stop {
+    let q: Job = id(pos)
+    q.issued-at = 0
+    q.ready-at = 0
+  }
+  observe()
+}
+
+fn take(q: Job, tick: Int) {
+  q.issued-at = tick
+  var ready = tick
+  if q.copied != none and q.copied.uses-left > 1 {
+    # Just after the copy both the old accumulator and the new one
+    # must exist. The later arithmetic may consume other last uses.
+    for v in q.results { count-value(v, 1) }
+    observe()
+    for v in q.results { count-value(v, 0 - 1) }
+  }
+  for v in q.sources {
+    if v.producer != none {
+      if v.producer.issued-at == 0 { panic("schedule uses a register before its definition") }
+      ready = max(ready, v.producer.ready-at)
+    }
+    v.uses-left = v.uses-left - 1
+    if v.uses-left == 0 { count-value(v, 0 - 1) }
+  }
+  # The old accumulator must stay live if another instruction reads
+  # it. The copy and tied write otherwise need only the same register.
+  for v in q.results { count-value(v, 1) }
+  observe()
+  for v in q.results { if v.uses-left == 0 { count-value(v, 0 - 1) } }
+  wait-cost = wait-cost + max(0, ready - tick)
+  q.ready-at = tick + (if q.latency == 0 then 4 else q.latency)
+}
+
+fn charge() -> Int {
+  let saves = max(0, min(peak-general, free-general) - cheap-general) +
+              max(0, min(peak-simd, free-simd) - cheap-simd)
+  let spills = max(0, peak-general - free-general) + max(0, max(peak-simd - free-simd, peak-wide - cheap-simd))
+  2 * (saves + spills)
+}
+
+# Only these fields can vary on accepted instructions. The position,
+# owning block, fixed operands and liveness metadata stay put.
+fn exchange(a: Inst, b: Inst) {
+  let op = a.inst-op
+  let kind = a.kind
+  let x0 = a.a0
+  let x1 = a.a1
+  let x2 = a.a2
+  let x3 = a.a3
+  let x4 = a.a4
+  let source = a.copy-from
+  let dest = a.copy-to
+  let origin = a.came-from
+  a.inst-op = b.inst-op
+  a.kind = b.kind
+  a.a0 = b.a0
+  a.a1 = b.a1
+  a.a2 = b.a2
+  a.a3 = b.a3
+  a.a4 = b.a4
+  a.copy-from = b.copy-from
+  a.copy-to = b.copy-to
+  a.came-from = b.came-from
+  b.inst-op = op
+  b.kind = kind
+  b.a0 = x0
+  b.a1 = x1
+  b.a2 = x2
+  b.a3 = x3
+  b.a4 = x4
+  b.copy-from = source
+  b.copy-to = dest
+  b.came-from = origin
+}
+
+# Apply a verified permutation of the interval, one cycle at a time.
+fn install(start: Int) {
+  issue-positions.clear()
+  var prior = 0
+  for job in issue-order {
+    if job.latency == 0 {
+      if job.first-at <= prior { panic("schedule changed memory order") }
+      prior = job.first-at
+    }
+    for at in job.first-at..job.end-at + 1 { issue-positions.push(at - start) }
+  }
+  for i in 0..issue-positions.len {
+    var at = i
+    while issue-positions[at] != i {
+      let next = issue-positions[at]
+      exchange(id(at + start), id(next + start))
+      issue-positions[at] = at
+      at = next
+    }
+    issue-positions[at] = at
+  }
+  pressure-changed = true
+  windows-ordered = windows-ordered + 1
+}
+
+# All uses are dominated by their single producer, if local. Favor the
+# last use of a register and prefer an independent operation over one
+# waiting for a result. A store is eligible only at the front of the
+# memory queue, with both its address and data ready.
+fn next-job(from: Int, stop: Int, tick: Int) -> Job {
+  var first-memory = true
+  var best: Job = none
+  var score = 0
+  for pos in reverse from..stop {
+    let q: Job = id(pos)
+    if q.issued-at == 0 and (q.latency > 0 or first-memory) {
+      if q.latency == 0 { first-memory = false }
+      var ready = true
+      var free = 0 - q.results.len
+      var wait = 0
+      for v in q.sources {
+        if v.producer != none {
+          if v.producer.issued-at == 0 { ready = false }
+          wait = max(wait, v.producer.ready-at - tick)
+        }
+        if v.uses-left == 1 { free = free + 1 }
+      }
+      let gain = 4 * free - wait
+      if ready and (best == none or gain > score) { best = q  score = gain }
+    }
+  }
+  if best == none { panic("no ready instruction in selected schedule") }
+  best
+}
+
+# Physical operands never move. Fixed ranges include ABI arguments,
+# temporaries and implicit scratch registers. Accumulate their changes
+# once in position order, even for functions with thousands of calls.
+fn capacities(free: Word) {
+  general-mask = word(0)
+  fixed-at.clear()
+  for at in 0..Inst.count + 2 { fixed-at.push(word(0)) }
+  for r in 0..isa.REGISTERS {
+    if isa.in-set?(free, r) {
+      if isa.reg-class(r) == 0 { general-mask = set-bit(general-mask, r) }
+      let p: Phys = id(r + 1)
+      let bit = set-bit(word(0), r)
+      var x = p.fixed
+      var after = 0
+      while x != none {
+        let a = max(after, (x.from + 1) / 2)
+        let b = (x.to + 1) / 2
+        if a < b {
+          fixed-at[a] = fixed-at[a] ^ bit
+          fixed-at[b] = fixed-at[b] ^ bit
+          after = b
+        }
+        x = x.next-range
+      }
+    }
+  }
+  var available = free
+  for at in 0..fixed-at.len {
+    available = available ^ fixed-at[at]
+    fixed-at[at] = available
+  }
+}
+
+fn capacity(start: Int) {
+  let all = fixed-at[start]
+  let cheap = all & (word(-1) ^ frames.preserved())
+  free-general = bit-count(all & general-mask)
+  free-simd = bit-count(all) - free-general
+  cheap-general = bit-count(cheap & general-mask)
+  cheap-simd = bit-count(cheap) - cheap-general
+}
+
+fn window(b: Block, start: Int, end: Int) {
+  # Most windows never approach the caller-saved limit. Skip the
+  # dependency graph and ready queue for them. Keep the live-out bit
+  # at the first (backwards) occurrence of each value for forward replay.
+  capacity(start)
+  peak-general = live-general
+  peak-simd = live-simd
+  peak-wide = live-wide
+  issue-start = end
+  issue-values.clear()
+  for at in reverse start..end + 1 {
+    let i: Inst = id(at)
+    for k in 0..isa.operand-count(i.inst-op) {
+      if register?(isa.operand-kind(i.inst-op, k)) and mach.arg(i, k) > 0 { note(id(mach.arg(i, k)), b) }
+    }
+    backwards(i, b)
+    peak-general = max(peak-general, live-general)
+    peak-simd = max(peak-simd, live-simd)
+  }
+  if peak-general <= cheap-general and peak-simd <= cheap-simd { return }
+  let from = Job.count + 1
+  var cursor = end
+  while cursor >= start {
+    let size = span(cursor, start)
+    if size == 0 { panic("broken instruction pair in pressure window") }
+    record-job(cursor, size, b)
+    cursor = cursor - size
+  }
+  let stop = Job.count + 1
+  let g = live-general
+  let f = live-simd
+  let w = live-wide
+  # Values read before a write to the same virtual register may be
+  # incoming block arguments. There is an anti-dependence here, not
+  # a producer to move before those uses.
+  for i in from..stop {
+    let q: Job = id(i)
+    for v in q.sources {
+      if v.producer != none and v.producer.end-at >= q.first-at { return }
+    }
+  }
+  begin-order(from, stop, g, f, w)
+  # Jobs were collected backwards, the same direction as liveness.
+  for pos in reverse from..stop { take(id(pos), stop - pos) }
+  let old = charge()
+  let old-g = peak-general
+  let old-f = peak-simd
+  let old-over = reg-cost
+  let old-wait = wait-cost
+  if old > 0 {
+    begin-order(from, stop, g, f, w)
+    issue-order.clear()
+    for tick in 1..stop - from + 1 {
+      let q = next-job(from, stop, tick)
+      take(q, tick)
+      issue-order.push(q)
+    }
+    let fresh = charge()
+    if tracing {
+      print("; pressure block={} range={}..{} general={} simd={} room={}/{} new={}/{} traffic={}/{} wait={}/{}",
+            int(b), start, end, old-g, old-f, cheap-general, cheap-simd, peak-general, peak-simd,
+            old, fresh, old-wait, wait-cost)
+    }
+    if fresh < old or (fresh == old and reg-cost < old-over and wait-cost <= old-wait) { install(start) }
+  }
+  live-general = g
+  live-simd = f
+  live-wide = w
+}
+
+# The ready search is quadratic only within this bounded window. A
+# function may have many such windows. Never cut a destructive pair.
+fn block-order(b: Block) {
+  if b.cold or b.last-inst - b.first-inst < 7 or (any n in b.seq: n is OBSERVE or n is ORDER) { return }
+  live-out(b)
+  var end = b.last-inst
+  while end >= b.first-inst {
+    var start = end + 1
+    var size = span(end, b.first-inst)
+    while size > 0 and start + 128 > end {
+      start = start - size
+      size = if start > b.first-inst then span(start - 1, b.first-inst) else 0
+    }
+    if end - start >= 7 { window(b, start, end) }
+    else {
+      start = min(end, start)
+      for j in reverse start..end + 1 { backwards(id(j), b) }
+    }
+    end = start - 1
+  }
+}
+
+fn run(free: Word) -> Bool {
+  pressure-changed = false
+  capacities(free)
+  for b in order { block-order(b) }
+  pressure-changed
+}
