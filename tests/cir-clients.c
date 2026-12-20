@@ -45,6 +45,7 @@ static void loop(void) {
     cir_at(f, head);
     CirValue more = cir_icmp(f, CIR_ICMP_SLE, i, n);
     cir_condbr(f, more, cir_to(body), cir_to(done));
+    cir_branch_profile(f, UINT64_MAX, 900, 100, 0, 0);
     cir_at(f, body);
     CirValue next = cir_add_with(f, i, one, (CirAddOptions){.fits = 32});
     CirValue total = cir_add(f, sum, i);
@@ -136,6 +137,10 @@ static void errors(void) {
     CirValue byte = cir_trunc(f, CIR_I8, cir_arg(f, CIR_I64));
     cir_zext(f, byte, 16);
     invalid(f, "source width");
+
+    f = cir_begin("no_branch", CIR_VOID, NULL);
+    cir_branch_profile(f, 1, 0, 0, 1, 100);
+    invalid(f, "invalid branch profile");
 
     f = cir_begin("no_access", CIR_VOID, NULL);
     cir_access(f, 1, 1, 0, 4, 3);

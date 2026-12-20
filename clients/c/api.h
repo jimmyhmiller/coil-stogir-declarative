@@ -117,6 +117,13 @@ static inline void cir_condbr(CirBuilder *f, CirValue cond, CirEdge yes, CirEdge
     cir_raw_branch(f, CIR_OP_CONDBR, cond, yes, &no, 1);
 }
 
+/* Annotate the preceding conditional branch. The identity must be
+ * nonzero. Use zero for both members of an unobserved pair. */
+static inline void cir_branch_profile(CirBuilder *f, uint64_t identity, uint64_t yes, uint64_t no,
+                                      uint64_t misses, uint64_t samples) {
+    cir_raw_branch_profile(f, identity, yes, no, misses, samples);
+}
+
 static inline void cir_switch(CirBuilder *f, CirValue selector, CirEdge fallback, const CirEdge *cases, size_t n) {
     cir_raw_branch(f, CIR_OP_SWITCH, selector, fallback, (CirEdge *)cases, (int64_t)n);
 }
