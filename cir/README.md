@@ -153,6 +153,13 @@ calls and memory operations keep their existing types and ABI flags.
 Truncate loaded words and arguments and extend values before stores,
 calls and returns. A store still writes the specified byte count.
 
+The [native optimizer](../adapter/machine.coil) keeps the width of an
+`i8`, `i16` or `i32` across arithmetic and loop edges. It represents an
+`i1` as a word holding zero or one. For direct native compilation and the
+LLVM and Wasm writers, [word lowering](../native/cir-words.pass) works on
+a private copy. It preserves the original value numbers, edge arguments
+and source locations, so a caller can reuse the same typed function.
+
 The semantic checks cover the declared operation constraints, SSA,
 control flow and returns. A well-formed function may still require a
 particular target, ABI or external symbol. The tool does not link or
