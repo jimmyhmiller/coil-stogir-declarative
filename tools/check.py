@@ -188,6 +188,41 @@ def check_library_boundary(coil: str, work: Path) -> None:
     print("ok   declarative boundary: equations accepted; procedural forms, invalid storage and malformed schemas rejected")
 
 
+def check_column_sets(coil: str, work: Path) -> None:
+    """Drive lazy plans across full and partial 62-bit words."""
+    project = work / "columns"
+    project.mkdir()
+    (project / "Coil.toml").write_text(
+        '[package]\nname = "columns"\nsource-roots = ["."]\n'
+        f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, project.resolve()))} }}\n'
+        '[modules]\n"test.calc" = "calc.ir"\n"test.unit" = "calc.unit"\n'
+        '"test.measure" = "measure.pass"\n"test.unused" = "unused.pass"\n"test.steps" = "steps.pipeline"\n')
+    shutil.copy(SOURCES / "tests/toy/calc.ir", project)
+    (project / "calc.unit").write_text("unit\nnodes test.calc\npass test.measure\npass test.unused\n")
+    (project / "unused.pass").write_text("pass in unit\ncolumn unused: Node -> Int\n")
+    (project / "steps.pipeline").write_text("pipeline in unit\nplan visit { measure.mark }\n")
+    touched = [0, 61, 62, 123, 124, 185, 186, 248]
+    (project / "measure.pass").write_text(
+        "pass in unit\n" + "".join(f"column slot-{i}: Node -> Int\n" for i in range(249))
+        + "fn mark() { for n in Node { " + " ".join(f"n.slot-{i} = {i + 1}" for i in touched) + " } }\n")
+    source = project / "check.coil"
+    source.write_text(
+        '(module test.check)\n(import "coil.alloc" :use [malloc-allocator])\n'
+        '(import "native-backend.rt.graph" :as graph)\n(import "test.calc" :as calc)\n'
+        '(import "test.unit" :as st)\n(import "test.steps" :as steps)\n'
+        '(defn main [] (-> i64)\n  (let [(mut g) (graph/create (malloc-allocator))\n'
+        '        n (cast i64 (calc/begin! (mut g))) (mut cx) (st/create g (malloc-allocator))]\n'
+        '    (st/begin-bare! (mut cx)) (steps/visit (mut cx))\n'
+        '    (unless (= (len (.unused cx)) 0) (panic "unused column was allocated"))\n'
+        + "".join(f'    (unless (= (get (.slot-{i} cx) n) {i+1}) (panic "lost column {i}"))\n' for i in touched)
+        + '    (st/begin! (mut cx))\n'
+        '    (unless (and (> (len (.unused cx)) n) (= (get (.slot-248 cx) n) 0)) (panic "reset"))\n    0))\n')
+    exe = project / "check"
+    subprocess.run([coil, "build", str(source), "--debug-checks", "-o", str(exe)], cwd=project, check=True)
+    subprocess.run([str(exe)], cwd=project, check=True)
+    print("ok   250 lazy node columns across five words, including reset")
+
+
 def check_translate_boundary(coil: str, work: Path) -> None:
     boundary = work / "translate-boundary"
     boundary.mkdir()
@@ -417,6 +452,7 @@ def main() -> int:
         shutil.rmtree(work)
         return 0
     check_library_boundary(coil, work)
+    check_column_sets(coil, work)
     check_translate_boundary(coil, work)
     check_machine_boundary(coil, work)
     check_simulator(coil)
