@@ -17,7 +17,7 @@
 
 (defstruct Slot
   [(low i64) (high i64) (home i64) (last i64) (uses i64) (next i64)
-   (literal bool) (number i64) (expr bool) (depth i64)])
+   (literal bool) (dead bool) (number i64) (expr bool) (depth i64)])
 
 (defstruct Body
   [(a (dyn Allocator)) (p (ptr Plan)) (f (ptr cir/Func)) (s (ptr Symbol))
@@ -157,27 +157,80 @@
         (= (view/op f v) op/CALL) (view/aux f v)
         (= (view/ty f v) op/T-VOID) 0 :else 1))
 
+(defn constant! [(s (ptr Slot)) (x i64)] (-> void)
+  (set! (.literal s) true)
+  (set! (.number s) x))
+
+(defn bits [(c (ptr Body)) (v i64) (i i64)] (-> u64)
+  (if (< i (view/nops (.f c) v))
+      (prim/cast u64 (.number (slot c (view/operand (.f c) v i))))
+      (: 0 u64)))
+
+;;; Operands of an ordinary instruction precede it in reverse postorder.
+;;; Only fold integer words. Floating-point status and NaN payloads, wide
+;;; values, and symbolic addresses all stay with the target.
+(defn fold! [(c (ptr Body)) (v i64)] (-> void)
+  (let [f (.f c) s (slot c v) o (view/op f v) n (view/nops f v)]
+    (when (and (= (view/ty f v) op/T-I64) (> n 0) (<= n 3))
+      (cond (= o op/ISCONST)
+              (constant! s (if (.literal (slot c (view/operand f v 0))) 1 0))
+            (and (= o op/SELECT) (.literal (slot c (view/operand f v 0))))
+              (let [chosen (slot c (view/operand f v (if (= (bits c v 0) 0) 2 1)))]
+                (when (.literal chosen) (constant! s (.number chosen))))
+            :else
+              (let [(mut ready) true]
+                (for [i (range 0 n)]
+                  (let [x (view/operand f v i)]
+                    (unless (and (.literal (slot c x)) (= (view/ty f x) op/T-I64)) (set! ready false))))
+                (when ready
+                  (match (op/scalar-value f v (bits c v 0) (bits c v 1) (bits c v 2))
+                    (Some [x] (constant! s (prim/cast i64 x)))
+                    (None [] (do)))))))))
+
+;;; Mark backwards from all effects and terminators, including every load
+;;; (which can trap). A work list also eliminates dead cycles of phis.
+(defn simplify! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
+  (let [f (.f c) (mut work) (ArrayList::new [i64] (.a c))]
+    (for [i (range 0 (flow/count-blocks g))]
+      (let [b (flow/block-at g i)]
+        (for [k (range 0 (view/phi-count f b))]
+          (set! (.dead (slot c (view/phi f b k))) true))
+        (for [k (range (view/block-first f b) (view/block-end f b))]
+          (let [v (view/inst f k)]
+            (if (= (op/role (view/op f v)) op/ROLE-VALUE)
+                (do (fold! c v) (set! (.dead (slot c v)) true))
+                (push! (mut work) v))))))
+    (while (> (len work) 0)
+      (let [v (get work (- (len work) 1))]
+        (pop! (mut work))
+        (for [i (range 0 (view/nops f v))]
+          (let [x (view/operand f v i) s (slot c x)]
+            (when (.dead s)
+              (set! (.dead s) false)
+              (unless (.literal s) (push! (mut work) x)))))))))
+
 (defn scan! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
   (let [f (.f c) p (.p c)]
     (extend-zeroed! (mut (.slots c)) (view/value-count f))
     (extend-zeroed! (mut (.ends c)) (+ 1 (len (.insts f))))
     (for [v (range 0 (view/value-count f))]
-      (when (= (view/op f v) op/CONST)
-        (set! (.literal (slot c v)) true)
-        (set! (.number (slot c v)) (view/imm f v))))
+      (when (= (view/op f v) op/CONST) (constant! (slot c v) (view/imm f v))))
+    (when (>= (.level p) 2) (simplify! c g))
     (for [i (range 0 (flow/count-blocks g))]
       (let [b (flow/block-at g i)]
         (for [k (range 0 (view/phi-count f b))]
           (let [v (view/phi f b k)]
-            (plan/note! p (view/ty f v))
-            (uses! c v b 0)))
+            (unless (.dead (slot c v))
+              (plan/note! p (view/ty f v))
+              (uses! c v b 0))))
         (for [k (range (view/block-first f b) (view/block-end f b))]
-          (let [v (view/inst f k) o (view/op f v)]
-            (when (or (= o op/DYNALLOCA) (= o op/STACKRESTORE)) (set! (.dynamic c) true))
-            (for [j (range 0 (outputs f v))]
-              (set! (.home (slot c (+ v j))) (+ b 1))
-              (plan/note! p (view/ty f (+ v j))))
-            (uses! c v b (+ k 1))))))))
+          (let [v (view/inst f k) o (view/op f v) s (slot c v)]
+            (unless (or (.dead s) (.literal s))
+              (when (or (= o op/DYNALLOCA) (= o op/STACKRESTORE)) (set! (.dynamic c) true))
+              (for [j (range 0 (outputs f v))]
+                (set! (.home (slot c (+ v j))) (+ b 1))
+                (plan/note! p (view/ty f (+ v j))))
+              (uses! c v b (+ k 1)))))))))
 
 ;;; Walk each block backwards. When a definition is sunk to the point of
 ;;; use, extend the lifetimes of its inputs to that same point. Limit the
@@ -187,7 +240,7 @@
     (while (> k (view/block-first f b))
       (set! k (- k 1))
       (let [v (view/inst f k) s (slot c v)]
-        (when (and (= (.uses s) 1) (> (.last s) 0) (< (.depth s) 48) (simple? f v))
+        (when (and (not (.literal s)) (= (.uses s) 1) (> (.last s) 0) (< (.depth s) 48) (simple? f v))
           (set! (.expr s) true)
           (for [i (range 0 (view/nops f v))]
             (let [x (slot c (view/operand f v i))]
@@ -196,7 +249,7 @@
 
 (defn assign! [(c (ptr Body)) (v i64) (position i64)] (-> void)
   (let [ty (view/ty (.f c) v) s (slot c v) last (if (= (.last s) 0) position (.last s))]
-    (unless (or (.expr s) (.literal s))
+    (unless (or (.expr s) (.literal s) (.dead s))
       (set! (.low s) (take! c (plan/wasm-type ty)))
       (when (= ty op/T-I128) (set! (.high s) (take! c w/I64)))
       (when (and (> (.level (.p c)) 0) (> last 0) (> position 0))

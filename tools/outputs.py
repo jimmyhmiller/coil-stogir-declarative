@@ -297,6 +297,26 @@ def wasm_system(arch, level):
     ok(f"{arch} O{level} private and shared atomics, imported memory and four workers")
 
 
+def optimization():
+    for arch in ("wasm32", "wasm64"):
+        sizes = []
+        for level in range(4):
+            path = Path("opt.wasm")
+            run(Path.cwd() / "wasm-only", arch, level, "wasm", path, env=ISOLATED)
+            validate(path)
+            sizes.append(path.stat().st_size)
+            node("optimization", arch, level, path)
+            wat = run("wasm-tools", "print", path)
+            body = wat.split("  (func $folded ", 1)[1].split("\n  )", 1)[0]
+            if level >= 2:
+                require("i64.const -8" in body and "i64.mul" not in body and "select" not in body,
+                        "optimized word constants or dead-code elimination regressed")
+            else:
+                require("i64.mul" in body and "select" in body, "expected the original operations")
+        require(sizes[2] < sizes[0], "optimized code grew beyond the unoptimized baseline")
+        ok(f"{arch} folding, dead operations and observable loads O0..3, bytes {sizes}")
+
+
 def numeric(count):
     run("opt", "-passes=verify", "-disable-output", ROOT / "targets/wasm/builtins.ll")
     Path("libm.syms").write_text("fma\nfmaf\nround\nroundf\n")
@@ -331,6 +351,7 @@ def numeric(count):
                 node(case, *paths)
             for precision in (32, 64):
                 node("fma", f"fma{precision}.dat", precision, *paths)
+            node("optimization", arch, level, *paths[:3])
             node("differential", paths[0], *programs)
             ok(f"{arch} O{level} wide, floating point, SIMD, FMA ({n} random per type), host byte comparison")
 
@@ -441,6 +462,7 @@ def main():
                 for level in LEVELS:
                     wasm_system(arch, level)
             words()
+            optimization()
             numeric(args.count)
             fuzz(args.count)
             if args.cross_fuzz:
