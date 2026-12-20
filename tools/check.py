@@ -83,7 +83,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "choices", "narrow", "far", "scale"]
+SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "choices", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
@@ -362,7 +362,7 @@ def check_cir_text(coil: str, work: Path, direct: str | None, optimized: str | N
     project = work / "cir-text-project"
     project.mkdir()
     shutil.copy(SOURCES / "Coil.toml", project)
-    for name in ("lang", "rt", "native", "adapter", "cir", "backend", "direct", "targets", "sim"):
+    for name in ("lang", "rt", "native", "adapter", "cir", "backend", "direct", "targets", "sim", "policies"):
         shutil.copytree(SOURCES / name, project / name)
     exe = project / "cir-tool"
 
