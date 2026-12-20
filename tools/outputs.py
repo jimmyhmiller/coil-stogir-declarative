@@ -25,6 +25,8 @@ TESTS = ROOT / "tests"
 LEVELS = (0, 2)
 DARWIN = sys.platform == "darwin"
 HOST = "arm64-apple-macosx11.0.0" if DARWIN else "x86_64-unknown-linux-gnu"
+APPLE = "arm64-apple-macosx11.0.0"
+WIN64 = "x86_64-pc-windows-msvc"
 ARCHES = ("aarch64", "aarch64_be", "riscv32", "riscv64")
 CLIENTS = ("output", "output-fuzz", "output-system", "output-errors", "llvm-tools", "wasm-only", "output-numeric")
 # Forbid both discovery and direct lookup of LLVM executables while emitting.
@@ -86,7 +88,7 @@ def client(case, target, backend, level, kind, path, features=""):
     actual = backend
     if backend == "auto":
         actual = ("llvm" if kind == "llvm-ir" else "wasm" if target.startswith("wasm")
-                  else "native" if target in (HOST, "arm64-apple-macosx11.0.0") else "llvm")
+                  else "native" if target in (HOST, APPLE) else "llvm")
     out = run(*args, target, backend, level, kind, path, features, env=None if actual == "llvm" else ISOLATED)
     if case == "main":
         size = 4 if target.startswith(("wasm32", "riscv32")) else 8
@@ -120,6 +122,10 @@ def host():
         for backend in ("auto", "llvm"):
             for case in ("main", "abi", "control"):
                 client(case, HOST, backend, level, "object", "host.o")
+                if backend == "auto" and case == "main":
+                    object_info = run("llvm-readobj", "--sections", "--symbols", "host.o")
+                    for section in (["__const", "__DATA_CONST"] if DARWIN else [".rodata", ".data.rel.ro"]):
+                        require(section in object_info, f"missing native section {section}")
                 if backend == "llvm" and case == "main":
                     run("llvm-dwarfdump", "--verify", "host.o")
                     require("client.cir" in run("llvm-dwarfdump", "--debug-info", "host.o"),
@@ -170,28 +176,67 @@ def cross():
         for symbol in ("sum", "sum_alias", "refs"):
             require(f"Name: {symbol}\n" in exports, f"missing COFF export {symbol}")
     ok("arm64 Mach-O and x86-64 COFF O0/O2 linked libraries")
+    apple()
+
+
+def apple_entry():
+    Path("exit.s").write_text(".global _start\n_start:\n bl _main\n mov x8, #93\n svc #0\n")
+    run("clang", "-target", APPLE, "-c", "exit.s", "-o", "exit.o")
+
+
+def apple_program(obj):
+    run("ld64.lld", "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0", "-e", "_start",
+        "-no_fixup_chains", "-fatal_warnings", "-o", "program.macho", "exit.o", "caller.o", obj)
+    run(sys.executable, TESTS / "output-darwin.py", "program.macho", "apple-test")
+    return "qemu-aarch64", "./apple-test"
+
+
+def apple():
+    """Link with the Apple C ABI and run each freestanding image under QEMU."""
+    target = APPLE
+    apple_entry()
+    for case in ("main", "abi", "control"):
+        run("clang", "-target", target, "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+            "-c", TESTS / f"output-{case}.c", "-o", "caller.o")
+        for backend in ("auto", "llvm"):
+            for level in LEVELS:
+                client(case, target, backend, level, "object", "apple.o")
+                run(*apple_program("apple.o"))
+    ok("Apple arm64 freestanding C and Mach-O segments, native and LLVM O0/O2 under QEMU")
+
+
+def builtins(arch):
+    """Win64 probes large frames with __chkstk. RV32 and RV64 need wide arithmetic."""
+    name = {"win64": "WIN64", "riscv32": "RV32", "riscv64": "RV64"}[arch] + "_BUILTINS"
+    if archive := os.environ.get(name):
+        runtime = Path(archive)
+        require(runtime.is_absolute() and runtime.is_file(), f"set {name} to an absolute archive path")
+        return runtime
+    if arch == "win64":
+        runtime, target = "compiler_rt.lib", ["x86_64-windows-msvc"]
+    else:
+        runtime = f"{arch}.a"
+        target = [f"{arch}-freestanding-none", f"-mcpu=generic_rv{arch[-2:]}+m+c"]
+    Path("builtins.zig").touch()
+    run(os.environ.get("ZIG", "zig"), "build-lib", "-target", *target, "-OReleaseSmall",
+        "-fcompiler-rt", f"-femit-bin={runtime}", "builtins.zig")
+    return Path(runtime)
+
+
+def win_program(*inputs):
+    run("lld-link", "/nodefaultlib", "/entry:main", "/subsystem:console", "/out:program.exe", *inputs)
+    return os.environ.get("WINE") or shutil.which("wine64") or "wine", "./program.exe"
 
 
 def windows():
-    """Use a real Win64 entry point and the compiler-rt stack probe."""
-    runner = os.environ.get("WINE") or shutil.which("wine64") or "wine"
-    if archive := os.environ.get("WIN64_BUILTINS"):
-        runtime = Path(archive)
-        require(runtime.is_absolute() and runtime.is_file(), "set WIN64_BUILTINS to an absolute .lib path")
-    else:
-        runtime = Path("compiler_rt.lib")
-        Path("builtins.zig").touch()
-        run(os.environ.get("ZIG", "zig"), "build-lib", "-target", "x86_64-windows-msvc", "-OReleaseSmall",
-            "-fcompiler-rt", f"-femit-bin={runtime}", "builtins.zig")
-    target = "x86_64-pc-windows-msvc"
+    target = WIN64
+    runtime = builtins("win64")
     for case in ("main", "abi", "control", "thread"):
         run("clang", "-target", target, "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
             "-c", TESTS / f"output-{case}.c", "-o", "caller.obj")
         for level in LEVELS:
             client(case, target, "auto", level, "object", "windows.obj")
-            run("lld-link", "/nodefaultlib", "/entry:main", "/subsystem:console", "/out:program.exe",
-                "caller.obj", "windows.obj", runtime)
-            run(runner, "./program.exe")
+            run(*win_program("caller.obj", "windows.obj", runtime))
     ok(f"{target} LLVM O0/O2 caller, callee, callbacks and tail calls executed under Wine")
 
 
@@ -334,12 +379,49 @@ def fuzz(count):
                f"oracle+generation {emitted-start:.2f}s, Node {time.monotonic()-checked:.2f}s")
 
 
+def cross_fuzz(count, target):
+    """Use the same seeds and memory images as the host on little endian peers."""
+    arch = target.split("-")[0]
+    flags, runtime = [], []
+    if target == APPLE:
+        apple_entry()
+    elif target == WIN64:
+        runtime.append(builtins("win64"))
+    elif arch.startswith("riscv"):
+        runtime.append(builtins(arch))
+        flags = [f"-march=rv{arch[-2:]}imc", "-mabi=ilp32" if arch.endswith("32") else "-mabi=lp64"]
+    for level in LEVELS:
+        for backend in (("native", "llvm") if target == APPLE else ("llvm",)):
+            for first in range(1, count + 1, 250):
+                n = min(250, count - first + 1)
+                Path("seeds.h").write_text("".join(f"SEED({s})\n" for s in range(first, first + n)))
+                run(Path.cwd() / "output-fuzz", target, backend, level, "fuzz.o", first, n,
+                    env=ISOLATED if backend == "native" else None)
+                run("clang", "-target", target, *flags, "-O2", "-ffreestanding", "-fno-builtin",
+                    "-fno-stack-protector", "-std=c23", "-I.", "--embed-dir=.", "-c",
+                    TESTS / "output-fuzz-cross.c", "-o", "caller.o")
+                if target == APPLE:
+                    command = apple_program("fuzz.o")
+                elif target == WIN64:
+                    command = win_program("caller.o", "fuzz.o", *runtime)
+                else:
+                    run("ld.lld", "-static", "-o", "program", "caller.o", "fuzz.o", *runtime)
+                    command = (f"qemu-{arch}", "./program")
+                code = subprocess.run(command, timeout=180).returncode
+                hint = f"seed {first+code-1}" if 0 < code <= n else f"exit {code} in seeds {first}..{first+n-1}"
+                require(code == 0, f"{target} {backend} O{level} {hint}")
+            ok(f"{target} {backend} O{level} {count * 3} returns and memory images")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--count", type=int, default=6000)
     parser.add_argument("--wine", action="store_true", help="also run the C tests under Wine with Zig or WIN64_BUILTINS")
+    parser.add_argument("--cross-fuzz", action="store_true",
+                        help="also run the interpreter corpus via QEMU and optionally --wine (requires Zig or builtins)")
     args = parser.parse_args()
+    require(not args.cross_fuzz or not DARWIN, "--cross-fuzz needs Linux with QEMU user mode")
     require(args.count > 0, "--count must be positive")
     tools()
     compiler = args.compiler.resolve(strict=True)
@@ -365,6 +447,11 @@ def main():
             words()
             numeric(args.count)
             fuzz(args.count)
+            if args.cross_fuzz:
+                for target in (APPLE, "aarch64-unknown-linux-gnu", "riscv32-unknown-linux-gnu", "riscv64-unknown-linux-gnu"):
+                    cross_fuzz(args.count, target)
+                if args.wine:
+                    cross_fuzz(args.count, WIN64)
         finally:
             os.chdir(here)
     print("outputs PASS")
