@@ -412,9 +412,16 @@ def leaves():
             client("leaves", arch, "wasm", level, "wasm", "leaves.wasm")
             client("leaves", arch, "wasm", level, "object", "leaves.o")
             linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all", "--allow-undefined", "replace.o")
-            node("leaves", arch, "leaves.wasm", "leaves-linked.wasm")
+            client("reads", arch, "wasm", level, "wasm", "shared-reads.wasm", "+atomics")
+            node("leaves", arch, "leaves.wasm", "leaves-linked.wasm", "shared-reads.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
             if level >= 2:
+                shared = run("wasm-tools", "print", "shared-reads.wasm")
+                for prefix in ("same", "other", "volatile", "signed", "offset"):
+                    for module, private in ((wat, True), (shared, False)):
+                        body = module.split("  (func $" + prefix + "_load ", 1)[1].split("\n  )", 1)[0]
+                        expected = 1 if private and prefix == "same" else 2
+                        require(body.count("i64.load8") == expected, f"{prefix} redundant load eligibility")
                 predicate = wat.split("  (func $predicate ", 1)[1].split("\n  )", 1)[0]
                 require("i64.gt_s" in predicate and "extend" not in predicate and "i64.and" not in predicate,
                         "expanded comparison should stay in i32 through a boolean test")
