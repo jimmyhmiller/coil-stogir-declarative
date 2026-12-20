@@ -1,0 +1,111 @@
+;;; Apply decisions to original sites only, before simplification or inlining.
+(module native-backend.policy-rewrite)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "native.cir" :as cir)
+(import "native.asm" :as asm)
+(import "native-backend.policy-apply" :as app)
+(import "native-backend.policy-profile" :as prof)
+(import "native-backend.policy-targets" :as targets)
+(import "native-backend.rt.policy" :as p)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.backend.nodes" :as ir)
+(import "native-backend.specialize" :as version)
+
+;;; In addition to the calls, constants and guards, each result needs a
+;;; projection per new arm and one block parameter at the join.
+(defn fits? [(g graph/Graph) (call i32) (n i64) (limit i64)] (-> bool)
+  (let [(mut cost) (+ 1 (* 6 n)) (mut e) (graph/first-use g call)]
+    (while (>= e 0)
+      (when (= (graph/op g (graph/user g e)) ir/RESULT)
+        (set! cost (+ cost (+ n 1))))
+      (set! e (graph/next-use g e)))
+    (<= (+ (graph/size g) cost) limit)))
+
+(defn promote! [(plan (ptr app/Plan)) (ta (ptr asm/Asm)) (f (ptr cir/Func)) (symbol i64)
+                (g (ptr graph/Graph)) (call i32) (tags (ptr (ArrayList app/Tag))) (tag app/Tag)
+                (limit i64)] (-> bool)
+  (block :done
+    (let [s (.program plan) v (.site tag) c (targets/find (.promotions plan) symbol v)
+          i (.rule c) one (.one c) two (.two c) both (>= (.symbol two) 0)]
+      (when (< i 0) (return-from :done false))
+      (let [(mut facts) (app/call-facts plan f (load g) call "" tag)
+            target (graph/input (load g) call 1) op (graph/op (load g) target)
+            why (cond
+                  (or (= op ir/SYMBOL) (= op ir/EXTERN) (= op ir/CONST)) "skipped, already direct"
+                  (or (!= (graph/ty (load g) target) ir/T-PTR)
+                      (not (graph/shape-plain? (load g) (graph/payload (load g) call)))) "skipped, special ABI"
+                  (not (fits? (load g) call (if both 2 1) limit)) "skipped, caller growth limit"
+                  :else "")]
+        (when (!= why "")
+          (p/explain s i (mut facts) why)
+          (return-from :done false))
+        (let [first (ir/symbol! g (cast u64 (.symbol one)))
+              second (if both (ir/symbol! g (cast u64 (.symbol two))) (: 0 i32))
+              id (prof/mix (cast u64 (.identity plan)) (prof/site-key symbol v))
+              arms (version/split! g call 1 first second (.total c) (.count one) (.count two)
+                                   (| (: 1 u64) (& id (: 0x7ffffffffffffffc u64))))]
+          (app/tag! tags (.first arms) v (.count one))
+          (when both (app/tag! tags (.second arms) v (.count two)))
+          (when (.explain s)
+            (let [a (.alc g) name (.name (asm/sym-at ta (cast u32 (.symbol one))))
+                  other (if both (.name (asm/sym-at ta (cast u32 (.symbol two)))) "")
+                  desc (if (< (.total c) 0)
+                           (if both (str/format a "{} and {}" name other) name)
+                           (if both (str/format a "{} ({}) and {} ({}) of {}" name (.count one) other (.count two) (.total c))
+                                    (str/format a "{} ({}) of {}" name (.count one) (.total c))))]
+              (p/explain s i (mut facts) (str/format a "guarded {}, indirect fallback" desc))))
+          true)))))
+
+(defn specialize! [(plan (ptr app/Plan)) (ta (ptr asm/Asm)) (f (ptr cir/Func)) (symbol i64)
+                   (g (ptr graph/Graph)) (call i32) (tags (ptr (ArrayList app/Tag))) (tag app/Tag)
+                   (to i64) (limit i64)] (-> bool)
+  (block :done
+    (let [s (.program plan) v (.site tag) name (.name (asm/sym-at ta (cast u32 to)))
+          (mut facts) (app/call-facts plan f (load g) call name tag) i (p/choose s p/SPECIALIZE (mut facts))]
+      (when (< i 0) (return-from :done false))
+      (let [r (get (.rules s) i) index (.number (get (.exprs s) (.x r)))
+            value (.number (get (.exprs s) (.y r))) slot (+ 2 index)
+            why (cond
+                  (or (= symbol to) (not (prof/local? ta to))) "skipped, recursive or nonlocal call"
+                  (or (not (graph/shape-plain? (load g) (graph/payload (load g) call)))
+                      (!= (cast i64 (.nops (cir/val f (cast u32 v)))) (.argc facts))) "skipped, special ABI"
+                  (>= index (.argc facts)) "skipped, argument out of range"
+                  (not (fits? (load g) call 1 limit)) "skipped, caller growth limit"
+                  :else "")]
+        (when (!= why "")
+          (p/explain s i (mut facts) why)
+          (return-from :done false))
+        (let [arg (graph/input (load g) call slot) type (graph/ty (load g) arg) bits (ir/type-bits type)]
+          (when (or (ir/type-float? type) (<= bits 1) (> bits 64)
+                    (and (< bits 63) (>= value (<< 1 bits))))
+            (p/explain s i (mut facts) "skipped, requires a representable integer word")
+            (return-from :done false))
+          (when (= (graph/op (load g) arg) ir/CONST)
+            (p/explain s i (mut facts) "skipped, already constant")
+            (return-from :done false))
+          (let [constant (ir/const! g type (cast u64 value))
+                arms (version/split! g call slot constant 0 -1 -1 -1 0)]
+            ; A site count tells us nothing about this argument's distribution.
+            (app/tag! tags (.first arms) v -1)
+            (app/tag! tags call v -1)
+            (when (.explain s)
+              (p/explain s i (mut facts)
+                (str/format (.alc g) "guarded argument {} == {}, original fallback" index value)))
+            true))))))
+
+(defn calls! [(plan (ptr app/Plan)) (ta (ptr asm/Asm)) (f (ptr cir/Func)) (symbol i64)
+              (g (ptr graph/Graph)) (tags (ptr (ArrayList app/Tag))) (limit i64)] (-> bool)
+  (let [s (.program plan) promote (p/enabled? s p/PROMOTE) specialize (p/enabled? s p/SPECIALIZE)
+        end (len (load tags)) (mut changed) false]
+    (when (or promote specialize)
+      (for [at (range 1 end)]
+        (let [tag (get (load tags) at) call (cast i32 at)]
+          (when (>= (.site tag) 0)
+            (let [to (.imm (cir/val f (cast u32 (.site tag))))]
+              (when (if (< to 0)
+                        (and promote (promote! plan ta f symbol g call tags tag limit))
+                        (and specialize (< to (cast i64 (asm/sym-count ta)))
+                             (specialize! plan ta f symbol g call tags tag to limit)))
+                (set! changed true)))))))
+    (load changed)))
