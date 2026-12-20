@@ -11,6 +11,7 @@
 (import "native-backend.rt.graph" :as graph)
 (import "native-backend.backend.nodes" :as ir)
 (import "native-backend.specialize" :as version)
+(import "native-backend.short-memory" :as short)
 
 ;;; In addition to the calls, constants and guards, each result needs a
 ;;; projection per new arm and one block parameter at the join.
@@ -94,18 +95,75 @@
                 (str/format (.alc g) "guarded argument {} == {}, original fallback" index value)))
             true))))))
 
+(defn library-kind [(name String)] (-> i64)
+  (cond (= name "memcpy") short/COPY (= name "memmove") short/MOVE (= name "memset") short/SET
+        (= name "memcmp") short/COMPARE (= name "strcspn") short/SPAN :else 0))
+
+;;; Exactly one plain word result, or none if the caller ignores it.
+(defn library-result [(g graph/Graph) (call i32)] (-> i32)
+  (let [(mut e) (graph/first-use g call) (mut result) (: 0 i32)]
+    (while (>= e 0)
+      (let [v (graph/user g e)]
+        (when (= (graph/op g v) ir/RESULT)
+          (set! result (if (and (= result 0) (= (graph/ty g v) ir/T-PTR) (= (graph/payload g v) 0))
+                           v (: -1 i32)))))
+      (set! e (graph/next-use g e)))
+    (load result)))
+
+(defn library-abi? [(g graph/Graph) (call i32) (kind i64)] (-> bool)
+  (and (graph/shape-plain? g (graph/payload g call))
+       (= (graph/arity g call) (if (= kind short/SPAN) 4 5))
+       (= (graph/ty g (graph/input g call 2)) ir/T-PTR)
+       (let [ty (graph/ty g (graph/input g call 3))]
+         (or (= ty ir/T-PTR) (and (= kind short/SET) (or (= ty ir/T-I32) (= ty ir/T-U32)))))
+       (or (= kind short/SPAN) (= (graph/ty g (graph/input g call 4)) ir/T-PTR))
+       (or (= (graph/op g call) ir/CALL) (= (graph/ty g call) ir/T-PTR))))
+
+(defn expand! [(plan (ptr app/Plan)) (ta (ptr asm/Asm)) (f (ptr cir/Func)) (symbol i64)
+               (g (ptr graph/Graph)) (call i32) (tag app/Tag) (to i64) (limit i64)] (-> bool)
+  (block :done
+    (let [s (.program plan) sym (asm/sym-at ta (cast u32 to)) name (.name sym) kind (library-kind name)]
+      (when (= kind 0) (return-from :done false))
+      (let [(mut facts) (app/call-facts plan f (load g) call name tag) i (p/choose s p/EXPAND (mut facts))]
+        (when (< i 0) (return-from :done false))
+        (let [result (library-result (load g) call)
+              why (cond
+                    (or (not (app/certified? plan symbol (.site tag) name))
+                        (!= (.binding sym) (: 1 u8)) (>= (.sect sym) 0) (.replaceable sym))
+                      "skipped, no certified library contract"
+                    (or (< result 0) (not (library-abi? (load g) call kind))) "skipped, special ABI"
+                    (and (!= kind short/SPAN) (= (graph/op (load g) (graph/input (load g) call 4)) ir/CONST))
+                      "skipped, constant length"
+                    ; A conservative bound on nodes added by the full copy ladder.
+                    (> (+ (graph/size (load g)) (if (<= kind short/SET) 96 48)) limit)
+                      "skipped, caller growth limit"
+                    :else "")]
+          (when (!= why "")
+            (p/explain s i (mut facts) why)
+            (return-from :done false))
+          (graph/from! g call)
+          (cond
+            (= kind short/SPAN) (short/span! g call result (.discard tag))
+            (= kind short/COMPARE) (short/compare! g call result (.discard tag))
+            :else (short/copy! g call result (.discard tag) kind
+                               (and (not (.no-implicit-simd ta)) (< (p/choose s p/NO-VECTORIZE (mut facts)) 0))))
+          (graph/from! g 0)
+          (p/explain s i (mut facts) "expanded with original fallback")
+          true)))))
+
 (defn calls! [(plan (ptr app/Plan)) (ta (ptr asm/Asm)) (f (ptr cir/Func)) (symbol i64)
               (g (ptr graph/Graph)) (tags (ptr (ArrayList app/Tag))) (limit i64)] (-> bool)
   (let [s (.program plan) promote (p/enabled? s p/PROMOTE) specialize (p/enabled? s p/SPECIALIZE)
-        end (len (load tags)) (mut changed) false]
-    (when (or promote specialize)
+        expand (p/enabled? s p/EXPAND) end (len (load tags)) (mut changed) false]
+    (when (or promote specialize expand)
       (for [at (range 1 end)]
         (let [tag (get (load tags) at) call (cast i32 at)]
           (when (>= (.site tag) 0)
             (let [to (.imm (cir/val f (cast u32 (.site tag))))]
               (when (if (< to 0)
                         (and promote (promote! plan ta f symbol g call tags tag limit))
-                        (and specialize (< to (cast i64 (asm/sym-count ta)))
-                             (specialize! plan ta f symbol g call tags tag to limit)))
+                        (and (< to (cast i64 (asm/sym-count ta)))
+                             (or (and expand (expand! plan ta f symbol g call tag to limit))
+                                 (and specialize (specialize! plan ta f symbol g call tags tag to limit)))))
                 (set! changed true)))))))
     (load changed)))
