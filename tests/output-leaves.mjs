@@ -16,6 +16,8 @@ for (const path of paths) {
         for (let x = -258n; x <= 258n; x++) {
             const expected = BigInt.asIntN(16, BigInt(value) + BigInt.asIntN(8, x)) + 9n;
             assert.equal(e.read_field(p, x), expected, path);
+            const other = BigInt.asIntN(16, BigInt(value) + BigInt.asIntN(8, x + 1n));
+            assert.equal(e.nested_field(p, x), expected - 9n + other, path);
             assert.equal(e.touch_field(p, x), expected, path);
             assert.equal(e.compare_address(p, x), 9n, path);
         }
@@ -34,4 +36,5 @@ for (const path of paths) {
     // The load only consumes bytes 1..3 but the byval source is 13 bytes.
     assert.throws(() => e.read_field(addr(at + 1), 0n), WebAssembly.RuntimeError);
     assert.throws(() => e.read_field(addr(-1), 0n), WebAssembly.RuntimeError);
+    assert.throws(() => e.nested_field(addr(at + 1), 0n), WebAssembly.RuntimeError);
 }

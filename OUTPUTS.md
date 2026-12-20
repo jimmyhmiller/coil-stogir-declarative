@@ -286,7 +286,8 @@ stores and reads into `local.tee`. In private memory, copies and fills
 of 1 to 32 known bytes, including by-value arguments, use overlap-safe
 loads and stores. O2 and O3 also fold scalar expressions, eliminate
 dead computations, emit single-use trees on the operand stack and inline
-small scalar functions. O3 accepts larger bodies. In private memory,
+small scalar functions. The budget includes nested callees, with a depth
+limit of three at O2 and four at O3. O3 also accepts larger bodies. In private memory,
 a read-only aggregate parameter can use the original bytes when its
 address never escapes and every access is within the copy. The full
 source range must remain readable. Object emission preserves calls to
