@@ -425,6 +425,13 @@ def leaves():
                         body = module.split("  (func $" + prefix + "_load ", 1)[1].split("\n  )", 1)[0]
                         expected = 1 if private and prefix == "same" else 2
                         require(body.count("i64.load8") == expected, f"{prefix} redundant load eligibility")
+                last = wat.split("  (func $final_field_0 ", 1)[1].split("\n  )", 1)[0]
+                require("i64.load offset=5" in last and "load8" not in last and "call " not in last,
+                        "last field load should check the full byval range")
+                for size in (13, 14):
+                    nested = wat.split(f"  (func $pass_last_{size} ", 1)[1].split("\n  )", 1)[0]
+                    require("i64.load offset=5" in nested and ("load8" in nested) == (size == 14),
+                            f"incorrect nested byval check for {size} bytes")
                 predicate = wat.split("  (func $predicate ", 1)[1].split("\n  )", 1)[0]
                 require("i64.gt_s" in predicate and "extend" not in predicate and "i64.and" not in predicate,
                         "expanded comparison should stay in i32 through a boolean test")
