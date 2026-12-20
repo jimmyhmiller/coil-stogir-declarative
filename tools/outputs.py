@@ -413,7 +413,10 @@ def leaves():
             client("leaves", arch, "wasm", level, "object", "leaves.o")
             linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all", "--allow-undefined", "replace.o")
             client("reads", arch, "wasm", level, "wasm", "shared-reads.wasm", "+atomics")
-            node("leaves", arch, "leaves.wasm", "leaves-linked.wasm", "shared-reads.wasm")
+            client("leaves", arch, "llvm", level, "object", "leaves-llvm.o", "+tail-call")
+            linked(arch, "leaves-llvm.o", "leaves-llvm.wasm", "--export-all", "--allow-undefined", "replace.o")
+            node("leaves", arch, "leaves.wasm", "leaves-linked.wasm", "shared-reads.wasm",
+                 "--llvm", "leaves-llvm.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
             if level >= 2:
                 shared = run("wasm-tools", "print", "shared-reads.wasm")

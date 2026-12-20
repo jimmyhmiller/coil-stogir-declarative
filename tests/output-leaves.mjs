@@ -6,7 +6,10 @@ const [, , arch, ...paths] = process.argv;
 const addr = arch === "wasm64" ? BigInt : Number;
 const widths = [1, 8, 8, 16, 16, 32, 32];
 const env = Object.fromEntries(widths.map((_, i) => [`receive_${i}`, x => Number(BigInt.asIntN(32, x))]));
+for (let i = 1; i < widths.length; i++) env[`send_${i}`] = x => BigInt(x);
+let llvm = false;
 for (const path of paths) {
+    if (path === "--llvm") { llvm = true; continue; }
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path), { env });
     // With stack-first linking the stack can occupy the entire initial memory.
     e.memory.grow(addr(1));
@@ -39,6 +42,16 @@ for (const path of paths) {
         assert.equal(e.predicate(arg), arg > 0n ? 100n : arg, path);
         for (const [i, bits] of widths.entries()) {
             const value = (i % 2 ? BigInt.asIntN : BigInt.asUintN)(bits, arg);
+            const exported = Number(BigInt.asIntN(32, value));
+            const label = path + " input " + x + " signature " + i;
+            if (i !== 0) {
+                assert.equal(e["incoming_" + i](Number(BigInt.asIntN(32, arg))), value, label);
+                assert.equal(e["outgoing_" + i](arg), BigInt(exported), label);
+            }
+            assert.equal(e["convert_" + i](arg), exported, label);
+            assert.equal(e["indirect_" + i](arg), value, label);
+            assert.equal(e["forward_" + i](arg), exported, label);
+            assert.equal(e["via_table_" + i](arg), exported, label);
             assert.equal(e[`observe_${i}`](arg), value + (value ? 5n : -7n), path);
             assert.equal(e[`roundtrip_${i}`](arg), value, path);
         }
@@ -79,6 +92,9 @@ for (const path of paths) {
     assert.equal(e.modify(4n, p, q, p), 12n, path);
     assert.equal(bytes[at], 11, path);
     assert.equal(bytes[at - 16], 50, path);
+    // LLVM byval requires a complete source object. The direct emitter
+    // additionally checks its full range, even for omitted copies.
+    if (llvm) continue;
     assert.throws(() => e.alternate(1n, p, addr(at + 1), p), WebAssembly.RuntimeError);
     // The load only consumes bytes 1..3 but the byval source is 13 bytes.
     assert.throws(() => e.read_field(addr(at + 1), 0n), WebAssembly.RuntimeError);
