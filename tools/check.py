@@ -289,6 +289,9 @@ def main() -> int:
     for start in range(1, args.count + 1, CHUNK):
         n = min(CHUNK, args.count + 1 - start)
         run([cir_fuzz, n, start], f"cir-fuzz seeds {start}..{start + n - 1}", timeout=300)
+    # A value brought back before a loop kept its register past a call after the loop.
+    if args.count < 5605:
+        run([cir_fuzz, 1, 5605], "cir-fuzz seed 5605", timeout=60)
     print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
 
     fuzz = build("fuzz")
