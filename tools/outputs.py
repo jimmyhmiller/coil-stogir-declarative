@@ -307,6 +307,8 @@ def optimization():
             sizes.append(path.stat().st_size)
             node("optimization", arch, level, path)
             wat = run("wasm-tools", "print", path)
+            for width in (8, 16, 32):
+                require(f"i64.extend{width}_s" in wat, "missing sign extension selection")
             body = wat.split("  (func $folded ", 1)[1].split("\n  )", 1)[0]
             if level >= 2:
                 require("i64.const -8" in body and "i64.mul" not in body and "select" not in body,
@@ -341,8 +343,8 @@ def numeric(count):
 
             paths = [emit("wasm", "numeric.wasm"),
                      linked(arch, emit("object", "numeric.o"), "lib.wasm", "--export-all"),
-                     emit("wasm", "legacy.wasm", "-multivalue,-nontrapping-fptoint")]
-            validate("legacy.wasm", "--features=-multi-value,-saturating-float-to-int")
+                     emit("wasm", "legacy.wasm", "-multivalue,-nontrapping-fptoint,-sign-ext")]
+            validate("legacy.wasm", "--features=-multi-value,-saturating-float-to-int,-sign-extension")
             run(Path.cwd() / "output-numeric", arch, level, "object", "num-llvm.o", "+simd128")
             validate("num-llvm.o")
             paths.append(linked(arch, "num-llvm.o", "num-llvm.wasm", "--export-all",

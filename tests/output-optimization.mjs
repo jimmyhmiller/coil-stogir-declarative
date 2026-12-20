@@ -10,6 +10,15 @@ for (const path of paths) {
     const n = Number(level) >= 2 ? -8n : -9n;
     for (const x of [0n, 23n, -1234n, 1n << 63n])
         assert.equal(e.folded(x), n, path);
+    for (let i = -256n; i < 256n; ++i) {
+        const x = i * 0x120af8cf61bea043n;
+        assert.equal(e.signed_parts(x),
+            BigInt.asIntN(8, x) + BigInt.asIntN(16, x) + BigInt.asIntN(32, x));
+        const a = BigInt.asIntN(32, x >> 16n);
+        const b = BigInt.asUintN(32, x >> 7n);
+        const y = a < b ? a + 5n*x + 4294967305n : b ^ x;
+        assert.equal(e.project(Number(a), Number(b), x), Number(BigInt.asIntN(32, y)));
+    }
     assert.equal(e.checked_load(addr(32)), 1n);
     assert.throws(() => e.checked_load(addr(-1)), WebAssembly.RuntimeError);
 }
