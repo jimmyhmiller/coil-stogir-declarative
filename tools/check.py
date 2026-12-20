@@ -321,7 +321,7 @@ def check_cir_text(coil: str, work: Path, direct: str | None, optimized: str | N
     project = work / "cir-text-project"
     project.mkdir()
     shutil.copy(SOURCES / "Coil.toml", project)
-    for name in ("lang", "rt", "native", "adapter", "cir", "backend", "direct", "targets", "sim"):
+    for name in ("lang", "rt", "native", "adapter", "cir", "backend", "direct", "targets", "sim", "policies"):
         shutil.copytree(SOURCES / name, project / name)
     exe = project / "cir-tool"
 
