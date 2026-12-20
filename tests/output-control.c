@@ -6,6 +6,7 @@ extern int64_t rooms(int64_t, int64_t);
 extern int64_t sparse(int64_t);
 extern int64_t dense(int64_t);
 extern int64_t countdown(int64_t, int64_t);
+extern int64_t reuse_slot(int64_t);
 
 int check_control(void) {
     const int64_t hi = INT64_MAX, lo = INT64_MIN;
@@ -22,6 +23,7 @@ int check_control(void) {
     for (int i = 0; i <= 2048; i++) {
         if (rotate_three(i % 59, 31, 32, 33) != 31 + (i%59)%3) return 5;
         if (rooms(i + 16, i) != 4*i + 16) return 6;
+        if (reuse_slot(i) != i*2 + 23) return 8;
     }
     /* Neither a Wasm nor an ordinary machine stack can hold this many calls. */
     if (countdown(1000000, 42) != 500000500042LL) return 7;

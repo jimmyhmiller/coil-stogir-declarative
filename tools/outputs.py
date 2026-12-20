@@ -224,6 +224,10 @@ def wasm_system(arch, level):
             require("loop" in wat and "br_table" not in wat, "sum loop compiled via dispatcher")
         else:
             node(case, *paths)
+            if case == "control":
+                client(case, target, "wasm", level, "object", "stack-first.o")
+                node(case, linked(arch, "stack-first.o", "stack-first.wasm", "--stack-first",
+                                  "--export=rooms", "--export=check_control", "--export=__stack_pointer", "caller.o"))
     ok(f"{arch} O{level} direct and linked via both backends, data, calls, references, stack and control")
 
     for mode in ("private", "shared"):

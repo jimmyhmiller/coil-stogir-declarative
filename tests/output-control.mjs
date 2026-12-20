@@ -22,6 +22,7 @@ for (const path of process.argv.slice(2)) {
     for (let i = 0n; i <= 2048n; i++) {
       assert.equal(e.rotate_three(i % 59n, 31n, 32n, 33n), 31n + (i%59n)%3n);
       assert.equal(e.rooms(i + 16n, i), 4n*i + 16n);
+      assert.equal(e.reuse_slot(i), i*2n + 23n);
       assert.equal(stack.value, initial);
     }
     assert.equal(e.countdown(1000000n, 42n), 500000500042n);
