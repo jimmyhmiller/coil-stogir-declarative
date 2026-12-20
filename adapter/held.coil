@@ -1,0 +1,208 @@
+;;; What a module's own objects hold. Of those said to be nobody else's (module-own-object!)
+;;; some are only read and written where they are named; of these again some are never
+;;; written, and hold what they began with; and some are numbers, of which each thing that is
+;;; stored there tells how much it may come to. All is told from the functions as they are
+;;; given, before any is compiled.
+(module native-backend.held)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.math" :use [max min])
+(import "coil.primitive" :as primitive)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.rt.bits" :as bv)
+
+(defn i64-of [(v u32)] (-> i64) (cast i64 v))
+
+;;; One thing stored in a number: value `v` of function `symbol`, in the object `object`.
+(defstruct Stored [(symbol i64) (v u32) (object i64)])
+
+(defstruct Held
+  [(written (ArrayList bool))       ; by object: something writes there,
+   (apart (ArrayList bool))         ; otherwise than as one number: part of it, or bytes
+   (most (ArrayList i64))           ; by object: the most it holds as far as is known, never less than 0; or -1
+   (stored (ArrayList Stored))])
+
+;;; From `low` to `high`, both counted; or nothing known.
+(defstruct Span [(known bool) (low i64) (high i64)])
+(defn nothing [] (-> Span) (Span :known false :low 0 :high 0))
+(defn span [(low i64) (high i64)] (-> Span)
+  ; Within this, what is worked out below does not overflow.
+  (if (or (> low high) (or (< low -2305843009213693952) (> high 2305843009213693951))) (nothing) (Span :known true :low low :high high)))
+
+(defn small? [(s Span)] (-> bool) (and (.known s) (and (> (.low s) -1073741824) (< (.high s) 1073741824))))
+
+(defn made-from [(made (ArrayList i64)) (f (ptr cir/Func)) (x (ptr cir/Value)) (k i64)] (-> i64)
+  (let [at (i64-of (cir/operand f x (cast u32 k)))]
+    (if (< at (len made)) (get made at) 0)))
+
+;;; The object whose address value `v` is, at its first byte, or -1.
+(defn whole [(f (ptr cir/Func)) (v u32) (by-name (ArrayList bool))] (-> i64)
+  (let [x (cir/val f v)
+        to (.imm x)]
+    (if (and (= (cast i64 (.op x)) cop/OP-SYM) (and (= (.imm2 x) 0) (and (>= to 0) (< to (len by-name)))))
+        (if (get by-name to) to -1)
+        -1)))
+
+;;; What value `v` may come to, with what the objects hold as far as is known.
+(defn reach [(l (ptr graph/Literals)) (h Held) (f (ptr cir/Func)) (v u32) (deep i64)] (-> Span)
+  (let [x (cir/val f v)
+        op (cast i64 (.op x))
+        k (.imm x)]
+    (cond
+      (= op cop/OP-CONST) (span k k)
+      (= deep 0) (nothing)
+      (= op cop/OP-ICMP) (span 0 1)
+      (= op cop/OP-LOAD)
+        (let [object (whole f (cir/operand f x 0) (.by-name l))]
+          (if (or (< object 0) (or (!= k 0) (< (get (.most h) object) 0))) (nothing)
+              (if (= (get (.starts l) (+ (* 2 object) 1)) (& (.imm2 x) 255)) (span 0 (get (.most h) object)) (nothing))))
+      (or (= op cop/OP-SEXT) (= op cop/OP-ZEXT))
+        (let [a (reach l h f (cir/operand f x 0) (- deep 1))]
+          (cond (and (.known a) (and (>= (.low a) 0) (or (>= k 63) (< (.high a) (<< 1 (- k 1)))))) a
+                (and (= op cop/OP-ZEXT) (< k 61)) (span 0 (- (<< 1 k) 1))
+                :else (nothing)))
+      (= op cop/OP-COPY) (reach l h f (cir/operand f x 0) (- deep 1))
+      (= op cop/OP-SELECT)
+        (let [a (reach l h f (cir/operand f x 1) (- deep 1))
+              b (reach l h f (cir/operand f x 2) (- deep 1))]
+          (if (and (.known a) (.known b)) (span (min (.low a) (.low b)) (max (.high a) (.high b))) (nothing)))
+      (or (= op cop/OP-ADD) (or (= op cop/OP-SUB) (= op cop/OP-MUL)))
+        (let [a (reach l h f (cir/operand f x 0) (- deep 1))
+              b (reach l h f (cir/operand f x 1) (- deep 1))]
+          (cond (not (and (.known a) (.known b))) (nothing)
+                (= op cop/OP-ADD) (span (+ (.low a) (.low b)) (+ (.high a) (.high b)))
+                (= op cop/OP-SUB) (span (- (.low a) (.high b)) (- (.high a) (.low b)))
+                (and (small? a) (small? b))
+                  (let [p (* (.low a) (.low b)) q (* (.low a) (.high b)) r (* (.high a) (.low b)) s (* (.high a) (.high b))]
+                    (span (min (min p q) (min r s)) (max (max p q) (max r s))))
+                :else (nothing)))
+      (= op cop/OP-AND)
+        (let [a (reach l h f (cir/operand f x 0) (- deep 1))
+              b (reach l h f (cir/operand f x 1) (- deep 1))
+              a-plain (and (.known a) (>= (.low a) 0))
+              b-plain (and (.known b) (>= (.low b) 0))]
+          (cond (and a-plain b-plain) (span 0 (min (.high a) (.high b)))
+                a-plain (span 0 (.high a))
+                b-plain (span 0 (.high b))
+                :else (nothing)))
+      (or (= op cop/OP-SREM) (or (= op cop/OP-UREM) (or (= op cop/OP-SDIV) (= op cop/OP-UDIV))))
+        (let [a (reach l h f (cir/operand f x 0) (- deep 1))
+              b (cir/val f (cir/operand f x 1))
+              by (.imm b)
+              told (and (= (cast i64 (.op b)) cop/OP-CONST) (and (> by 0) (< by 2305843009213693952)))
+              plain (and (.known a) (>= (.low a) 0))
+              rest (or (= op cop/OP-SREM) (= op cop/OP-UREM))]
+          (cond (not told) (nothing)
+                (and rest plain) (span 0 (min (.high a) (- by 1)))
+                (= op cop/OP-UREM) (span 0 (- by 1))
+                (= op cop/OP-SREM) (span (- 1 by) (- by 1))
+                plain (span (/ (.low a) by) (/ (.high a) by))
+                :else (nothing)))
+      (or (= op cop/OP-LSHR) (= op cop/OP-ASHR))
+        (let [a (reach l h f (cir/operand f x 0) (- deep 1))
+              b (cir/val f (cir/operand f x 1))
+              by (.imm b)]
+          (if (and (and (.known a) (>= (.low a) 0)) (and (= (cast i64 (.op b)) cop/OP-CONST) (and (>= by 0) (< by 64))))
+              (span (>> (.low a) by) (>> (.high a) by)) (nothing)))
+      :else (nothing))))
+
+;;; What object `object` begins with, if it is one number and not less than zero; or -1.
+(defn first-held [(l (ptr graph/Literals)) (object i64)] (-> i64)
+  (if (>= (+ (* 2 object) 1) (len (.starts l))) -1
+      (let [at (get (.starts l) (* 2 object))
+            size (get (.starts l) (+ (* 2 object) 1))]
+        (if (not (or (= size 1) (or (= size 2) (or (= size 4) (= size 8))))) -1
+            (let [(mut bits) (: 0 u64)]
+              (for [i (range 0 size)]
+                (set! bits (| bits (<< (cast u64 (get (.bytes l) (+ at i))) (cast u64 (* 8 i))))))
+              (if (!= (& bits (<< (: 1 u64) (cast u64 (- (* 8 size) 1)))) 0) -1 (cast i64 bits)))))))
+
+;;; Each number's most, from what it begins with: what is stored there is looked at with
+;;; that, and if that is more, again. One that goes on growing is nothing known, and what
+;;; was told with it has to be told again without.
+(defn grow! [(l (ptr graph/Literals)) (h (mut Held)) (functions (ArrayList (ptr cir/Func)))] (-> void)
+  (let [(mut rounds) 0
+        (mut changed) true]
+    (while changed
+      (set! changed false)
+      (set! rounds (+ rounds 1))
+      (for [s (.stored h)]
+        (let [object (.object s)
+              most (get (.most h) object)]
+          (when (>= most 0)
+            (let [size (get (.starts l) (+ (* 2 object) 1))
+                  r (reach l h (get functions (.symbol s)) (.v s) 8)
+                  bound (if (= size 8) 2305843009213693951 (- (<< 1 (- (* 8 size) 1)) 1))]
+              (cond (or (not (.known r)) (or (< (.low r) 0) (> (.high r) bound)))
+                      (do (set! (mut (.most h)) object -1) (set! changed true))
+                    (> (.high r) most)
+                      (do (set! (mut (.most h)) object (if (> rounds 4) -1 (.high r))) (set! changed true))
+                    :else 0))))))))
+
+;;; Of the objects said to be the module's own, those stay so that no function does more with
+;;; an address of than read and write there; and what is told of them.
+(defn settle! [(l (ptr graph/Literals)) (functions (ArrayList (ptr cir/Func))) (order (ArrayList u32))] (-> void)
+  (let [own (len (.by-name l))]
+    (when (> own 0)
+      (let [heap (malloc-allocator)
+            (mut made) (ArrayList::new [i64] heap)      ; by value: one more than the object it is an address in
+            (mut h) (Held :written (ArrayList::new [bool] heap) :apart (ArrayList::new [bool] heap)
+                          :most (ArrayList::new [i64] heap) :stored (ArrayList::new [Stored] heap))]
+        (for [_ (range 0 own)]
+          (push! (mut (.written h)) false)
+          (push! (mut (.apart h)) false))
+        (for [symbol order]
+          (let [f (get functions (cast i64 symbol))
+                count (i64-of (cir/value-count f))]
+            (clear! (mut made))
+            (for [v (range 0 count)]
+              (let [x (cir/val f (cast u32 v))
+                    op (cast i64 (.op x))
+                    to (.imm x)]
+                (push! (mut made)
+                  (cond
+                    (and (= op cop/OP-SYM) (and (>= to 0) (and (< to own) (get (.by-name l) to)))) (+ to 1)
+                    (= op cop/OP-ADDI) (made-from made f x 0)
+                    (or (= op cop/OP-PTRADD) (= op cop/OP-ADD)) (made-from made f x 0)
+                    :else 0))))
+            (for [v (range 0 count)]
+              (let [x (cir/val f (cast u32 v))
+                    op (cast i64 (.op x))]
+                (for [k (range 0 (i64-of (.nops x)))]
+                  (let [at (i64-of (cir/operand f x (cast u32 k)))
+                        one (if (< at count) (get made at) 0)]
+                    (when (and (!= one 0) (!= (get made v) one))
+                      (let [kind (.kind (cop/memory-effect op k (.imm x) (.imm2 x) (cast i64 (.aux x))))
+                            object (- one 1)]
+                        (unless (or (= kind cop/E-READ) (= kind cop/E-WRITE))
+                          (set! (mut (.by-name l)) object false))
+                        (when (= kind cop/E-WRITE)
+                          (set! (mut (.written h)) object true)
+                          (if (and (= op cop/OP-STORE) (and (= k 0) (and (= (.imm x) 0)
+                                   (and (= (whole f (cast u32 at) (.by-name l)) object)
+                                        (and (< (+ (* 2 object) 1) (len (.starts l))) (= (.imm2 x) (get (.starts l) (+ (* 2 object) 1))))))))
+                              (push! (mut (.stored h)) (Stored :symbol (cast i64 symbol) :v (cir/operand f x 1) :object object))
+                              (set! (mut (.apart h)) object true)))))))))))
+        (for [object (range 0 own)]
+          (push! (mut (.most h)) -1)
+          (when (and (get (.by-name l) object) (and (< (+ (* 2 object) 1) (len (.starts l))) (> (get (.starts l) (+ (* 2 object) 1)) 0)))
+            (if (get (.written h) object)
+                (unless (get (.apart h) object) (set! (mut (.most h)) object (first-held l object)))
+                ; Nothing writes there.
+                (let [pair (* 2 object)]
+                  (while (<= (len (.index l)) (+ pair 1)) (push! (mut (.index l)) 0))
+                  (when (= (get (.index l) (+ pair 1)) 0)
+                    (set! (mut (.index l)) pair (get (.starts l) pair))
+                    (set! (mut (.index l)) (+ pair 1) (get (.starts l) (+ pair 1))))))))
+        (grow! l (mut h) functions)
+        (for [object (range 0 own)]
+          (when (>= (get (.most h) object) 0)
+            (while (<= (len (.held l)) object) (push! (mut (.held l)) 0))
+            (set! (mut (.held l)) object (+ (bv/bit-length (cast u64 (get (.most h) object))) 1))))
+        (free! (mut made))
+        (free! (mut (.written h)))
+        (free! (mut (.apart h)))
+        (free! (mut (.most h)))
+        (free! (mut (.stored h)))))))
