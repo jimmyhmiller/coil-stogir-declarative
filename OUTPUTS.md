@@ -331,8 +331,12 @@ of 1 to 32 known bytes, including by-value arguments, use overlap-safe
 loads and stores. O2 and O3 also fold scalar expressions, eliminate
 dead computations, emit single-use trees on the operand stack and inline
 small scalar functions. The budget includes nested callees, with a depth
-limit of three at O2 and four at O3. O3 also accepts larger bodies. In private memory,
-a read-only aggregate parameter can use the original bytes when its
+limit of three at O2 and four at O3. O3 also accepts larger bodies.
+In private memory, passing a pointer twice can expose identical loads
+inside the same expanded basic block. Reuse requires the same address
+local, extension, offset, type and load width, with no intervening store,
+call or volatile access. A read-only aggregate parameter can use the
+original bytes when its
 address never escapes and every access is within the copy. The full
 source range must remain readable. An expanded function can build a
 private record of up to eight words in locals when each read sees a

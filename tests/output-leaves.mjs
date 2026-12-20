@@ -10,6 +10,18 @@ for (const path of paths) {
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path), { env });
     // With stack-first linking the stack can occupy the entire initial memory.
     e.memory.grow(addr(1));
+    const end = e.memory.buffer.byteLength;
+    new Uint8Array(e.memory.buffer).set([128, 41, 96], end-3);
+    const left = addr(end-3), right = addr(end-1);
+    assert.equal(e.same_load(left, right), 256n, path);
+    assert.equal(e.other_load(left, right), 224n, path);
+    assert.equal(e.other_load(left, left), 256n, path);
+    assert.equal(e.volatile_load(left, right), 256n, path);
+    assert.equal(e.signed_load(left, right), 0n, path);
+    assert.equal(e.offset_load(left, right), 169n, path);
+    assert.throws(() => e.other_load(left, addr(end)), WebAssembly.RuntimeError);
+    assert.throws(() => e.offset_load(right, left), WebAssembly.RuntimeError);
+    if (e.memory.buffer instanceof SharedArrayBuffer) continue;
     for (const x of [0n, 1n, 2n, -1n, -2n, 256n, 0x8000n, 0x80010081n, 0xffff_ffff_0000_0000n]) {
         const arg = BigInt.asIntN(64, x);
         assert.equal(e.predicate(arg), arg > 0n ? 100n : arg, path);
