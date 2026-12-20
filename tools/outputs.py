@@ -440,6 +440,13 @@ def wasm_system(arch, level):
                 "-c", TESTS / f"output-{case}.c", "-o", "caller.o")
         if case == "references":
             client(case, target, "llvm", level, "llvm-ir", "references.ll", "+reference-types")
+        if case == "control":
+            # Saved IR needs to carry the feature enabling musttail even
+            # when no target-specific switches accompany the next command.
+            client(case, target, "llvm", level, "llvm-ir", "control.ll", "+tail-call")
+            run("llc", f"-O={level}", "-filetype=obj", "control.ll", "-o", "saved.o")
+            paths.append(linked(arch, "saved.o", "saved.wasm", "--export=check_control",
+                                "--export=__stack_pointer", "caller.o"))
         for backend in ("wasm", "llvm"):
             features = {"control": "+tail-call", "references": "+reference-types"}.get(case, "")
             client(case, target, backend, level, "object", "input.o", features)
