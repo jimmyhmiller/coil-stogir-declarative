@@ -828,7 +828,8 @@ def reachability():
             client("reach", arch, "wasm", level, "object", "reach.o")
             linked(arch, "reach.o", "reach-linked.wasm", "--export-all", "--export-table", "--allow-undefined")
             client("reach", arch, "wasm", level, "wasm", "reach-shared.wasm", "+atomics")
-            node("reach", arch, "reach.wasm", "reach-linked.wasm", "reach-shared.wasm")
+            client("stripped", arch, "wasm", level, "wasm", "stripped.wasm")
+            node("reach", arch, "reach.wasm", "reach-linked.wasm", "reach-shared.wasm", "stripped.wasm")
             module = run("wasm-tools", "print", "reach.wasm")
             require('(import "env" "declared_import"' in module, "unused public import was lost")
             for text, shared in ((module, False), (run("wasm-tools", "print", "reach-shared.wasm"), True)):
@@ -845,7 +846,16 @@ def reachability():
                 require("local.tee" in two and "drop" in two, "lost later operand or unused trapping load")
             for name in ("cycle_a", "cycle_b", "take_address"):
                 require(name.encode() in Path("reach.o").read_bytes(), f"lost {name} object symbol")
-        ok(f"{arch} O0..3 private cycles, aliases, inlined addresses and static callbacks")
+                require((f"  (func ${name} " in module) == (level < 2 or name == "take_address"),
+                        f"unexpected standalone reachability of {name} at O{level}")
+            stripped = run("wasm-tools", "print", "stripped.wasm")
+            require("declared_import" in stripped and "target_features" in stripped,
+                    "stripped an import or the target feature contract")
+            require("take_address" not in stripped and "one_read" in stripped,
+                    "stripped module should omit private names and retain exports")
+            require(stripped.count("\n  (func ") < module.count("\n  (func "),
+                    f"lost function pruning at O{level}")
+        ok(f"{arch} O0..3 private cycles, aliases, inlined addresses, stripping and static callbacks")
 
 
 def leaves():

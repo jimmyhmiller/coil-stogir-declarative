@@ -321,6 +321,21 @@ before constructing the signature.
 | `.import-memory` | False. Set true to supply `env.memory` of matching width, limits and sharing mode. |
 | `.export-memory`, `.export-stack` | True. Exports `memory` and `__stack_pointer`. `__heap_base` is the first address available for allocation. |
 | `.export-table` | False. Set true for host access to a used `__indirect_function_table`. |
+| `.strip` | False. Omit the `name` section and remove functions without a remaining reference in the module. |
+
+At O2 and O3, standalone modules omit private functions unreachable
+from exports and static data. The [reachability pass](adapter/wasm-reach.coil)
+follows aliases, direct calls and symbolic addresses. It keeps all
+declared imports, including unused imports, and all data definitions.
+By default, reachable source functions retain their names and bodies,
+even when every call site expands inline. Set `.strip` for smaller
+modules. In that mode, an address, export or non-expanded transfer
+keeps the function callable, and inlined bodies still contribute their
+own references. Stripping also removes unreachable functions at O0
+and O1. It retains the `target_features` contract. Engine inlining
+decisions can change with function count, so measure the stripped form
+when execution speed matters. Relocatable objects retain linker symbols
+and reject `.strip`.
 
 For concurrent instances over one imported shared memory, arrange
 initialization before workers start and assign disjoint stacks. An active
