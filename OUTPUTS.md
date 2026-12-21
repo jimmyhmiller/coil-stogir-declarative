@@ -600,8 +600,10 @@ Actual programs have different code and data distributions. To compare
 whole-program compile time, execution and linked size, use
 `scripts/benchmarks/outputs.py` in Coil. Coil uses in-process LLVM.
 
-`--cross-ports` links the public module example and the ABI fixture to
-independent C peers and executes them on 18 additional Linux triples.
+`--cross-ports` links the public module example, packed CIR fields and
+the ABI fixture to independent C peers and executes them on 18 additional
+Linux triples. The packed tests check the byte order, sign extension
+and both neighboring bytes of unaligned fields.
 It covers i386/i686, Arm and Thumb, both Arm byte orders, 32- and 64-bit
 PowerPC, SystemZ, both SPARC widths, MIPS O32/N32/N64, LoongArch64, m68k
 and Hexagon. Each peer runs at both CIR O0 and O2. The ABI fixture
@@ -617,8 +619,11 @@ its caller does not provide. Optimizing the m68k C oracle can also
 overwrite arguments for the callback with a later multiply's operands.
 Use the same compiler family on both sides of m68k structure returns.
 Clang passes the result address on the stack and GCC uses A1.
-The Hexagon peer uses `-G0` and the ABI client requests PIC so LLD
-can link the constant data.
+The m68k packed field test uses a GCC caller. Clang 21 at O1 through O3
+can miscompare the six-byte field even with a C callee. For Hexagon,
+the LLVM writer disables GP-relative small data, matching the C
+peer's `-G0`. This lets LLD link constant masks with the default
+relocation model as well as PIC.
 
 `--embedded` runs O0 through O3 with AVR GCC and Clang callers under
 QEMU's Arduino Uno model and an MSP430 Clang caller under MSPDebug.

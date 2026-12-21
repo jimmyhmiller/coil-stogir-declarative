@@ -197,6 +197,11 @@ def text_targets(exe):
                isolated=name == "native")
         run("clang", *flags, TESTS / "output-access.c", "access.o", "-o", "access-caller")
         run("./access-caller")
+        for level in LEVELS:
+            invoke("--backend", requested, "--target", HOST, f"-O{level}", "-o", "packed.o",
+                   TESTS / "cir-text/packed.cir", isolated=name == "native")
+            run("clang", *flags, TESTS / "output-packed.c", "packed.o", "-o", "packed-caller")
+            run("./packed-caller")
     llvm = Path(shutil.which("opt")).parent
     invoke("--target", HOST, "--to", "llvm-ir", "--llvm-bin", llvm, "-O1", "-o", "text.ll")
     verify_ir("text.ll", HOST)
@@ -446,7 +451,7 @@ PORTS = (
 )
 
 
-def ports():
+def ports(cir):
     # LLVM 21 writes a draft-ABI advisory to stderr. A successful compile
     # must still honor the floating-point ABI chosen by the feature list.
     for features, expected in (("", 1), ("+f", 2), ("+d", 3)):
@@ -479,7 +484,7 @@ def ports():
             runtime = Path(run(*gcc, "-print-libgcc-file-name").strip())
             require(runtime.is_file(), "m68k libgcc.a is required for __muldi3")
             libraries.append(runtime)
-        for case in ("main", "abi"):
+        for case in ("main", "packed", "abi"):
             extra = []
             opt = "-O2"
             if cpu == "m68k" and case == "abi":
@@ -493,19 +498,23 @@ def ports():
             # Musl searches /usr/include before Clang's own stdint.h. The
             # freestanding peer must not read the host's libc or require
             # a target sysroot. Keep Clang's resource headers for its ABI.
-            run("clang", "-target", triple, "-nostdlibinc", *flags, opt, "-c",
-                TESTS / f"output-{case}.c", "-o", "peer.o")
+            # Optimized Clang 21 m68k miscompiles the byte comparisons
+            # even with a pure C callee. Use GCC for this integer-only peer.
+            cc = gcc if cpu == "m68k" and case == "packed" else ["clang", "-target", triple, "-nostdlibinc"]
+            run(*cc, *flags, opt, "-c", TESTS / f"output-{case}.c", "-o", "peer.o")
             for level in LEVELS:
                 if case == "main":
                     header = run("./output", triple, "auto", level, "object", "cross.o")
                     require("backend=llvm " in header and f"pointer={size} layout={endian}-" in header,
                             f"incorrect data model for {triple}: {header}")
+                elif case == "packed":
+                    run(cir, "--target", triple, f"-O{level}", "-o", "cross.o", TESTS / "cir-text/packed.cir")
                 else:
                     reloc = "pic" if cpu == "hexagon" else "default"
                     run("./output-system", case, triple, "auto", level, "object", "cross.o", "", reloc)
                 run(*linker, "-static", "-e", "_start", "-o", "application", "peer.o", *extra, "cross.o", *libraries)
                 run(f"qemu-{cpu}", "./application", timeout=30)
-        ok(f"{triple} O0/O2 C ABI, varargs, calls, data and aliases via QEMU")
+        ok(f"{triple} O0/O2 C ABI, packed fields, varargs, calls, data and aliases via QEMU")
 
 
 def run_avr(image):
@@ -1239,7 +1248,7 @@ def main():
             if not DARWIN:
                 cross()
             if args.cross_ports:
-                ports()
+                ports(cir)
             if args.embedded:
                 embedded()
             if args.wine:
