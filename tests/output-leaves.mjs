@@ -25,6 +25,15 @@ for (const path of paths) {
     assert.throws(() => e.other_load(left, addr(end)), WebAssembly.RuntimeError);
     assert.throws(() => e.offset_load(right, left), WebAssembly.RuntimeError);
     const mem = new DataView(e.memory.buffer);
+    for (const x of [0n, 0x12c8230151f65b48n, -93n]) {
+        const y = BigInt.asIntN(64, x * 234568917n + 113n);
+        const field = n => BigInt.asIntN(24, n >> 16n);
+        const across = BigInt.asIntN(24, ((x >> 56n) & 255n) | (y << 8n));
+        for (let k = 0; k < 9; k++) {
+            const expected = k === 2 ? across : field(y) + (k === 8 ? field(x) : 0n);
+            assert.equal(e["record_" + k](x, y), expected, path + " record " + k);
+        }
+    }
     {
         const p = addr(end - 80), q = addr(end - 64);
         const a = -0x5337ac83980071n, b = 0x831726a0b1n;

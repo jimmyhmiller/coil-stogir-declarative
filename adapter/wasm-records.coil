@@ -1,0 +1,86 @@
+;;; Promote small, initialized private records to Wasm locals. Account
+;;; for every use, including address parameters read by expanded callees.
+;;; Without a concrete memory location neither the address nor an
+;;; uninitialized byte may be observed.
+(module native-backend.wasm-records)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as prim)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.module" :as mod :use [Symbol])
+(import "native-backend.output-choice" :as choice)
+(import "native-backend.output-flow" :as flow)
+(import "native-backend.view" :as view)
+(import "native-backend.wasm-binary" :as w)
+(import "native-backend.wasm-body" :as body :use [Body])
+(import "native-backend.wasm-leaf" :as leaf)
+(import "native-backend.wasm-plan" :as plan :use [Plan])
+
+;;; The costed expansion tree bounds the recursion. In particular no
+;;; unknown or replaceable function may see the original address.
+(defn reads? [(p (ptr Plan)) (s (ptr Symbol)) (v i64) (i i64)
+              (bytes i64) (written i64)] (-> bool)
+  (block :check
+    (let [f (.body s) o (view/op f v)]
+      (when (= o op/LOAD) (return-from :check (leaf/private-use? p f v i bytes written)))
+      (unless (and (or (= o op/CALL) (= o op/TAILCALL)) (leaf/expand? p s v))
+        (return-from :check false))
+      (let [flags (view/operand-flags f v i)]
+        (when (mod/byval? flags) (return-from :check (leaf/private-use? p f v i bytes written)))
+        (unless (or (= flags 0) (= flags cir/AF-ADDRESS)) (return-from :check false)))
+      (let [id (view/imm f v) callee (mod/symbol (.m p) id) g (.body callee)
+            e (plan/entry p id) x (view/arg g i)]
+        (when (.choice e)
+          (for [k (range 0 2)]
+            (when (= x (choice/value g k)) (return-from :check false))))
+        (for [b (range 0 (.blocks e))]
+          (for [k (range (view/block-first g b) (view/block-end g b))]
+            (let [y (view/inst g k)]
+              (for [j (range 0 (view/nops g y))]
+                (when (and (= x (view/operand g y j)) (not (reads? p callee y j bytes written)))
+                  (return-from :check false)))))))
+      true)))
+
+(defstruct Record [(block i64) (uses i64) (written i64)])
+
+;;; Require complete initialization before each read within one basic
+;;; block. On a back edge this proves the bytes are defined again before
+;;; the first use on the next iteration. An unmatched use (e.g. on an
+;;; incoming edge) disqualifies the slot.
+(defn check! [(c (ptr Body)) (r (ptr Record)) (b i64) (v i64) (i i64) (bytes i64)] (-> void)
+  (let [f (.f c) p (.p c)]
+    (when (= (.block r) 0) (set! (.block r) (+ b 1)))
+    (set! (.uses r) (+ (.uses r) 1))
+    (cond (!= (.block r) (+ b 1)) (set! (.block r) -1)
+          (= (view/op f v) op/STORE)
+            (if (leaf/private-use? p f v i bytes (.written r))
+                (set! (.written r) (| (.written r) (<< 1 (>> (view/imm f v) 3))))
+                (set! (.block r) -1))
+          (not (reads? p (.s c) v i bytes (.written r))) (set! (.block r) -1))))
+
+(defn promote! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
+  (let [f (.f c) p (.p c) n (len (.allocas f))]
+    (when (and (> n 0) (>= (.level p) 2) (not (.shared p))
+               (not (.dynamic c)) (not (.stack-observed c)) (not (.returns-twice f)))
+      (let [(mut records) (ArrayList::new [Record] (.a c))]
+        (extend-zeroed! (mut records) n)
+        ; Before stack layout, use the future offset field for the index.
+        (for [i (range 0 n)]
+          (set! (.number (body/slot c (cast i64 (get (.allocas f) i)))) i))
+        (for [a (range 0 (flow/count-blocks g))]
+          (let [b (flow/block-at g a)]
+            (for [k (range (view/block-first f b) (view/block-end f b))]
+              (let [v (view/inst f k) slot (body/slot c v)]
+                (unless (or (.dead slot) (.literal slot))
+                  (for [i (range 0 (view/nops f v))]
+                    (let [x (view/operand f v i)]
+                      (when (= (view/op f x) op/ALLOCA)
+                        (let [bytes (view/imm f x) id (.number (body/slot c x))]
+                          (when (and (<= bytes 64) (= (& bytes 7) 0))
+                            (check! c (prim/index (data (slice records)) id) b v i bytes)))))))))))
+        (for [i (range 0 n)]
+          (let [x (cast i64 (get (.allocas f) i)) slot (body/slot c x) r (get records i)]
+            (when (and (> (.block r) 0) (= (.uses r) (.uses slot)))
+              (set! (.words slot) true)
+              (set! (.low slot) (body/local! c w/I64))
+              (for [_ (range 1 (>> (view/imm f x) 3))] (body/local! c w/I64)))))))))

@@ -704,6 +704,11 @@ def leaves():
                         expected = 1 if private and prefix == "same" else 2
                         require(body.count("i64.load8") == expected, f"{prefix} redundant load eligibility")
                 for module, private in ((wat, True), (shared, False)):
+                    for i in range(9):
+                        body = module.split(f"  (func $record_{i} ", 1)[1].split("\n  )", 1)[0]
+                        promoted = private and i in (0, 7, 8)
+                        for opcode in ("global.get", "i64.load", "i64.store"):
+                            require((opcode not in body) == promoted, f"record_{i} {opcode} promotion")
                     for i, count in enumerate((1 if private else 4, 3, 4)):
                         body = module.split(f"  (func $after_arm_{i} ", 1)[1].split("\n  )", 1)[0]
                         require("if (result i64)" in body and body.count("i64.load") == count,
