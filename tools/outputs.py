@@ -801,6 +801,33 @@ def copies():
         ok(f"{arch} required byval transfers and private mutations through direct and LLVM O0..3")
 
 
+def reachability():
+    for arch in ("wasm32", "wasm64"):
+        for level in range(4):
+            client("reach", arch, "wasm", level, "wasm", "reach.wasm")
+            client("reach", arch, "wasm", level, "object", "reach.o")
+            linked(arch, "reach.o", "reach-linked.wasm", "--export-all", "--export-table", "--allow-undefined")
+            client("reach", arch, "wasm", level, "wasm", "reach-shared.wasm", "+atomics")
+            node("reach", arch, "reach.wasm", "reach-linked.wasm", "reach-shared.wasm")
+            module = run("wasm-tools", "print", "reach.wasm")
+            require('(import "env" "declared_import"' in module, "unused public import was lost")
+            for text, shared in ((module, False), (run("wasm-tools", "print", "reach-shared.wasm"), True)):
+                for mode in range(9):
+                    body = text.split(f"  (func $outgoing_{mode} ", 1)[1].split("\n  )", 1)[0]
+                    reused = level >= 2 and mode in (0, 6) and not shared
+                    require(body.count("global.get $__stack_pointer") == (1 if reused else 3 if mode == 8 else 2),
+                            f"incorrect byval reservation for mode {mode} O{level} shared={shared}")
+            require("return_call $tail_target" in module, "lost a required tail transfer")
+            if level >= 2:
+                one = module.split("  (func $one_read ", 1)[1].split("\n  )", 1)[0]
+                two = module.split("  (func $two_reads ", 1)[1].split("\n  )", 1)[0]
+                require("local.tee" not in one and "local.set" not in one, "stored single-use load")
+                require("local.tee" in two and "drop" in two, "lost later operand or unused trapping load")
+            for name in ("cycle_a", "cycle_b", "take_address"):
+                require(name.encode() in Path("reach.o").read_bytes(), f"lost {name} object symbol")
+        ok(f"{arch} O0..3 private cycles, aliases, inlined addresses and static callbacks")
+
+
 def leaves():
     Path("replace.c").write_text("long long replaceable(long long x) { return x - 99; }\n")
     for arch in ("wasm32", "wasm64"):
@@ -880,20 +907,28 @@ def transfers():
         for level in range(4):
             for bulk in ("+bulk-memory", "-bulk-memory"):
                 paths = []
-                for kind, path in (("wasm", "transfers.wasm"), ("object", "transfers.o")):
-                    run(Path.cwd() / "wasm-only", arch, level, kind, path, bulk, "transfers", env=ISOLATED)
-                    validate(path)
-                    if kind == "object":
-                        path = linked(arch, path, "transfers-linked.wasm", "--export-all")
-                    if bulk.startswith("-"):
-                        validate(path, "--features=-bulk-memory")
-                    if kind == "wasm" and level >= 1:
-                        wat = run("wasm-tools", "print", path)
-                        for name in ("copy13", "zero32", "move16", "fill7"):
-                            body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
-                            require("i64.store" in body and "memory." not in body and "loop" not in body,
-                                    f"{name} did not use a direct short transfer")
-                    paths.append(path)
+                for simd in (True, False):
+                    tag = "vector" if simd else "scalar"
+                    features = bulk if simd else bulk + ",-simd128"
+                    for kind, suffix in (("wasm", "wasm"), ("object", "o")):
+                        path = f"transfers-{tag}.{suffix}"
+                        run(Path.cwd() / "wasm-only", arch, level, kind, path, features, "transfers", env=ISOLATED)
+                        validate(path)
+                        if kind == "object":
+                            path = linked(arch, path, f"transfers-linked-{tag}.wasm", "--export-all")
+                        if bulk.startswith("-"):
+                            validate(path, "--features=-bulk-memory")
+                        if not simd:
+                            validate(path, "--features=-simd")
+                        if kind == "wasm" and level >= 1:
+                            wat = run("wasm-tools", "print", path)
+                            for name in ("copy13", "zero32", "move16", "move23", "fill16", "fill7"):
+                                body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
+                                vector = level >= 2 and simd and name not in ("copy13", "fill7")
+                                op = "v128.store" if vector else "i64.store"
+                                require(op in body and "memory." not in body and "loop" not in body,
+                                        f"{name} did not use direct {op}")
+                        paths.append(path)
                 node("transfers", arch, *paths)
                 client("transfers", arch, "llvm", level, "object", "transfers-llvm.o", bulk)
                 llvm = linked(arch, "transfers-llvm.o", "transfers-llvm.wasm", "--export-all")
@@ -1091,6 +1126,7 @@ def main():
             words()
             frames()
             recursion()
+            reachability()
             leaves()
             copies()
             loops()

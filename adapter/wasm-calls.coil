@@ -23,11 +23,51 @@
         (= ty op/T-I64) (if (< (mod/width flags) 4) 4 (mod/width flags))
         :else (/ (op/type-bits ty) 8)))
 
-(defn layout! [(c (ptr Body)) (v i64) (first i64)] (-> Area)
+;;; A fresh record constructed solely for an ordinary byval call is
+;;; already a private copy. Account for every use of the slot. Require
+;;; complete initialization in this block, including on each trip around
+;;; a loop, before a callee is allowed to mutate it. A bounded backwards
+;;; scan keeps large generated basic blocks linear.
+(defn outgoing? [(c (ptr Body)) (b i64) (k i64) (x i64) (flags i64)] (-> bool)
+  (block :check
+    (let [f (.f c) bytes (>> flags 12) (mut high) bytes
+          (mut uses) (- (.uses (body/slot c x)) 1) first (view/block-first f b)]
+      (when (or (!= (view/op f x) op/ALLOCA) (!= (view/imm f x) bytes)
+                (< (view/imm2 f x) (cir/af-byval-align (cast u32 flags)))
+                (!= (& flags cir/AF-VARIADIC) 0) (< uses 1) (> uses 64))
+        (return-from :check false))
+      (for [i (range 0 64)]
+        (let [at (- (- k 1) i)]
+          (when (< at first) (break))
+          (let [v (view/inst f at) o (view/op f v)]
+            (when (and (or (= o op/STORE) (= o op/MEMZERO) (= o op/MEMCPY))
+                       (= (view/operand f v 0) x))
+              (when (cir/volatile? f (cast u32 v)) (return-from :check false))
+              (let [start (if (= o op/STORE) (view/imm f v) 0)
+                    size (if (= o op/STORE) (& (view/imm2 f v) 255) (view/imm f v))]
+                (unless (and (>= start 0) (or (= start (- high size)) (and (= start 0) (= size bytes))))
+                  (return-from :check false))
+                (set! high start)
+                (set! uses (- uses 1))
+                (when (= uses 0) (return-from :check (= high 0))))))))
+      false)))
+
+(defn needs-copy? [(c (ptr Body)) (v i64) (i i64) (flags i64)] (-> bool)
+  (and (mod/byval? flags) (not (.outgoing (body/slot c (view/operand (.f c) v i))))))
+
+(defn layout! [(c (ptr Body)) (v i64) (first i64) (block-id i64) (k i64)] (-> Area)
   (let [f (.f c) (mut vars) 0 (mut alignment) 16 (mut copies) false]
     (for [i (range first (view/nops f v))]
       (let [flags (view/operand-flags f v i)]
-        (when (mod/byval? flags) (set! copies true))
+        (when (mod/byval? flags)
+          (let [x (view/operand f v i)]
+            (if (and (>= (.level (.p c)) 2) (= (view/op f v) op/CALL)
+                     ; STACKSAVE may expose a second address for the first slot.
+                     (not (.shared (.p c))) (not (.dynamic c)) (not (.stack-observed c))
+                     (not (.returns-twice f))
+                     (outgoing? c block-id k x flags))
+                (set! (.outgoing (body/slot c x)) true)
+                (set! copies true))))
         (when (!= (& flags cir/AF-VARIADIC) 0)
           (let [ty (view/ty f (view/operand f v i)) size (var-size c ty flags)]
             (when (= ty op/T-REF) (body/fail! c "cannot pass externref through linear-memory varargs"))
@@ -36,42 +76,50 @@
       (when copies
         (for [i (range first (view/nops f v))]
           (let [flags (view/operand-flags f v i)]
-            (when (mod/byval? flags)
+            (when (needs-copy? c v i flags)
               (let [align (cir/af-byval-align (cast u32 flags))]
                 (when (> align alignment) (set! alignment align))
                 (set! size (+ (w/align size align) (>> flags 12))))))))
       (Area :size (w/align size 16) :align alignment :vars vars
-            :base (if (> size 0) (body/temp! c 25) -1)
-            :old (if (> size 0) (body/temp! c 26) -1)))))
+            :base (if (> size 0) (body/temporary! c (.pointer (.p c)) 25) -1)
+            :old (if (> size 0) (body/temporary! c (.pointer (.p c)) 26) -1)))))
+
+(defn area-address! [(c (ptr Body)) (base i64) (offset i64)] (-> void)
+  (let [b (.b c)]
+    (w/get! b base)
+    (if (.wide (.p c)) (val/plus! b offset) (val/plus32! b offset))))
 
 (defn assign-var! [(c (ptr Body)) (base i64) (off i64) (size i64) (value i64) (copy i64)] (-> void)
   (let [b (.b c) ty (view/ty (.f c) value)]
     (w/get! b base)
-    (body/wrap! c)
     (if (>= copy 0)
-        (do (w/get! b base) (val/plus! b copy))
+        (do (area-address! c base copy) (body/word! c))
         (val/low! c value))
     (if (= ty op/T-I128)
         (do (mem/access! b ty 8 false true off)
-            (w/get! b base) (body/wrap! c) (val/high! c value)
+            (w/get! b base) (val/high! c value)
             (mem/access! b ty 8 false true (+ off 8)))
         (mem/access! b ty size false true off))))
 
 (defn copy-argument! [(c (ptr Body)) (base i64) (off i64) (value i64) (size i64)] (-> void)
   (let [b (.b c)]
-    (if (and (mem/short? c size) (<= (+ off size) 4294967295))
-        (mem/short! c base off -1 value size false)
-        (do (w/get! b base) (val/plus! b off)
-            (val/low! c value) (w/i64! b size)
-            (mem/transfer! c false)))))
+    (cond (and (mem/short? c size) (<= (+ off size) 4294967295))
+            (mem/short! c base off -1 value size false)
+          (.bulk (.p c))
+            (do (area-address! c base off) (val/address! c value)
+                (mem/fixed-transfer! c size false))
+          :else
+            (do (area-address! c base off) (body/word! c)
+                (val/low! c value) (w/i64! b size)
+                (mem/transfer! c false)))))
 
 (defn arguments! [(c (ptr Body)) (v i64) (first i64) (area Area) (variadic bool)] (-> void)
   (let [b (.b c) f (.f c) base (.base area) (mut offset) 0 (mut next) (.vars area)]
     (when (> (.size area) 0)
-      (stack/fixed! c (.old area) base (.size area) (.align area) true))
+      (stack/fixed! c (.old area) base (.size area) (.align area)))
     (for [k (range first (view/nops f v))]
       (let [x (view/operand f v k) flags (view/operand-flags f v k) (mut copy) -1]
-        (when (mod/byval? flags)
+        (when (needs-copy? c v k flags)
           (set! copy (w/align next (cir/af-byval-align (cast u32 flags))))
           (copy-argument! c base copy x (>> flags 12))
           (set! next (+ copy (>> flags 12))))
@@ -80,11 +128,11 @@
                   (set! offset (w/align offset size))
                   (assign-var! c base offset size x copy)
                   (set! offset (+ offset size)))
-              (>= copy 0) (do (w/get! b base) (val/plus! b copy) (body/wrap! c))
+              (>= copy 0) (area-address! c base copy)
               :else (val/to-abi! c x flags))))
     (when variadic
       (if (= offset 0) (w/address! b (.wide (.p c)) 0)
-          (do (w/get! b base) (body/wrap! c))))))
+          (w/get! b base)))))
 
 (defn invoke! [(c (ptr Body)) (v i64) (id i64) (tail bool) (abi mod/Call)] (-> void)
   (let [p (.p c) b (.b c)]
@@ -118,10 +166,10 @@
             (val/from-abi! c (view/ty f r) flags))
         (body/save! c r)))))
 
-(defn call! [(c (ptr Body)) (v i64)] (-> void)
+(defn call! [(c (ptr Body)) (v i64) (block-id i64) (k i64)] (-> void)
   (let [p (.p c) f (.f c) b (.b c) id (view/imm f v)
         abi (mod/call-abi (.m p) (.s c) v) own (.result-flags (.signature (.s c)))
-        first (if (< id 0) 1 0) area (layout! c v first)
+        first (if (< id 0) 1 0) area (layout! c v first block-id k)
         tail (= (view/op f v) op/TAILCALL)
         convert (and tail (or (!= (.result-flags abi) own) (tail/convert? (.m p) id abi)))
         transfer (and tail (not convert) (.tail p) (= (.size area) 0)
@@ -132,7 +180,7 @@
     (when transfer (stack/leave! c))
     (invoke! c v id transfer abi)
     (unless transfer
-      (when (> (.size area) 0) (w/get! b (.old area)) (stack/set-pointer! c))
+      (when (> (.size area) 0) (w/get! b (.old area)) (stack/global! c 0x24))
       (if tail
           (do (when convert (adapt-tail! c v (.result-flags abi) own))
               (stack/leave! c)
