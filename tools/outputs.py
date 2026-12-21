@@ -76,9 +76,10 @@ def tools():
         print(run(tool, "--version").strip().splitlines()[0], flush=True)
 
 
-def build(compiler, name):
+def build(compiler, name, *options):
     exe = Path.cwd() / name
-    run(compiler, "build", f"{name}.coil", "--backend", "native", "-O0", "-o", exe, cwd=TESTS, timeout=600)
+    run(compiler, "build", f"{name}.coil", "--backend", "native", *(options or ("-O0",)),
+        "-o", exe, cwd=TESTS, timeout=600)
     deps = run("otool", "-L", exe) if DARWIN else run("ldd", exe)
     require("libllvm" not in deps.lower() and "libclang" not in deps.lower(),
             f"{name} unexpectedly links LLVM\n{deps}")
@@ -900,25 +901,46 @@ def words():
         ok(f"O{level} integer widths 1 through 64 and unaligned packed loads and stores")
 
 
+def fuzz_object(exe, target, backend, level, first, n):
+    """Compile one module, then check the object with an independent linker and caller."""
+    report = run(exe, target, backend, level, "fuzz.o", first, n, "object", timeout=600,
+                 env=None if backend == "llvm" else ISOLATED)
+    if target == HOST:
+        run("clang", "-fPIC", "-shared", "-O2", TESTS / "output-fuzz.c", "fuzz.o", "-o", "fuzz.so")
+        run(sys.executable, TESTS / "output-fuzz.py", "fuzz.so", "fuzz.o.expected", first, n)
+    else:
+        validate("fuzz.o")
+        module = linked(target, "fuzz.o", "fuzz.wasm", "--export-all", "--export=__stack_pointer",
+                        "--allow-undefined")
+        node("fuzz", module, first, n, "fuzz.o.expected")
+    return report
+
+
 def fuzz(count):
     exe = Path.cwd() / "output-fuzz"
+    reference = {}
     for level in LEVELS:
-        for backend in ("native", "llvm"):
-            # Bound the time spent in a single LLVM optimization and limit
-            # the failure to a sequence of seeds we can print and reproduce.
-            start = time.monotonic()
-            for first in range(1, count + 1, 250):
-                n = min(250, count - first + 1)
-                run(exe, HOST, backend, level, "fuzz.o", first, n, env=ISOLATED if backend == "native" else None)
-                run("clang", "-fPIC", "-shared", "-O2", TESTS / "output-fuzz.c", "fuzz.o", "-o", "fuzz.so")
-                run(sys.executable, TESTS / "output-fuzz.py", "fuzz.so", "fuzz.o.expected", first, n)
-            ok(f"{backend} O{level} {count * 3} return values and memory images ({time.monotonic() - start:.2f}s)")
+        # Limit each optimizer invocation to 250 definitions. Every
+        # format and backend must agree on the full interpreter oracle.
+        for target in (HOST, "wasm32", "wasm64"):
+            for backend in ("native" if target == HOST else "wasm", "llvm"):
+                start = time.monotonic()
+                for first in range(1, count + 1, 250):
+                    n = min(250, count - first + 1)
+                    fuzz_object(exe, target, backend, level, first, n)
+                    expected = Path("fuzz.o.expected").read_bytes()
+                    require(reference.setdefault(first, expected) == expected,
+                            f"{target} {backend} O{level} changed the oracle at seed {first}")
+                ok(f"{target} {backend} linked O{level} {count * 3} returns and memory images "
+                   f"({time.monotonic() - start:.2f}s)")
         for arch in ("wasm32", "wasm64"):
             start = time.monotonic()
             path = Path("random.wasm")
             run(exe, arch, "wasm", level, path, 1, count, env=ISOLATED, timeout=600)
             emitted = time.monotonic()
             validate(path)
+            require(Path("random.wasm.expected").read_bytes() == b"".join(reference.values()),
+                    f"{arch} direct O{level} changed the oracle")
             checked = time.monotonic()
             node("fuzz", path, 1, count)
             ok(f"{arch} O{level} {count * 3} results, stack and memory images, {path.stat().st_size} bytes, "

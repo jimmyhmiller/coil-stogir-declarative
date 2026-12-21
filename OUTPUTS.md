@@ -534,6 +534,49 @@ python3 tools/outputs.py "$(command -v coil)" --count 6000
 python3 tools/outputs.py "$(command -v coil)" --count 6000 --cross-ports --embedded --cross-fuzz --wine
 ```
 
+For each seed at O0 and O2 the gate runs the interpreter and checks
+eight outputs. Those include native and LLVM host objects, direct
+and LLVM objects linked by `wasm-ld` at both widths, and both direct
+standalone modules. Every route must reproduce the same interpreter bytes.
+Each run checks three return values, 512 memory bytes after every call
+and, on Wasm, the restored stack pointer. Object batches contain at
+most 250 functions to keep a failure reproducible.
+
+For backend timings use the same generator and object checks with
+
+```sh
+python3 -B tools/benchmark-outputs.py "$(command -v coil)" \
+  --count 250 --trials 3 --levels 0 1 2 3 --json samples.json
+```
+
+The benchmark builds a native O2 client. Each sample calls
+`output/resolve` once and times `output/compile` separately on a fresh
+module. This includes target lookup in the first timer and verification,
+optimization and object emission in the second. The LLVM measurements
+include the cost of the external tools. Module construction, the
+interpreter, output file writes, linking and execution happen outside
+these timers. The script alternates backend order, checks every object
+and reports medians. Use `--first` to select a different seed range.
+
+One Linux x86-64 run on seeds 1–250 with Coil `5a14a652310c` and
+LLVM 21.1.8 produced the following medians. Times are milliseconds
+per module. Size is the relocatable object before linking.
+
+| Target | Backend | O2 resolve | O0 compile | O1 compile | O2 compile | O3 compile | O2 bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| x86-64 | native | 0.008 | 59.9 | 59.1 | 522.9 | 518.4 | 559,528 |
+| x86-64 | LLVM | 26.040 | 636.7 | 2385.6 | 2716.5 | 2915.2 | 515,224 |
+| wasm32 | direct | 0.007 | 24.4 | 26.3 | 27.0 | 27.2 | 765,284 |
+| wasm32 | LLVM | 24.595 | 838.9 | 2100.2 | 2380.3 | 2538.0 | 382,443 |
+| wasm64 | direct | 0.007 | 25.5 | 25.6 | 27.1 | 27.1 | 755,549 |
+| wasm64 | LLVM | 25.382 | 748.9 | 1928.1 | 2338.7 | 2492.7 | 358,203 |
+
+At O2 the direct Wasm writer took about 108 microseconds per function
+on this corpus. Its objects were about twice the size of LLVM's.
+Actual programs have different code and data distributions. To compare
+whole-program compile time, execution and linked size, use
+`scripts/benchmarks/outputs.py` in Coil. Coil uses in-process LLVM.
+
 `--cross-ports` links the public module example and the ABI fixture to
 independent C peers and executes them on 18 additional Linux triples.
 It covers i386/i686, Arm and Thumb, both Arm byte orders, 32- and 64-bit

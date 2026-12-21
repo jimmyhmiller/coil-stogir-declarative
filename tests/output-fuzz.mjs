@@ -3,9 +3,9 @@
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
-const [, , path, first, n] = process.argv;
+const [, , path, first, n, oracle = path + ".expected"] = process.argv;
 const count = Number(n);
-const expected = readFileSync(path + ".expected");
+const expected = readFileSync(oracle);
 const binary = readFileSync(path);
 const word = v => BigInt.asUintN(64, v);
 const env = {
