@@ -56,6 +56,9 @@ COIL and run:
     call further than a call reaches;
   - loaded: images put in memory: sharing pages, beside code that runs, given
     back, in a forked process;
+  - maps: random programs over objects that a collector moves at every call of the
+    runtime, at both levels, against the interpreter; every reference in every frame
+    is found by its map, and what calls show is where the map says (jit/);
   - kept: the store for data that outlives code (rt/kept.coil);
   - cir-fuzz: COUNT random CIR functions, loops entered past their heads among
     them, compiled straight from CIR and by the optimizer, against that
@@ -89,7 +92,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
+SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "memory", "products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
@@ -128,7 +131,7 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
 
 
 def check_split() -> None:
-    allowed = {"lang", "rt", "adapter", "tests"}
+    allowed = {"lang", "rt", "adapter", "jit", "tests"}
     # Worktrees, dependency checkouts and generated projects can each
     # contain their own complete source tree. Check this package only.
     skip = {".git", ".coil", ".worktrees", "out"}
@@ -145,7 +148,7 @@ def check_split() -> None:
                         if line.strip() and not line.lstrip().startswith("#")]
         if not declarations or declarations[0] != "library declarative":
             fail(f"native infrastructure must use the strict declarative language: {source.name}")
-    print("ok   the split: no Coil outside lang/, rt/, adapter/ and tests/")
+    print("ok   the split: no Coil outside lang/, rt/, adapter/, jit/ and tests/")
 
 
 def check_library_boundary(coil: str, work: Path) -> None:

@@ -1,0 +1,231 @@
+;;; Compiled code in this process, with its maps (jit/maps.coil).
+;;;
+;;; A Maker compiles functions one at a time, for one thread: at a low level straight from
+;;; CIR, quickly, or by the optimizer. What they call outside themselves is named to it once,
+;;; with its address. A Made is one function: where it is, how much there is of it and
+;;; what each of its calls has in the frame. It stays until it is let go.
+(module native-backend.jit.code)
+(import "coil.alloc" :use [malloc-allocator box! destroy])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.scratch" :as scratch)
+(import "native.cir" :as cir)
+(import "native.cir-maps" :as cir-maps)
+(import "native.cir-ops" :as cop)
+(import "native.asm" :as asm)
+(import "native-backend.machine" :as machine)
+(import "native-backend.rt.image" :as image)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.jit.maps" :as maps)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.a64.target" :as isa) (import "native-backend.x64.target" :as isa))
+
+(defstruct Maker
+  [(work (ptr machine/Work))
+   (names asm/Asm)                 ; symbol 0 is the function being compiled
+   (outside (ArrayList u64))       ; the address of each
+   (maps cir-maps/Maps)
+   (image-of (ArrayList i64))])
+
+(defstruct Made [(loaded jit/Loaded) (at u64) (size i64) (level i64) (table maps/Table)])
+
+(defn maker [] (-> (ptr Maker))
+  (let [heap (malloc-allocator)
+        m (box! heap Maker (zeroed Maker))]
+    (set! (.work m) (machine/work-create))
+    (set! (.names m) (asm/Asm::new))
+    (set! (.outside m) (ArrayList::new [u64] heap))
+    (set! (.maps m) (cir-maps/maps-new))
+    (set! (.image-of m) (ArrayList::new [i64] heap))
+    (name! m "function" 0)
+    m))
+
+(defn free-maker! [(m (ptr Maker))] (-> void)
+  (machine/work-free! (.work m))
+  (asm/asm-free! (field m names))
+  (free! (field m outside))
+  (cir-maps/maps-free! (field m maps))
+  (free! (field m image-of))
+  (destroy [Maker] (malloc-allocator) m))
+
+;;; What functions call or name `name`, at `address`: the symbol for it in CIR.
+(defn name! [(m (ptr Maker)) (name String) (address u64)] (-> u32)
+  (push! (field m outside) address)
+  (asm/sym-add-undef! (field m names) name (: 1 u8)))
+
+;;; The same, where the address is only known later, or changes: code made before keeps
+;;; calling what it was given.
+(defn address! [(m (ptr Maker)) (symbol u32) (address u64)] (-> void) (set! (field m outside) (cast i64 symbol) address))
+
+;;; The instruction, as the target numbers them, whose symbol is filled in as the
+;;; assembler's relocation `kind` says.
+(defn patched-by [(kind i64)] (-> i64)
+  (target/machine-pick
+    (cond (= kind asm/R-BRANCH26) isa/BL
+          (= kind asm/R-PAGE21) isa/ADRP
+          (= kind asm/R-PAGEOFF12) isa/ADD-SYMBOL
+          (= kind asm/R-GOT-PAGE21) isa/ADRP-GOT
+          (= kind asm/R-GOT-PAGEOFF12) isa/LDR-GOT
+          :else (panic "code to be loaded has a relocation of kind {}, which has no instruction" kind))
+    (cond (= kind asm/R-PLT32) isa/CALL
+          (= kind asm/R-PCREL32) isa/LEA-SYMBOL
+          (= kind asm/R-GOTPCREL32) isa/MOV-GOT
+          :else (panic "code to be loaded has a relocation of kind {}, which has no instruction" kind))))
+
+;;; The mapping of `f`'s calls, to be told of what is tracked and mapped in it once it is
+;;; finished (native/cir-maps.pass), and before `make!`. At level 0 every value shown is
+;;; kept in the object; a compile by the optimizer says where each is.
+(defn mapping! [(m (ptr Maker)) (f (ptr cir/Func)) (level i64)] (-> (ptr cir-maps/Maps))
+  (cir-maps/begin! (field m maps) f (< level 2))
+  (field m maps))
+
+;;; `f`, finished and mapped, compiled at `level` and made runnable.
+(defn make! [(m (ptr Maker)) (f (ptr cir/Func)) (level i64)] (-> Made)
+  (cir-maps/lower! (field m maps))
+  (let [w (.work m)
+        out (field w out)]
+    (if (< level 2)
+        (machine/compile-quick! w f (field m names) false)
+        (machine/compile-using! (primitive/cast (ptr machine/Module) 0) (.settings w) f (field m names) 0 (cast i32 level) -1 false
+                                out (machine/optimized! w) (field w arena)))
+    (load! m out f level)))
+
+(defn load! [(m (ptr Maker)) (out (ptr machine/Compiled)) (f (ptr cir/Func)) (level i64)] (-> Made)
+  (let [heap (malloc-allocator)
+        (mut im) (image/create heap)
+        (mut symbols) (ArrayList::new [i64] heap)
+        (mut ops) (ArrayList::new [i64] heap)
+        (mut outside) (ArrayList::new [u64] heap)
+        (mut table) (maps/table heap)
+        self (add-symbol! (mut im) (mut outside) "function" 0)
+        numbers (field m image-of)]
+    ; Only what this one names is in its image.
+    (while (< (len numbers) (len (.outside m))) (push! numbers -1))
+    (set! numbers 0 self)
+    (for [i (range 0 (len (.reloc-at out)))]
+      (let [named (get (.reloc-symbol out) i)]
+        (push! (mut symbols)
+               (if (>= named machine/RUNTIME)
+                   (add-symbol! (mut im) (mut outside) (machine/routine-name (- named machine/RUNTIME)) 0)
+                   (do (when (< (get numbers named) 0)
+                         (set! numbers named (add-symbol! (mut im) (mut outside) (.name (asm/sym-at (field m names) (cast u32 named)))
+                                                          (get (.outside m) named))))
+                       (get numbers named))))
+        (push! (mut ops) (patched-by (get (.reloc-kind out) i)))))
+    (image/add-function! (mut im) self (slice (.code out)) (slice (.reloc-at out)) (slice symbols) (slice ops) isa/ALIGN)
+    (maps/read! (mut table) (field m maps) f out)
+    (let [(mut loaded) (jit/load-image im (slice outside) (fnptr-of isa/patch))
+          at (primitive/cast u64 (jit/address-of loaded self))]
+      (jit/let-go-of-written! (mut loaded))
+      (for [i (range 0 (len (.reloc-at out)))]
+        (let [named (get (.reloc-symbol out) i)] (when (< named machine/RUNTIME) (set! numbers named -1))))
+      (free! (mut symbols))
+      (free! (mut ops))
+      (free! (mut outside))
+      (Made :loaded loaded :at at :size (len (.code out)) :level level :table table))))
+
+(defn add-symbol! [(im (mut image/Image)) (outside (mut (ArrayList u64))) (name String) (address u64)] (-> i64)
+  (let [s (image/symbol! (mut im) name)]
+    (when (= s (len outside)) (push! (mut outside) (if (= s 0) (: 0 u64) (address-of name address))))
+    s))
+
+;;; A library routine the compile asks for that the client did not name.
+(defn address-of [(name String) (address u64)] (-> u64)
+  (when (= address 0) (panic "compiled code calls {}, whose address nobody gave (jit/code.coil, name!)" name))
+  address)
+
+(defn free-code! [(c (ptr Made))] (-> void)
+  (jit/unload-whole! (field c loaded))
+  (maps/free-table! (field c table)))
+
+;;; ---- which code an address is in ----------------------------------------------------
+
+;;; The code there is, by where it is. Whoever shares one between threads keeps them apart.
+(defstruct Codes [(all (ArrayList (ptr Made)))])
+
+(defn codes [] (-> Codes) (Codes :all (ArrayList::new [(ptr Made)] (malloc-allocator))))
+
+(defn free-codes! [(c (ptr Codes))] (-> void) (free! (field c all)))
+
+;;; The first that begins past `at`.
+(defn past [(c (ptr Codes)) (at u64)] (-> i64)
+  (let [(mut low) 0
+        (mut high) (len (.all c))]
+    (while (< low high)
+      (let [middle (/ (+ low high) 2)]
+        (if (<= (.at (get (.all c) middle)) at) (set! low (+ middle 1)) (set! high middle))))
+    low))
+
+(defn add! [(c (ptr Codes)) (code (ptr Made))] (-> void)
+  (let [to (past c (.at code))
+        (mut i) (len (.all c))]
+    (push! (field c all) code)
+    (while (> i to)
+      (set! (field c all) i (get (.all c) (- i 1)))
+      (set! i (- i 1)))
+    (set! (field c all) to code)))
+
+(defn remove! [(c (ptr Codes)) (code (ptr Made))] (-> void)
+  (let [at (- (past c (.at code)) 1)
+        last (- (len (.all c)) 1)]
+    (when (or (< at 0) (!= (primitive/cast u64 (get (.all c) at)) (primitive/cast u64 code))) (panic "this code is not among those there are"))
+    (for [i (range at last)] (set! (field c all) i (get (.all c) (+ i 1))))
+    (pop! (field c all))
+    (do)))
+
+;;; The code that a call returning to `at` is in; none if it is no code of these.
+(defn find [(c (ptr Codes)) (at u64)] (-> (Option (ptr Made)))
+  (let [i (- (past c at) 1)]
+    (if (< i 0)
+        (None)
+        (let [code (get (.all c) i)]
+          (if (<= at (primitive/iadd (.at code) (cast u64 (.size code)))) (Some code) (None))))))
+
+;;; ---- frames --------------------------------------------------------------------------
+
+;;; A function that has called another and not been returned to yet: its frame register,
+;;; and where the call returns to.
+(defstruct Frame [(base u64) (at u64)])
+
+(defn word-at [(base u64) (offset i64)] (-> (ptr u64))
+  (primitive/cast (ptr u64) (primitive/iadd base (primitive/cast u64 offset))))
+
+;;; The function that called the one whose frame record is at `record`.
+(defn caller [(record u64)] (-> Frame)
+  (Frame :base (primitive/load (word-at record 0)) :at (primitive/load (word-at record 8))))
+(defn outer [(f Frame)] (-> Frame) (caller (.base f)))
+
+;;; Which call of `code` frame `f` is in the middle of. One that has no map is a mistake.
+(defn site-of [(code (ptr Made)) (f Frame)] (-> maps/Site)
+  (let [k (maps/site-at (field code table) (cast i64 (primitive/isub (.at f) (.at code))))]
+    (when (< k 0) (panic "the runtime has control in a call that is not mapped, {} bytes into its code" (primitive/isub (.at f) (.at code))))
+    (get (.sites (.table code)) k)))
+
+;;; ---- doors ---------------------------------------------------------------------------
+
+;;; A function to be called by compiled code with `count` words, that calls the runtime's
+;;; `to` with the address of its own frame record before them, from where the frames of
+;;; whatever called it are found (`caller`). It gives back what that does.
+(defn door! [(m (ptr Maker)) (to u32) (count i64)] (-> Made)
+  (let [heap (malloc-allocator)
+        (mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        (mut args) (ArrayList::new [u32] heap)
+        (mut flags) (ArrayList::new [u32] heap)
+        (mut types) (ArrayList::new [u8] heap)]
+    (cir/set-block! fp (cir/new-block! fp))
+    (push! (mut args) (: 0 u32))
+    (for [_ (range 0 count)] (push! (mut args) (cir/arg! fp cop/T-I64 false)))
+    (set! (mut args) 0 (cir/op0! fp cop/OP-FRAMEADDR cop/T-I64 0 0))
+    (for [_ args] (push! (mut flags) (: 0 u32)))
+    (push! (mut types) (cast u8 cop/T-I64))
+    (cir/ret1! fp (cir/call! fp to (cir/none) (primitive/cast (ptr (ArrayList u32)) (mut args)) (primitive/cast (ptr (ArrayList u32)) (mut flags))
+                             (primitive/cast (ptr (ArrayList u8)) (mut types)) false))
+    (cir/finish! fp)
+    (mapping! m fp 2)
+    (let [code (make! m fp 2)]
+      (cir/func-free! fp)
+      (free! (mut args))
+      (free! (mut flags))
+      (free! (mut types))
+      code)))

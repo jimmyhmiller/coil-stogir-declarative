@@ -1,0 +1,389 @@
+;;; Maps of calls (native/cir-maps.pass, jit/), against a collector that moves every
+;;; object each time it runs: random programs over objects of two numbers and two
+;;; references, which calls of the runtime are in the middle of when it does. Each program
+;;; is interpreted, with no collector, and run as compiled at both levels, and they must
+;;; agree. What a call shows is looked for in the frame, where the map has it. Where
+;;; objects were is filled with what is no object, so that a reference left behind shows.
+;;;
+;;;     maps [COUNT [FIRST]]; with one seed, its program is shown.
+(module tests.maps)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.string" :as str)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [var-static])
+(import "native.cir" :as cir)
+(import "native.cir-maps" :as cir-maps)
+(import "native.cir-ops" :as cop)
+(import "native-backend.cir.ops" :as ops)
+(import "native-backend.jit.maps" :as maps)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.dump" :as dump)
+
+(extern memory :as "malloc" :cc (cc/NativeCc::C) [i64] (-> (ptr u8)))
+
+;;; ---- the runtime -----------------------------------------------------------------------
+(def SPACE 268435456)                   ; bytes of objects in each half
+(def WORDS 4)                          ; of an object: two numbers, two references
+(def REFERENCE 1)                      ; an address
+(def NARROW 2)                         ; how many words past the heap's start it is, in 32 bits
+(def GONE (: 0x7ffffffffffffff1 u64))  ; what is where objects were
+
+(def heap (var-static u64 0))
+(def half (var-static i64 0))
+(def used (var-static i64 0))
+(def moving (var-static bool false))   ; whether the compiled program runs
+(def moves (var-static i64 0))
+(def looked (var-static i64 0))
+(def deepest (var-static i64 0))
+(def all-code (var-static (ptr code/Codes) (p/cast (ptr code/Codes) 0)))
+(def interpreted (var-static (ptr cir/Func) (p/cast (ptr cir/Func) 0)))
+(def outsides (var-static (ptr (ArrayList u64)) (p/cast (ptr (ArrayList u64)) 0)))
+
+(defn at [(object u64) (k i64)] (-> (ptr u64)) (p/index (p/cast (ptr u64) object) k))
+(defn start-of [(side i64)] (-> u64) (p/iadd (get heap) (cast u64 (* side SPACE))))
+
+(defn new-object! [(a u64) (b u64)] (-> u64)
+  (when (> (+ (get used) (* 8 WORDS)) SPACE) (panic "the heap is full"))
+  (let [o (p/iadd (start-of (get half)) (cast u64 (get used)))]
+    (set used (+ (get used) (* 8 WORDS)))
+    (p/store! (at o 0) a)
+    (p/store! (at o 1) b)
+    (p/store! (at o 2) o)
+    (p/store! (at o 3) o)
+    o))
+
+;;; Where the object at `o` is now. One that has moved has where to in its first word, with
+;;; the lowest bit set in its last: a reference, which is even.
+(defn moved! [(o u64)] (-> u64)
+  (let [from (start-of (- 1 (get half)))]
+    (when (or (< o from) (or (>= o (p/iadd from (cast u64 SPACE))) (!= (& o 7) 0))) (panic "{:x} is no reference to an object" o))
+    (if (= (& (p/load (at o 3)) 1) 1)
+        (p/load (at o 0))
+        (let [to (p/iadd (start-of (get half)) (cast u64 (get used)))]
+          (set used (+ (get used) (* 8 WORDS)))
+          (for [k (range 0 WORDS)] (p/store! (at to k) (p/load (at o k))))
+          (p/store! (at o 0) to)
+          (p/store! (at o 3) 1)
+          to))))
+
+(defn root! [(frame code/Frame) (root maps/Root)] (-> void)
+  (let [place (code/word-at (.base frame) (cast i64 (.offset root)))]
+    (if (= (.kind root) (cast u32 REFERENCE))
+        (p/store! place (moved! (p/load place)))
+        (let [small (p/cast (ptr u32) place)]
+          (p/store! small (cast u32 (>> (p/isub (moved! (p/iadd (get heap) (<< (cast u64 (p/load small)) 3))) (get heap)) 3)))))))
+
+;;; Every object that some frame, or one of those, leads to is moved to the other half.
+(defn collect! [(record u64)] (-> void)
+  (let [(mut done) 0
+        (mut depth) 0
+        before (get used)
+        (mut frame) (code/caller record)]
+    (set moves (+ (get moves) 1))
+    (set half (- 1 (get half)))
+    (set used 0)
+    (while (match (code/find (get all-code) (.at frame))
+             (None [] false)
+             (Some [c] (let [site (code/site-of c frame)]
+                         (for [i (range (cast i64 (.root site)) (cast i64 (+ (.root site) (.roots site))))]
+                           (root! frame (get (.roots (.table c)) i)))
+                         true)))
+      (set! depth (+ depth 1))
+      (set! frame (code/outer frame)))
+    (when (= depth 0) (panic "the runtime was called from no known code"))
+    (when (> depth (get deepest)) (set deepest depth))
+    (while (< done (get used))
+      (let [o (p/iadd (start-of (get half)) (cast u64 done))]
+        (for [k [2 3]] (p/store! (at o k) (moved! (p/load (at o k)))))
+        (set! done (+ done (* 8 WORDS)))))
+    (for [k (range 0 (/ before 8))] (p/store! (at (start-of (- 1 (get half))) k) GONE))))
+
+(defn allocate :cc (cc/NativeCc::C) [(record u64) (a u64) (b u64)] (-> u64)
+  (when (and (get moving) (!= (& a 3) 0)) (collect! record))
+  (new-object! a b))
+
+;;; What is shown, in the frame that called, is what was given as well.
+(defn look :cc (cc/NativeCc::C) [(record u64) (count u64) (a u64) (b u64) (c u64) (d u64)] (-> u64)
+  (when (get moving)
+    (let [frame (code/caller record)
+          given [a b c d]]
+      (match (code/find (get all-code) (.at frame))
+        (None [] (panic "a call from no known code"))
+        (Some [c]
+          (let [site (code/site-of c frame)]
+            (when (!= (cast u64 (.places site)) count) (panic "{} values shown, and the map has {}" count (.places site)))
+            (for [i (range 0 (cast i64 count))]
+              (let [place (get (.places (.table c)) (+ i (cast i64 (.place site))))
+                    has (if (.framed place) (p/load (code/word-at (.base frame) (.value place))) (cast u64 (.value place)))]
+                (set looked (+ (get looked) 1))
+                (when (!= has (get given i)) (panic "shown value {} is {:x} in the frame, not {:x}" i has (get given i))))))))
+      (collect! record)))
+  (p/iadd (p/imul count 3) 1))
+
+;;; The interpreted program, called by itself.
+(defn again :cc (cc/NativeCc::C) [(depth u64) (x u64) (y u64) (o u64)] (-> u64)
+  (match (ops/interpret (get interpreted) [depth x y o] (slice (p/load (get outsides))) 10000000)
+    (Some [v] v)
+    (None [] (panic "the interpreter did not finish"))))
+(defn plain-allocate :cc (cc/NativeCc::C) [(a u64) (b u64)] (-> u64) (new-object! a b))
+(defn plain-look :cc (cc/NativeCc::C) [(count u64) (a u64) (b u64) (c u64) (d u64)] (-> u64) (p/iadd (p/imul count 3) 1))
+;;; One that never gives the runtime control, and so has no map.
+(defn leaf :cc (cc/NativeCc::C) [(a u64) (b u64)] (-> u64) (^ (p/imul a 31) b))
+
+;;; ---- programs --------------------------------------------------------------------------
+(def SELF 0)
+(def ALLOCATE 1)
+(def LOOK 2)
+(def LEAF 3)
+
+(defstruct Gen
+  [(f (ptr cir/Func)) (state u64) (budget i64)
+   (numbers (ArrayList u32)) (objects (ArrayList u32)) (small (ArrayList u32))      ; variables
+   (depth u32)
+   (tracked (ArrayList u32)) (kinds (ArrayList u32)) (mapped (ArrayList u32))])
+
+(defn below! [(g (mut Gen)) (n i64)] (-> i64)
+  (set! (.state g) (^ (.state g) (<< (.state g) 13)))
+  (set! (.state g) (^ (.state g) (>> (.state g) 7)))
+  (set! (.state g) (^ (.state g) (<< (.state g) 17)))
+  (cast i64 (% (>> (.state g) 11) (cast u64 n))))
+
+(defn track! [(g (mut Gen)) (v u32) (kind i64)] (-> u32)
+  (push! (mut (.tracked g)) v)
+  (push! (mut (.kinds g)) (cast u32 kind))
+  v)
+(defn pick! [(g (mut Gen)) (from (ArrayList u32))] (-> u32) (get from (below! (mut g) (len from))))
+(defn number! [(g (mut Gen))] (-> u32)
+  (if (= (below! (mut g) 5) 0)
+      (cir/iconst! (.f g) (- (below! (mut g) 200) 100))
+      (cir/use-var! (.f g) (pick! (mut g) (.numbers g)))))
+
+;;; An object from a variable of either sort.
+(defn object! [(g (mut Gen))] (-> u32)
+  (let [f (.f g)]
+    (if (= (below! (mut g) 3) 0)
+        (let [n (cir/use-var! f (pick! (mut g) (.small g)))
+              wide (cir/op1! f cop/OP-ZEXT cop/T-I64 n 32 0)]
+          (track! (mut g) (cir/op2! f cop/OP-ADD cop/T-I64 (cir/iconst! f (p/cast i64 (get heap)))
+                              (cir/op2! f cop/OP-SHL cop/T-I64 wide (cir/iconst! f 3) 0 0) 0 0) REFERENCE))
+        (cir/use-var! f (pick! (mut g) (.objects g))))))
+
+(defn keep-object! [(g (mut Gen)) (o u32)] (-> void)
+  (let [f (.f g)]
+    (if (= (below! (mut g) 3) 0)
+        (cir/def-var! f (pick! (mut g) (.small g))
+                      (track! (mut g) (cir/op1! f cop/OP-TRUNC cop/T-I32
+                                          (cir/op2! f cop/OP-LSHR cop/T-I64
+                                                    (cir/op2! f cop/OP-SUB cop/T-I64 o (cir/iconst! f (p/cast i64 (get heap))) 0 0)
+                                                    (cir/iconst! f 3) 0 0) 0 0) NARROW))
+        (cir/def-var! f (pick! (mut g) (.objects g)) o))))
+
+(defn call! [(g (mut Gen)) (symbol i64) (args (slice u32)) (shown (slice u32))] (-> u32)
+  (let [heap (malloc-allocator)
+        (mut all) (ArrayList::new [u32] heap)
+        (mut flags) (ArrayList::new [u32] heap)
+        (mut types) (ArrayList::new [u8] heap)]
+    (for [a args] (do (push! (mut all) a) (push! (mut flags) (: 0 u32))))
+    (for [a shown] (do (push! (mut all) a) (push! (mut flags) (cast u32 cir/AF-SHOWN))))
+    (push! (mut types) (cast u8 cop/T-I64))
+    (let [c (cir/call! (.f g) (cast u32 symbol) (cir/none) (p/cast (ptr (ArrayList u32)) (mut all))
+                       (p/cast (ptr (ArrayList u32)) (mut flags)) (p/cast (ptr (ArrayList u8)) (mut types)) false)]
+      (when (!= symbol LEAF) (push! (mut (.mapped g)) c))
+      (free! (mut all))
+      (free! (mut flags))
+      (free! (mut types))
+      c)))
+
+(defn look! [(g (mut Gen))] (-> void)
+  (let [count (below! (mut g) 5)
+        (mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut shown) (ArrayList::new [u32] (malloc-allocator))]
+    (push! (mut args) (cir/iconst! (.f g) count))
+    (for [_ (range 0 count)] (push! (mut shown) (if (= (below! (mut g) 2) 0) (object! (mut g)) (number! (mut g)))))
+    (for [i (range 0 4)] (push! (mut args) (if (< i count) (get shown i) (cir/iconst! (.f g) 0))))
+    (let [r (call! (mut g) LOOK (slice args) (slice shown))]
+      (when (= (below! (mut g) 2) 0) (cir/def-var! (.f g) (pick! (mut g) (.numbers g)) r)))
+    (free! (mut args))
+    (free! (mut shown))))
+
+(defn statement! [(g (mut Gen)) (depth i64)] (-> void)
+  (let [f (.f g)
+        what (below! (mut g) 20)]
+    (set! (.budget g) (- (.budget g) 1))
+    (cond
+      (< what 4)
+        (cir/def-var! f (pick! (mut g) (.numbers g))
+                      (cir/op2! f (get [cop/OP-ADD cop/OP-SUB cop/OP-XOR cop/OP-MUL] (below! (mut g) 4)) cop/T-I64 (number! (mut g)) (number! (mut g)) 0 0))
+      (< what 7) (cir/def-var! f (pick! (mut g) (.numbers g)) (cir/load-mem! f cop/T-I64 (object! (mut g)) (* 8 (below! (mut g) 2)) 8 false))
+      (< what 9) (let [o (object! (mut g)) v (number! (mut g))] (do (cir/store-mem! f o v (* 8 (below! (mut g) 2)) 8) (do)))
+      (< what 11) (keep-object! (mut g) (track! (mut g) (cir/load-mem! f cop/T-I64 (object! (mut g)) (+ 16 (* 8 (below! (mut g) 2))) 8 false) REFERENCE))
+      (< what 12) (let [o (object! (mut g)) v (object! (mut g))] (do (cir/store-mem! f o v (+ 16 (* 8 (below! (mut g) 2))) 8) (do)))
+      (< what 14) (let [a (number! (mut g)) b (number! (mut g))] (keep-object! (mut g) (track! (mut g) (call! (mut g) ALLOCATE [a b] []) REFERENCE)))
+      (< what 15) (look! (mut g))
+      (< what 16) (cir/def-var! f (pick! (mut g) (.numbers g)) (call! (mut g) LEAF [(number! (mut g)) (number! (mut g))] []))
+      (< what 17)
+        ; One of two objects, or itself again in fewer steps.
+        (let [c (cir/op2! f cop/OP-ICMP cop/T-I64 (number! (mut g)) (number! (mut g)) cir/P-SLT 0) a (object! (mut g)) b (object! (mut g))]
+          (keep-object! (mut g) (track! (mut g) (cir/op3! f cop/OP-SELECT cop/T-I64 c a b 0 0) REFERENCE)))
+      (and (= what 17) (> depth 1)) (do)
+      (= what 17)
+        (let [down (cir/new-block! f) join (cir/new-block! f)
+              n (cir/use-var! f (.depth g))]
+          (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 n (cir/iconst! f 0) cir/P-SGT 0) down join)
+          (cir/set-block! f down)
+          (let [a (number! (mut g)) b (number! (mut g)) o (object! (mut g))]
+            (cir/def-var! f (pick! (mut g) (.numbers g))
+                          (call! (mut g) SELF [(cir/op2! f cop/OP-SUB cop/T-I64 n (cir/iconst! f 1) 0 0) a b o] [])))
+          (cir/br! f join)
+          (cir/set-block! f join))
+      (> depth 3) (do)
+      (= what 18)
+        (let [yes (cir/new-block! f) no (cir/new-block! f) join (cir/new-block! f)]
+          (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (number! (mut g)) (number! (mut g)) cir/P-SLT 0) yes no)
+          (cir/set-block! f yes)
+          (when (= (below! (mut g) 2) 0) (cir/mark-cold! f yes))
+          (statements! (mut g) (+ depth 1))
+          (cir/br! f join)
+          (cir/set-block! f no)
+          (when (= (below! (mut g) 2) 0) (statements! (mut g) (+ depth 1)))
+          (cir/br! f join)
+          (cir/set-block! f join))
+      :else
+        (let [head (cir/new-block! f) body (cir/new-block! f) done (cir/new-block! f)
+              n (cir/new-var! f cop/T-I64)]
+          (cir/def-var! f n (cir/iconst! f (+ 1 (below! (mut g) 4))))
+          (cir/br! f head)
+          (cir/set-block! f head)
+          (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f n) (cir/iconst! f 0) cir/P-SGT 0) body done)
+          (cir/set-block! f body)
+          (statements! (mut g) (+ depth 1))
+          (cir/def-var! f n (cir/op2! f cop/OP-SUB cop/T-I64 (cir/use-var! f n) (cir/iconst! f 1) 0 0))
+          (cir/br! f head)
+          (cir/set-block! f done)))))
+
+(defn statements! [(g (mut Gen)) (depth i64)] (-> void)
+  (for [_ (range 0 (+ 1 (below! (mut g) 6)))] (when (> (.budget g) 0) (statement! (mut g) depth))))
+
+(defn program! [(g (mut Gen)) (f (ptr cir/Func)) (seed u64)] (-> void)
+  (set! (.f g) f)
+  (set! (.state g) (| (p/imul seed (: 0x9E3779B97F4A7C15 u64)) 1))
+  (clear! (mut (.numbers g)))
+  (clear! (mut (.objects g)))
+  (clear! (mut (.small g)))
+  (clear! (mut (.tracked g)))
+  (clear! (mut (.kinds g)))
+  (clear! (mut (.mapped g)))
+  (for [_ (range 0 4)] (below! (mut g) 2))
+  (set! (.budget g) (+ 5 (below! (mut g) (if (= (% seed 4) 0) 120 30))))
+  (cir/reset! f "program")
+  (cir/set-block! f (cir/new-block! f))
+  (let [depth (cir/arg! f cop/T-I64 false) x (cir/arg! f cop/T-I64 false) y (cir/arg! f cop/T-I64 false)
+        o (track! (mut g) (cir/arg! f cop/T-I64 false) REFERENCE)]
+    (set! (.depth g) (cir/new-var! f cop/T-I64))
+    (cir/def-var! f (.depth g) depth)
+    (for [v [x y depth]] (let [n (cir/new-var! f cop/T-I64)] (cir/def-var! f n v) (push! (mut (.numbers g)) n)))
+    (for [_ (range 0 (+ 2 (below! (mut g) (if (= (% seed 9) 0) 70 5))))]
+      (let [n (cir/new-var! f cop/T-I64)] (cir/def-var! f n o) (push! (mut (.objects g)) n)))
+    (for [_ (range 0 2)]
+      (push! (mut (.small g)) (cir/new-var! f cop/T-I32))
+      (cir/def-var! f (get (.small g) (- (len (.small g)) 1))
+                    (track! (mut g) (cir/op1! f cop/OP-TRUNC cop/T-I32
+                                        (cir/op2! f cop/OP-LSHR cop/T-I64
+                                                  (cir/op2! f cop/OP-SUB cop/T-I64 o (cir/iconst! f (p/cast i64 (get heap))) 0 0)
+                                                  (cir/iconst! f 3) 0 0) 0 0) NARROW)))
+    (while (> (.budget g) 0) (statements! (mut g) 0))
+    ; Everything there is, in the end.
+    (let [(mut sum) (cir/iconst! f 17)]
+      (for [n (.numbers g)] (set! sum (cir/op2! f cop/OP-XOR cop/T-I64 (cir/op2! f cop/OP-MUL cop/T-I64 sum (cir/iconst! f 31) 0 0) (cir/use-var! f n) 0 0)))
+      (for [n (.objects g)]
+        (let [v (cir/use-var! f n)]
+          (for [k [0 1]] (set! sum (cir/op2! f cop/OP-ADD cop/T-I64 (cir/op2! f cop/OP-MUL cop/T-I64 sum (cir/iconst! f 7) 0 0)
+                                              (cir/load-mem! f cop/T-I64 v (* k 8) 8 false) 0 0)))))
+      (for [n (.small g)]
+        (let [wide (cir/op1! f cop/OP-ZEXT cop/T-I64 (cir/use-var! f n) 32 0)
+              o (cir/op2! f cop/OP-ADD cop/T-I64 (cir/iconst! f (p/cast i64 (get heap))) (cir/op2! f cop/OP-SHL cop/T-I64 wide (cir/iconst! f 3) 0 0) 0 0)]
+          (set! sum (cir/op2! f cop/OP-ADD cop/T-I64 sum (cir/load-mem! f cop/T-I64 o 0 8 false) 0 0))))
+      (cir/ret1! f sum))
+    (cir/finish! f)))
+
+;;; ---- running them ----------------------------------------------------------------------
+(defn start! [] (-> u64)
+  (set half 0)
+  (set used 0)
+  (let [a (new-object! 5 6) b (new-object! 70 80)]
+    (p/store! (at a 2) b)
+    (p/store! (at b 3) a)
+    a))
+
+(defn interpret [(f (ptr cir/Func)) (x u64) (y u64)] (-> u64)
+  (set moving false)
+  (set interpreted f)
+  (again 2 x y (start!)))
+
+(defn run-compiled [(c (ptr code/Made)) (x u64) (y u64)] (-> u64)
+  (set moving true)
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64] u64) (p/cast (ptr u8) (.at c)))
+        r (go 2 x y (start!))]
+    (set moving false)
+    r))
+
+(defn argument [(argc i32) (argv (ptr (ptr i8))) (k i64) (otherwise i64)] (-> i64)
+  (if (> (cast i64 argc) k)
+      (match (parse-int (str/from-cstr (p/load (p/index argv k)))) (Some [n] n) (None [] otherwise))
+      otherwise))
+
+(defn address-of [(function (ptr i8))] (-> u64) (p/cast u64 function))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [a (malloc-allocator)
+        count (argument argc argv 1 1000)
+        first (argument argc argv 2 1)
+        m (code/maker)
+        (mut codes) (code/codes)
+        (mut outside) (ArrayList::new [u64] a)
+        (mut f) (cir/Func::new)
+        fp (p/cast (ptr cir/Func) (mut f))
+        (mut g) (Gen :f fp :state 1 :budget 0 :numbers (ArrayList::new [u32] a) :objects (ArrayList::new [u32] a) :small (ArrayList::new [u32] a)
+                     :depth 0 :tracked (ArrayList::new [u32] a) :kinds (ArrayList::new [u32] a) :mapped (ArrayList::new [u32] a))
+        (mut failed) 0
+        (mut roots) 0]
+    (set heap (& (p/iadd (p/cast u64 (memory (+ (* 2 SPACE) 64))) 63) (: 0xffffffffffffffc0 u64)))
+    (set all-code (mut codes))
+    (set outsides (mut outside))
+    (for [x [(address-of (p/cast (ptr i8) (fnptr-of again))) (address-of (p/cast (ptr i8) (fnptr-of plain-allocate)))
+             (address-of (p/cast (ptr i8) (fnptr-of plain-look))) (address-of (p/cast (ptr i8) (fnptr-of leaf)))]]
+      (push! (mut outside) x))
+    (for [name ["allocate" "look"]] (code/name! m name 0))
+    (code/name! m "leaf" (get outside LEAF))
+    (code/address! m (cast u32 ALLOCATE) (.at (code/door! m (code/name! m "allocate-from" (address-of (p/cast (ptr i8) (fnptr-of allocate)))) 2)))
+    (code/address! m (cast u32 LOOK) (.at (code/door! m (code/name! m "look-from" (address-of (p/cast (ptr i8) (fnptr-of look)))) 5)))
+    (for [seed (range first (+ first count))]
+      (let [(mut wants) [(: 0 u64) 0 0]
+            xs [(: 3 u64) 0 0xfffffffffffffff9]
+            ys [(: 4 u64) 0 0x123456789abcdef1]]
+        (program! (mut g) fp (cast u64 seed))
+        (when (= count 1) (dump/cir fp))
+        (for [i (range 0 3)] (set! wants i (interpret fp (get xs i) (get ys i))))
+        (for [level [0 2]]
+          (program! (mut g) fp (cast u64 seed))
+          (let [maps (code/mapping! m fp level)]
+            (for [i (range 0 (len (.tracked g)))] (cir-maps/track! maps (get (.tracked g) i) (get (.kinds g) i)))
+            (for [c (.mapped g)] (cir-maps/site! maps c))
+            (cir-maps/params! maps)
+            (cir-maps/check! maps)
+            (let [(mut c) (code/make! m fp level)]
+              (when (= count 1) (do (println "-O{}:" level) (dump/cir fp)))
+              (set! roots (+ roots (len (.roots (.table c)))))
+              (code/add! (mut codes) (mut c))
+              (for [i (range 0 3)]
+                (let [got (run-compiled (mut c) (get xs i) (get ys i))]
+                  (when (!= got (get wants i))
+                    (println "seed {} -O{} round {}: compiled gave {:x}, the interpreter {:x}" seed level i got (get wants i))
+                    (set! failed (+ failed 1)))))
+              (code/remove! (mut codes) (mut c))
+              (code/free-code! (mut c)))))))
+    (println "{} collections, up to {} frames deep; {} references mapped; {} shown values found" (get moves) (get deepest) roots (get looked))
+    (println "{} programs with a collector that moves everything, {} failures" count failed)
+    (if (= failed 0) 0 1)))

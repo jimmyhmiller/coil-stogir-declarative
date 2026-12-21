@@ -1,0 +1,613 @@
+# SPDX-FileCopyrightText: 2026 Jimmy Miller
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Maps of calls: what a runtime finds in a frame while a call made from it runs.
+#
+# Whoever builds a function says which of its values are tracked: words that the
+# runtime has to find, and may change, whenever it has control. References are such,
+# where a collector moves objects. A kind, any number of the client's own, says what
+# each is. A call is mapped if the runtime may have control before it returns. This
+# rewrites a finished function so that at each mapped call every tracked value that is
+# wanted afterwards is in the frame, where the map of the call says, and what is wanted
+# afterwards is read from there again. No register and no other place holds one over
+# the call, and nothing computed before from its old value is used after it, whatever
+# the compile does next: it sees plain stores, calls and loads.
+#
+# A mapped call can show values besides (cir::AF-SHOWN), as those a function left there
+# goes on with somewhere else. One that is tracked is where the map has it. Others are
+# where the compile says; or with `whole`, for a compile that can say so only of
+# constants and objects, in the frame as well.
+#
+# A value wanted over a call in a block that is not cold is stored once, where it is
+# made, and has its place for as long as it lives. One wanted over calls in cold blocks
+# only is stored there, and costs the rest of the function nothing.
+#
+# A value computed from a tracked one that says where in an object something is may not
+# live over a mapped call: it is made again after it (`check!` finds those that are not).
+
+library declarative
+
+use "native.cir" as cir;
+use "native.cir-ops" as cop;
+use "coil.primitive" as primitive;
+
+record Tracked { value: u32; kind: u32; }
+
+# While the `site`th mapped call runs, a value of `kind` is `slot` words into the object.
+record Root { site: u32; index: u32; kind: u32; slot: u32; }
+
+# What `operand` of the function's operands, one a mapped call shows, is: `slot` words in.
+record Item { site: u32; operand: u32; slot: u32; }
+
+record Read { value: u32; index: u32; }
+
+record Maps {
+  f: ref[cir::Func];
+  whole: bool;
+  # Given: the tracked values, and the mapped calls.
+  tracked: list[Tracked];
+  sites: list[u32];
+  # Made: the object and how many words it is, what is in it at each call, and of each
+  # call the last operand, by which the compile tells where it returns to.
+  object: u32 = none();
+  words: u32;
+  roots: list[Root];
+  items: list[Item];
+  marks: list[u32];
+  # Of each tracked value, its place if it has one for as long as it lives, and the
+  # variable it is while the function is put in SSA form again.
+  slots: list[u32];
+  vars: list[u32];
+  busy: list[u64];
+  # The values that are one read again after a call.
+  reads: list[Read];
+  # For `check!`: the values that depend on a tracked one.
+  depends: list[bool];
+  # How many values there were before any were made here.
+  known: i64;
+  edits: cir::Edits = cir::edits-new() drop cir::edits-free!;
+  handing: Handing = Handing-new() drop Handing-free!;
+  standing: Standing = Standing-new() drop Standing-free!;
+  names: Names = Names-new() drop Names-free!;
+  layout: Layout = Layout-new() drop Layout-free!;
+  regions: Regions = Regions-new() drop Regions-free!;
+  making: Making = Making-new() drop Making-free!;
+  living: Living = Living-new() drop Living-free!;
+  asking: Asking = Asking-new() drop Asking-free!;
+  spans: Spans = Spans-new() drop Spans-free!;
+  reloads: Reloads = Reloads-new() drop Reloads-free!;
+}
+construct Maps as maps-new();
+release Maps as maps-free!(m);
+
+fn none() -> u32 = cir::none();
+fn wide(x: u32) -> i64 = as[i64](x);
+fn index(x: i64) -> u32 = as[u32](x);
+
+# ---- what the client says ----
+scatter aim!(m: ref[Maps], f: ref[cir::Func], whole: bool) inline {
+  field m.f = f;
+  field m.whole = whole;
+  field m.object = none();
+  field m.words = typed[u32](0);
+}
+pipeline begin!(m: ref[Maps], f: ref[cir::Func], whole: bool) {
+  run aim!(m, f, whole);
+  run clear!(borrow(m.tracked));
+  run clear!(borrow(m.sites));
+  run clear!(borrow(m.roots));
+  run clear!(borrow(m.items));
+  run clear!(borrow(m.marks));
+  run clear!(borrow(m.reads));
+  run clear!(borrow(m.vars));
+}
+insert track!(m: ref[Maps], v: u32, kind: u32) -> void { column m.tracked = make Tracked { value = v; kind = kind; }; }
+# Call `v` is mapped. Its number, by which the maps are found, counts from 0.
+insert site!(m: ref[Maps], v: u32) -> u32 { column m.sites = v; }
+
+# A client that builds a function from variables (cir::def-var!) does not see the block
+# parameters that stand for them. Each is tracked, by this, that anything tracked is
+# passed to, as what that is.
+facts Handing(m: ref[Maps]) in handing {
+  many passed(value: u32) -> u32 over len(m.f.values);
+  rule passed(cir::resolve(m.f, cir::edge-arg(m.f, index(e), index(k)))) = cir::block-param(m.f, m.f.edges[e].to, index(k))
+    if from e in range(0, len(m.f.edges)), from k in range(0, wide(m.f.edges[e].arg-count));
+}
+facts Standing(m: ref[Maps]) in standing {
+  # One more than the kind.
+  fold stands(value: u32) -> i64 over len(m.f.values) from 0 by max;
+  rule stands(cir::resolve(m.f, t.value)) = wide(t.kind) + 1 if from t in m.tracked;
+  rule stands(p) = kind if with stands(v) = kind, from p in passed(m, v);
+}
+sweep track-params!(m: ref[Maps]) {
+  rows { from v in range(0, len(m.f.values));
+         where opcode(m, index(v)) == cop::OP-BLOCK-PARAM and stands(m, index(v)) > 0 and not(cir::dead?(m.f, index(v)));
+         yield = index(v); }
+  apply = track!(m, row, index(stands(m, row) - 1));
+}
+pipeline params!(m: ref[Maps]) {
+  run Handing-derive!(m);
+  run Standing-derive!(m);
+  run track-params!(m);
+}
+
+# To be asked before `lower!` by a client that may have it wrong, as in its tests: that
+# nothing computed from a tracked value, and not tracked itself, lives over a mapped call.
+# (What a block parameter stands for is not followed.)
+const DERIVED = 0xFFFFFFFF;
+scatter depend!(m: ref[Maps]) { from t in m.tracked; write m.depends at wide(cir::resolve(m.f, t.value)) = true; }
+rewrite derive!(m: ref[Maps], v: u32) -> void {
+  let x = cir::val(m.f, v);
+  require not(m.depends[wide(v)]) and
+    (any k in range(0, wide(x.nops)): cop::carries?(as[i64](x.op), k) and m.depends[wide(cir::operand(m.f, x, index(k)))]);
+  apply track!(m, v, as[u32](DERIVED));
+  apply depends!(m, v);
+}
+scatter depends!(m: ref[Maps], v: u32) inline { write m.depends at wide(v) = true; }
+sweep derive-all!(m: ref[Maps]) { rows { from v in m.f.insts; yield = v; } apply = derive!(m, row); }
+pipeline check!(m: ref[Maps]) {
+  run fill!(borrow(m.depends), len(m.f.values), false);
+  run depend!(m);
+  run derive-all!(m);
+}
+
+# ---- names ----
+fn opcode(m: ref[Maps], v: u32) -> i64 = as[i64]((cir::val(m.f, v)).op);
+
+# A value tracked twice is one value. A constant is the same whatever the runtime does.
+facts Names(m: ref[Maps]) in names {
+  fold name(value: u32) -> i64 over len(m.f.values) from -1 by max;
+  one site(value: u32) -> u32 over len(m.f.values) absent none();
+  flag starts?(position: u32) over len(m.f.insts);
+  # The block an instruction is in, and where it was before anything was put between them.
+  one home(value: u32) -> u32 over len(m.f.values) absent none();
+  one place(value: u32) -> u32 over len(m.f.values) absent none();
+  rule name(v) = i
+    if from i in range(0, len(m.tracked)), let v = cir::resolve(m.f, m.tracked[i].value),
+       where opcode(m, v) != cop::OP-CONST and not(cir::dead?(m.f, v));
+  rule site(m.sites[k]) = index(k) if from k in range(0, len(m.sites));
+  rule starts?(m.f.blocks[b].ibegin)
+    if from b in range(0, len(m.f.blocks)), where m.f.blocks[b].ibegin < m.f.blocks[b].iend;
+  rule home(m.f.insts[j]) = index(b), place(m.f.insts[j]) = index(j)
+    if from b in range(0, len(m.f.blocks)), let bb = m.f.blocks[b], from j in range(wide(bb.ibegin), wide(bb.iend));
+}
+
+# ---- regions ----
+# Each block, cut after each mapped call in it. Region b, for each block b, is where it
+# begins, and the one after the kth mapped call is k past the last of those.
+fn blocks(m: ref[Maps]) -> i64 = len(m.f.blocks);
+fn after(m: ref[Maps], k: i64) -> u32 = index(blocks(m) + k);
+fn regions(m: ref[Maps]) -> i64 = blocks(m) + len(m.sites);
+
+facts Layout(m: ref[Maps]) in layout {
+  one region(position: u32) -> u32 over len(m.f.insts) absent none();
+  rule region(m.f.blocks[b].ibegin) = index(b)
+    if from b in range(0, len(m.f.blocks)), where m.f.blocks[b].ibegin < m.f.blocks[b].iend;
+  rule region(p + typed[u32](1)) = if(k != none(), after(m, wide(k)), r)
+    if with region(p) = r, where wide(p) + 1 < len(m.f.insts) and not(starts?(m, p + typed[u32](1))), let k = site(m, m.f.insts[wide(p)]);
+}
+
+facts Regions(m: ref[Maps]) in regions {
+  # Of an instruction, the region it is in; and of a block, the one it ends in.
+  one within(value: u32) -> u32 over len(m.f.values) absent none();
+  one last(block: u32) -> u32 over len(m.f.blocks) absent none();
+  rule within(m.f.insts[p]) = region(m, index(p)) if from p in range(0, len(m.f.insts));
+  rule last(index(b)) = region(m, m.f.blocks[b].iend - typed[u32](1))
+    if from b in range(0, len(m.f.blocks)), where m.f.blocks[b].ibegin < m.f.blocks[b].iend;
+}
+
+# The region a value is made in: of what a call gives, the one after it.
+fn made-by(m: ref[Maps], v: u32) -> u32 =
+  let x = cir::val(m.f, v) in if(as[i64](x.op) == cop::OP-CALLRES, x.block, v);
+fn made-in(m: ref[Maps], v: u32) -> u32 =
+  let by = made-by(m, v), k = site(m, by) in
+    if(opcode(m, v) == cop::OP-BLOCK-PARAM, (cir::val(m.f, v)).block, if(k != none(), after(m, wide(k)), within(m, by)));
+
+# ---- what is wanted where ----
+# Sets of tracked values, 64 to a word.
+fn span(m: ref[Maps]) -> i64 = (len(m.tracked) + 63) / 64;
+fn cell(m: ref[Maps], r: u32, i: i64) -> u32 = index(wide(r) * span(m) + i / 64);
+fn bit(i: i64) -> u64 = typed[u64](1) << as[u64](i % 64);
+fn full() -> u64 = typed[u64](0xFFFFFFFFFFFFFFFF);
+fn without(a: u64, b: u64) -> u64 = a & (b ^ full());
+fn first(word: u64) -> i64 = as[i64](primitive::ctz(word));
+
+facts Making(m: ref[Maps]) in making {
+  fold makes(cell: u32) -> u64 over regions(m) * span(m) from typed[u64](0) by |;
+  rule makes(cell(m, made-in(m, v), i)) = bit(i)
+    if from i in range(0, len(m.tracked)), let v = cir::resolve(m.f, m.tracked[i].value),
+       where name(m, v) == i and made-in(m, v) != none();
+}
+
+facts Living(m: ref[Maps]) in living {
+  # Those made before the region that something in it or after it reads.
+  fold live(cell: u32) -> u64 over regions(m) * span(m) from typed[u64](0) by |;
+  rule live(cell(m, r, i)) = bit(i)
+    if from p in range(0, len(m.f.insts)), let r = region(m, index(p)), let x = cir::val(m.f, m.f.insts[p]),
+       from k in range(0, wide(x.nops)), let i = name(m, cir::operand(m.f, x, index(k))),
+       where i >= 0 and (makes(m, cell(m, r, i)) & bit(i)) == typed[u64](0);
+  rule live(cell(m, r, i)) = bit(i)
+    if from e in m.f.edges, let r = last(m, e.from),
+       from k in range(0, wide(e.arg-count)), let i = name(m, cir::resolve(m.f, m.f.edge-args[wide(e.arg-begin) + k])),
+       where i >= 0 and r != none() and (makes(m, cell(m, r, i)) & bit(i)) == typed[u64](0);
+  # Into a region after a call they come from the one the call ends.
+  rule live(to) = left
+    if with live(c) = here, let r = wide(c) / span(m), where r >= blocks(m),
+       let to = index(wide(within(m, m.sites[r - blocks(m)])) * span(m) + wide(c) % span(m)),
+       let left = without(here, makes(m, to)), where left != typed[u64](0);
+  rule live(to) = left
+    if with live(c) = here, let r = wide(c) / span(m), where r < blocks(m),
+       chain e from (cir::blk(m.f, index(r))).pred-first until none() next (cir::edge(m.f, e)).next,
+       let q = last(m, (cir::edge(m.f, e)).from), where q != none(),
+       let to = index(wide(q) * span(m) + wide(c) % span(m)),
+       let left = without(here, makes(m, to)), where left != typed[u64](0);
+}
+
+fn over(m: ref[Maps], k: i64, w: i64) -> u64 = live(m, index(wide(after(m, k)) * span(m) + w));
+fn cold?(m: ref[Maps], k: i64) -> bool = cir::cold?(m.f, home(m, m.sites[k]));
+fn shows?(m: ref[Maps], x: ref[cir::Value], n: i64) -> bool =
+  (m.f.argflags[wide(x.opb) + n] & as[u32](cir::AF-SHOWN)) != typed[u32](0);
+
+facts Asking(m: ref[Maps]) in asking {
+  # What is to be in the frame at each mapped call: what lives over it or is shown.
+  fold asked(cell: u32) -> u64 over len(m.sites) * span(m) from typed[u64](0) by |;
+  # Those asked for at a call that is not cold, and those that live over any.
+  fold lasting(word: u32) -> u64 over span(m) from typed[u64](0) by |;
+  fold moving(word: u32) -> u64 over span(m) from typed[u64](0) by |;
+  rule asked(index(k * span(m) + w)) = over(m, k, w), lasting(index(w)) = over(m, k, w) when not(cold?(m, k)),
+       moving(index(w)) = over(m, k, w)
+    if from k in range(0, len(m.sites)), from w in range(0, span(m)), where over(m, k, w) != typed[u64](0);
+  rule asked(cell(m, index(k), i)) = bit(i), lasting(index(i / 64)) = bit(i) when not(cold?(m, k))
+    if from k in range(0, len(m.sites)), let x = cir::val(m.f, m.sites[k]), from n in range(0, wide(x.nops)),
+       where shows?(m, x, n), let i = name(m, cir::operand(m.f, x, index(n))), where i >= 0;
+}
+fn lasting?(m: ref[Maps], i: i64) -> bool = (lasting(m, index(i / 64)) & bit(i)) != typed[u64](0);
+fn moving?(m: ref[Maps], i: i64) -> bool = (moving(m, index(i / 64)) & bit(i)) != typed[u64](0);
+
+# ---- places ----
+# The regions that a value with a place for good lives in.
+facts Spans(m: ref[Maps]) in spans {
+  many spanned(tracked: u32) -> u32 over len(m.tracked);
+  rule spanned(index(w * 64 + first(rest))) = index(r)
+    if from r in range(0, regions(m)), from w in range(0, span(m)),
+       let c = index(r * span(m) + w),
+       chain rest from (live(m, c) | makes(m, c)) & lasting(m, index(w)) until typed[u64](0) next rest & (rest - typed[u64](1));
+}
+
+# The first 64 places are shared by values that never live in the same region. One
+# that finds none of those free has a place of its own.
+reduce taken(m: ref[Maps], i: i64) -> u64 {
+  initial = typed[u64](0);
+  rows { from r in spanned(m, index(i)); yield = m.busy[wide(r)]; }
+  step = acc | row;
+}
+fn free-place(m: ref[Maps], taken: u64) -> u32 =
+  if(taken == full(), if(m.words < typed[u32](64), typed[u32](64), m.words), index(first(without(full(), taken))));
+scatter occupy!(m: ref[Maps], i: i64, slot: u32) {
+  from r in spanned(m, index(i));
+  where slot < typed[u32](64);
+  write m.busy at wide(r) = m.busy[wide(r)] | bit(wide(slot));
+}
+scatter need-words!(m: ref[Maps], slot: u32) inline {
+  where slot >= m.words;
+  field m.words = slot + typed[u32](1);
+}
+scatter keep-in!(m: ref[Maps], i: i64, slot: u32) inline { write m.slots at i = slot; }
+rewrite settle!(m: ref[Maps], i: i64) -> void {
+  let v = cir::resolve(m.f, m.tracked[i].value);
+  require lasting?(m, i) and name(m, v) == i;
+  create slot = free-place(m, taken(m, i));
+  apply keep-in!(m, i, slot);
+  apply occupy!(m, i, slot);
+  apply need-words!(m, slot);
+  apply store-made!(m, v, slot);
+}
+sweep settle-lasting!(m: ref[Maps]) {
+  rows { from i in range(0, len(m.tracked)); yield = i; }
+  apply = settle!(m, row);
+}
+
+# ---- what is written and read ----
+# Memory holds whole words or parts of them, so a narrow value goes there and back as one.
+fn type-of(m: ref[Maps], v: u32) -> i64 = as[i64]((cir::val(m.f, v)).ty);
+fn bytes(m: ref[Maps], v: u32) -> i64 = (cop::type-bits(type-of(m, v)) + 7) / 8;
+rewrite put-before!(m: ref[Maps], at: u32, v: u32) -> u32 inline {
+  apply cir::insert-before!(address(m, edits), at, v);
+  result = v;
+}
+rewrite widened!(m: ref[Maps], at: u32, v: u32) -> u32 else v {
+  require cir::narrow?(type-of(m, v));
+  create w = put-before!(m, at, cir::detached1!(m.f, cop::OP-ZEXT, cop::T-I64, v, cop::type-bits(type-of(m, v)), 0));
+  result = w;
+}
+rewrite put-in!(m: ref[Maps], at: u32, v: u32, slot: u32) -> void {
+  create w = widened!(m, at, v);
+  create s = cir::detached2!(m.f, cop::OP-STORE, cop::T-VOID, m.object, w, wide(slot) * 8, bytes(m, v));
+  apply cir::insert-before!(address(m, edits), at, s);
+}
+rewrite narrowed!(m: ref[Maps], at: u32, ty: i64, w: u32) -> u32 else w {
+  require cir::narrow?(ty);
+  create v = put-before!(m, at, cir::detached1!(m.f, cop::OP-TRUNC, ty, w, 0, 0));
+  result = v;
+}
+rewrite take-from!(m: ref[Maps], at: u32, like: u32, slot: u32) -> u32 {
+  let ty = type-of(m, like);
+  create w = put-before!(m, at, cir::detached1!(m.f, cop::OP-LOAD, if(cir::narrow?(ty), cop::T-I64, ty), m.object, wide(slot) * 8,
+                                               cop::pack-load-shape(bytes(m, like), 0)));
+  create v = narrowed!(m, at, ty, w);
+  result = v;
+}
+# A value is stored right after it is made: a block parameter where its block begins.
+fn next(m: ref[Maps], v: u32) -> u32 =
+  let x = cir::val(m.f, v), by = made-by(m, v) in
+    if(as[i64](x.op) == cop::OP-BLOCK-PARAM, m.f.insts[wide((cir::blk(m.f, x.block)).ibegin)], m.f.insts[wide(place(m, by)) + 1]);
+rewrite store-made!(m: ref[Maps], v: u32, slot: u32) -> void {
+  apply put-in!(m, next(m, v), v, slot);
+}
+
+# One mapped call: what has no place for good is stored before it, in what is free here;
+# and what lives over it is read again after it.
+insert root!(m: ref[Maps], k: i64, i: i64, slot: u32) -> void inline {
+  column m.roots = make Root { site = index(k); index = index(i); kind = m.tracked[i].kind; slot = slot; };
+}
+scatter fill-here!(m: ref[Maps], r: i64, slot: u32) inline {
+  where slot < typed[u32](64);
+  write m.busy at r = m.busy[r] | bit(wide(slot));
+}
+rewrite place-here!(m: ref[Maps], k: i64, v: u32) -> u32 {
+  let r = wide(within(m, m.sites[k]));
+  create slot = free-place(m, m.busy[r] | m.busy[wide(after(m, k))]);
+  apply put-in!(m, m.sites[k], v, slot);
+  apply fill-here!(m, r, slot);
+  apply need-words!(m, slot);
+  result = slot;
+}
+insert reload!(m: ref[Maps], v: u32, i: i64) -> void inline { column m.reads = make Read { value = v; index = index(i); }; }
+rewrite read-again!(m: ref[Maps], k: i64, i: i64, slot: u32) -> void {
+  let v = cir::resolve(m.f, m.tracked[i].value);
+  require (over(m, k, i / 64) & bit(i)) != typed[u64](0);
+  create l = take-from!(m, m.f.insts[wide(place(m, m.sites[k])) + 1], v, slot);
+  apply reload!(m, l, i);
+}
+rewrite map-root!(m: ref[Maps], k: i64, i: i64) -> void {
+  let v = cir::resolve(m.f, m.tracked[i].value);
+  apply panic("{}: %v{} is computed from a tracked value, and wanted after the mapped call %v{}", m.f.name, v, m.sites[k])
+    when m.tracked[i].kind == as[u32](DERIVED);
+  create slot = if(m.slots[i] != none(), m.slots[i], place-here!(m, k, v));
+  apply root!(m, k, i, slot);
+  apply read-again!(m, k, i, slot);
+}
+sweep map-roots!(m: ref[Maps], k: i64) {
+  rows {
+    from w in range(0, span(m));
+    chain rest from asked(m, index(k * span(m) + w)) until typed[u64](0) next rest & (rest - typed[u64](1));
+    yield = w * 64 + first(rest);
+  }
+  apply = map-root!(m, k, row);
+}
+
+# A shown value with a place in the object: its operand is a constant from here on, which
+# nothing has to keep anywhere.
+reduce place-of(m: ref[Maps], from: i64, i: i64) -> u32 {
+  initial = none();
+  rows { from j in range(from, len(m.roots)); let r = m.roots[j]; where wide(r.index) == i; yield = r.slot; }
+  step = row;
+}
+insert item!(m: ref[Maps], k: i64, operand: i64, slot: u32) -> void inline {
+  column m.items = make Item { site = index(k); operand = index(operand); slot = slot; };
+}
+scatter nothing-here!(m: ref[Maps], at: i64, nothing: u32) inline { write m.f.operands at at = nothing; }
+rewrite map-shown!(m: ref[Maps], k: i64, from: i64, at: i64) -> void {
+  let v = m.f.operands[at];
+  let i = name(m, v);
+  require (m.f.argflags[at] & as[u32](cir::AF-SHOWN)) != typed[u32](0)
+    and (i >= 0 or (m.whole and opcode(m, v) != cop::OP-CONST and opcode(m, v) != cop::OP-ALLOCA));
+  create slot = if(i >= 0, place-of(m, from, i), place-here!(m, k, v));
+  apply item!(m, k, at, slot);
+  apply nothing-here!(m, at, cir::iconst!(m.f, 0));
+}
+sweep map-shown-values!(m: ref[Maps], k: i64, from: i64) {
+  rows { let x = cir::val(m.f, m.sites[k]); from n in range(0, wide(x.nops)); yield = wide(x.opb) + n; }
+  apply = map-shown!(m, k, from, row);
+}
+
+# The call shows the object, which it may read and write; and by that operand, the last,
+# the compile says where in the code it returns to.
+insert more-operands!(f: ref[cir::Func], x: u32, flags: u32) -> void { column f.operands = x; column f.argflags = flags; }
+sweep move-operands!(m: ref[Maps], from: u32, count: u32) {
+  rows { from n in range(0, wide(count)); yield = wide(from) + n; }
+  apply = more-operands!(m.f, m.f.operands[row], m.f.argflags[row]);
+}
+scatter use-operands!(x: ref[cir::Value], begin: u32, count: u32) inline { field x.opb = begin; field x.nops = count; }
+scatter mark!(m: ref[Maps], k: i64, operand: i64) inline { write m.marks at k = index(operand); }
+rewrite show-object!(m: ref[Maps], k: i64) -> void {
+  let x = cir::val(m.f, m.sites[k]);
+  let begin = x.opb;
+  let count = x.nops;
+  create to = len(m.f.operands);
+  apply move-operands!(m, begin, count);
+  apply more-operands!(m.f, m.object, as[u32](cir::AF-SHOWN));
+  apply use-operands!(cir::val(m.f, m.sites[k]), index(to), count + typed[u32](1));
+  apply mark!(m, k, to + wide(count));
+}
+rewrite map-site!(m: ref[Maps], k: i64) -> void {
+  create from = len(m.roots);
+  apply map-roots!(m, k);
+  apply show-object!(m, k);
+  apply map-shown-values!(m, k, from);
+}
+sweep map-sites!(m: ref[Maps]) {
+  rows { from b in range(0, blocks(m)); let bb = m.f.blocks[b]; from j in range(wide(bb.ibegin), wide(bb.iend));
+         let k = site(m, m.f.insts[j]); where k != none(); yield = wide(k); }
+  apply = map-site!(m, row);
+}
+
+# ---- SSA again ----
+# Each value read again after a call is a variable, written where it was made and where
+# it is read again, and read wherever it was used.
+facts Reloads(m: ref[Maps]) in reloads {
+  one again(value: u32) -> u32 over len(m.f.values) absent none();
+  rule again(a.value) = a.index if from a in m.reads;
+}
+insert no-var!(m: ref[Maps]) -> void inline { column m.vars = none(); }
+rewrite name-var!(m: ref[Maps], i: i64) -> void else create no-var!(m) {
+  let v = cir::resolve(m.f, m.tracked[i].value);
+  require moving?(m, i) and name(m, v) == i;
+  create var = cir::new-var!(m.f, as[i64]((cir::val(m.f, v)).ty));
+  apply set-var!(m, var);
+}
+insert set-var!(m: ref[Maps], var: u32) -> void inline { column m.vars = var; }
+sweep name-vars!(m: ref[Maps]) {
+  rows { from i in range(0, len(m.tracked)); yield = i; }
+  apply = name-var!(m, row);
+}
+fn var-of(m: ref[Maps], v: u32) -> u32 =
+  if(wide(v) >= m.known, none(), let i = name(m, v) in if(i < 0, none(), m.vars[i]));
+
+scatter open-blocks!(m: ref[Maps]) {
+  from b in range(1, blocks(m));
+  field (cir::blk(m.f, index(b))).sealed = false;
+}
+scatter now-in!(m: ref[Maps], b: u32) inline { field m.f.cur = b; }
+rewrite write!(m: ref[Maps], v: u32, b: u32) -> void inline {
+  let a = again(m, v);
+  let var = if(a != none(), m.vars[wide(a)], var-of(m, v));
+  require var != none();
+  apply cir::write-var!(m.f, var, b, v);
+}
+scatter put-operand!(m: ref[Maps], at: i64, v: u32) inline { write m.f.operands at at = v; }
+scatter put-argument!(m: ref[Maps], at: i64, v: u32) inline { write m.f.edge-args at at = v; }
+rewrite read-operand!(m: ref[Maps], at: i64, b: u32) -> void inline {
+  let var = var-of(m, m.f.operands[at]);
+  require var != none();
+  create v = cir::read-var!(m.f, var, b);
+  apply put-operand!(m, at, v);
+}
+rewrite read-argument!(m: ref[Maps], at: i64, b: u32) -> void inline {
+  let var = var-of(m, cir::resolve(m.f, m.f.edge-args[at]));
+  require var != none();
+  create v = cir::read-var!(m.f, var, b);
+  apply put-argument!(m, at, v);
+}
+sweep read-operands!(m: ref[Maps], v: u32, b: u32) inline {
+  rows { let x = cir::val(m.f, v); from n in range(0, wide(x.nops)); yield = wide(x.opb) + n; }
+  apply = read-operand!(m, row, b);
+}
+sweep write-results!(m: ref[Maps], v: u32, b: u32) inline {
+  rows { from n in range(1, wide(results(m, v))); yield = v + index(n); }
+  apply = write!(m, row, b);
+}
+fn results(m: ref[Maps], v: u32) -> u32 =
+  let op = opcode(m, v) in if(op == cop::OP-CALL or op == cop::OP-SHIMCALL, following(m, v), typed[u32](1));
+follow following(m: ref[Maps], v: u32) -> u32 {
+  start = v + typed[u32](1); view = node;
+  stop = wide(item) >= len(m.f.values) or opcode(m, item) != cop::OP-CALLRES or (cir::val(m.f, item)).block != v;
+  next = item + typed[u32](1); result = item - v;
+}
+pipeline rename-instruction!(m: ref[Maps], v: u32, b: u32) inline {
+  run read-operands!(m, v, b);
+  run write!(m, v, b);
+  run write-results!(m, v, b);
+}
+sweep rename-instructions!(m: ref[Maps], b: u32) {
+  rows { let bb = m.f.blocks[wide(b)]; from j in range(wide(bb.ibegin), wide(bb.iend)); yield = m.f.insts[j]; }
+  apply = rename-instruction!(m, row, b);
+}
+sweep write-params!(m: ref[Maps], b: u32) {
+  rows { from i in range(0, wide((cir::blk(m.f, b)).explicit-count)); yield = cir::block-param(m.f, b, index(i)); }
+  apply = write!(m, row, b);
+}
+# Only what was passed before: reading adds arguments after those.
+sweep rename-arguments!(m: ref[Maps], b: u32) {
+  rows {
+    from s in range(0, wide(cir::successor-count(m.f, b)));
+    let e = cir::edge(m.f, cir::successor-edge(m.f, b, index(s)));
+    from i in range(0, wide((cir::blk(m.f, e.to)).explicit-count));
+    yield = make Passing { edge = cir::successor-edge(m.f, b, index(s)); index = index(i); };
+  }
+  apply = rename-passed!(m, row, b);
+}
+record Passing { edge: u32; index: u32; }
+rewrite rename-passed!(m: ref[Maps], p: Passing, b: u32) -> void inline {
+  apply read-argument!(m, wide((cir::edge(m.f, p.edge)).arg-begin + p.index), b);
+}
+# What is before it in the code has been gone through: nothing is written there later.
+follow comes-after?(m: ref[Maps], b: u32) -> bool {
+  start = (cir::blk(m.f, b)).pred-first; view = node;
+  stop = item == none() or (cir::edge(m.f, item)).from >= b;
+  next = (cir::edge(m.f, item)).next; result = item == none();
+}
+rewrite seal-early!(m: ref[Maps], b: u32) -> void inline {
+  require comes-after?(m, b);
+  apply cir::seal!(m.f, b);
+}
+pipeline rename-block!(m: ref[Maps], b: u32) {
+  run now-in!(m, b);
+  run seal-early!(m, b);
+  run write-params!(m, b);
+  run rename-instructions!(m, b);
+  run rename-arguments!(m, b);
+}
+sweep rename-blocks!(m: ref[Maps]) {
+  rows { from b in range(0, blocks(m)); yield = index(b); }
+  apply = rename-block!(m, row);
+}
+
+# Every parameter there is now is passed by number. Those that SSA form adds are after them.
+scatter keep-params!(m: ref[Maps]) {
+  from b in range(0, blocks(m));
+  let bb = cir::blk(m.f, index(b));
+  field bb.explicit-count = bb.param-count;
+}
+
+# ---- together ----
+# With nothing in it the object goes again, and each call shows a constant instead.
+scatter forget-object!(m: ref[Maps], nothing: u32) {
+  from at in m.marks;
+  write m.f.operands at wide(at) = nothing;
+}
+rewrite drop-object!(m: ref[Maps]) -> void {
+  apply forget-object!(m, cir::iconst!(m.f, 0));
+  apply cir::remove-alloca!(m.f, m.object);
+}
+scatter hold!(m: ref[Maps], object: u32) inline { field m.object = object; field m.known = len(m.f.values); }
+rewrite make-object!(m: ref[Maps]) -> void { apply hold!(m, cir::alloca!(m.f, 8, 8)); }
+pipeline read-function!(m: ref[Maps]) {
+  run make-object!(m);
+  run Names-derive!(m);
+  run Layout-derive!(m);
+  run Regions-derive!(m);
+  run Making-derive!(m);
+  run Living-derive!(m);
+  run Asking-derive!(m);
+  run Spans-derive!(m);
+}
+rewrite give-places!(m: ref[Maps]) -> void {
+  apply fill!(borrow(m.slots), len(m.tracked), none());
+  apply fill!(borrow(m.busy), regions(m), typed[u64](0));
+  apply fill!(borrow(m.marks), len(m.sites), none());
+  apply settle-lasting!(m);
+  apply map-sites!(m);
+  apply drop-object!(m) when m.words == typed[u32](0);
+  apply cir::resize-alloca!(m.f, m.object, wide(m.words) * 8) when m.words != typed[u32](0);
+}
+pipeline write-function!(m: ref[Maps]) {
+  run cir::edit!(address(m, edits), m.f);
+  run cir::place!(address(m, edits));
+  run Reloads-derive!(m);
+  run name-vars!(m);
+  run keep-params!(m);
+  run open-blocks!(m);
+  run rename-blocks!(m);
+  run cir::finish!(m.f);
+}
+pipeline map-function!(m: ref[Maps]) {
+  run read-function!(m);
+  run give-places!(m);
+  run write-function!(m);
+}
+# The function given, once it is finished and all is said of it, with its calls mapped.
+rewrite lower!(m: ref[Maps]) -> void {
+  require len(m.sites) > 0;
+  apply map-function!(m);
+}
