@@ -153,6 +153,13 @@ def check_library_boundary(coil: str, work: Path) -> None:
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if standalone.returncode:
             fail(f"{source} did not check on its own:\n{standalone.stdout[-3000:]}")
+    # The compiler can load the Mach hook and the portable thread API in
+    # one unit even on Linux. Check their C declarations without linking Mach.
+    result = subprocess.run([coil, "check", "profiler-abi.coil"], cwd=SOURCES / "tests",
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode:
+        fail(f"the profiler conflicts with the thread API:\n{result.stdout[-3000:]}")
+    print("ok   profiler and thread API have compatible C declarations")
     boundary = work / "boundary"
     boundary.mkdir()
     (boundary / "Coil.toml").write_text(
