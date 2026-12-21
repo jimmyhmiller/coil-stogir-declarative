@@ -15,6 +15,31 @@ for (const path of paths) {
     const window = bytes.subarray(-sample.length);
     const limit = BigInt(bytes.length);
     const base = limit - 128n;
+    const pattern = Uint8Array.from({length: 16}, (_, i) => 255 - i * 11);
+    const words = new DataView(pattern.buffer);
+    for (const size of [1, 2, 3, 4, 5, 6, 7, 8, 16]) {
+        const store = addr => e["store" + size](
+            addr, words.getBigUint64(0, true), words.getBigUint64(8, true));
+        for (let remaining = llvm ? size : 0; remaining <= size + 2; remaining++) {
+            window.set(sample);
+            const expected = sample.slice();
+            const address = limit - BigInt(remaining + 5);
+            if (remaining < size) assert.throws(() => store(address), WebAssembly.RuntimeError);
+            else {
+                expected.set(pattern.subarray(0, size), window.length - remaining);
+                store(address);
+            }
+            assert.deepEqual(window, expected, [path, "store", size, remaining].join(" "));
+        }
+        if (!llvm) {
+            bytes.fill(0, 0, 20);
+            store(-4n);
+            assert.deepEqual(bytes.subarray(1, 1 + size), pattern.subarray(0, size));
+            assert.equal(bytes[0], 0);
+            assert.equal(bytes[1 + size], 0);
+            assert.throws(() => store(-6n), WebAssembly.RuntimeError);
+        }
+    }
     for (let n = 0; n <= 34; ++n) {
         for (const op of ["copy", "move", "fill", "zero"]) {
             const fill = op === "fill" || op === "zero";
