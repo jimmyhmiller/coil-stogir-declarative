@@ -434,11 +434,22 @@ address never escapes and every access is within the copy. A load
 reaching the last byte in straight-line code, including a nested
 expansion, checks the full source range via a nonwrapping
 Wasm memory offset. Other copies retain a separate range check. Ordinary
-pointer arithmetic still wraps at the address width. An expanded function
-can build a private record of up to eight words in locals when each read sees a
-fully initialized field within one word. Volatile access, observable
-addresses and reads spanning words retain memory storage. Object
+pointer arithmetic still wraps at the address width.
+
+O2 and O3 can keep a [private record](adapter/wasm-records.coil) of
+up to eight words in locals. Each read must see a fully initialized
+field within one word. For a function with a frame, every use of
+that slot must occur in one basic block. The check follows ordinary
+pointer arguments through expanded callees as well as by-value copies.
+Shared memory, volatile accesses, observable addresses, dynamic stack
+operations and reads spanning words retain memory storage. Object
 emission preserves calls to replaceable definitions.
+
+The first clear of a fresh fixed slot in the entry block can disappear
+when later stores initialize the entire object before any use of the
+address. Even a single unwritten byte keeps the zero initialization.
+The scan stops at intervening effects and at calls that could observe
+the destination. A promoted slot can also start with zeroed words.
 
 The emitter structures reducible loops and forward branches directly.
 A direct self tail call can reuse its frame as a loop when its arguments
