@@ -2,7 +2,7 @@
 """The native backend's own tests (tests/). Coil runs the same as
 scripts/tests/native-backend.py, over its src/native-backend.
 
-    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports]
+    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded]
     tools/check.py <coil> --clients-only
 
 With --outputs, also run the module writers' ABI, cross-target,
@@ -451,11 +451,13 @@ def main() -> int:
     parser.add_argument("--outputs", action="store_true", help="also run the native, LLVM and direct Wasm module tests")
     parser.add_argument("--cross-ports", action="store_true",
                         help="include the output tests and additional Linux ABI checks under QEMU")
+    parser.add_argument("--embedded", action="store_true",
+                        help="include the output tests and AVR and MSP430 execution")
     args = parser.parse_args()
-    if args.clients_only and (args.clients or args.outputs or args.cross_ports):
-        parser.error("--clients-only cannot be combined with --clients, --outputs or --cross-ports")
-    if args.cross_ports and sys.platform != "linux":
-        parser.error("--cross-ports needs a Linux host")
+    if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded):
+        parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports or --embedded")
+    if (args.cross_ports or args.embedded) and sys.platform != "linux":
+        parser.error("--cross-ports and --embedded need a Linux host")
     host = (sys.platform, platform.machine().lower())
     if host not in {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64")}:
         fail(f"the backend compiles for macOS on AArch64 and Linux on x86-64 and AArch64, not {host}")
@@ -597,8 +599,10 @@ def main() -> int:
     print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
     shutil.rmtree(work, ignore_errors=True)
     print("native-backend: PASS")
-    if args.outputs or args.cross_ports:
+    if args.outputs or args.cross_ports or args.embedded:
         extra = ["--cross-ports"] if args.cross_ports else []
+        if args.embedded:
+            extra.append("--embedded")
         return subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])
     return 0
 

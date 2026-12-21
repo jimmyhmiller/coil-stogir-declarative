@@ -12,6 +12,7 @@ import argparse
 import os
 import platform
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -84,16 +85,20 @@ def build(compiler, name):
     return exe
 
 
-def client(case, target, backend, level, kind, path, features=""):
+def client(case, target, backend, level, kind, path, features="", cpu=""):
     args = [Path.cwd() / "output"] if case == "main" else [Path.cwd() / "output-system", case]
     actual = backend
     if backend == "auto":
         actual = ("llvm" if kind == "llvm-ir" else "wasm" if target.startswith("wasm")
                   else "native" if target == HOST or target.startswith(("arm64-apple-macos", "arm64-apple-darwin"))
                   else "llvm")
-    out = run(*args, target, backend, level, kind, path, features, env=None if actual == "llvm" else ISOLATED)
+    options = [features]
+    if cpu:
+        options.extend([cpu] if case == "main" else ["default", cpu])
+    out = run(*args, target, backend, level, kind, path, *options, env=None if actual == "llvm" else ISOLATED)
     if case == "main":
-        size = 4 if target.startswith(("wasm32", "riscv32")) else 8
+        size = (2 if target.startswith(("avr-", "msp430-")) else
+                4 if target.startswith(("wasm32", "riscv32")) else 8)
         require(f"backend={actual} " in out and f"pointer={size} layout=" in out, f"{target} selected {out}")
         if target.startswith("aarch64_be"):
             require("layout=E-" in out, "expected big endian data layout")
@@ -106,7 +111,33 @@ def client(case, target, backend, level, kind, path, features=""):
 def verify_ir(path, target):
     run("opt", "-passes=verify", "-disable-output", path)
     ir = Path(path).read_text()
-    require(f'target triple = "{target}"' in ir and 'target datalayout = "' in ir, f"wrong target in {path}")
+    expected = f'target triple = "{target}"'
+    if expected not in ir:
+        # opt may insert an implicit vendor/OS field for a short triple.
+        lines = run("opt", f"-mtriple={target}", "-S", "-o", "-", os.devnull).splitlines()
+        expected = next(line for line in lines if line.startswith("target triple = "))
+    require(expected in ir and 'target datalayout = "' in ir, f"wrong target in {path}, expected {expected}")
+
+
+def narrow_abi(target, cpu=""):
+    # Use the same widths even when a C int is smaller than a CIR word.
+    types = ("_Bool", "__INT8_TYPE__", "__UINT8_TYPE__", "__INT16_TYPE__", "__UINT16_TYPE__",
+             "__INT32_TYPE__", "__UINT32_TYPE__", "__INT64_TYPE__", "__UINT64_TYPE__")
+    Path("boundary.c").write_text("".join(
+        f"{ty} boundary_{i}({ty if i else '__INT64_TYPE__'} x) {{ return x; }}\n" for i, ty in enumerate(types)))
+    c = run("clang", "-target", target, *([f"-mmcu={cpu}"] if cpu else []),
+            "-ffreestanding", "-S", "-emit-llvm", "boundary.c", "-o", "-")
+    client("boundary", target, "llvm", 0, "llvm-ir", "boundary.ll", cpu=cpu)
+    ir = Path("boundary.ll").read_text()
+
+    def attrs(text):
+        return [(name, re.findall(r"\b(?:i\d+|signext|zeroext)\b", ret),
+                 re.findall(r"\b(?:i\d+|signext|zeroext)\b", arg))
+                for ret, name, arg in re.findall(r"^define (.*) @(boundary_\d+)\(([^)]*)\)", text, re.M)]
+
+    actual, expected = attrs(ir), attrs(c)
+    require(len(expected) == len(types) and actual == expected,
+            f"{target} narrow C ABI mismatch\nStogir {actual}\nClang  {expected}")
 
 
 def validate(path, *flags):
@@ -396,6 +427,7 @@ def ports():
                     f"incorrect LoongArch32 ELF ABI for {features!r}")
     ok("LoongArch32 soft, single and double float ABI object flags")
     for triple, cpu, size, endian in PORTS:
+        narrow_abi(triple)
         flags = ["-ffreestanding", "-fno-builtin", "-fomit-frame-pointer", "-fno-pic", "-fno-stack-protector"]
         linker = ["ld.lld"]
         libraries = []
@@ -442,7 +474,66 @@ def ports():
         ok(f"{triple} O0/O2 C ABI, varargs, calls, data and aliases via QEMU")
 
 
+def run_avr(image):
+    # No operating system. The C peer writes one result to the UART,
+    # then idles forever. Stop QEMU as soon as we receive the result.
+    command = ["qemu-system-avr", "-machine", "uno", "-bios", image,
+               "-display", "none", "-monitor", "none", "-serial", "stdio"]
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                                            stdout=subprocess.PIPE, stderr=errors) as qemu:
+        try:
+            ready, _, _ = select.select([qemu.stdout], [], [], 15)
+            result = qemu.stdout.read(1) if ready else None
+        finally:
+            qemu.terminate()
+            try:
+                qemu.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                qemu.kill()
+                qemu.wait()
+        if result != b"A":
+            errors.seek(0)
+            msg = errors.read().decode(errors="replace")
+            require(False, f"{image} UART reported {result!r}, expected b'A'\n{msg[-1024:]}")
+
+
+def embedded():
+    needed = ("avr-gcc", "qemu-system-avr", "msp430-as", "msp430-ld", "mspdebug")
+    missing = [name for name in needed if not shutil.which(name)]
+    require(not missing, f"need {', '.join(missing)} on PATH")
+    cpu = "atmega328p"
+    peers = {"gcc": ["avr-gcc", f"-mmcu={cpu}"], "clang": ["clang", "-target", "avr", f"-mmcu={cpu}"],
+             "msp430": ["clang", "-target", "msp430"]}
+    for name, cc in peers.items():
+        run(*cc, "-std=gnu11", "-Os", "-ffreestanding", "-c", TESTS / "output-embedded.c", "-o", f"{name}.o")
+    run("msp430-as", "-mcpu=430", "-o", "mul.o", TESTS / "output-msp430.s")
+    for arch in ("avr", "msp430"):
+        narrow_abi(f"{arch}-unknown-none", cpu if arch == "avr" else "")
+        for level in range(4):
+            for case in ("main", "callbacks"):
+                for kind in ("llvm-ir", "object"):
+                    client(case, f"{arch}-unknown-none", "auto", level, kind,
+                           f"{case}.ll" if kind == "llvm-ir" else f"{case}.o", cpu=cpu if arch == "avr" else "")
+            if arch == "avr":
+                for cc in ("gcc", "clang"):
+                    image = f"avr-{cc}-O{level}.elf"
+                    run(*peers["gcc"], "-o", image, f"{cc}.o", "main.o", "callbacks.o")
+                    run_avr(image)
+            else:
+                image = f"msp430-O{level}.elf"
+                run("msp430-ld", "-e", "main", "-o", image, "msp430.o", "main.o", "callbacks.o", "mul.o")
+                out = run("mspdebug", "-n", "-q", "sim", f"prog {image}", "set SP 0x3800",
+                          "set PC main", "setbreak finished", "run", "md verdict 2", timeout=15)
+                require("finished:" in out and re.search(r"^\s*[0-9a-fA-F]+:\s+00 51\s+", out, re.M),
+                        f"{image} wrong MSP430 verdict\n{out[-1024:]}")
+        ok(f"{arch} O0-O3 16-bit C ABI, data, aliases, indirect calls and callbacks")
+
+
 def target_models():
+    for target in ("x86_64-unknown-linux-gnu", WIN64, APPLE, "aarch64-pc-windows-msvc",
+                   "aarch64-unknown-linux-gnu", "riscv32-unknown-elf", "riscv64-unknown-elf"):
+        narrow_abi(target)
+    ok("narrow C parameter and result attributes match Clang")
     # Ask the real target machines for their layouts. Check that the ABI
     # chosen before lowering agrees with the resulting object's format.
     for triple, abi, size, fmt in (
@@ -911,10 +1002,12 @@ def main():
     parser.add_argument("--wine", action="store_true", help="also run the C tests under Wine with Zig or WIN64_BUILTINS")
     parser.add_argument("--cross-ports", action="store_true",
                         help="exercise 18 additional Linux ABIs with QEMU, cross binutils and m68k GCC")
+    parser.add_argument("--embedded", action="store_true",
+                        help="run AVR and MSP430 C peers in QEMU and MSPDebug")
     parser.add_argument("--cross-fuzz", action="store_true",
                         help="also run the interpreter corpus via QEMU and optionally --wine (requires Zig or builtins)")
     args = parser.parse_args()
-    require(not (args.cross_fuzz or args.cross_ports) or not DARWIN, "cross tests need Linux with QEMU user mode")
+    require(not (args.cross_fuzz or args.cross_ports or args.embedded) or not DARWIN, "cross tests need Linux")
     require(args.count > 0, "--count must be positive")
     tools()
     compiler = args.compiler.resolve(strict=True)
@@ -940,6 +1033,8 @@ def main():
                 cross()
             if args.cross_ports:
                 ports()
+            if args.embedded:
+                embedded()
             if args.wine:
                 windows()
             for arch in ("wasm32", "wasm64"):

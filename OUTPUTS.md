@@ -96,7 +96,8 @@ the external C width separately with the ABI flags below.
 `target/backend-for` predicts the route without starting any tools.
 `output/resolve` checks the request and returns `(Result Target String)`.
 Use `.pointer-bytes`, `.pointer-align`, `.little-endian`, `.layout`,
-`.arch` and `.abi` to choose offsets and ABI pieces. `.options` retains
+`.arch` and `.abi` to choose offsets and ABI pieces. `.program-space`
+is the LLVM address space of functions (zero on unified targets). `.options` retains
 the request, `.backend` names the selected writer and `.llvm-major` is zero
 on the two in-process non-LLVM routes. `target/os-of` classifies the OS
 field of both `arch-vendor-os-env` and short `arch-os-env` triples. For
@@ -112,7 +113,7 @@ means the producer must supply the platform's C argument classification.
 | --- | --- | --- |
 | `auto` | Native for x86-64 Linux GNU/musl and arm64 macOS/Darwin. Direct for wasm32 and wasm64. LLVM for other triples or an explicit IR request. | By selected backend |
 | `native` | x86-64 Linux System V LP64, Apple arm64. A versioned Apple triple sets the Mach-O deployment minimum, with a floor of macOS 11. | `object` |
-| `llvm` | Targets registered with the selected LLVM, including native targets and both Wasm widths. Requires a 32- or 64-bit default address space. | `object` or `llvm-ir` |
+| `llvm` | Targets registered with the selected LLVM, including native targets and both Wasm widths. Requires 16-, 32- or 64-bit data pointers. | `object` or `llvm-ir` |
 | `wasm` | wasm32 or wasm64, including triples with a host suffix | `object` or `wasm` |
 
 `.level` accepts 0 through 3. Set `.features` to comma-separated tokens
@@ -240,6 +241,19 @@ fails the request. Tool diagnostics also fail the request, with one
 exception. LLVM 21's LoongArch32 advisory on the standardization status
 of `ilp32s`, `ilp32f` or `ilp32d` is reported to stderr when it is
 the only diagnostic. The default deadline is 300,000 ms per invocation. Set `.llvm-timeout-ms` to zero to remove that deadline.
+
+For a microcontroller, select its actual CPU before resolving the target.
+For example, use `avr-unknown-none` and `.cpu = "atmega328p"`. The AVR
+and MSP430 targets have two-byte pointers, `size_t` and C `int`. On AVR,
+functions live in program space 1. Address-valued CIR arguments and data
+fields still use the ordinary pointer representation. Stogir converts
+function addresses, references and indirect calls at the LLVM boundary.
+For AVR objects at O0 it passes `-optimize-regalloc` to `llc`. Use the
+same flag with `llc -O=0` on saved AVR IR. LLVM 21 through 23's fast
+allocator can overwrite the source of a sign extension. The optimization
+level of the IR and the other code generation passes stays at O0.
+These 16-bit targets are available to CIR clients. Coil's language
+runtime requires 32- or 64-bit pointers.
 
 An embedder with an LLVM TargetMachine can set the backend to `"llvm"`,
 use `target/describe opts layout major`, then `llvm/ir m`. This returns
@@ -401,7 +415,8 @@ single-rounding fused multiply-add inside the module.
 The native suite remains independent. The output gate builds seven Coil
 clients, the command-line driver and the C and Rust target examples. It
 checks dynamic dependencies, empties the tool path for native and direct
-emission, runs C and JavaScript callers, verifies IR and debug information,
+emission, compares integer parameter and return attributes with Clang,
+runs C and JavaScript callers, verifies IR and debug information,
 and compares random return bits, stack restoration and mutated memory.
 Run from a checkout on x86-64 Linux or Apple silicon with the pinned Coil, Cargo,
 LLVM 21+ including `clang`, `opt`, `llc`, `llvm-readobj` and `llvm-dwarfdump`,
@@ -418,7 +433,7 @@ python3 tools/check.py "$(command -v coil)" --outputs --count 6000
 # Just the module gate
 python3 tools/outputs.py "$(command -v coil)" --count 6000
 # Extended Linux runs
-python3 tools/outputs.py "$(command -v coil)" --count 6000 --cross-ports --cross-fuzz --wine
+python3 tools/outputs.py "$(command -v coil)" --count 6000 --cross-ports --embedded --cross-fuzz --wine
 ```
 
 `--cross-ports` links the public module example and the ABI fixture to
@@ -440,6 +455,16 @@ Use the same compiler family on both sides of m68k structure returns.
 Clang passes the result address on the stack and GCC uses A1.
 The Hexagon peer uses `-G0` and the ABI client requests PIC so LLD
 can link the constant data.
+
+`--embedded` runs O0 through O3 with AVR GCC and Clang callers under
+QEMU's Arduino Uno model and an MSP430 Clang caller under MSPDebug.
+The [C program](tests/output-embedded.c) checks pointer arithmetic,
+static data, function pointers, aliases, callbacks, narrow extensions,
+mutated memory and the freestanding memory routines. It reports the
+first failed check over a UART or in the simulator's memory. The test
+links AVR libgcc and supplies the [MSP430 multiply helper](tests/output-msp430.s)
+in the compiler runtime's calling convention. On Ubuntu install
+`qemu-system-misc`, `gcc-avr`, `avr-libc`, `binutils-msp430` and `mspdebug`.
 
 `--cross-fuzz` adds execution of the same interpreter corpus on
 little-endian cross targets. Set `WINE` to the Wine runner and `ZIG` to
