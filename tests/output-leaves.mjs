@@ -26,6 +26,30 @@ for (const path of paths) {
     assert.throws(() => e.other_load(left, addr(end)), WebAssembly.RuntimeError);
     assert.throws(() => e.offset_load(right, left), WebAssembly.RuntimeError);
     const mem = new DataView(e.memory.buffer);
+    {
+        const p = addr(end - 80), q = addr(end - 64);
+        const a = -0x5337ac83980071n, b = 0x831726a0b1n;
+        for (let k = 0; k < 7; k++) {
+            const read = e["guarded_read_" + k];
+            for (const other of [p, q]) {
+                mem.setBigInt64(end - 72, a, true);
+                mem.setBigInt64(end - 56, b, true);
+                assert.equal(read(p, other, -1n), a);
+                const x = k === 1 && other !== p ? b : a;
+                const y = k === 2 && other === p ? 11n : k === 4 ? BigInt.asUintN(32, a) : a;
+                assert.equal(read(p, other, 11n), x + y, path + " guarded read " + k);
+            }
+        }
+        assert.equal(e.read_join(p, 1n), a + a);
+        assert.equal(e.read_join(p, 0n), a);
+        if (!llvm) {
+            // A wrapping load succeeds. The following byval check must
+            // still trap on the nonwrapping effective address.
+            const wrapped = addr(-8);
+            assert.equal(e.guarded_read_5(wrapped, q, -1n), mem.getBigInt64(0, true));
+            assert.throws(() => e.guarded_read_5(wrapped, q, 0n), WebAssembly.RuntimeError);
+        }
+    }
     for (const size of [4, 8]) {
         for (const x of [-0, 0, 1.5, Infinity, NaN, -Math.PI]) {
             const expected = size === 4 ? Math.fround(x) : x;

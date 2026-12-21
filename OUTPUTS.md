@@ -408,10 +408,12 @@ halves of an i128. Expansion can omit the return conversion altogether.
 
 An expansion can write ordinary memory. Any such store, even in a nested
 call, keeps an enclosing by-value copy intact in case the addresses alias.
-In private memory, passing a pointer twice can expose identical loads
-inside the same expanded basic block. Reuse requires the same address
-local, extension, offset, type and load width, with no intervening store,
-call or volatile access. A full-width word, float or double just stored
+In private memory, O2 and O3 reuse loads through argument pointers,
+including across inlined calls and into the next block when it has
+only that incoming edge. Reuse requires the same address local,
+extension, offset semantics, type and load width. Overwritten locals,
+stores, opaque calls, volatile accesses, fences and control-flow joins
+invalidate the corresponding information. A full-width word, float or double just stored
 from a caller argument can likewise supply a load through the same
 address in the callee. The store still executes. A nonzero displacement
 on a byval load retains its nonwrapping range check.
@@ -469,7 +471,11 @@ An unrolled loop can reuse an inlined load through an unchanged argument.
 The [interval check](cir/output-recurrence.pass) uses the pointer width
 and rejects overlapping writes, including wraparound. O2 repeats the
 load once per batch. O3 can run a guarded first iteration before the
-loop and reuse that value across batches. The first store still precedes
+loop and reuse that value across batches. If the loop has no writes,
+the same rule covers a nested call whose inputs are all constant or
+unchanged. It can also reuse the first successful bounds check on an
+unchanged by-value source because linear memory cannot shrink. A changing
+source still requires a check on every transfer. The first store precedes
 any subsequent trapping load. Intermediate stores to one fixed address
 can disappear only when no operation in the remaining steps can trap
 or read them from memory. Shared memory, volatile accesses and uncertain
