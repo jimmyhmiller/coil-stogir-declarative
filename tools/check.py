@@ -39,8 +39,8 @@ COIL and run:
     interpreted and compiled directly and through O2 and O3;
   - dominance: all four-block control-flow graphs with no edges into
     entry, checked by removing each possible dominator in turn;
-  - optimized: hand-built functions through the optimizer (level 2), each run
-    and, on AArch64, its code checked for what the optimizer must leave out;
+  - optimized: hand-built functions through the optimizer (level 2), run
+    with and without bounds checks. On AArch64 check the generated instructions.
   - memory: ordering across barriers and temporary records selected by a branch;
   - pressure: test overlapping integer, floating-point and matrix operations
     with register limits and check that both targets benefit from retries;
@@ -509,6 +509,8 @@ def main() -> int:
         if name == "block-args":
             check_block_arguments(exe, out, work)
         if name == "optimized":
+            run([build(name, checked=True)], "optimized, checked", {"DECLARATIVE_CHECK": "1"})
+            print("ok   optimized with bounds and graph checks")
             report = run([exe], "optimized timing", {"DECLARATIVE_TIMES": "1", "DECLARATIVE_THREADS": "2"})
             for step in ("optimized: 2 functions", ".simplify.run ", ".alloc.run ", ".emit.run "):
                 if step not in report:
