@@ -348,6 +348,10 @@ value, and what a branch on it decided, wherever the first load comes
 before. It says nothing of the time before the first load, so no such load
 is moved above the tests that guard it.
 
+Grant bit 3, only together with bit 2, promises that the bytes are there to be
+read, and are what they will be, wherever the address is not zero. A pass
+that knows that much (`native/cir-rounds.pass`) may make the load earlier.
+
 ```cir
 store %p, %n [bytes=4, access=(1, 7, 0, 4, 3)]
 store %q, 13 [bytes=4, access=(1, 8, 0, 4, 2)]

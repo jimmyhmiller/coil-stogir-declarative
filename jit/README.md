@@ -67,6 +67,16 @@ entered at that place. Neither code knows how the other keeps anything.
 - Code that was given up is let go once no frame is in it: a collector that walks the
   frames says which code it saw (`seen!`, `release!`).
 
+[`rounds.coil`](rounds.coil) is for loops of a client that stops threads at polls. A loop
+polls once in a budget of rounds, so that in between nothing it holds can move or change.
+[`loops.coil`](loops.coil) finds the loops of the client's own blocks for that. Where the
+function can be left before a loop (`enter-or-leave!`), `native/cir-rounds.pass` makes the
+loop's own tests there, once: that a reference is not null, that an index is in bounds from
+the first round to the last. If one fails, the function is left before the loop, which may be
+for a round that would never have come; the client notices when that happens and compiles
+without. The count of rounds goes too, into the loop's own limit, so that what is left is a
+loop with one test, of which several rounds can be done at once.
+
 The client compiles. It builds the CIR and says what is mapped and shown. Its language,
 its objects and its guesses stay its own.
 
@@ -79,3 +89,6 @@ thousand lines: objects that get fields as it runs, integers that become floats,
 functions replaced while they run, inline caches, functions put in place of calls, and
 a moving collector. It runs random programs both interpreted and through the tiers, and
 they must agree.
+[`tests/rounds.coil`](../tests/rounds.coil) runs random loops with budgets and early tests
+against the same ones with neither, over arrays too short or missing and counters that reach
+the ends of a word, and sees that every loop comes to its polls.

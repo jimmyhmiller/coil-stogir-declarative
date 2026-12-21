@@ -59,6 +59,10 @@ COIL and run:
   - maps: random programs over objects that a collector moves at every call of the
     runtime, at both levels, against the interpreter; every reference in every frame
     is found by its map, and what calls show is where the map says (jit/);
+  - rounds: random loops with a budget of rounds between polls and their tests made once
+    before them, left there or not, against the same loops with neither (jit/rounds.coil);
+  - whole-products: sums and stores of products twice as wide as what is multiplied, from
+    vectors, at both levels;
   - dynamic: random programs in a small dynamic language, interpreted and compiled in
     tiers (jit/tier.coil) with a collector that moves objects, which must agree;
   - kept: the store for data that outlives code (rt/kept.coil);
@@ -94,7 +98,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "dynamic", "memory", "products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
+SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
