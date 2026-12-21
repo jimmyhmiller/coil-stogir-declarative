@@ -3,8 +3,13 @@ import { readFileSync } from "node:fs";
 
 const [, , arch, ...paths] = process.argv;
 for (const path of paths) {
-    const { instance: { exports: e } } = await WebAssembly.instantiate(
+    const { module, instance: { exports: e } } = await WebAssembly.instantiate(
         readFileSync(path), { env: { declared_import() { assert.fail("unused import"); } } });
+    if (path === "stripped.wasm" || path === "reach.wasm") {
+        const names = WebAssembly.Module.customSections(module, "name");
+        assert.equal(names.length, path === "stripped.wasm" ? 0 : 1);
+        assert.equal(WebAssembly.Module.customSections(module, "target_features").length, 1);
+    }
     const addr = arch === "wasm32" ? Number : BigInt;
     e.memory.grow(addr(1));
     const data = new DataView(e.memory.buffer);
