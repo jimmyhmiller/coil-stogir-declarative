@@ -257,6 +257,11 @@ request an object and link it with `wasm-ld`. Neither direct backend
 needs LLVM.
 
 Initialize options with the constructors above. `level` accepts 0 through 3.
+To omit the name section and prune unused private functions in a
+standalone Wasm module, use `cir_resolve_with_strip(options, true, err)`
+in C or `options.resolve_with_strip(true)?` in Rust. The usual resolvers
+keep names. Stripping is an error for object and LLVM IR output.
+
 The other settings control the LLVM subprocess timeout, Wasm stack, memory,
 table and exports. Set `single_thread` only if memory is private to one
 thread. [The option definitions](../adapter/output-target.coil) specify

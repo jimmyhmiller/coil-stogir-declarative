@@ -179,6 +179,11 @@ def text_targets(exe):
         require(binary == Path(module).read_bytes(), "file and stdin disagreed on Wasm bytes")
         validate(module)
         node("clients", module)
+        invoke(*args, "--wasm-strip", "-o", "stripped-text.wasm", src)
+        validate("stripped-text.wasm")
+        node("clients", "--stripped", "stripped-text.wasm")
+        invoke("--target", triple, "--wasm-strip", "-o", "bad-strip.o", src,
+               status=1, message=b"stripping requires")
         invoke(*args, "-o", "access.wasm", scir)
         node("access", "access.wasm")
     for requested, name in (("auto", "native"), ("llvm", "llvm")):
@@ -328,6 +333,11 @@ def client_targets(compiler):
     for arch in ("wasm32", "wasm64"):
         triple = f"{arch}-unknown-unknown"
         emit(triple, "auto", "wasm", 0, "c.wasm", expect="wasm")
+        emit(triple, "auto", "wasm", 2, "c-stripped.wasm", "--wasm-strip", expect="wasm")
+        stripped = ["c-stripped.wasm", f"rust-{arch}-stripped.wasm"]
+        for module in stripped:
+            validate(module)
+        node("clients", "--stripped", *stripped)
         modules = ["c.wasm", f"rust-{arch}.wasm"]
         for module in modules:
             validate(module)

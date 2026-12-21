@@ -42,6 +42,8 @@ static void write_artifact(CirArtifact *out, const char *path) {
 
 int main(int argc, char **argv) {
     assert(argc == 6 || argc == 7);
+    bool strip = argc == 7 && strcmp(argv[6], "--wasm-strip") == 0;
+    bool split = argc == 7 && !strip;
     CirError err;
     CirTargetOptions opts = cir_target_options(argv[1]);
     opts.backend = argv[2];
@@ -55,7 +57,9 @@ int main(int argc, char **argv) {
     bad.cpu = "\xff";
     assert(!cir_resolve(bad, &err) && strstr(err.message, "UTF-8"));
 
-    CirTarget *t = cir_resolve(opts, &err);
+    bad = cir_target_options("wasm32-unknown-unknown");
+    assert(!cir_resolve_with_strip(bad, true, &err) && strstr(err.message, "stripping requires"));
+    CirTarget *t = strip ? cir_resolve_with_strip(opts, true, &err) : cir_resolve(opts, &err);
     if (!t) { fprintf(stderr, "%s\n", err.message); return 1; }
     CirTargetDescription info = cir_target_info(t);
     assert(*info.backend && *info.arch && *info.abi && *info.layout);
@@ -78,11 +82,11 @@ int main(int argc, char **argv) {
     CirArtifact *one = cir_compile_for(g, t, &err);
     if (!one) { fprintf(stderr, "%s\n", err.message); return 1; }
     assert(cir_artifact_size(one) && !err.message[0]);
-    if (argc == 7) write_artifact(one, argv[6]);
+    if (split) write_artifact(one, argv[6]);
     cir_artifact_free(one);
 
     batch[1] = g;
-    CirArtifact *out = cir_compile_many(t, batch, argc == 7 ? 1 : 2, &err);
+    CirArtifact *out = cir_compile_many(t, batch, split ? 1 : 2, &err);
     if (!out) { fprintf(stderr, "%s\n", err.message); return 1; }
     assert(cir_text(f) == text && strstr(text, "@helper("));
     cir_function_free(f);

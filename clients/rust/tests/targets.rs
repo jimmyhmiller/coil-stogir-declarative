@@ -26,6 +26,11 @@ fn functions() -> cir::Result<(Function, Function)> {
 #[test]
 fn resolve_errors() {
     let mut o = TargetOptions::new("wasm32-unknown-unknown");
+    assert!(o
+        .resolve_with_strip(true)
+        .unwrap_err()
+        .to_string()
+        .contains("stripping requires"));
     o.backend = Backend::Native;
     assert!(o.resolve().is_err());
     o.backend = Backend::Wasm;
@@ -39,12 +44,12 @@ fn resolve_errors() {
 #[test]
 fn multi_function_wasm() -> cir::Result<()> {
     for (arch, size) in [("wasm32", 4), ("wasm64", 8)] {
-        let target = {
+        let (target, stripped_target) = {
             let triple = format!("{arch}-unknown-unknown");
             let mut options = TargetOptions::new(&triple);
             options.settings.level = 2;
             options.output = Output::Wasm;
-            options.resolve()?
+            (options.resolve()?, options.resolve_with_strip(true)?)
         };
         assert_eq!(target.backend(), "wasm");
         assert_eq!(target.arch(), arch);
@@ -55,7 +60,7 @@ fn multi_function_wasm() -> cir::Result<()> {
         assert_eq!(target.program_space(), 0);
         assert!(target.little_endian());
         assert_eq!(target.llvm_major(), None);
-        let artifact = {
+        let (artifact, stripped) = {
             let (f, g) = functions()?;
             let original = f.to_cir().to_owned();
             assert!(target.compile(&[]).is_err());
@@ -69,19 +74,20 @@ fn multi_function_wasm() -> cir::Result<()> {
             wrong.ret(n)?;
             assert!(target.compile(&[&f, &wrong.finish()?]).is_err());
             let artifact = target.compile(&[&g, &f])?;
+            let stripped = stripped_target.compile(&[&g, &f])?;
+            assert!(stripped.len() < artifact.len());
             assert_eq!(f.to_cir(), original);
             assert!(g.compile_for(&target)?.starts_with(b"\0asm"));
             assert!(!f.compile()?.is_empty());
-            artifact
+            (artifact, stripped)
         };
         drop(target);
+        drop(stripped_target);
         assert!(artifact.starts_with(b"\0asm"));
         if let Some(dir) = std::env::var_os("CIR_TEST_OUTPUT") {
-            std::fs::write(
-                PathBuf::from(dir).join(format!("rust-{arch}.wasm")),
-                artifact,
-            )
-            .unwrap();
+            let dir = PathBuf::from(dir);
+            std::fs::write(dir.join(format!("rust-{arch}.wasm")), artifact).unwrap();
+            std::fs::write(dir.join(format!("rust-{arch}-stripped.wasm")), stripped).unwrap();
         }
     }
     Ok(())

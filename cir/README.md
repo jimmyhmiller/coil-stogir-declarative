@@ -99,6 +99,9 @@ out/cir --target x86_64-unknown-linux-gnu --to llvm-ir \
   Linux x86-64 and Apple arm64, and LLVM for other targets. `--to llvm-ir`
   selects LLVM. To require a backend, choose `native`, `llvm` or `wasm`.
   A failed selection or compilation returns an error.
+- `--wasm-strip` with `--to wasm` omits the name section and removes
+  unreferenced private functions after expansion. Objects and LLVM IR
+  reject this option.
 - `--print-backend` writes the resolved backend, triple, data pointer size
   and alignment in bytes, calling convention and function address space
   to standard error. For example, `--target avr-unknown-unknown --cpu atmega328p`

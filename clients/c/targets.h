@@ -14,16 +14,20 @@ static inline CirTargetOptions cir_target_options(const char *triple) {
 }
 
 /* All input strings are copied. A target can be used for many compilations. */
-static inline CirTarget *cir_resolve(CirTargetOptions options, CirError *err) {
-    CirTarget *t = cir_raw_resolve((int8_t *)options.triple, (int8_t *)options.backend,
-                                   (int8_t *)options.output, (int8_t *)options.cpu,
-                                   (int8_t *)options.features, (int8_t *)options.llvm_bin,
-                                   (int8_t *)options.relocation, options.settings);
+static inline CirTarget *cir_resolve_with_strip(CirTargetOptions options, bool strip, CirError *err) {
+    CirTarget *t = cir_raw_resolve_with_strip(
+        (int8_t *)options.triple, (int8_t *)options.backend, (int8_t *)options.output,
+        (int8_t *)options.cpu, (int8_t *)options.features, (int8_t *)options.llvm_bin,
+        (int8_t *)options.relocation, options.settings, strip);
     if (cir_copy_message((const char *)cir_raw_target_error(t), err)) {
         cir_raw_target_free(t);
         return NULL;
     }
     return t;
+}
+
+static inline CirTarget *cir_resolve(CirTargetOptions options, CirError *err) {
+    return cir_resolve_with_strip(options, false, err);
 }
 
 static inline void cir_target_free(CirTarget *t) { cir_raw_target_free(t); }

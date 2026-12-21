@@ -54,6 +54,12 @@ impl<'a> TargetOptions<'a> {
     }
 
     pub fn resolve(&self) -> Result<Target> {
+        self.resolve_with_strip(false)
+    }
+
+    /// Strip private names and fully expanded bodies from standalone Wasm.
+    /// Requesting stripping for an object or LLVM IR returns an error.
+    pub fn resolve_with_strip(&self, strip: bool) -> Result<Target> {
         let backend = match self.backend {
             Backend::Auto => "auto",
             Backend::Native => "native",
@@ -83,7 +89,7 @@ impl<'a> TargetOptions<'a> {
         // SAFETY: the strings live through resolve and the callee copies them.
         // The handle owns the result on both the success and diagnostic paths.
         unsafe {
-            let raw = ffi::cir_raw_resolve(
+            let raw = ffi::cir_raw_resolve_with_strip(
                 arg(0),
                 arg(1),
                 arg(2),
@@ -92,6 +98,7 @@ impl<'a> TargetOptions<'a> {
                 arg(5),
                 arg(6),
                 self.settings,
+                strip,
             );
             let target = Target(NonNull::new(raw).ok_or_else(|| Error("missing target".into()))?);
             check(ffi::cir_raw_target_error(raw))?;
