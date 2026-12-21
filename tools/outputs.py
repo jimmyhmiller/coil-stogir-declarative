@@ -918,6 +918,10 @@ def leaves():
                         expected = 1 if private and prefix == "same" else 2
                         require(body.count("i64.load8") == expected, f"{prefix} redundant load eligibility")
                 for module, private in ((wat, True), (shared, False)):
+                    for i, count in enumerate((1 if private else 4, 3, 4)):
+                        body = module.split(f"  (func $after_arm_{i} ", 1)[1].split("\n  )", 1)[0]
+                        require("if (result i64)" in body and body.count("i64.load") == count,
+                                f"after_arm_{i} must retain exactly the dominating reads")
                     for i in range(7):
                         body = module.split(f"  (func $guarded_read_{i} ", 1)[1].split("\n  )", 1)[0]
                         if i == 5 and not private:
