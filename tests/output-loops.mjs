@@ -82,6 +82,35 @@ for (const path of [direct, linked, llvm, ...rest]) {
             assert.throws(() => run(16, end - (k === 2 ? 24 : 8), start), WebAssembly.RuntimeError);
         }
     }
+    const ptr = arch === "wasm32" ? Number : BigInt;
+    const base = start + 512;
+    for (let i = 0; i < 1024; i++) view.setUint8(start + i, (i * 61 + 153) & 255);
+    for (let k = 0; k < 32; k++) {
+        const run = e["indexed_" + k], init = -0x67ac35fe1a8c53n;
+        const width = k < 24 ? 1 << (k & 3) : k === 29 ? 1 : 8;
+        const scale = k < 24 && (k & 8) ? -width : width;
+        const down = k < 24 ? (k & 4) !== 0 : k === 31;
+        const mask = k < 24 ? [-1, 31, 23][k % 3] : k === 28 ? 3 : k === 29 ? 31 : -1;
+        const op = k < 24 ? k % 6 : 0;
+        for (const first of k >= 30 ? [down ? -4 : -45] : [-7, 0, 3, 7]) {
+            let acc = init;
+            for (let n = 0; n <= 40; n++) {
+                const index = first + (down ? -n : n);
+                assert.equal(run(BigInt(first), BigInt(index), init, ptr(base)), acc,
+                             path + " indexed " + k + "/" + first + "/" + n);
+                const at = base + (index & mask) * scale + (k < 24 ? 2 : k === 26 ? n : 0);
+                let v = 0n;
+                for (let j = width - 1; j >= 0; j--) v = (v << 8n) | BigInt(view.getUint8(at + j));
+                if (k >= 12 && k < 24) v = BigInt.asIntN(width * 8, v);
+                acc = word(k === 27 ? v - acc : [acc + v, acc - v, acc * v, acc & v, acc | v, acc ^ v][op]);
+            }
+        }
+        if (path !== llvm) assert.equal(run(0n, 0n, init, ptr(end)), init);
+    }
+    if (path !== llvm) {
+        assert.throws(() => e.indexed_25(-31n, -1n, 2n, ptr(end - 8)), WebAssembly.RuntimeError);
+        assert.throws(() => e.indexed_30(0n, 31n, 2n, ptr(end - 64)), WebAssembly.RuntimeError);
+    }
     const expected = new DataView(new ArrayBuffer(bytes.length));
     for (let k = 0; k < 12; k++) {
         const read = [8, 4, arch === "wasm32" ? 0 : -4, 8, 8, 8, 0, 8, 0, 8, 0, 8][k];
@@ -188,5 +217,15 @@ for (const path of [direct, linked, llvm, ...rest]) {
             y = (y + 87) << 24 >> 24;
         }
     }
-    console.log(path, rows, "affine comparisons, ordered updates and fallback cases passed");
+    if (path === direct && arch === "wasm32" && Number(level) >= 2) {
+        // Valid memory on both sides of the pointer boundary distinguishes
+        // wrapping CIR addition from a nonwrapping Wasm memarg. Touch only
+        // the first and last pages of the enlarged address space.
+        e.memory.grow(65536 - end / 65536);
+        const full = new DataView(e.memory.buffer), p = 2 ** 32 - 24;
+        for (let i = 0; i <= 31; i++) full.setBigInt64((p + i * 8) >>> 0, BigInt(i + 1), true);
+        assert.equal(e.indexed_30(0n, 32n, 2n, p), 530n);
+        assert.equal(e.indexed_31(31n, 0n, 2n, p), 529n);
+    }
+    console.log(path, rows, "affine comparisons, indexed folds, ordered updates and fallback cases passed");
 }

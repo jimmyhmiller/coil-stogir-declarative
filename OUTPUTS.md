@@ -468,6 +468,16 @@ can disappear only when no operation in the remaining steps can trap
 or read them from memory. Shared memory, volatile accesses and uncertain
 aliasing retain the original accesses.
 
+For an [integer reduction](cir/output-indexed.pass) over an indexed
+array, the emitter computes one address for eight or sixteen loads.
+It keeps the original order of operations, signed or unsigned extension
+and wrapping arithmetic. A masked index first advances or retreats to
+an aligned group. If a group crosses the pointer boundary, the ordinary
+loop resumes before the first load. This matters even with valid
+addresses on both sides of a full 4 GiB wasm32 memory. The optimization
+requires a single ordinary integer load, a unit change to the index,
+an unchanged base and no other effects or changing arguments.
+
 For a [unit-stride byte loop](cir/output-bytes.pass), O2 and O3 can
 issue `memory.fill` or `memory.copy` before the loop. The emitter checks
 for a positive trip count, a representable length and two in-bounds
