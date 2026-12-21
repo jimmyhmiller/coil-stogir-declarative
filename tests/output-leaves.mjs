@@ -7,9 +7,10 @@ const addr = arch === "wasm64" ? BigInt : Number;
 const widths = [1, 8, 8, 16, 16, 32, 32];
 const env = Object.fromEntries(widths.map((_, i) => [`receive_${i}`, x => Number(BigInt.asIntN(32, x))]));
 for (let i = 1; i < widths.length; i++) env[`send_${i}`] = x => BigInt(x);
-let llvm = false;
+let linked = false, llvm = false;
 for (const path of paths) {
-    if (path === "--llvm") { llvm = true; continue; }
+    if (path === "--linked") { linked = true; continue; }
+    if (path === "--llvm") { linked = llvm = true; continue; }
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path), { env });
     // With stack-first linking the stack can occupy the entire initial memory.
     e.memory.grow(addr(1));
@@ -29,6 +30,12 @@ for (const path of paths) {
         const y = BigInt.asIntN(64, x * 234568917n + 113n);
         const field = n => BigInt.asIntN(24, n >> 16n);
         const across = BigInt.asIntN(24, ((x >> 56n) & 255n) | (y << 8n));
+        mem.setBigInt64(end - 192, 15n, true);
+        for (let k = 0; k < 10; k++) {
+            const last = k === 6 ? 0n : k === 1 ? BigInt.asUintN(32, y) : y;
+            const expected = BigInt.asIntN(64, x + last + (k === 9 ? 15n : 0n));
+            assert.equal(e["clear_" + k](addr(end - 224), x, y), expected, path + " clear " + k);
+        }
         for (let k = 0; k < 9; k++) {
             const expected = k === 2 ? across : field(y) + (k === 8 ? field(x) : 0n);
             assert.equal(e["record_" + k](x, y), expected, path + " record " + k);
@@ -123,7 +130,7 @@ for (const path of paths) {
             assert.equal(e[`roundtrip_${i}`](arg), value, path);
         }
     }
-    assert.equal(e.interposed(100n), path === paths[0] ? 107n : 1n, path);
+    assert.equal(e.interposed(100n), linked ? 1n : 107n, path);
     for (const x of [21n, -1n, 0n, 0x7fffffffffffffffn]) {
         assert.equal(e.nested_pair(x, -13n), BigInt.asIntN(64, x * x - 169n), path);
         for (const y of [0n, -4n, 0x815661de11n, 0x0013714556n]) {

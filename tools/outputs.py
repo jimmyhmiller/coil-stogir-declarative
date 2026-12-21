@@ -691,10 +691,12 @@ def leaves():
             client("leaves", arch, "wasm", level, "object", "leaves.o")
             linked(arch, "leaves.o", "leaves-linked.wasm", "--export-all", "--allow-undefined", "replace.o")
             client("reads", arch, "wasm", level, "wasm", "shared-reads.wasm", "+atomics")
+            client("leaves", arch, "wasm", level, "wasm", "leaves-basic.wasm", "-bulk-memory,-simd128")
+            validate("leaves-basic.wasm", "--features=-bulk-memory,-simd")
             client("leaves", arch, "llvm", level, "object", "leaves-llvm.o", "+tail-call")
             linked(arch, "leaves-llvm.o", "leaves-llvm.wasm", "--export-all", "--allow-undefined", "replace.o")
-            node("leaves", arch, "leaves.wasm", "leaves-linked.wasm", "shared-reads.wasm",
-                 "--llvm", "leaves-llvm.wasm")
+            node("leaves", arch, "leaves.wasm", "shared-reads.wasm", "leaves-basic.wasm",
+                 "--linked", "leaves-linked.wasm", "--llvm", "leaves-llvm.wasm")
             wat = run("wasm-tools", "print", "leaves.wasm")
             if level >= 2:
                 shared = run("wasm-tools", "print", "shared-reads.wasm")
@@ -704,6 +706,12 @@ def leaves():
                         expected = 1 if private and prefix == "same" else 2
                         require(body.count("i64.load8") == expected, f"{prefix} redundant load eligibility")
                 for module, private in ((wat, True), (shared, False)):
+                    for i in range(10):
+                        body = module.split(f"  (func $clear_{i} ", 1)[1].split("\n  )", 1)[0]
+                        require(("memory.fill" not in body) == (private and i in (0, 6, 7, 9)),
+                                f"clear_{i} dead zeroing")
+                        require(("global.get" not in body) == (private and i in (6, 7)),
+                                f"clear_{i} private words")
                     for i in range(9):
                         body = module.split(f"  (func $record_{i} ", 1)[1].split("\n  )", 1)[0]
                         promoted = private and i in (0, 7, 8)

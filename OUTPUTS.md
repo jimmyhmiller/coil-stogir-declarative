@@ -434,6 +434,12 @@ Shared memory, volatile accesses, observable addresses, dynamic stack
 operations and reads spanning words retain memory storage. Object
 emission preserves calls to replaceable definitions.
 
+The first clear of a fresh fixed slot in the entry block can disappear
+when later stores initialize the entire object before any use of the
+address. Even a single unwritten byte keeps the zero initialization.
+The scan stops at intervening effects and at calls that could observe
+the destination. A promoted slot can also start with zeroed words.
+
 The emitter structures reducible loops and forward branches directly.
 A direct self tail call can reuse its frame as a loop when its arguments
 require no new area and the frame stays private and fixed. A by-value
