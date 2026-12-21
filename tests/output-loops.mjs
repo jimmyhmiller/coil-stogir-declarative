@@ -54,6 +54,34 @@ for (const path of [direct, linked, llvm, ...rest]) {
             run(1022, 120, 0n, 4294967297);
         }
     }
+    const left = start + 512, right = start + 768;
+    const sample = (base, index) => word(BigInt(base + index * 19) * 0x57a6328c291558ffn);
+    for (let k = 0; k < 7; k++) {
+        for (const base of [left, right]) {
+            for (let i = 0; i < 32; i++) view.setBigInt64(base + 8 * i, sample(base, i), true);
+        }
+        const ptr = arch === "wasm32" && k < 2 ? Number : BigInt;
+        const run = (n, p, q) => e["slice_" + k](0n, BigInt(n), 29n, ptr(p), ptr(q));
+        for (let n = 0; n <= 32; n++) {
+            let result = 29n;
+            for (let i = 0; i < 32; i++) {
+                const address = i & 1 ? right : left;
+                view.setBigInt64(start + 16 * i, BigInt(address), true);
+                const base = k === 1 || k === 2 ? address : k === 5 && i ? right : left;
+                if (i < n) result = word(result + sample(base, i) + (k === 6 ? BigInt(right) : 0n));
+            }
+            assert.equal(run(n, start, k === 5 ? right : start + 16), result, path + " slice " + k + "/" + n);
+            if (k === 5) assert.equal(view.getBigInt64(start, true), BigInt(n ? right : left));
+        }
+        if (path !== llvm && k < 3) {
+            // The first word is valid. The full copy crosses the end
+            // on the first step, or the second for an advancing source.
+            view.setBigInt64(end - 8, BigInt(left), true);
+            view.setBigInt64(end - 24, BigInt(left), true);
+            assert.equal(run(0, end - 8, start), 29n);
+            assert.throws(() => run(16, end - (k === 2 ? 24 : 8), start), WebAssembly.RuntimeError);
+        }
+    }
     const expected = new DataView(new ArrayBuffer(bytes.length));
     for (let k = 0; k < 12; k++) {
         const read = [8, 4, arch === "wasm32" ? 0 : -4, 8, 8, 8, 0, 8, 0, 8, 0, 8][k];
