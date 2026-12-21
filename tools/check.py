@@ -23,6 +23,8 @@ COIL and run:
   - translate: CIR made nodes by a `.translate` into backend/nodes.ir, each
     node in the order and with the inputs its rules say; and what such a
     translation cannot say, refused with a located error;
+  - nodes: a node set whose block parameter is not the first node declared,
+    refused with a located error;
   - machine: an `.abi`, `.layout` or `.isa` that leaves out where a result is
     written, whose definitions an image goes by, what a name begins with or what
     is between functions, refused with a located error;
@@ -263,6 +265,36 @@ def check_translate_boundary(coil: str, work: Path) -> None:
     print("ok   translate boundary: what a translation into nodes cannot say is refused")
 
 
+def check_nodes_boundary(coil: str, work: Path) -> None:
+    boundary = work / "nodes-boundary"
+    boundary.mkdir()
+    (boundary / "Coil.toml").write_text(
+        '[package]\nname = "nodes-boundary"\nsource-roots = ["."]\n'
+        f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, boundary.resolve()))} }}\n'
+        '[modules]\n"boundary.nodes" = "nodes.ir"\n')
+    driver = boundary / "check.coil"
+    driver.write_text('(module boundary.check)\n(import "boundary.nodes" :as nodes)\n')
+    source = (SOURCES / "backend" / "nodes.ir").read_text()
+    first = "node BLOCK-PARAM(region: ctrl) : T              role block-param\n"
+    if source.count(first) != 1:
+        fail(f"backend/nodes.ir does not say {first!r} once")
+    cases = [
+        (source, None),
+        (source.replace(first, "") + first, "node BLOCK-PARAM is a block parameter, so it must be the first node declared"),
+        (source.replace(first, "node PAIR(a: T, b: T) : T\n"), "node PAIR is the first one declared, so it can have one input at most"),
+    ]
+    for text, diagnostic in cases:
+        (boundary / "nodes.ir").write_text(text)
+        result = subprocess.run([coil, "check", str(driver)], cwd=boundary,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if diagnostic is None:
+            if result.returncode != 0:
+                fail(f"a copy of backend/nodes.ir was rejected:\n{result.stdout[-3000:]}")
+        elif result.returncode == 0 or diagnostic not in result.stdout:
+            fail(f"a node set was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}")
+    print("ok   nodes boundary: a node set whose block parameter the runtime would not know is refused")
+
+
 def check_machine_boundary(coil: str, work: Path) -> None:
     boundary = work / "machine-boundary"
     boundary.mkdir()
@@ -474,6 +506,7 @@ def main() -> int:
     check_library_boundary(coil, work)
     check_column_sets(coil, work)
     check_translate_boundary(coil, work)
+    check_nodes_boundary(coil, work)
     check_machine_boundary(coil, work)
     check_simulator(coil)
 
