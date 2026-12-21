@@ -139,7 +139,9 @@ coverage against [cir/cir.ops](cir/cir.ops).
 
 Use [native-backend.module](adapter/module.coil) as `mod`. Every CIR symbol
 number indexes this module. The builder records duplicate names, invalid IDs
-and conflicting definitions for verification.
+and conflicting definitions for verification. Signatures belong to functions,
+initializers to data, and instruction annotations to function definitions.
+Mismatches are reported even when the writer would skip that symbol.
 
 * `mod/reserve!` allocates a number before building a recursive function
   or a forward initializer. `mod/define!` takes a finished body and binding.
@@ -153,7 +155,8 @@ and conflicting definitions for verification.
   Wasm function imports default to `env` and the symbol name. Set
   `.import-module` and `.import-name` for other hosts. Global definitions
   default to exporting their names. `.export-name` can rename a Wasm
-  function. Use an alias when another object needs a second linker name.
+  function. Wasm symbol, import and export names must be valid UTF-8.
+  Use an alias when another object needs a second linker name.
 * `mod/data!` or `mod/define-data!` takes initial bytes, power-of-two
   alignment, writability and binding. `mod/reference!` replaces a
   pointer-sized field at a byte offset with a symbol address plus a signed
@@ -184,6 +187,10 @@ target-dependent CIR when switching targets. The `.abi` field distinguishes
 | Result returned in caller storage | First pointer parameter with `cir/AF-SRET`, no register results. |
 | Aggregate passed by value | Use `cir/af-byval` for an ABI-managed copy. For caller-managed copies pass the copy with `AF-ADDRESS \| AF-INDIRECT`. For a register aggregate, put the remaining piece count in bits 16–23 of each piece. |
 | Multiple register results | Supply ordered types. A call's following `CALLRES` values carry subsequent pieces. The native return-register budget and Wasm multivalue requirement are checked. |
+
+The direct emitter checks the portable Wasm limit of 1,000 parameters.
+Count two slots per `I128` and one for a variadic argument area, including
+on indirect calls.
 
 Use matching flags on `cir/arg-flagged!` and each `cir/call!` operand.
 `mod/function-abi!` sets a single result's flags and the calling convention.
