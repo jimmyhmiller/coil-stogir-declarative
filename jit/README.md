@@ -37,5 +37,45 @@ It holds no address. [`code.coil`](code.coil) compiles and loads functions with 
 maps, finds which one an address is in, walks frames, and makes doors: functions that call
 the runtime with the address of a frame.
 
+## Frames
+
+[`stack.coil`](stack.coil) walks the frames of compiled code on a thread's stack, from the
+innermost out, past frames of the runtime that it says it put between them.
+
+## Leaving and entering code in the middle
+
+A call that shows values can say what a function was doing, in its language's terms:
+which function, where in it, what was in its variables, and the same of each function put
+in place of a call ([`states.coil`](states.coil)). The runtime reads that from the frame
+and goes on elsewhere. The same words in an array are how code of the function is
+entered at that place. Neither code knows how the other keeps anything.
+
+## Tiers
+
+[`tier.coil`](tier.coil) decides which code a function runs, for any language:
+
+- First code is made at once and counts down as it is used, at its start and where loops
+  begin. Below zero it asks (`used!`), and better code is made, on a thread of its own or
+  while it waits. A loop goes on in better code from where it is.
+- Better code that sees what it did not expect calls `leave!`. Each of the functions in
+  its frame goes on in first code from where it was, the innermost first, and its result
+  goes to the next one out. First code for a place in the middle is made when it is
+  first wanted there. Code that is left too often is given up; the next is made later.
+- What better code takes for granted is said by numbers of the client's (`assume!`).
+  When one stops holding (`broken!`), no code that assumed it is entered again, and code
+  that is running asks after each call that may have changed it.
+- Code that was given up is let go once no frame is in it: a collector that walks the
+  frames says which code it saw (`seen!`, `release!`).
+
+The client compiles. It builds the CIR and says what is mapped and shown. Its language,
+its objects and its guesses stay its own.
+
+## Tests
+
 [`tests/maps.coil`](../tests/maps.coil) runs random programs with a collector that moves
 every object at every such call, at both levels, against the interpreter.
+[`tests/dynamic.coil`](../tests/dynamic.coil) is a small dynamic language in about a
+thousand lines: objects that get fields as it runs, integers that become floats,
+functions replaced while they run, inline caches, functions put in place of calls, and
+a moving collector. It runs random programs both interpreted and through the tiers, and
+they must agree.
