@@ -41,6 +41,20 @@ for (const path of paths) {
         }
         assert.equal(e.read_join(p, 1n), a + a);
         assert.equal(e.read_join(p, 0n), a);
+        for (const x of [a, b]) {
+            for (const n of [-10n, 13n]) {
+                for (const other of [p, q]) {
+                    mem.setBigInt64(end - 72, x, true);
+                    mem.setBigInt64(end - 56, b, true);
+                    const y = other === p ? x : b;
+                    assert.equal(e.after_arm_0(p, other, n), x + x + (x < 0n ? n : 0n));
+                    assert.equal(e.after_arm_1(p, other, n), x + (n < 0n ? x + n : y));
+                    const after = other === p && x < 0n ? n : x;
+                    assert.equal(e.after_arm_2(p, other, n), after + after + (x < 0n ? n : 0n));
+                    assert.equal(mem.getBigInt64(end - 72, true), after);
+                }
+            }
+        }
         if (!llvm) {
             // A wrapping load succeeds. The following byval check must
             // still trap on the nonwrapping effective address.

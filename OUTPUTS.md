@@ -402,7 +402,10 @@ including across inlined calls and into the next block when it has
 only that incoming edge. Reuse requires the same address local,
 extension, offset semantics, type and load width. Overwritten locals,
 stores, opaque calls, volatile accesses, fences and control-flow joins
-invalidate the corresponding information. A full-width word, float or double just stored
+invalidate the corresponding information. In an inlined conditional,
+a value read by the condition is available in either arm. Neither arm
+can supply a read in the other arm or after the join.
+A full-width word, float or double just stored
 from a caller argument can likewise supply a load through the same
 address in the callee. The store still executes. A nonzero displacement
 on a byval load retains its nonwrapping range check.
