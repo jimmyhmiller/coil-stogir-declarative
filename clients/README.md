@@ -169,7 +169,8 @@ Use this only when you can guarantee the [access
 contract](../cir/README.md#optional-memory-certificates) for the whole
 module. A writer with grant bit 1 cannot supply any part of a reader
 with grant bit 0 in a different group of the same domain. Specify 1
-for reading, 2 for writing, or 3 for both. Omit it if uncertain.
+for reading, 2 for writing, or 3 for both. Omit it if uncertain. Add 4 to a
+load whose bytes never change once the function has read them.
 The builder checks placement, size and bounds. It cannot verify the
 source language's alias rules.
 

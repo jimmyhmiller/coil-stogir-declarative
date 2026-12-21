@@ -333,6 +333,14 @@ Different paths alone imply nothing. If two types overlap, assign them a
 common group or omit the certificate. Also omit it for uncertain casts,
 raw byte accesses and any language mode where the promise cannot be made.
 
+Grant bit 2, on a load only, promises that the bytes it read stay as they
+are while the function runs, whatever is written, called or acquired. Use it
+for a word that is written before an object is published and never again,
+such as one that says what the object is. The optimizer then reuses the
+value, and what a branch on it decided, wherever the first load comes
+before. It says nothing of the time before the first load, so no such load
+is moved above the tests that guard it.
+
 ```cir
 store %p, %n [bytes=4, access=(1, 7, 0, 4, 3)]
 store %q, 13 [bytes=4, access=(1, 8, 0, 4, 2)]
