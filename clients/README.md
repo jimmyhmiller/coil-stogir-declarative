@@ -149,12 +149,21 @@ if measured. Zeroes for both members of either pair omit it.
 See [CIR branch profiles](../cir/README.md#branch-profiles) for the
 counter and validity requirements.
 
+## Packed fields
+
+Word loads and stores take any size from 1 through 8 bytes. For example,
+`cir_load(f, CIR_I64, p, 3)` and `f.load(I64, p, 3)?` load an unsigned
+24-bit field. Use the load options for sign extension. The native code
+touches only those three bytes. See [memory sizes](../cir/README.md#integer-widths)
+for the other types and restrictions on atomic operations.
+
 ## Memory certificates
 
 After an ordinary load or store call
 `cir_access(f, domain, group, path, bytes, grants)` in C or
 `f.access(domain, group, path, bytes, grants)?` in Rust. This attaches to
 the preceding instruction, including a store with no value handle.
+Only use certificates for accesses of 1, 2, 4, 8 or 16 bytes.
 
 Use this only when you can guarantee the [access
 contract](../cir/README.md#optional-memory-certificates) for the whole

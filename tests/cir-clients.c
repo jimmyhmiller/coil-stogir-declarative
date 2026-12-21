@@ -92,6 +92,15 @@ static void memory(void) {
     cir_store_with(f, p, value, 1, (CirStoreOptions){.offset = 1, .shown = true});
     cir_ret(f, old);
     finish(f, "swap.o");
+
+    f = cir_begin("swap_packed", CIR_I64, &error);
+    p = cir_arg(f, CIR_I64);
+    value = cir_arg(f, CIR_I64);
+    old = cir_load_with(f, CIR_I64, p, 3, (CirLoadOptions){
+        .offset = 1, .is_signed = true, .is_volatile = true});
+    cir_store_with(f, p, value, 3, (CirStoreOptions){.offset = 1, .is_volatile = true});
+    cir_ret(f, old);
+    finish(f, "packed.o");
 }
 
 static void subwords(void) {
@@ -137,6 +146,16 @@ static void errors(void) {
     CirValue byte = cir_trunc(f, CIR_I8, cir_arg(f, CIR_I64));
     cir_zext(f, byte, 16);
     invalid(f, "source width");
+
+    f = cir_begin("wide_word", CIR_VOID, NULL);
+    cir_load(f, CIR_I64, cir_arg(f, CIR_I64), 16);
+    invalid(f, "word memory size");
+
+    f = cir_begin("short_double", CIR_VOID, NULL);
+    a = cir_arg(f, CIR_I64);
+    b = cir_arg(f, CIR_F64);
+    cir_store(f, a, b, 4);
+    invalid(f, "memory width");
 
     f = cir_begin("no_branch", CIR_VOID, NULL);
     cir_branch_profile(f, 1, 0, 0, 1, 100);

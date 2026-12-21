@@ -55,6 +55,21 @@ fn exact_accesses() -> cir::Result<()> {
 }
 
 #[test]
+fn packed_fields() -> cir::Result<()> {
+    for bytes in [3, 5, 6, 7] {
+        let (mut f, [p, value]) = Builder::new("field", [I64, I64], I64)?;
+        f.store(p, value, bytes)?;
+        let v = f.load(I64, p, bytes)?;
+        f.ret(v)?;
+        let body = f.finish()?;
+        assert_eq!(body.to_cir().matches(&format!("bytes={bytes}")).count(), 2);
+        assert!(!body.compile()?.is_empty());
+        assert_eq!(body.to_scir().matches(&format!(":bytes {bytes}")).count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn narrow_values_on_edges() -> cir::Result<()> {
     let (mut f, [x]) = Builder::new("wrap", [I64], I64)?;
     let (end, [value]) = f.block([I16])?;
@@ -297,7 +312,11 @@ fn typed_diagnostics_and_terminators() -> cir::Result<()> {
     let (mut f, [x]) = Builder::new("bad", [I64], I64)?;
     error(f.caught(x), "must come from a call");
     let (mut f, [x]) = Builder::new("bad", [I64], I64)?;
-    error(f.load(I64, x, 3), "power of two");
+    error(f.atomic_load(x, 3), "power of two");
+    let (mut f, [x]) = Builder::new("bad", [I64], I64)?;
+    error(f.load(I64, x, 16), "word memory size");
+    let (mut f, [x, y]) = Builder::new("bad", [I64, F32], VOID)?;
+    error(f.store(x, y, 8), "memory width");
     let (mut f, [x]) = Builder::new("bad", [I64], VOID)?;
     error(f.load(REF, x, 4), "cannot produce ref");
     let (mut f, [x]) = Builder::new("bad", [I64], VOID)?;
