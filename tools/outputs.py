@@ -572,9 +572,23 @@ def loops():
             for backend in ("wasm", "llvm"):
                 client("loops", arch, backend, level, "object", "loops.o", "+tail-call")
                 modules.append(linked(arch, "loops.o", f"loops-{backend}.wasm", "--export-all"))
-            node("loops", level, *modules)
+            client("loops", arch, "wasm", level, "wasm", "loops-shared.wasm", "+atomics")
+            node("loops", level, arch, *modules, "loops-shared.wasm")
             wat = run("wasm-tools", "print", "loops.wasm")
             if level >= 2:
+                for source, private in ((wat, True), (run("wasm-tools", "print", "loops-shared.wasm"), False)):
+                    for k in range(12):
+                        body = source.split(f"  (func $fields_{k} ", 1)[1].split("\n  )", 1)[0]
+                        require(body.count("loop ") == 2, f"fields_{k} should batch")
+                        require((body.count("i64.store") == 3) == (private and k in (0, 8, 10, 11)),
+                                f"fields_{k} O{level} store coalescing eligibility")
+                        stable = private and k in (0, 8, 11)
+                        require((body.count("i64.load") == 2) == stable,
+                                f"fields_{k} O{level} invariant load eligibility")
+                        if stable:
+                            batch = body.split("loop ", 1)[1].split("loop ", 1)[0]
+                            require(("i64.load" not in batch) == (level == 3),
+                                    f"fields_{k} O{level} first-step guard")
                 batches = [*(f"affine_{i}" for i in range(64)), "nonlinear", "effect", "ordered32", "ordered64"]
                 for name in [*batches, "moving", "condition"]:
                     body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
