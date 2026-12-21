@@ -337,6 +337,13 @@ With `-bulk-memory` the copy and fill loops check the full ranges before
 writing, including the starting address of an empty range. The check
 uses the current page count, so memory growth takes effect immediately.
 
+Fixed frame bases and saved stack pointers use the memory index width.
+At O1 and above, standalone modules check a fixed allocation against
+the aligned stack floor before subtraction. A relocatable object instead
+checks the result against the linker's `__stack_low` and rejects wrap
+and null addresses. Dynamic sizes keep all 64 bits through both checks,
+including on wasm32. A failed check leaves the stack pointer unchanged.
+
 O0 keeps distinct locals. O1 reuses typed locals and fuses adjacent
 stores and reads into `local.tee`. Narrow results stay in i32 locals until
 a full CIR word is needed. Host returns are truncated at the call

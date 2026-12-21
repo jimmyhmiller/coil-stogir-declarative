@@ -523,6 +523,26 @@ def wasm_system(arch, level):
     ok(f"{arch} O{level} private and shared atomics, imported memory and four workers")
 
 
+def frames():
+    for arch in ("wasm32", "wasm64"):
+        for level in range(4):
+            target = f"{arch}-unknown-unknown"
+            client("frames", target, "wasm", level, "wasm", "frames.wasm")
+            client("frames", target, "wasm", level, "object", "frames.o")
+            exports = ["--export=frame_address", "--export=frame_mix",
+                       "--export=__stack_pointer", "--export=__stack_low"]
+            node("frames", "frames.wasm",
+                 linked(arch, "frames.o", "frames-ld.wasm", *exports),
+                 linked(arch, "frames.o", "frames-first.wasm", "--stack-first", *exports))
+            if level:
+                wat = run("wasm-tools", "print", "frames.wasm")
+                fn = wat.split("(func $frame_address (;", 1)[1].split("\n  )", 1)[0]
+                width = "i32" if arch == "wasm32" else "i64"
+                require(f"{width}.lt_u" in fn and ".gt_u" not in fn and "i32.wrap_i64" not in fn,
+                        f"{arch} fixed frame should need just one address-width check\n{fn}")
+        ok(f"{arch} O0-O3 aligned fixed and dynamic stack, both linked stack placements and exhaustion")
+
+
 def recursion():
     for arch in ("wasm32", "wasm64"):
         for level in LEVELS:
@@ -855,6 +875,7 @@ def main():
                 for level in LEVELS:
                     wasm_system(arch, level)
             words()
+            frames()
             recursion()
             leaves()
             copies()
