@@ -573,11 +573,17 @@ def loops():
                 client("loops", arch, backend, level, "object", "loops.o", "+tail-call")
                 modules.append(linked(arch, "loops.o", f"loops-{backend}.wasm", "--export-all"))
             client("loops", arch, "wasm", level, "wasm", "loops-shared.wasm", "+atomics")
-            node("loops", level, arch, *modules, "loops-shared.wasm")
+            client("loops", arch, "wasm", level, "wasm", "loops-basic.wasm", "-bulk-memory")
+            validate("loops-basic.wasm", "--features=-bulk-memory")
+            node("loops", level, arch, *modules, "loops-shared.wasm", "loops-basic.wasm")
             wat = run("wasm-tools", "print", "loops.wasm")
             if level >= 2:
                 for source, private in ((wat, True), (run("wasm-tools", "print", "loops-shared.wasm"), False)):
                     for k in range(12):
+                        body = source.split(f"  (func $bytes_{k} ", 1)[1].split("\n  )", 1)[0]
+                        opcode = "memory.fill" if k < 6 else "memory.copy"
+                        require((opcode in body) == (private and k % 6 < 4),
+                                f"bytes_{k} O{level} guarded {opcode} eligibility")
                         body = source.split(f"  (func $fields_{k} ", 1)[1].split("\n  )", 1)[0]
                         require(body.count("loop ") == 2, f"fields_{k} should batch")
                         require((body.count("i64.store") == 3) == (private and k in (0, 8, 10, 11)),

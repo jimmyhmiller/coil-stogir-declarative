@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 
 const word = x => BigInt.asIntN(64, x);
 const compare = [(a, b) => a < b, (a, b) => a <= b, (a, b) => a > b, (a, b) => a >= b];
-const [level, arch, direct, linked, llvm, shared] = process.argv.slice(2);
-for (const path of [direct, linked, llvm, shared]) {
+const [level, arch, direct, linked, llvm, ...rest] = process.argv.slice(2);
+for (const path of [direct, linked, llvm, ...rest]) {
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path));
     let rows = 0;
     const view = new DataView(e.memory.buffer);
@@ -14,6 +14,46 @@ for (const path of [direct, linked, llvm, shared]) {
     const end = view.byteLength;
     const start = end - 1024, other = start + 400;
     const bytes = new Uint8Array(e.memory.buffer, start, 768);
+    // Model a forward copy byte by byte so that a write may change
+    // a later input. In a trapping run the prefix must remain visible.
+    const area = new Uint8Array(e.memory.buffer, start);
+    const original = Uint8Array.from(area, (_, i) => i * 17 + 141);
+    for (let k = 0; k < 12; k++) {
+        const step = k % 6 === 5 ? 2 : 1;
+        const copy = k >= 6;
+        const run = (dest, src, first, count) => {
+            area.set(original);
+            const model = original.slice();
+            let trap = false, i = 0;
+            for (; i < count; i += step) {
+                if (dest + i >= area.length || (copy && src + i >= area.length)) {
+                    trap = true;
+                    break;
+                }
+                model[dest + i] = copy ? model[src + i] : 0xa7;
+            }
+            const a = word(BigInt(start + dest - 2) - first);
+            const b = copy ? word(BigInt(start + src - 7) - first) : 0x19a7n;
+            const call = () => e["bytes_" + k](a, b, word(first), word(first + BigInt(count)));
+            if (trap) assert.throws(call, WebAssembly.RuntimeError);
+            else assert.equal(call(), word(first + BigInt(i)), path + " index " + k);
+            assert.deepEqual(area, model, path + " bytes " + k + " at " + dest + "/" + src);
+        };
+        for (const count of [-2, 0, 1, 15, 32, 65, 243]) {
+            for (const dest of [120, 150, 151, 165, 500]) {
+                run(dest, 150, 3n, count);
+            }
+        }
+        if (path !== llvm) {
+            run(11, 500, k % 6 === 2 ? (1n << 63n) - 19n : -19n, 102);
+            run(1017, 970, 0n, 25);
+            run(15, 1019, 0n, 25);
+            run(1024, 1024, 0n, 0);
+            // Even a range that exceeds the address space starts with
+            // a successful prefix. Trap after two bytes, not at the guard.
+            run(1022, 120, 0n, 4294967297);
+        }
+    }
     const expected = new DataView(new ArrayBuffer(bytes.length));
     for (let k = 0; k < 12; k++) {
         const read = [8, 4, arch === "wasm32" ? 0 : -4, 8, 8, 8, 0, 8, 0, 8, 0, 8][k];
