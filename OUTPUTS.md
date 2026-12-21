@@ -401,6 +401,16 @@ comparisons and shared memory keep the private copy. Loop lowering also
 works for a self-call hint with the tail-call feature disabled. Other
 hints on such hosts can still use a physical call and return.
 
+At O2 and O3, a recursive function that returns a wrapping word can
+also accumulate a pending addition, multiplication, AND, OR or XOR in
+a loop. Subtracting a value from a recursive result accumulates its
+negation. The [recognizer](cir/output-reduction.pass) checks for a single
+use of the last self call with no intervening effects. Both arms receive
+their block arguments in parallel. They can return separately or pass
+the answer to a common return block. Earlier calls and stores keep
+their order. A narrow return, by-value parameter, live frame,
+floating-point reduction or non-associative use keeps the recursive call.
+
 At O2 and O3, small counted self loops can advance 16 or 64 iterations
 at once. The compiler composes additions, subtractions and multiplication
 by constants on full-width integer parameters with wrapping arithmetic.
