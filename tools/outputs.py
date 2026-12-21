@@ -489,7 +489,11 @@ def ports():
                 extra.append("varargs.o")
                 opt = "-O0"
                 flags.append("-DSTOGIR_EXTERNAL_VARARGS")
-            run("clang", "-target", triple, *flags, opt, "-c", TESTS / f"output-{case}.c", "-o", "peer.o")
+            # Musl searches /usr/include before Clang's own stdint.h. The
+            # freestanding peer must not read the host's libc or require
+            # a target sysroot. Keep Clang's resource headers for its ABI.
+            run("clang", "-target", triple, "-nostdlibinc", *flags, opt, "-c",
+                TESTS / f"output-{case}.c", "-o", "peer.o")
             for level in LEVELS:
                 if case == "main":
                     header = run("./output", triple, "auto", level, "object", "cross.o")
