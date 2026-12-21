@@ -433,10 +433,20 @@ by constants on full-width integer parameters with wrapping arithmetic.
 It checks the original ordering and the remaining unsigned distance
 before advancing. The original loop handles short trips, the remainder
 and inclusive endpoints. For other short bodies with an invariant bound,
-the emitter can unroll four or eight steps. Each step preserves the
-order of memory operations, floating-point rounding and ABI conversions.
-The cost limit includes inlined calls. A changing bound or a live use of
-the entry test in the body keeps the original loop.
+the emitter can unroll four or eight steps. Each step preserves
+floating-point rounding and ABI conversions. The cost limit includes
+inlined calls. A changing bound or a live use of the entry test in the
+body keeps the original loop.
+
+An unrolled loop can reuse an inlined load through an unchanged argument.
+The [interval check](cir/output-recurrence.pass) uses the pointer width
+and rejects overlapping writes, including wraparound. O2 repeats the
+load once per batch. O3 can run a guarded first iteration before the
+loop and reuse that value across batches. The first store still precedes
+any subsequent trapping load. Intermediate stores to one fixed address
+can disappear only when no operation in the remaining steps can trap
+or read them from memory. Shared memory, volatile accesses and uncertain
+aliasing retain the original accesses.
 
 Multiple-entry loops use a dispatcher. Switches use jump tables or
 comparisons. Edge values are read before any destination local changes.

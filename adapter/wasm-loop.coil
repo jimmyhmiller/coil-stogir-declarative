@@ -1,8 +1,10 @@
-;;; An optional fast path before the ordinary self-transfer loop. Only
-;;; complete batches run here. The original entry still handles short
-;;; trips, the remainder and the exit (including inclusive endpoints).
+;;; An optional first iteration and complete batches before the ordinary
+;;; self-transfer loop. The original entry handles the remainder and
+;;; the exit, including inclusive endpoints.
 (module native-backend.wasm-loop)
 (import "coil.primitive" :as prim)
+(import "native.cir" :as cir)
+(import "native-backend.module" :as mod)
 (import "native-backend.view" :as view)
 (import "native-backend.cir.ops" :as op)
 (import "native-backend.wasm-plan" :as plan)
@@ -11,15 +13,24 @@
 (import "native-backend.wasm-body" :as body :use [Body slot])
 (import "native-backend.wasm-values" :as val)
 
-(defn start! [(c (ptr Body)) (plan Loop) (count i64)] (-> void)
+(defn distance! [(c (ptr Body)) (plan Loop) (count i64) (depth i64)] (-> void)
+  (let [b (.b c)]
+    (val/low! c (.high plan)) (val/low! c (.low plan)) (w/byte! b 0x7d)
+    (w/i64! b (* count (.stride plan))) (w/byte! b 0x54)
+    (w/br-if! b depth)))
+
+(defn enter! [(c (ptr Body)) (plan Loop) (peel bool)] (-> void)
   (let [b (.b c)]
     (val/low! c (.low plan)) (val/low! c (.high plan))
     (w/byte! b (if (.signed plan) 0x53 0x54))
     (w/if! b)
-    (w/loop! b)
-    (val/low! c (.high plan)) (val/low! c (.low plan)) (w/byte! b 0x7d)
-    (w/i64! b (* count (.stride plan))) (w/byte! b 0x54)
-    (w/br-if! b 1)))
+    ; One peeled step must not cross the bound. The strict comparison
+    ; already guarantees a nonzero distance for a unit stride.
+    (when (and peel (> (.stride plan) 1)) (distance! c plan 1 0))))
+
+(defn start! [(c (ptr Body)) (plan Loop) (count i64)] (-> void)
+  (w/loop! (.b c))
+  (distance! c plan count 1))
 
 (defn finish! [(c (ptr Body))] (-> void)
   (let [b (.b c)]
@@ -51,6 +62,7 @@
         st (prim/cast (ptr Forms) (mut state)) n (view/arg-count f)]
     (defer (rec/release! st))
     (rec/compose! st count)
+    (enter! c plan false)
     (start! c plan count)
     ; All new values coexist on the operand stack before the first
     ; write. Swapping or reusing an argument cannot clobber a source.
@@ -83,3 +95,56 @@
             (and (= (.level p) 3) (<= cost 20)) 4
             (<= cost 16) 4
             :else 0))))
+
+;;; Repeated expansions of the same straight-line leaf get the same
+;;; locals. A sibling expansion would overwrite them. A conditional
+;;; expansion could skip initialization on the first step.
+(defstruct Memory [(stable i64) (loads i64) (single-store bool)])
+
+(defn memory [(c (ptr Body)) (b i64)] (-> Memory)
+  (block :check
+    (let [f (.f c) p (.p c) (mut call) -1 (mut mask) 0
+          (mut reads) 0 (mut stores) 0 (mut combine) true]
+      (when (.shared p) (return-from :check (zeroed Memory)))
+      (for [param (.params (.signature (.s c)))]
+        (when (mod/byval? (.flags param)) (set! combine false)))
+      (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
+        (let [v (view/inst f k) o (view/op f v)]
+          (when (and (or (= o op/STORE) (= o op/LOAD)) (cir/volatile? f (cast u32 v)))
+            (return-from :check (zeroed Memory)))
+          (when (= o op/LOAD) (set! combine false))
+          (when (= o op/STORE)
+            (set! stores (+ stores 1))
+            (let [base (view/operand f v 0)]
+              (unless (or (= (view/op f base) op/CONST)
+                          (and (view/argument? f base)
+                               (= (view/operand f (view/term f b) (view/imm f base)) base)))
+                (set! combine false))))
+          (when (= o op/CALL)
+            (when (>= call 0) (return-from :check (zeroed Memory)))
+            (set! call v))))
+      (when (< call 0)
+        (return-from :check (Memory :stable 0 :loads 0 :single-store (and combine (= stores 1)))))
+      (let [id (view/imm f call) e (plan/entry p id) g (.body (mod/symbol (.m p) id))]
+        (when (or (!= (.depth e) 1) (.choice e) (.writes e)) (return-from :check (zeroed Memory)))
+        (for [param (.params (.signature (mod/symbol (.m p) id)))]
+          (when (mod/byval? (.flags param)) (set! combine false)))
+        (for [x (.insts g)]
+          (let [v (cast i64 x)]
+            (when (= (view/op g v) op/LOAD)
+              (set! reads (| reads (<< 1 v)))
+              (when (cir/volatile? g x) (return-from :check (zeroed Memory)))
+              (let [base (view/operand g v 0)]
+                (when (view/argument? g base)
+                  (let [i (view/imm g base) flags (view/arg-flags g i)]
+                    (when (and (not (mod/byval? flags)) (= (mod/width flags) 8)
+                               (rec/stable? f b (view/operand f call i) (view/imm g v)
+                                            (& (view/imm2 g v) 255) (.wide p)))
+                      (set! mask (| mask (<< 1 v)))))))))))
+      (Memory :stable mask :loads reads :single-store (and combine (= stores 1))))))
+
+;;; The first store executes even when a following load traps. Later
+;;; steps cannot observe it when every load is either invariant or
+;;; forwarded from a local, including the value of the store itself.
+(defn combine? [(m Memory) (c (ptr Body))] (-> bool)
+  (and (.single-store m) (= (.loads m) (| (.stable m) (.forwarded c)))))

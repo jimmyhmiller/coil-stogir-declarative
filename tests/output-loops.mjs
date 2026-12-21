@@ -5,12 +5,47 @@ import { readFileSync } from "node:fs";
 
 const word = x => BigInt.asIntN(64, x);
 const compare = [(a, b) => a < b, (a, b) => a <= b, (a, b) => a > b, (a, b) => a >= b];
-const [level, direct, linked, llvm] = process.argv.slice(2);
-for (const path of [direct, linked, llvm]) {
+const [level, arch, direct, linked, llvm, shared] = process.argv.slice(2);
+for (const path of [direct, linked, llvm, shared]) {
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path));
     let rows = 0;
     const view = new DataView(e.memory.buffer);
     const offset = Number(e.last_seen.value);
+    const end = view.byteLength;
+    const start = end - 1024, other = start + 400;
+    const bytes = new Uint8Array(e.memory.buffer, start, 768);
+    const expected = new DataView(new ArrayBuffer(bytes.length));
+    for (let k = 0; k < 12; k++) {
+        const read = [8, 4, arch === "wasm32" ? 0 : -4, 8, 8, 8, 0, 8, 0, 8, 0, 8][k];
+        const write = k === 1 ? 8 : k === 8 ? -8 : 0;
+        for (let n = 0; n <= 35; n++) {
+            for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 131 + n) & 255;
+            new Uint8Array(expected.buffer).set(bytes);
+            let z = 9n;
+            for (let i = 0; i < n; i += k === 11 ? 3 : 1) {
+                const p = 16 + (k === 3 ? i * 8 : 0);
+                expected.setBigInt64(p + write, BigInt(i + 7), true);
+                const base = k === 9 ? other - start + i * 8 : p;
+                z = word(z + expected.getBigInt64(base + read, true));
+                if (k === 7) z = word(z + expected.getBigInt64(other - start + read, true));
+            }
+            assert.equal(e["fields_" + k](7n, BigInt(n + 7), 9n, BigInt(start + 16),
+                                            BigInt(k === 6 ? start + 16 : other)), z, path + " case " + k);
+            assert.deepEqual(bytes, new Uint8Array(expected.buffer));
+        }
+    }
+    if (path !== llvm) {
+        // The skipped body cannot trap. The first step writes before
+        // trapping on the load that would be reused later in the batch.
+        assert.equal(e.fields_0(9n, 9n, 12n, BigInt(end), 0n), 12n);
+        const last = BigInt(end - 8);
+        assert.throws(() => e.fields_0(19n, 35n, 12n, last, 0n), WebAssembly.RuntimeError);
+        assert.equal(view.getBigInt64(end - 8, true), 19n);
+        // A moving source first traps in the second step. Its earlier
+        // store must be visible, even midway through a batch.
+        assert.throws(() => e.fields_9(19n, 35n, 12n, BigInt(start), last - 8n), WebAssembly.RuntimeError);
+        assert.equal(view.getBigInt64(start, true), 20n);
+    }
     for (let k = 0; k < 12; k++) {
         const narrow = x => k === 4 || k === 9 ? BigInt.asIntN(8, x) : word(x);
         const result = x => k === 11 ? BigInt.asIntN(8, x) : word(x);
