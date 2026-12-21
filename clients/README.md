@@ -159,11 +159,12 @@ for the other types and restrictions on atomic operations.
 
 ## Memory certificates
 
-After an ordinary load or store call
+After an ordinary load or store, an atomic store or a call, use
 `cir_access(f, domain, group, path, bytes, grants)` in C or
 `f.access(domain, group, path, bytes, grants)?` in Rust. This attaches to
 the preceding instruction, including a store with no value handle.
-Only use certificates for accesses of 1, 2, 4, 8 or 16 bytes.
+Only use certificates for accesses of 1, 2, 4, 8 or 16 bytes. For a call,
+which promises something of all that it writes, give 0 bytes and grants 2.
 
 Use this only when you can guarantee the [access
 contract](../cir/README.md#optional-memory-certificates) for the whole

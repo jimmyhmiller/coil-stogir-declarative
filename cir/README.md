@@ -317,14 +317,15 @@ rate use 1024 as their denominator and -1 for unknown.
 
 ### Optional memory certificates
 
-An ordinary scalar or vector load or store may carry one
+An ordinary scalar or vector load or store, an atomic store and a call may
+each carry one
 `access=(domain, group, path, bytes, grants)` attribute. SCIR uses
 `:access [domain group path bytes grants]`. All five fields are unsigned
 32-bit numbers. A producer interns the names for the entire module.
 Choose nonzero domain and group numbers. A path, including zero, identifies
 a particular member and representation within the group. Use the exact
 access size, one of 1, 2, 4, 8 or 16 bytes. Omit the certificate for
-other sizes and for volatile, shown and atomic operations.
+other sizes, for volatile and shown accesses and for other atomic operations.
 
 Grant bit 0 certifies a reader and bit 1 certifies a writer. Use 1, 2 or 3.
 In one domain, a certified write cannot supply any bytes of a certified
@@ -332,6 +333,12 @@ read in a different group. That is a semantic promise by the producer.
 Different paths alone imply nothing. If two types overlap, assign them a
 common group or omit the certificate. Also omit it for uncertain casts,
 raw byte accesses and any language mode where the promise cannot be made.
+
+A call takes `bytes` 0 and grant bit 1 alone. It then makes the promise for
+everything the callee writes before it returns: none of that supplies a
+certified read of another group in this function. It says nothing of what
+the callee reads, so stores before the call are kept. The order in which other
+threads see an atomic store does not change either.
 
 Grant bit 2, on a load only, promises that the bytes it read stay as they
 are while the function runs, whatever is written, called or acquired. Use it
