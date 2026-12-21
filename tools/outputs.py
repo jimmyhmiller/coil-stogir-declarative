@@ -491,7 +491,7 @@ def wasm_system(arch, level):
                 "main": ["--export-all", "--export-table"],
                 "control": ["--export=check_control", "--export=__stack_pointer", "caller.o"],
                 "abi": ["--export=check_abi", "--export=make_pair", "--export=__stack_pointer", "caller.o"],
-                "references": ["--export=chain", "--export=choose", "--allow-undefined"],
+                "references": ["--export=chain", "--allow-undefined"],
             }[case]
             if case == "control" and backend == "wasm":
                 flags.append("--export=rooms")
