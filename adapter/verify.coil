@@ -96,6 +96,9 @@
           (and (mod/address? flags) (or (< (mod/width flags) 8) (!= (& flags mod/RESULT-BIT) 0)))
             "an address cannot also be a narrow C integer"
           (and result (!= (& flags 0x38ff4300) 0)) "argument flags on a result"
+          (and (!= (& flags mod/RESULT-BIT) 0)
+               (or (mod/signed? flags) (and (!= (mod/width flags) 1) (!= (mod/width flags) 8))))
+            "a one-bit result cannot have a signed or wider C extension"
           (and (!= (& flags mod/RESULT-BIT) 0) (or (not result) (!= ty op/T-I64)))
             "a one-bit result requires a word"
           (and (!= (& flags mod/NONNULL-RESULT) 0) (or (not result) (not (mod/address? flags))))
@@ -140,7 +143,7 @@
   (block :check
     (let [sig (.signature s) params (.params sig) results (.results sig)
           bad (convention-error t (.convention sig))
-          (mut words) 0 (mut floats) 0 (mut remaining) 0
+          (mut words) 0 (mut floats) 0 (mut remaining) 0 (mut slots) (if (.variadic sig) 1 0)
           shared (= (.convention sig) "PreserveNone") (mut regs) 0 (mut fp) 0]
       (when (!= bad "") (return-from :check bad))
       (when (and (.variadic sig) (not (.imported s)))
@@ -153,6 +156,7 @@
         (let [p (get params i) flags (.flags p) bad (abi-error t (.ty p) flags false)
               count (if (mod/byval? flags) 0 (& (>> flags 16) 255))]
           (when (!= bad "") (return-from :check bad))
+          (set! slots (+ slots (if (= (.ty p) op/T-I128) 2 1)))
           (when (!= (& flags cir/AF-VARIADIC) 0)
             (return-from :check "variadic operands do not belong in the fixed signature"))
           (when shared
@@ -165,6 +169,8 @@
                     (and (> remaining 0) (!= count (- remaining 1))))
             (return-from :check "malformed aggregate parameter group"))
           (set! remaining count)))
+      (when (= (.backend t) "wasm")
+        (let [problem (target/wasm-parameter-error slots)] (when (!= problem "") (return-from :check problem))))
       (when shared
         (let [problem (shared-limit t regs fp)] (when (!= problem "") (return-from :check problem))))
       (when (and (!= (len results) 1) (!= (.result-flags sig) 0))
@@ -178,10 +184,35 @@
 (defn valid-symbol? [(m (ptr Module)) (id i64)] (-> bool)
   (and (contains-id? (len (.symbols m)) id) (!= (.kind (mod/symbol m id)) mod/UNDEFINED)))
 
+(defn utf8? [(value String)] (-> bool)
+  (match (String::from-utf8 (cast (slice u8) value))
+    (Ok [_] true) (Err [_] false)))
+
+;;; Check the public builder's metadata before dispatching on symbol kind.
+;;; Otherwise a stray definition, relocation or call site could be ignored.
+(defn payload-error [(s (ptr Symbol))] (-> String)
+  (let [sig (.signature s) kind (.kind s)]
+    (cond
+      (and (!= kind mod/DATA) (or (> (len (.references s)) 0) (> (len (.bytes s)) 0)
+                                  (.writable s) (!= (.alignment s) 1)))
+        "bytes, references, writability and alignment require a data symbol"
+      (and (!= kind mod/FUNCTION)
+           (or (!= (cast i64 (.body s)) 0) (> (len (.params sig)) 0) (> (len (.results sig)) 0)
+               (!= (.result-flags sig) 0) (.returns-twice sig) (.variadic sig)
+               (and (!= (.convention sig) "C") (!= (.convention sig) ""))))
+        "body or signature requires a function symbol"
+      (and (or (!= kind mod/FUNCTION) (.imported s))
+           (or (> (len (.calls s)) 0) (> (len (.nonnull s)) 0) (> (len (.locations s)) 0)))
+        "instruction metadata requires a function definition"
+      (and (!= kind mod/ALIAS) (!= (.alias s) -1)) "alias target on a non-alias symbol"
+      (and (not (.imported s)) (or (!= (.import-module s) "env") (!= (.import-name s) (.name s))))
+        "host import names require an imported function"
+      :else "")))
+
 (defn symbol-error [(m (ptr Module)) (s (ptr Symbol))] (-> String)
   (block :check
     (let [t (.target m) b (.backend t) kind (.kind s) wasm (target/wasm? (.arch t))
-          inline (.inline s) out (.output (.options t))
+          inline (.inline s) out (.output (.options t)) payload (payload-error s)
           renamed (and (!= (.export-name s) "") (!= (.export-name s) (.name s)))]
       (cond
         (or (= (.name s) "") (contains? (.name s) "\0")) "symbol needs a nonempty name without NUL"
@@ -190,6 +221,10 @@
         (and (.imported s) (not (or (= kind mod/FUNCTION) (= kind mod/DATA)))) "invalid import kind"
         (and (.imported s) (or (!= (cast i64 (.body s)) 0) (> (len (.bytes s)) 0)
                                (> (len (.references s)) 0))) "import has a definition"
+        (!= payload "") payload
+        (and wasm (not (and (utf8? (.name s)) (utf8? (.export-name s))
+                            (or (not (.imported s)) (and (utf8? (.import-module s)) (utf8? (.import-name s)))))))
+          "WebAssembly symbol, import and export names must be UTF-8"
         (and (.imported s) (or (!= (.import-module s) "env") (!= (.import-name s) (.name s)))
              (not (and wasm (= kind mod/FUNCTION)))) "named host imports require WebAssembly functions"
         (and renamed (not wasm)) "renamed exports require WebAssembly or a symbol alias"
@@ -283,7 +318,7 @@
           first (if direct 0 1) count (- (view/nops f v) first)
           results (view/aux f v) tail (= (view/op f v) op/TAILCALL)
           (mut words) 0 (mut floats) 0 (mut vars) false
-          (mut regs) 0 (mut fp) 0 (mut remaining) 0]
+          (mut regs) 0 (mut fp) 0 (mut remaining) 0 (mut slots) 0]
       (when (and direct (not (valid-symbol? m id))) (return-from :check "undefined callee symbol"))
       (when (or (< id -1) (< count 0)
                 (and (not direct) (!= (view/ty f (view/operand f v 0)) op/T-I64)))
@@ -334,6 +369,7 @@
               (if (= ty op/T-I64) (set! regs (+ regs 1)) (set! fp (+ fp 1))))
             (when (and (!= (& flags cir/AF-SRET) 0) (or (!= k 0) (!= results 0) variadic))
               (return-from :check "sret must be first and replace the returned value"))
+            (unless variadic (set! slots (+ slots (if (= ty op/T-I128) 2 1))))
             (when (and variadic (= ty op/T-REF))
               (return-from :check "externref cannot be passed in a variadic memory area"))
             (when (and (> remaining 0) (or (!= following (- remaining 1)) (!= vars variadic)))
@@ -351,6 +387,9 @@
                   (return-from :check "call argument type or ABI differs from the declaration"))))
             (when (>= (+ k following) count)
               (return-from :check "aggregate extends past the last argument"))))
+        (when (and (not direct) (= (.backend t) "wasm"))
+          (let [bad (target/wasm-parameter-error (+ slots (if (.variadic abi) 1 0)))]
+            (when (!= bad "") (return-from :check bad))))
         (for [k (.nonnull abi)]
           (unless (and (contains-id? count k) (mod/address? (view/operand-flags f v (+ first k))))
             (return-from :check "nonnull references a missing or non-pointer argument")))
@@ -632,7 +671,9 @@
           (return-from :check "target layout or LLVM version differs from the resolved target")))
       (for [s (.symbols m)]
         (let [bad (symbol-error m s)]
-          (when (!= bad "") (return-from :check (format a "{}: {}" (.name s) bad)))))
+          (when (!= bad "")
+            (unless (utf8? (.name s)) (return-from :check bad))
+            (return-from :check (format a "{}: {}" (.name s) bad)))))
       (for [s (.symbols m)]
         (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
           (ScratchArena::recycle! work)
