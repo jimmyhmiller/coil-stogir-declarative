@@ -6,6 +6,11 @@ extern int64_t edge_order(int64_t, int64_t, int64_t);
 extern int64_t edge_address(int64_t, int64_t, int64_t);
 extern int64_t rooms(int64_t, int64_t);
 extern int64_t sparse(int64_t);
+extern int64_t closed_pair(int64_t);
+extern int64_t closed_table(int64_t);
+extern int64_t closed_sparse(int64_t);
+extern int64_t guard_pair(int64_t);
+extern int64_t shared_pair(int64_t);
 extern int64_t dense(int64_t);
 extern int64_t countdown(int64_t, int64_t);
 extern int64_t reuse_slot(int64_t);
@@ -15,6 +20,13 @@ int check_control(void) {
     const int64_t hi = INT64_MAX, lo = INT64_MIN;
     const int64_t keys[] = {hi, lo, 0, 1, -1, -128, 2147483648LL, -2147483648LL, 262145, lo+1};
     const int64_t near[] = {hi,hi-3,hi-1,hi-5,hi-4,hi-8};
+    for (int i = 0; i < 4; i++) {
+        int expect = i % 2 ? 37 : 12;
+        if (closed_table(i) != expect) return 9;
+        if (i < 2 && (closed_pair(i) != expect || guard_pair(i) != expect ||
+                      shared_pair(i) != expect)) return 10;
+    }
+    if (closed_sparse(hi) != 12 || closed_sparse(7) != 37 || closed_sparse(lo+1) != 12) return 11;
     for (int i = 0; i < 10; i++) {
         if (sparse(keys[i]) != (i % 2 ? 37 : 12)) return 1;
     }

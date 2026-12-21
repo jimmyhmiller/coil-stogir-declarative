@@ -138,6 +138,21 @@ before building a body. [cir/cir.output](cir/cir.output) lists result and
 operand patterns, requirements and instruction names. Its reader checks
 coverage against [cir/cir.ops](cir/cir.ops).
 
+### Exhaustive switches and traps
+
+Use `TRAP` if reaching an arm must stop the program. Use `NEVER` only
+when the producer proves the arm cannot execute. As specified in
+[cir.ops](cir/cir.ops), a bare `UNREACHABLE` in the exclusive default
+block of a switch means that all possible values have named cases.
+If the block also serves a named case or has another predecessor, keep
+the trap. A named edge and a default edge can have the same predecessor.
+
+The LLVM writer emits `unreachable` for an impossible arm and an
+explicit `llvm.trap` call for a trap. Optimized direct Wasm tests an
+exhaustive two-case tag once. An exhaustive dense switch can index a
+branch table directly after adjusting the tag. Other dense switches
+check the high bits before narrowing a 64-bit selector.
+
 ## Symbols and calling conventions
 
 Use [native-backend.module](adapter/module.coil) as `mod`. Every CIR symbol

@@ -681,6 +681,28 @@ def linked(arch, obj, module, *flags):
     return module
 
 
+def check_switches(module, level):
+    text = Path("control.ll").read_text()
+    for name in ("closed_one", "closed_pair", "closed_other", "closed_sparse", "closed_table",
+                 "guard_pair", "shared_pair"):
+        body = text.split(f"@{name}(", 1)[1].split("\n}", 1)[0]
+        trap = name in ("guard_pair", "shared_pair")
+        require(("call void @llvm.trap()" in body) == trap, f"wrong trap semantics for {name}")
+    if level:
+        wat = run("wasm-tools", "print", module)
+
+        def body_of(name):
+            return wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
+
+        pair = body_of("closed_pair")
+        table = body_of("closed_table")
+        require(pair.count("br_if") == 1 and "i64.eqz" in pair and "local.set" not in pair,
+                "exhaustive pair should only test the tag once")
+        require("br_table" in table and "select" not in table,
+                "exhaustive dense switch still checks for an unnamed case")
+        require("select" in body_of("shared_pair"), "parallel named edge lost its bounds check")
+
+
 def wasm_system(arch, level):
     target = f"{arch}-unknown-unknown"
     for case in ("main", "control", "abi", "references"):
@@ -696,15 +718,17 @@ def wasm_system(arch, level):
             # Saved IR needs to carry the feature enabling musttail even
             # when no target-specific switches accompany the next command.
             client(case, target, "llvm", level, "llvm-ir", "control.ll", "+tail-call")
+            check_switches(paths[0], level)
             run("llc", f"-O={level}", "-filetype=obj", "control.ll", "-o", "saved.o")
             paths.append(linked(arch, "saved.o", "saved.wasm", "--export=check_control",
-                                "--export=__stack_pointer", "caller.o"))
+                                "--export=guard_pair", "--export=shared_pair", "--export=__stack_pointer", "caller.o"))
         for backend in ("wasm", "llvm"):
             features = {"control": "+tail-call", "references": "+reference-types"}.get(case, "")
             client(case, target, backend, level, "object", "input.o", features)
             flags = {
                 "main": ["--export-all", "--export-table"],
-                "control": ["--export=check_control", "--export=__stack_pointer", "caller.o"],
+                "control": ["--export=check_control", "--export=guard_pair", "--export=shared_pair",
+                            "--export=__stack_pointer", "caller.o"],
                 "abi": ["--export=check_abi", "--export=make_pair", "--export=__stack_pointer", "caller.o"],
                 "references": ["--export=chain", "--export=route", "--allow-undefined"],
             }[case]

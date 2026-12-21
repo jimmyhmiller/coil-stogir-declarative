@@ -5,12 +5,27 @@ for (const path of process.argv.slice(2)) {
   const {instance: {exports: e}} = await WebAssembly.instantiate(readFileSync(path));
   const stack = e.__stack_pointer;
   const initial = stack.value;
+  if (e.guard_pair) {
+    for (const test of [e.guard_pair, e.shared_pair]) {
+      assert.equal(test(0n), 12n);
+      assert.equal(test(1n), 37n);
+      for (const x of [7n, -1n, 1n << 32n]) assert.throws(() => test(x), WebAssembly.RuntimeError);
+    }
+  }
   if (e.check_control) {
     const code = e.check_control();
     assert.equal(code, 0, path + ' returned ' + code);
   } else {
     const hi = 2n**63n - 1n, lo = -hi-1n;
     const list = [hi,lo,0n,1n,-1n,-128n,2147483648n,-2147483648n,262145n,lo+1n];
+    assert.equal(e.closed_one(7n), 12n);
+    assert.equal(e.closed_other(-3n), 12n);
+    assert.equal(e.closed_other(hi), 37n);
+    for (const n of [0n, 1n, 2n, 3n]) {
+      assert.equal(e.closed_table(n), n % 2n ? 37n : 12n);
+      if (n < 2n) assert.equal(e.closed_pair(n), e.closed_table(n));
+    }
+    assert.deepEqual([hi, 7n, lo+1n].map(x => e.closed_sparse(x)), [12n, 37n, 12n]);
     const close = [0n, 3n, 1n, 5n, 4n, 8n].map(x => hi-x);
     for (const [func, keys] of [[e.dense, close], [e.sparse, list]]) {
       for (const x of keys) for (const d of [-1n, 0n, 1n, 2n**32n, -(2n**32n)]) {
