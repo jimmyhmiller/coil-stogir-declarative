@@ -154,9 +154,15 @@ Mismatches are reported even when the writer would skip that symbol.
   `mod/import-function!` accepts slices of parameters and results.
   Wasm function imports default to `env` and the symbol name. Set
   `.import-module` and `.import-name` for other hosts. Global definitions
-  default to exporting their names. `.export-name` can rename a Wasm
-  function. Wasm symbol, import and export names must be valid UTF-8.
-  Use an alias when another object needs a second linker name.
+  default to exporting their names in standalone modules. Set
+  `.export-name` to change the host-visible name. In an object the
+  linker chooses ordinary exports. A different `.export-name` on a
+  `GLOBAL`, `HIDDEN` or `WEAK` function records an explicit export for
+  the linker. `LOCAL` functions are private to their object. To make
+  an otherwise private function visible to the host, give it `HIDDEN`
+  linkage and a distinct export name. Use an alias when another object
+  needs a second linker name. Wasm names must be valid UTF-8. Preflight
+  checks for duplicate export names in both modules and objects.
 * `mod/data!` or `mod/define-data!` takes initial bytes, power-of-two
   alignment, writability and binding. `mod/reference!` replaces a
   pointer-sized field at a byte offset with a symbol address plus a signed

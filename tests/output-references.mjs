@@ -7,6 +7,8 @@ for (const path of process.argv.slice(2)) {
   const { instance: { exports: e } } = await WebAssembly.instantiate(bytes, {
     host: { echo(x) { calls.push(x); return x; } },
   });
+  assert.equal(typeof e.choose, "function");
+  assert.equal("choose_impl" in e, false);
   const values = [null, undefined, false, -0, NaN, 1.125, -9n, 'test', {}, () => 7, Symbol('opaque')];
   for (const a of values) for (const b of values) {
     for (const k of [0n, 1n, 2n, -1n, 1n << 48n]) {
