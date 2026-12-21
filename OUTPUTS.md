@@ -406,6 +406,13 @@ with an unused result still executes its stores and trapping operations.
 A discarded physical result consumes all its Wasm values, including both
 halves of an i128. Expansion can omit the return conversion altogether.
 
+Short equality and inequality chains over one integer can become an
+unsigned range check or a [guarded bit test](adapter/wasm-membership.coil).
+For a pure predicate, each constant and the class of all other inputs
+determine every comparison. The emitter follows the branch arguments
+for each class and requires a boolean result. A separate range check
+prevents the masked Wasm shift count from admitting values 64 apart.
+
 An expansion can write ordinary memory. Any such store, even in a nested
 call, keeps an enclosing by-value copy intact in case the addresses alias.
 In private memory, O2 and O3 reuse loads through argument pointers,
