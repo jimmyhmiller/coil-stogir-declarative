@@ -790,6 +790,15 @@ def loops():
             wat = run("wasm-tools", "print", "loops.wasm")
             if level >= 2:
                 for source, private in ((wat, True), (run("wasm-tools", "print", "loops-shared.wasm"), False)):
+                    for k in range(32):
+                        body = source.split(f"  (func $indexed_{k} ", 1)[1].split("\n  )", 1)[0]
+                        folded = private and not 24 <= k <= 28
+                        masked = k == 29 or (k < 24 and k % 3 != 0)
+                        require((".gt_u" in body) == folded, f"indexed_{k} wrapping guard")
+                        if folded:
+                            count = 8 if level == 2 or (k < 24 and k % 3 == 2) else 16
+                            require(body.count("i64.load") == count + 1 + int(masked),
+                                    f"indexed_{k} O{level} group and alignment")
                     for k in range(12):
                         body = source.split(f"  (func $bytes_{k} ", 1)[1].split("\n  )", 1)[0]
                         opcode = "memory.fill" if k < 6 else "memory.copy"
@@ -829,7 +838,7 @@ def loops():
                     eligible = i < 7 or i == 9
                     require(("loop " in body) == eligible and (f"call ${name}" in body) != eligible,
                             f"{name} O{level} recursive reduction eligibility")
-        ok(f"{arch} O0..3 counted loops, wrapping arithmetic, signed and unsigned endpoints, side effects")
+        ok(f"{arch} O0..3 counted loops, indexed reductions, wrapping arithmetic, signed and unsigned endpoints, side effects")
 
 
 def copies():

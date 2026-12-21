@@ -1,0 +1,104 @@
+;;; Share the address calculation of a counted reduction. The original
+;;; loop handles short tails, inclusive endpoints and pointer wraparound.
+(module native-backend.wasm-indexed)
+(import "native.cir" :as cir)
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.module" :as mod)
+(import "native-backend.view" :as view)
+(import "native-backend.output-indexed" :as indexed :use [Group])
+(import "native-backend.output-ops" :as table)
+(import "native-backend.output-recurrence" :as rec :use [Loop])
+(import "native-backend.wasm-binary" :as w)
+(import "native-backend.wasm-body" :as body :use [Body slot])
+(import "native-backend.wasm-loop" :as loops)
+(import "native-backend.wasm-memory" :as mem)
+(import "native-backend.wasm-values" :as val)
+
+(defn plus! [(c (ptr Body)) (n i64)] (-> void)
+  (if (.wide (.p c)) (val/plus! (.b c) n) (val/plus32! (.b c) n)))
+
+(defn address! [(c (ptr Body)) (g Group)] (-> void)
+  (let [b (.b c) wide (.wide (.p c))]
+    (val/address! c (.base g))
+    (val/address! c (.index g))
+    (unless (= (.mask g) -1)
+      (w/address! b wide (.mask g)) (w/byte! b (if wide 0x83 0x71)))
+    (unless (= (.scale g) 1)
+      (w/address! b wide (.scale g)) (w/byte! b (if wide 0x7e 0x6c)))
+    (w/byte! b (if wide 0x7c 0x6a))
+    (plus! c (.offset g))))
+
+(defn advance! [(c (ptr Body)) (g Group) (delta i64)] (-> void)
+  (w/put! (.b c) (.low (slot c (.acc g))))
+  (val/low! c (.index g))
+  (val/plus! (.b c) delta)
+  (w/put! (.b c) (.low (slot c (.index g)))))
+
+;;; At most count - 1 steps align a masked index. Each step still
+;;; tests the bound and does a single wrapping address calculation.
+(defn align! [(c (ptr Body)) (g Group) (plan Loop) (dir i64) (count i64)] (-> void)
+  (let [b (.b c) shape (view/imm2 (.f c) (.load g))]
+    (w/block! b)
+    (w/loop! b)
+    (val/low! c (.index g))
+    (w/i64! b (- count 1)) (w/byte! b 0x83)
+    (if (> dir 0) (w/byte! b 0x50)
+        (do (w/i64! b (- count 1)) (w/byte! b 0x51)))
+    (w/br-if! b 1)
+    (val/low! c (.low plan)) (val/low! c (.high plan)) (w/byte! b 0x51)
+    (w/br-if! b 2)
+    (val/low! c (.acc g))
+    (address! c g)
+    (mem/access! b op/T-I64 (& shape 255) (> shape 255) false 0)
+    (w/byte! b (table/wasm (.combine g)))
+    (advance! c g dir)
+    (w/br! b 0)
+    (w/end! b)
+    (w/end! b)))
+
+(defn batch! [(c (ptr Body)) (g Group) (plan Loop) (dir i64)] (-> void)
+  (let [p (.p c) b (.b c) wide (.wide p) count (if (and (= (.level p) 3) (= (& (.mask g) 15) 15)) 16 8)
+        addr (body/local! c (.pointer p)) shape (view/imm2 (.f c) (.load g))
+        stride (* dir (.scale g)) last (* stride (- count 1)) span (if (< last 0) (- 0 last) last)]
+    (loops/enter! c plan false)
+    (unless (= (.mask g) -1) (align! c g plan dir count))
+    (loops/start! c plan count)
+    ; Use the lowest address as the common base, even for a reverse
+    ; walk. An effective address with a nonzero memarg does not wrap.
+    ; Check that all starts fit before issuing any of those accesses.
+    (address! c g)
+    (when (< last 0) (plus! c last))
+    (w/tee! b addr)
+    (w/address! b wide (- -1 span))
+    (w/byte! b (if wide 0x56 0x4b))
+    (w/br-if! b 1)
+    (val/low! c (.acc g))
+    (for [i (range 0 count)]
+      (let [off (+ (if (< last 0) span 0) (* i stride))]
+        (w/get! b addr)
+        (mem/access! b op/T-I64 (& shape 255) (> shape 255) false off)
+        (w/byte! b (table/wasm (.combine g)))))
+    (advance! c g (* dir count))
+    (loops/finish! c)))
+
+(defn emit! [(c (ptr Body)) (plan Loop)] (-> bool)
+  (block :check
+    (let [f (.f c) b (.body plan) call (view/term f b)]
+      (when (or (.shared (.p c)) (!= (.stride plan) 1) (not (rec/independent? f b)))
+        (return-from :check false))
+      (for [param (.params (.signature (.s c)))]
+        (when (mod/byval? (.flags param)) (return-from :check false)))
+      (let [up (= (rec/changes f call (.low plan)) 1)
+            index (if up (.low plan) (.high plan))]
+        (for [i (range 0 (view/arg-count f))]
+          (let [g (indexed/find f b index (view/arg f i))]
+            (when (!= (.scale g) 0)
+              (let [v (.load g) size (& (view/imm2 f v) 255)
+                    flags (view/arg-flags f (view/imm f (.base g)))]
+                ; Batching precedes the scalar entry's narrow conversions.
+                (when (or (cir/volatile? f (cast u32 v)) (!= (& size (- size 1)) 0)
+                          (not (or (= flags 0) (= flags cir/AF-SIGNED) (mod/address? flags))))
+                  (return-from :check false))
+                (batch! c g plan (if up 1 -1))
+                (return-from :check true))))))
+      false)))
