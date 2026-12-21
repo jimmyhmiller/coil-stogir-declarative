@@ -340,6 +340,11 @@ must support the instructions and memory/table widths present in the file.
 | `bulk-memory`, `nontrapping-fptoint`, `sign-ext` | Available by default. Disabling selects equivalent loops, range checks or shifts. |
 | `atomics` | Off by default. Enable for shared memory. Shared object linking requires bulk memory. Alternatively promise private memory with `.single-thread = true`, which permits private lowering. |
 
+A direct CIR store that crosses the end of memory traps before it writes
+any byte. For a packed word or `I128`, the emitter stores the highest
+chunk first, so the first bounds check covers all the pieces. This
+does not make a non-atomic store atomic with respect to other threads.
+
 With `-bulk-memory` the copy and fill loops check the full ranges before
 writing, including the starting address of an empty range. The check
 uses the current page count, so memory growth takes effect immediately.
