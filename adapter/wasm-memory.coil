@@ -6,6 +6,7 @@
 (import "native-backend.cir.ops" :as op)
 (import "native-backend.view" :as view)
 (import "native-backend.module" :as mod)
+(import "native-backend.output-target" :as target)
 (import "native-backend.wasm-binary" :as w)
 (import "native-backend.wasm-body" :as body :use [Body])
 (import "native-backend.wasm-values" :as val)
@@ -152,41 +153,57 @@
 ;;; Evaluate both addresses once, then load every chunk before storing
 ;;; any of them. The highest store comes first. If the destination is
 ;;; short it traps before a byte has changed, just like memory.copy.
-;;; BASE >= 0 denotes a call area local, otherwise DST is a CIR value.
+;;; BASE >= 0 denotes a pointer-width call area local. Otherwise DST is a CIR value.
 (defn short? [(c (ptr Body)) (size i64)] (-> bool)
   (and (> (.level (.p c)) 0) (> size 0) (<= size 32) (not (.shared (.p c)))))
 
-(defn chunk [(remaining i64)] (-> i64)
-  (cond (>= remaining 8) 8 (>= remaining 4) 4 (>= remaining 2) 2 :else 1))
+(defn chunk [(remaining i64) (vector bool)] (-> i64)
+  (cond (and vector (>= remaining 16)) 16 (>= remaining 8) 8 (>= remaining 4) 4 (>= remaining 2) 2 :else 1))
 
 (defn short! [(c (ptr Body)) (base i64) (off i64) (dst i64)
               (src i64) (size i64) (fill bool)] (-> void)
-  (let [b (.b c) pointer (.pointer (.p c)) many (!= size (chunk size))
+  (let [b (.b c) p (.p c) pointer (.pointer p)
+        vector (and (>= (.level p) 2) (>= size 16) (or (not fill) (= (& size 15) 0))
+                    (target/enabled? (.features (.opts p)) "simd128" true))
+        many (!= size (chunk size vector))
         to (if (and many (< base 0)) (body/temporary! c pointer 15) -1)
-        from (if (and many (>= src 0)) (body/temporary! c (if fill w/I64 pointer) 14) -1)
+        source-type (if fill (if vector w/I32 w/I64) pointer)
+        from (if (and many (>= src 0)) (body/temporary! c source-type 14) -1)
         (mut at) 0]
+    (when vector (set! (.simd p) true))
     (while (< at size)
-      (let [width (chunk (- size at))]
-        (cond (>= base 0) (do (w/get! b base) (body/wrap! c))
+      (let [width (chunk (- size at) vector)]
+        (cond (>= base 0) (w/get! b base)
               (> at 0) (w/get! b to)
               :else (do (val/address! c dst) (when many (w/tee! b to))))
-        (cond (< src 0) (w/i64! b 0)
+        (cond (< src 0) (if vector (w/i32! b 0) (w/i64! b 0))
               (> at 0) (w/get! b from)
-              :else (do (if fill
-                            (do (val/low! c src)
-                                (when (> size 1)
-                                  (w/i64! b 255) (w/byte! b 0x83)
-                                  (w/i64! b 72340172838076673) (w/byte! b 0x7e)))
-                            (val/address! c src))
+              :else (do (cond (not fill) (val/address! c src)
+                              vector (val/narrow! c src)
+                              :else (do (val/low! c src)
+                                        (when (> size 1)
+                                          (w/i64! b 255) (w/byte! b 0x83)
+                                          (w/i64! b 72340172838076673) (w/byte! b 0x7e))))
                         (when many (w/tee! b from))))
-        (unless fill (access! b op/T-I64 width false false at))
+        (if fill
+            (when vector (w/simd! b 15)) ; i8x16.splat takes the low byte
+            (access! b (if (= width 16) op/T-V128 op/T-I64) width false false at))
         (set! at (+ at width))))
     (while (> at 0)
-      ; Chunks descend by powers of two, so the last one is the low
-      ; set bit of the remaining length, capped at one word.
-      (let [width (chunk (& at (- 0 at)))]
+      ; The last chunk is the low set bit of the remaining length,
+      ; capped at the selected load width.
+      (let [width (chunk (& at (- 0 at)) vector)]
         (set! at (- at width))
-        (access! b op/T-I64 width false true (+ off at))))))
+        (access! b (if (= width 16) op/T-V128 op/T-I64) width false true (+ off at))))))
+
+;;; Destination and source are already addresses. The known count
+;;; fits the index type, including all encoded byval sizes.
+(defn fixed-transfer! [(c (ptr Body)) (size i64) (fill bool)] (-> void)
+  (let [b (.b c)]
+    (set! (.uses-bulk (.p c)) true)
+    (w/address! b (.wide (.p c)) size)
+    (w/byte! b 0xfc) (w/u! b (if fill 11 10)) (w/byte! b 0)
+    (unless fill (w/byte! b 0))))
 
 (defn bulk! [(c (ptr Body)) (v i64)] (-> void)
   (let [f (.f c) b (.b c) o (view/op f v) zero (= o op/MEMZERO)
@@ -198,12 +215,9 @@
                    :else -1)]
     (cond (short? c size) (short! c -1 0 dst src size fill)
           (and (.bulk (.p c)) (>= size 0) (<= size 4294967295))
-            (do (set! (.uses-bulk (.p c)) true)
-                (val/address! c dst)
+            (do (val/address! c dst)
                 (cond zero (w/i32! b 0) fill (val/narrow! c src) :else (val/address! c src))
-                (w/address! b (.wide (.p c)) size)
-                (w/byte! b 0xfc) (w/u! b (if fill 11 10)) (w/byte! b 0)
-                (unless fill (w/byte! b 0)))
+                (fixed-transfer! c size fill))
           :else
             (do (val/low! c dst)
                 (if zero (w/i64! b 0) (val/low! c src))

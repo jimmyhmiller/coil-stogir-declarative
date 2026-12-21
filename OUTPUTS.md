@@ -337,7 +337,8 @@ With `-bulk-memory` the copy and fill loops check the full ranges before
 writing, including the starting address of an empty range. The check
 uses the current page count, so memory growth takes effect immediately.
 
-Fixed frame bases and saved stack pointers use the memory index width.
+Fixed frame bases, outgoing call areas and saved stack pointers use
+the memory index width.
 At O1 and above, standalone modules check a fixed allocation against
 the aligned stack floor before subtraction. A relocatable object instead
 checks the result against the linker's `__stack_low` and rejects wrap
@@ -349,9 +350,16 @@ stores and reads into `local.tee`. Narrow results stay in i32 locals until
 a full CIR word is needed. Host returns are truncated at the call
 boundary, including one-bit results. In private memory, copies and fills
 of 1 to 32 known bytes, including by-value arguments, use overlap-safe
-loads and stores. O2 and O3 also fold scalar expressions, eliminate
-dead computations, emit single-use trees on the operand stack and inline
-small scalar functions. The budget includes nested callees, with a depth
+loads and stores. O2 and O3 use 16-byte SIMD chunks when available,
+including mixed-size tails on moves. Select `-simd128` for scalar copies.
+
+O2 and O3 also fold scalar expressions, eliminate dead computations,
+emit single-use trees on the operand stack and inline small scalar
+functions. A block-local `local.tee` can disappear when expansion leaves
+no subsequent read of the stored value. An unused load still executes
+and drops its result. Object relocations account for removed writes.
+
+The inlining budget includes nested callees, with a depth
 limit of three at O2 and four at O3. O3 also accepts larger bodies.
 An expanded scalar function can make a conditional choice between two
 values supplied to a common return block. A typed Wasm `if` evaluates
@@ -370,10 +378,18 @@ from a caller argument can likewise supply a load through the same
 address in the callee. The store still executes. A nonzero displacement
 on a byval load retains its nonwrapping range check.
 
-A read-only aggregate parameter can use the
-original bytes when its address never escapes and every access is within
-the copy. A load reaching the last byte in straight-line code, including
-a nested expansion, checks the full source range via a nonwrapping
+For a non-tail call in private memory the caller may already have built
+a complete, private copy of a by-value argument. The emitter reuses
+such a slot when its size and alignment match, the current block
+initializes it completely before the call and no other use observes
+its contents or address. A callee may mutate this copy. The analysis
+excludes volatile stores, dynamic frames, explicit stack observations
+and variadic arguments.
+
+A read-only aggregate parameter can use the original bytes when its
+address never escapes and every access is within the copy. A load
+reaching the last byte in straight-line code, including a nested
+expansion, checks the full source range via a nonwrapping
 Wasm memory offset. Other copies retain a separate range check. Ordinary
 pointer arithmetic still wraps at the address width. An expanded function
 can build a private record of up to eight words in locals when each read sees a
