@@ -99,6 +99,24 @@ for (const path of paths) {
         assert.equal(mem.getBigInt64(end - 24 + off, true), written, path);
     }
     if (e.memory.buffer instanceof SharedArrayBuffer) continue;
+    const log = Number(e.membership_trace.value);
+    const min = -(1n << 63n), max = -min - 1n;
+    for (let k = 0; k < 12; k++) {
+        const first = k === 2 ? -1n : k === 3 ? min : k === 4 ? max - 63n : 0n;
+        const offsets = k === 2 ? [0n, 1n, 2n, 3n] : k === 5 ? [0n, 8n, 8n, 9n] :
+                        k === 6 ? [0n, 8n, 9n, 64n] : k === 7 ? [-1n, 0n, 1n, max] : [0n, 8n, 9n, 63n];
+        const keys = offsets.map(i => i + first);
+        const probes = new Set([min, max, ...keys]);
+        for (let i = -80n; i <= 144n; i++) probes.add(BigInt.asIntN(64, first + i));
+        for (const n of probes) {
+            const v = k === 9 ? BigInt.asIntN(8, n) : n;
+            const match = keys.slice(0, 3).includes(v);
+            const expected = k === 10 && !match ? v : BigInt(keys.includes(v) !== (k === 1));
+            mem.setBigInt64(log, -711n, true);
+            assert.equal(e["classify_" + k](n), expected, path + " membership " + k + "/" + n);
+            assert.equal(mem.getBigInt64(log, true), k === 8 && !match ? n : -711n);
+        }
+    }
     for (let mode = 0; mode < 4; mode++) {
         const f = e["guard_" + mode], bad = addr(end);
         for (const n of [-4097n, -1n, 0n, 12n, 0x7fffffffffffffffn]) {

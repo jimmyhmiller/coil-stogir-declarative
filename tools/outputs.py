@@ -738,6 +738,13 @@ def leaves():
                         else:
                             reused = private and i in (0, 6, "fp_4", "fp_8")
                             require((".load" not in body) == reused, f"store forwarding case {i}")
+                for i in range(12):
+                    body = wat.split(f"  (func $classify_{i} ", 1)[1].split("\n  )", 1)[0]
+                    if i < 6 or i == 11:
+                        require("call " not in body and "i64.lt_u" in body
+                                and ("i64.shr_u" in body) == (i != 2), f"classify_{i} range or bit test")
+                    else:
+                        require(f"call $member_{i}" in body, f"classify_{i} must keep the original predicate")
                 discarded = wat.split("  (func $discard_word ", 1)[1].split("\n  )", 1)[0]
                 require("i64.store" in discarded and "call " not in discarded and "const 257" not in discarded,
                         "discarded inline result should only retain effects")
