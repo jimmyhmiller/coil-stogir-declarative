@@ -10,6 +10,7 @@ _Static_assert(sizeof(void *) == 2 && sizeof(Callback) == 2, "pointer model");
 extern struct Reference refs;
 extern const struct Reference fixed_refs;
 extern Word sum(Word, Word), sum_alias(Word, Word);
+extern Word dispatch(Word, Word), helper(Word);
 extern Word triangle(Word), update(int32_t *, Word);
 extern Word extended(int8_t, uint16_t), widen_byte(Word);
 extern Word hint_byte(Word), hint_indirect(Word);
@@ -51,6 +52,16 @@ static uint8_t run(void) {
     if (memcmp(bytes + 2, refs.bytes, 3) || memcmp(bytes, bytes + 2, 3) <= 0) return 18;
     if (memmove(bytes, bytes + 2, 8) != bytes || bytes[3] != 0xfe) return 19;
     if (memcmp(bytes, refs.bytes, 3) || memcmp(bytes + 2, bytes + 3, 1) >= 0) return 20;
+    /* Text, C and Rust clients all define the same signed maximum with
+       two edges to one block, followed by an 8-bit wrapping addition. */
+    for (unsigned i = 0; i < 256; ++i) {
+        Word lo = -0x7fffffffffffff00LL + i, hi = 0x7fffffffffffffffLL - i;
+        Word a = (uint8_t)(i + 7), b = (uint8_t)(6 - i);
+        if (helper(lo) != a || helper(hi) != b) return 21;
+        if (dispatch(lo, hi) != b || dispatch(hi, lo) != b) return 22;
+        if (dispatch(lo, lo) != a || dispatch(hi, hi) != b) return 23;
+        if (dispatch(lo, lo + 1) != (uint8_t)(i + 8) || dispatch(hi, hi - 1) != b) return 24;
+    }
     return 0;
 }
 

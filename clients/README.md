@@ -197,8 +197,17 @@ The original host-object calls keep their behavior in either build.
 
 Resolve before choosing pointer widths, offsets or ABI flags. A target
 owns its options and exposes the selected backend, architecture, ABI,
-data layout, pointer size and alignment in bytes, byte order and LLVM
-major version when applicable. For example, given a finished function
+data layout, pointer size and alignment in bytes, byte order, function
+address space and LLVM major version when applicable.
+
+Read the size and alignment separately. An ATmega328P has two-byte
+data pointers with one-byte alignment. LLVM puts its functions in
+program address space 1. MSP430 data pointers are also two bytes,
+with two-byte alignment and functions in address space 0. The C field
+`cir_target_info(target).program_space` and Rust method
+`target.program_space()` report that address space.
+
+For example, given a finished function
 `fn` and a destination file `file`, a C caller can write a Wasm module
 without a linker.
 

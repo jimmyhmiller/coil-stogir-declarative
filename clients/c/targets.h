@@ -33,6 +33,7 @@ typedef struct {
     int64_t pointer_bytes, pointer_align;
     bool little_endian;
     int64_t llvm_major;
+    int64_t program_space; /* LLVM address space of functions, e.g. 1 on AVR. */
 } CirTargetDescription;
 
 /* Strings borrow the resolved target. */
@@ -40,7 +41,7 @@ static inline CirTargetDescription cir_target_info(CirTarget *target) {
     CirTargetInfo t = cir_raw_target_info(target);
     CirTargetDescription d = {(const char *)t.backend, (const char *)t.arch, (const char *)t.abi,
                                (const char *)t.layout, t.pointer_bytes, t.pointer_align,
-                               t.little_endian, t.llvm_major};
+                               t.little_endian, t.llvm_major, cir_raw_program_space(target)};
     return d;
 }
 

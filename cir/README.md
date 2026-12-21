@@ -99,8 +99,11 @@ out/cir --target x86_64-unknown-linux-gnu --to llvm-ir \
   Linux x86-64 and Apple arm64, and LLVM for other targets. `--to llvm-ir`
   selects LLVM. To require a backend, choose `native`, `llvm` or `wasm`.
   A failed selection or compilation returns an error.
-- `--print-backend` writes the resolved backend, triple, pointer size and
-  calling convention to standard error. Use `-o -` for binary or IR
+- `--print-backend` writes the resolved backend, triple, data pointer size
+  and alignment in bytes, calling convention and function address space
+  to standard error. For example, `--target avr-unknown-unknown --cpu atmega328p`
+  reports two-byte pointers, one-byte alignment and program address space 1.
+  Use `-o -` for binary or IR
   output on standard output. The driver only replaces an output file
   after successfully compiling and writing the entire result.
 - Optimization levels are `-O0` through `-O3`. LLVM uses matching `opt`

@@ -460,8 +460,13 @@ can link the constant data.
 QEMU's Arduino Uno model and an MSP430 Clang caller under MSPDebug.
 The [C program](tests/output-embedded.c) checks pointer arithmetic,
 static data, function pointers, aliases, callbacks, narrow extensions,
-mutated memory and the freestanding memory routines. It reports the
-first failed check over a UART or in the simulator's memory. The test
+mutated memory and the freestanding memory routines. Each firmware
+also calls `dispatch` and `helper` 2,048 times in total, checking signed
+comparisons and byte wrapping near both ends of the 64-bit range.
+The O0 and O2 images link objects from the text CIR driver. The other
+two link objects from the [C](tests/cir-targets.c) and
+[Rust](clients/rust/tests/targets.rs) clients respectively. The program
+reports the first failed check over a UART or in the simulator's memory. The test
 links AVR libgcc and supplies the [MSP430 multiply helper](tests/output-msp430.s)
 in the compiler runtime's calling convention. On Ubuntu install
 `qemu-system-misc`, `gcc-avr`, `avr-libc`, `binutils-msp430` and `mspdebug`.

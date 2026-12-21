@@ -159,6 +159,12 @@ impl Target {
         self.info().pointer_align as usize
     }
 
+    /// LLVM address space of functions. AVR uses 1 for program memory.
+    pub fn program_space(&self) -> i64 {
+        // SAFETY: self owns the live target. This query only reads its layout.
+        unsafe { ffi::cir_raw_program_space(self.0.as_ptr()) }
+    }
+
     pub fn little_endian(&self) -> bool {
         self.info().little_endian
     }

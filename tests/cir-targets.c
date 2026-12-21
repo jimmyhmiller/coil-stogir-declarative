@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
     opts.output = argv[3];
     opts.settings.level = atoi(argv[4]);
     if (strncmp(argv[1], "riscv", 5) == 0) opts.features = "+m";
+    if (strncmp(argv[1], "avr-", 4) == 0) opts.cpu = "atmega328p";
     CirTargetOptions bad = opts;
     bad.backend = "absent";
     assert(!cir_resolve(bad, &err) && err.message[0]);
@@ -58,7 +59,9 @@ int main(int argc, char **argv) {
     if (!t) { fprintf(stderr, "%s\n", err.message); return 1; }
     CirTargetDescription info = cir_target_info(t);
     assert(*info.backend && *info.arch && *info.abi && *info.layout);
-    assert(info.pointer_bytes == info.pointer_align);
+    bool avr = strcmp(info.arch, "avr") == 0;
+    assert(info.pointer_align == (avr ? 1 : info.pointer_bytes));
+    assert(info.program_space == (avr ? 1 : 0));
     assert(info.little_endian);
     assert((info.llvm_major > 0) == (strcmp(info.backend, "llvm") == 0));
     printf("%s %s %lld\n", info.backend, info.arch, (long long)info.pointer_bytes);

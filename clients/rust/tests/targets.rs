@@ -52,6 +52,7 @@ fn multi_function_wasm() -> cir::Result<()> {
         assert!(target.layout().starts_with("e-"));
         assert_eq!(target.pointer_bytes(), size);
         assert_eq!(target.pointer_align(), size);
+        assert_eq!(target.program_space(), 0);
         assert!(target.little_endian());
         assert_eq!(target.llvm_major(), None);
         let artifact = {
@@ -113,5 +114,20 @@ fn native_and_llvm() -> cir::Result<()> {
     let ir = target.compile(&[&f, &g])?;
     assert!(std::str::from_utf8(&ir).unwrap().contains("dispatch"));
     std::fs::write(dir.join("rust.ll"), ir).unwrap();
+    for (triple, cpu, align, space) in [
+        ("avr-unknown-unknown", "atmega328p", 1, 1),
+        ("msp430-unknown-elf", "", 2, 0),
+    ] {
+        let mut options = TargetOptions::new(triple);
+        options.cpu = cpu;
+        options.settings.level = 2;
+        let target = options.resolve()?;
+        assert_eq!(target.backend(), "llvm");
+        assert_eq!(target.pointer_bytes(), 2);
+        assert_eq!(target.pointer_align(), align);
+        assert_eq!(target.program_space(), space);
+        let object = target.compile(&[&f, &g])?;
+        std::fs::write(dir.join(format!("rust-{}.o", target.arch())), object).unwrap();
+    }
     Ok(())
 }
