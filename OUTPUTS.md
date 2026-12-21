@@ -448,6 +448,14 @@ can disappear only when no operation in the remaining steps can trap
 or read them from memory. Shared memory, volatile accesses and uncertain
 aliasing retain the original accesses.
 
+For a [unit-stride byte loop](cir/output-bytes.pass), O2 and O3 can
+issue `memory.fill` or `memory.copy` before the loop. The emitter checks
+for a positive trip count, a representable length and two in-bounds
+endpoints. A forward copy into a higher overlapping address must read
+earlier writes, so it keeps the scalar loop. The same loop handles
+wraparound and retains every successful write before a trap. Shared
+memory, volatile accesses and `-bulk-memory` disable the transformation.
+
 Multiple-entry loops use a dispatcher. Switches use jump tables or
 comparisons. Edge values are read before any destination local changes.
 [Arithmetic helpers](targets/wasm/math.wat) implement wide division and
