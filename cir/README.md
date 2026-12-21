@@ -213,6 +213,19 @@ calls and memory operations keep their existing types and ABI flags.
 Truncate loaded words and arguments and extend values before stores,
 calls and returns. A store still writes the specified byte count.
 
+A word load or store accepts every byte count from 1 through 8. For
+example, `%v:i64 = load %p [bytes=3, signed=true]` reads exactly three
+bytes and sign-extends bit 23. Without `signed=true`, the high bits are
+zero. A three-byte store writes only the low 24 bits of the word. The
+native writers split packed fields into smaller accesses, so a packed
+operation provides no atomicity. Atomic operations still require a
+power-of-two byte count.
+
+For portable output, use 4 bytes for `f32`, 8 for `f64`, and 16 for
+`i128` and `v128`. Only word loads take a sign extension flag. The
+host-only builder also accepts 4- and 8-byte accesses to the low part
+of a vector.
+
 The [native optimizer](../adapter/machine.coil) keeps the width of an
 `i8`, `i16` or `i32` across arithmetic and loop edges. It represents an
 `i1` as a word holding zero or one. For direct native compilation and the
@@ -310,7 +323,8 @@ An ordinary scalar or vector load or store may carry one
 32-bit numbers. A producer interns the names for the entire module.
 Choose nonzero domain and group numbers. A path, including zero, identifies
 a particular member and representation within the group. Use the exact
-access size. Volatile, shown and atomic operations cannot carry this fact.
+access size, one of 1, 2, 4, 8 or 16 bytes. Omit the certificate for
+other sizes and for volatile, shown and atomic operations.
 
 Grant bit 0 certifies a reader and bit 1 certifies a writer. Use 1, 2 or 3.
 In one domain, a certified write cannot supply any bytes of a certified
@@ -377,7 +391,7 @@ and [text schema](schema.numbers) at compile time.
 
 ```text
 op ADD 10 (a:I64|I128, b:a) : a imm fits optional = a + b
-op LOAD 80 (p:I64) yields I64|I128|F32|F64|V128 imm offset optional imm2 shape pack(bytes:8 power(1,16), signed:1 optional) aux kind optional role load = load(p + offset, bytes, signed)
+op LOAD 80 (p:I64) yields I64|I128|F32|F64|V128 imm offset optional imm2 shape pack(bytes:8 range(1,16), signed:1 optional) aux kind optional role load = load(p + offset, bytes, signed)
 ```
 
 An operand may name allowed types or the type of an earlier operand.
