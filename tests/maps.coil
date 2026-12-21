@@ -5,6 +5,10 @@
 ;;; agree. What a call shows is looked for in the frame, where the map has it. Where
 ;;; objects were is filled with what is no object, so that a reference left behind shows.
 ;;;
+;;; And a reference over a call that sees registers, a poll's, kept in a register: the
+;;; call moves it there, as a runtime that moves objects at polls would, and the function
+;;; reads what is there afterwards, and nothing it had before.
+;;;
 ;;;     maps [COUNT [FIRST]]; with one seed, its program is shown.
 (module tests.maps)
 (import "coil.alloc" :use [malloc-allocator])
@@ -20,6 +24,7 @@
 (import "native-backend.jit.maps" :as maps)
 (import "native-backend.jit.code" :as code)
 (import "native-backend.dump" :as dump)
+(import "native-backend.target" :as target)
 
 (extern memory :as "malloc" :cc (cc/NativeCc::C) [i64] (-> (ptr u8)))
 
@@ -69,6 +74,7 @@
           to))))
 
 (defn root! [(frame code/Frame) (root maps/Root)] (-> void)
+  (when (.register root) (panic "maps: a root in a register at a call that does not see registers"))
   (let [place (code/word-at (.base frame) (cast i64 (.offset root)))]
     (if (= (.kind root) (cast u32 REFERENCE))
         (p/store! place (moved! (p/load place)))
@@ -329,6 +335,110 @@
     (set moving false)
     r))
 
+;;; ---- a reference kept in a register over a poll -------------------------------------
+
+;;; f(o, n): o tracked; n times round, a poll that sees registers (its code `code`) and a
+;;; read of o's first word into a sum; the sum. The poll shows o as well.
+(defn polled [(f (ptr cir/Func)) (code (slice u8))] (-> u32)
+  (let [heap (malloc-allocator)
+        b0 (cir/new-block! f)
+        head (cir/new-block! f)
+        body (cir/new-block! f)
+        out (cir/new-block! f)
+        o (cir/new-var! f cop/T-I64)
+        i (cir/new-var! f cop/T-I64)
+        s (cir/new-var! f cop/T-I64)
+        (mut args) (ArrayList::new [u32] heap)
+        (mut flags) (ArrayList::new [u32] heap)
+        (mut call) (cir/none)]
+    (cir/set-block! f b0)
+    (let [object (cir/arg! f cop/T-I64 false)
+          n (cir/arg! f cop/T-I64 false)]
+      (cir/def-var! f o object)
+      (cir/def-var! f i (cir/iconst! f 0))
+      (cir/def-var! f s (cir/iconst! f 0))
+      (cir/br! f head)
+      (cir/set-block! f head)
+      (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f i) n cir/P-SLT 0) body out)
+      (cir/set-block! f body)
+      (push! (mut args) (cir/use-var! f o))
+      (push! (mut flags) (cast u32 cir/AF-SHOWN))
+      (set! call (cir/shimcall! f (cir/none) (mut args) (mut flags) (: 255 u32) (: 0 u64) code cop/T-VOID))
+      (cir/shim-sees! f call)
+      (cir/def-var! f s (cir/op2! f cop/OP-ADD cop/T-I64 (cir/use-var! f s) (cir/load-mem! f cop/T-I64 (cir/use-var! f o) 0 8 false) 0 0))
+      (cir/def-var! f i (cir/op2! f cop/OP-ADD cop/T-I64 (cir/use-var! f i) (cir/iconst! f 1) 0 0))
+      (cir/br! f head)
+      (cir/set-block! f out)
+      (cir/ret1! f (cir/use-var! f s))
+      (free! (mut args))
+      (free! (mut flags))
+      (cir/finish! f)
+      object)))
+
+;;; `polled`, compiled at the optimizer's level with `code` for its poll; its object tracked.
+(defn compile-polled [(m (ptr code/Maker)) (code (slice u8))] (-> code/Made)
+  (let [(mut f) (cir/Func::new)
+        fp (p/cast (ptr cir/Func) (mut f))
+        object (polled fp code)
+        maps (code/mapping! m fp 2)]
+    (cir-maps/track! maps object (cast u32 REFERENCE))
+    (for [v (range 0 (len (.values (load fp))))]
+      (when (= (cast i64 (.op (cir/val fp (cast u32 v)))) cop/OP-SHIMCALL) (cir-maps/site! maps (cast u32 v))))
+    (cir-maps/params! maps)
+    (cir-maps/check! maps)
+    (code/make! m fp 2)))
+
+;;; The one register the reference is in at the poll, from the maps, or -1.
+(defn kept-in [(c (ptr code/Made))] (-> i64)
+  (let [t (.table c) (mut r) -1]
+    (for [site (.sites t)]
+      (for [k (range (cast i64 (.root site)) (cast i64 (+ (.root site) (.roots site))))]
+        (let [root (get (.roots t) k)]
+          (when (.register root) (set! r (cast i64 (.offset root)))))))
+    r))
+
+;;; Code that adds 16 to register `r` (the target's own number for it).
+(defn moving-code [(r i64)] (-> (ArrayList u8))
+  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+    (target/machine-pick
+      (let [w (| (: 0x91004000 u32) (| (<< (cast u32 r) 5) (cast u32 r)))]
+        (for [k (range 0 4)] (push! (mut out) (cast u8 (& (>> w (cast u32 (* 8 k))) (: 0xff u32))))))
+      (do (push! (mut out) (if (>= r 8) (: 0x49 u8) (: 0x48 u8)))
+          (push! (mut out) (: 0x83 u8))
+          (push! (mut out) (cast u8 (| 0xC0 (& r 7))))
+          (push! (mut out) (: 0x10 u8))))
+    out))
+
+;;; Failures: o's first word read n times once the poll has moved o by 16 bytes, so each
+;;; read after the first is of its third word.
+(defn kept-test [(m (ptr code/Maker))] (-> i64)
+  (let [(mut nothing) (ArrayList::new [u8] (malloc-allocator))
+        _ (for [x (target/machine-pick [(: 0x1F u8) 0x20 0x03 0xD5] [(: 0x0F u8) 0x1F 0x40 0x00])] (push! (mut nothing) x))
+        (mut still) (compile-polled m (slice nothing))
+        r (kept-in (mut still))
+        (mut failed) 0]
+    (if (< r 0)
+        (do (println "kept: the reference is in no register at the poll") 1)
+        (let [(mut code) (moving-code r)
+              (mut moved) (compile-polled m (slice code))
+              words (p/cast (ptr u64) (memory 64))
+              go-still (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (p/cast (ptr u8) (.at (mut still))))
+              go-moved (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (p/cast (ptr u8) (.at (mut moved))))]
+          (for [k (range 0 8)] (p/store! (p/index words k) (cast u64 (+ 1 (* 10 k)))))
+          (when (!= (kept-in (mut moved)) r)
+            (println "kept: the poll's code changed which register the reference is in ({} then {})" r (kept-in (mut moved)))
+            (set! failed (+ failed 1)))
+          (let [a (go-still (p/cast u64 words) 3)
+                b (go-moved (p/cast u64 words) 3)]
+            ; Still: 1 three times. Moved by 16 each round: words 2, 4 and 6, 21 + 41 + 61.
+            (when (!= a 3) (do (println "kept: with a poll that does nothing, {} and not 3" a) (set! failed (+ failed 1))))
+            (when (!= b 123) (do (println "kept: with a poll that moves the reference, {} and not 123 (what it was before was read)" b) (set! failed (+ failed 1)))))
+          (free! (mut code))
+          (free! (mut nothing))
+          (code/free-code! (mut moved))
+          (code/free-code! (mut still))
+          failed))))
+
 (defn argument [(argc i32) (argv (ptr (ptr i8))) (k i64) (otherwise i64)] (-> i64)
   (if (> (cast i64 argc) k)
       (match (parse-int (str/from-cstr (p/load (p/index argv k)))) (Some [n] n) (None [] otherwise))
@@ -384,6 +494,7 @@
                     (set! failed (+ failed 1)))))
               (code/remove! (mut codes) (mut c))
               (code/free-code! (mut c)))))))
+    (set! failed (+ failed (kept-test m)))
     (println "{} collections, up to {} frames deep; {} references mapped; {} shown values found" (get moves) (get deepest) roots (get looked))
     (println "{} programs with a collector that moves everything, {} failures" count failed)
     (if (= failed 0) 0 1)))
