@@ -572,7 +572,7 @@ def loops():
             for backend in ("wasm", "llvm"):
                 client("loops", arch, backend, level, "object", "loops.o", "+tail-call")
                 modules.append(linked(arch, "loops.o", f"loops-{backend}.wasm", "--export-all"))
-            node("loops", *modules)
+            node("loops", level, *modules)
             wat = run("wasm-tools", "print", "loops.wasm")
             if level >= 2:
                 batches = [*(f"affine_{i}" for i in range(64)), "nonlinear", "effect", "ordered32", "ordered64"]
@@ -580,6 +580,12 @@ def loops():
                     body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
                     expected = 2 if name in batches else 1
                     require(body.count("loop ") == expected, f"{name} O{level} counted loop eligibility")
+                for i in range(12):
+                    name = f"reduce_{i}"
+                    body = wat.split(f"  (func ${name} ", 1)[1].split("\n  )", 1)[0]
+                    eligible = i < 7 or i == 9
+                    require(("loop " in body) == eligible and (f"call ${name}" in body) != eligible,
+                            f"{name} O{level} recursive reduction eligibility")
         ok(f"{arch} O0..3 counted loops, wrapping arithmetic, signed and unsigned endpoints, side effects")
 
 

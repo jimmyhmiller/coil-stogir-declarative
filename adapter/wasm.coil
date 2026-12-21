@@ -12,7 +12,7 @@
 (import "native-backend.output-flow" :as flow)
 (import "native-backend.output-target" :as target :use [Options Target])
 (import "native-backend.output-ops" :as table)
-(import "native-backend.module" :as mod :use [Module Symbol])
+(import "native-backend.module" :as mod :use [Module])
 (import "native-backend.verify" :as verify)
 (import "native-backend.wasm-binary" :as w)
 (import "native-backend.wasm-plan" :as plan :use [Plan])
@@ -24,6 +24,7 @@
 (import "native-backend.wasm-calls" :as calls)
 (import "native-backend.wasm-loop" :as loops)
 (import "native-backend.output-recurrence" :as rec)
+(import "native-backend.output-reduction" :as reduce)
 (import "native-backend.output-choice" :as choice)
 (import "native-backend.wasm-leaf" :as leaf)
 (import "native-backend.wasm-stack" :as stack)
@@ -167,29 +168,77 @@
       (or (= o op/UNREACHABLE) (= o op/NEVER) (= o op/TRAP)) (w/byte! (.b c) 0)
       :else (body/fail! c "unknown Wasm terminator"))))
 
-(defn function! [(p (ptr Plan)) (a (dyn Allocator)) (sym (ptr Symbol))] (-> void)
-  (let [c (body/setup a p sym) f (.body sym)
+(defn prefix! [(c (ptr Body)) (b i64) (tail i64)] (-> void)
+  (let [f (.f c)]
+    (for [k (range (view/block-first f b) (- (view/block-end f b) tail))]
+      (instruction! c b k))))
+
+;;; A wrapping integer reduction can be applied in either order. Reuse
+;;; the ordinary self-call argument transfer and evaluate the base path
+;;; only on exit. A live frame, ABI narrowing or an implicit argument
+;;; copy would make changing the call depth observable.
+(defn reduction! [(c (ptr Body)) (id i64)] (-> bool)
+  (block :check
+    (let [p (.p c) s (.s c) sig (.signature s) f (.f c) b (.b c)]
+      (when (or (< (.level p) 2) (not (view/calls? f)) (>= (.saved c) 0) (.frame-escapes f)
+                (.returns-twice f) (.returns-twice sig) (.variadic sig)
+                (and (.object p) (= (.binding s) mod/WEAK))
+                (!= (len (.results sig)) 1) (!= (get (.results sig) 0) op/T-I64)
+                (and (!= (.result-flags sig) 0) (!= (.result-flags sig) cir/AF-SIGNED)))
+        (return-from :check false))
+      (let [r (reduce/find f id)]
+        (when (= (.body r) 0) (return-from :check false))
+        (for [arg (.params sig)]
+          (when (!= (& (.flags arg) (| cir/AF-SRET cir/AF-BYVAL)) 0)
+            (return-from :check false)))
+        (let [op (.operation r) acc (body/local! c w/I64)
+              combine (if (= op op/ADDI) op/ADD op)
+              result (if (= combine op/SUB) op/ADD combine)]
+          ; Other identities are the Wasm local's initial zero.
+          (when (or (= op op/AND) (= op op/MUL))
+            (w/i64! b (if (= op op/AND) -1 1)) (w/put! b acc))
+          (w/loop! b)
+          (val/inputs! c)
+          (prefix! c 0 1)
+          (val/condition! c (view/operand f (view/term f 0) 0) (= (.arm r) 0))
+          (w/if! b)
+          (when (> (.base r) 0) (prefix! c (.base r) 1))
+          (val/low! c (.answer r)) (w/get! b acc) (w/byte! b (table/wasm result))
+          (w/byte! b 0x0f)
+          (w/end! b)
+          (prefix! c (.body r) 3)
+          (w/get! b acc)
+          (if (= op op/ADDI) (w/i64! b (.addend r)) (val/low! c (.factor r)))
+          (w/byte! b (table/wasm combine))
+          (w/put! b acc)
+          (calls/back! c (.call r) 0)
+          (w/end! b)
+          (w/byte! b 0)
+          true)))))
+
+(defn function! [(p (ptr Plan)) (a (dyn Allocator)) (id i64)] (-> void)
+  (let [sym (mod/symbol (.m p) id) c (body/setup a p sym) f (.body sym)
         (mut analysis) (flow/analyze f) g (cast (ptr flow/Analysis) (mut analysis))]
     (defer (body/close! c))
     (defer (flow/release! g))
     (flow/flow-dominators! g)
     (body/allocate! c g)
     (when (= (.error p) "")
-      (let [s (cfg/structure c g) self (calls/loop-id c g) buf (.b c)]
-        (stack/enter! c)
-        (batches! c self)
-        (when (>= self 0)
-          (w/loop! buf)
-          (when (.dispatch s) (w/i32! buf 0) (w/put! buf (.pc c))))
-        (val/inputs! c)
-        (cfg/begin! s)
-        (for [b (.order s)]
-          (cfg/enter! s b)
-          (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
-            (instruction! c b k))
-          (terminate! s b (view/term f b) self))
-        (cfg/finish! s)
-        (when (>= self 0) (w/end! buf) (w/byte! buf 0)))
+      (unless (reduction! c id)
+        (let [s (cfg/structure c g) self (calls/loop-id c g) buf (.b c)]
+          (stack/enter! c)
+          (batches! c self)
+          (when (>= self 0)
+            (w/loop! buf)
+            (when (.dispatch s) (w/i32! buf 0) (w/put! buf (.pc c))))
+          (val/inputs! c)
+          (cfg/begin! s)
+          (for [b (.order s)]
+            (cfg/enter! s b)
+            (prefix! c b 1)
+            (terminate! s b (view/term f b) self))
+          (cfg/finish! s)
+          (when (>= self 0) (w/end! buf) (w/byte! buf 0))))
       (body/finish! c))))
 
 (defn write [(m (ptr Module))] (-> (Result (slice u8) String))
@@ -203,7 +252,7 @@
       (for [i (range (.imports p) (len (.function-ids p)))]
         (when (!= (.error p) "") (break))
         (ScratchArena::recycle! work)
-        (function! p (scratch/allocator work) (mod/symbol m (get (.function-ids p) i))))
+        (function! p (scratch/allocator work) (get (.function-ids p) i)))
       (for [helper (.helpers p)]
         (ScratchArena::recycle! work)
         (let [tmp (scratch/allocator work) c (body/setup tmp p (mod/new-symbol tmp (.name helper)))]

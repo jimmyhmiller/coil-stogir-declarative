@@ -5,9 +5,41 @@ import { readFileSync } from "node:fs";
 
 const word = x => BigInt.asIntN(64, x);
 const compare = [(a, b) => a < b, (a, b) => a <= b, (a, b) => a > b, (a, b) => a >= b];
-for (const path of process.argv.slice(2)) {
+const [level, direct, linked, llvm] = process.argv.slice(2);
+for (const path of [direct, linked, llvm]) {
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path));
     let rows = 0;
+    const view = new DataView(e.memory.buffer);
+    const offset = Number(e.last_seen.value);
+    for (let k = 0; k < 12; k++) {
+        const narrow = x => k === 4 || k === 9 ? BigInt.asIntN(8, x) : word(x);
+        const result = x => k === 11 ? BigInt.asIntN(8, x) : word(x);
+        for (let count = 0n; count <= 79n; count++) {
+            const start = word(125n + count * 782573125986593211n);
+            const second = word(-79n - count * 81298722284777n);
+            let a = narrow(start), b = second, seen = -1n;
+            view.setBigInt64(offset, seen, true);
+            const stack = [];
+            for (let n = count; n; n--) {
+                if (k === 9) seen = a;
+                stack.push([a ^ n, a]);
+                [a, b] = [narrow(b + 17n), a];
+            }
+            let r = result(a);
+            while (stack.length) {
+                const [x, before] = stack.pop();
+                if (k === 10) seen = before;
+                r = result([x + r, r * x, x & r, r | x, r ^ x, r - x,
+                            r - 29n, x - r, r + r, x + r, x + r, x + r][k]);
+            }
+            const value = e["reduce_" + k](count, k === 4 || k === 9 ? Number(narrow(start)) : start, second);
+            assert.equal(BigInt(value), r, path + " reduction " + k + " at depth " + count);
+            assert.equal(view.getBigInt64(offset, true), seen, path + " effect order " + k);
+        }
+    }
+    if (Number(level) >= 2 && path !== llvm) {
+        assert.equal(e.reduce_6(1000000n, 42n, 7n), 42n + 500000n * 17n - 29000000n);
+    }
     for (let k = 0; k < 64; k++) {
         const less = compare[k & 3];
         const test = (x, n) => (k & 8 ? less(n, x) : less(x, n)) !== Boolean(k & 16);
