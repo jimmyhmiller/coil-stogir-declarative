@@ -28,7 +28,8 @@
 (import "native.cir-ops" :as cop)
 (import "native-backend.native-words" :as native-words)
 (import "native.asm" :as asm)
-(import "native.buf" :as buf)
+(import "native.buf" :as buf :use [Buf])
+(import "native.cfi" :as cfi)
 (import "native-backend.rt.graph" :as graph)
 (import "native-backend.rt.said" :as said)
 (import "native-backend.rt.clock" :as clock)
@@ -41,6 +42,7 @@
 ; The compile straight from CIR: all of -O0 and -O1.
 (target/machine-pick (import "native-backend.a64-direct.unit" :as dst) (import "native-backend.x64-direct.unit" :as dst))
 (target/machine-pick (import "native-backend.a64-direct.plans" :as dplans) (import "native-backend.x64-direct.plans" :as dplans))
+(target/machine-pick (import "native-backend.a64-direct.walk" :as dwalk) (import "native-backend.x64-direct.walk" :as dwalk))
 (target/machine-pick (import "native-backend.a64-direct.regs" :as dregs) (import "native-backend.x64-direct.regs" :as dregs))
 (target/machine-pick (import "native-backend.a64.abi" :as abi) (import "native-backend.x64.abi" :as abi))
 ; The kind of object file that says how symbols are named and who may define them.
@@ -65,6 +67,40 @@
 (const STACK-REGISTER abi/STACK)
 (const FRAME-REGISTER abi/FRAME)
 (const RETURN-BYTES (* 8 abi/RETURN-SLOTS))
+
+;;; For a debugger, how to find the caller of each function and what it had in the registers
+;;; the function saves (native/cfi.pass): what .debug_frame says once; what it says of one of
+;;; the `rows` of a function's frame, which are kept if the assembler was asked for
+;;; `unwind-tables`; and all of a function's, each from its place in the code on. Whoever
+;;; writes the object puts the function's place and size before them.
+(defn frames-shared! [(b (mut Buf))] (-> void)
+  (cfi/shared! (mut b) (dwarf-register STACK-REGISTER) DWARF-RETURN RETURN-BYTES))
+(defn frame-row! [(b (mut Buf)) (which i64) (distance i64)] (-> void)
+  (cond (< which -2) (panic "where the exceptions of a call go is nothing of its frame")
+        (= which -1) (cfi/remember! (mut b))
+        (= which -2) (cfi/recall! (mut b))
+        (= which STACK-REGISTER) (cfi/found-from! (mut b) (dwarf-register which) (+ distance RETURN-BYTES))
+        (> distance 0) (cfi/found-from! (mut b) (dwarf-register which) distance)
+        (= distance 0) (cfi/as-it-was! (mut b) (dwarf-register which))
+        :else (cfi/saved! (mut b) (dwarf-register which) (- 0 distance))))
+(defn frame-told! [(b (mut Buf)) (rows (ArrayList i64))] (-> void)
+  (let [(mut last) 0]
+    (for [i (range 0 (/ (len rows) 3))]
+      (let [which (get rows (+ (* 3 i) 1))]
+        (when (>= which -2)
+          (cfi/onward! (mut b) (- (get rows (* 3 i)) last))
+          (set! last (get rows (* 3 i)))
+          (frame-row! (mut b) which (get rows (+ (* 3 i) 2))))))))
+
+;;; The same of a function placed at `base`, for what is assembled again and may move apart:
+;;; `at` has for each change its place and where in `b` what is said of it ends.
+(defn frame-changes! [(b (mut Buf)) (at (mut (ArrayList i64))) (base u64) (rows (ArrayList i64))] (-> void)
+  (for [i (range 0 (/ (len rows) 3))]
+    (let [which (get rows (+ (* 3 i) 1))]
+      (when (>= which -2)
+        (frame-row! (mut b) which (get rows (+ (* 3 i) 2)))
+        (push! (mut at) (+ (cast i64 base) (get rows (* 3 i))))
+        (push! (mut at) (.len b))))))
 
 (defn fail [(f (ptr cir/Func)) (what String)] (-> never)
   (panic "native backend: {}: {}" (.name f) what))
@@ -112,11 +148,12 @@
 ;;; loop's first instruction in optimized code starts at a multiple of (0 for
 ;;; none), from the start of its function (settings-aligning-loops); and
 ;;; `nothing-at-zero`, that no object is at address 0, and what would read or
-;;; write one there never comes to run (module-nothing-at-zero!).
+;;; write one there never comes to run (module-nothing-at-zero!); and `light`, the
+;;; light plan in place of the default one (module-light!, work-light!).
 (defstruct Settings
   [(policy (ptr app/Plan)) (check bool) (show (ptr i8)) (only i64) (trial i64) (off i64) (off-at i64) (off-for String)
    (small i64) (small-in String) (small-of String) (growth i64) (threads i64) (once i64) (hinted i64) (few i64) (spread i64) (round i64)
-   (calls bool) (plan i64) (times bool) (totals (slice i64)) (near i64) (literals (ptr graph/Literals)) (align-loops i64) (nothing-at-zero bool)])
+   (calls bool) (light bool) (times bool) (totals (slice i64)) (near i64) (literals (ptr graph/Literals)) (align-loops i64) (nothing-at-zero bool)])
 
 (extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
 
@@ -187,7 +224,7 @@
             :threads (tuned c"DECLARATIVE_THREADS" 0)
             :once (tuned c"DECLARATIVE_ONCE" ONCE-SIZE)
             :calls (!= (primitive/cast u64 (getenv c"DECLARATIVE_CALLS")) 0)
-            :plan (tuned c"DECLARATIVE_PLAN" 0)
+            :light false
             :times (!= (primitive/cast u64 (getenv c"DECLARATIVE_TIMES")) 0)
             :totals (zeroed (slice i64))
             :near (tuned c"DECLARATIVE_NEAR" 0)
@@ -441,6 +478,14 @@
   (set! (.small (.settings m)) (tuned c"DECLARATIVE_SMALL" small))
   (set! (.once (.settings m)) (tuned c"DECLARATIVE_ONCE" once))
   (set! (.few (.settings m)) (tuned c"DECLARATIVE_FEW" 0)))
+
+;;; From -O2, the light plan (backend/plans.pipeline) in place of the default one, for a
+;;; compile that costs about twice what -O0 does: of a module's functions, or of those `work`
+;;; compiles one at a time. To be said before the functions are compiled.
+(defn module-light! [(m (ptr Module))] (-> void)
+  (set! (.light (.settings m)) true))
+(defn work-light! [(w (ptr Work))] (-> void)
+  (set! (.light (.settings w)) true))
 
 ;;; What a function called from few places may come to where the call is in a loop, if that
 ;;; is more; the copies of it, were every call of it one, coming to no more than `spread`.
@@ -2372,19 +2417,19 @@
 (defn spent! [(s (mut Adapter)) (which i64) (started i64)] (-> void)
   (atomic/add (primitive/index (data (.totals (.settings s))) which) (- (clock/now) started)))
 
-;;; One of the two halves of the default plan: simplifying a function as it
-;;; will be put in place of calls, and what makes code of one.
+;;; One of the two halves of the default plan, or of the light one: simplifying a
+;;; function as it will be put in place of calls, and what makes code of one. The
+;;; light plan's steps are traced, and not added up.
 (defn run-plan! [(s (mut Adapter)) (cx (ptr st/State)) (early bool)] (-> void)
   (in/find-alone! (mut (.g cx)) (.a s))
   (cond
     (and (trace/on?) (not (timed? (mut s))))
       (let [(mut steps) (ArrayList::new [i64] (.a s))]
-        (if early (plans/early-timed cx (mut steps)) (plans/late-timed cx (mut steps))))
-    (!= (.plan (.settings s)) 0)
-      (let [plan (.plan (.settings s)) e (/ plan 10) l (% plan 10)]
-        (if early
-            (cond (= e 1) (plans/early1 cx) (= e 2) (plans/early2 cx) :else (plans/early cx))
-            (cond (= l 1) (plans/late1 cx) (= l 2) (plans/late2 cx) (= l 3) (plans/late3 cx) :else (plans/late cx))))
+        (cond (and early (.light (.settings s))) (plans/early-light-timed cx (mut steps))
+              early (plans/early-timed cx (mut steps))
+              (.light (.settings s)) (plans/late-light-timed cx (mut steps))
+              :else (plans/late-timed cx (mut steps))))
+    (.light (.settings s)) (if early (plans/early-light cx) (plans/late-light cx))
     (not (timed? (mut s))) (if early (plans/early cx) (plans/late cx))
     :else
       (let [totals (.totals (.settings s))
@@ -3559,12 +3604,12 @@
 ;;; The code the compile straight from CIR left in `cx`, into `out`. It puts no table in the code.
 (defn direct-output! [(s (mut Adapter)) (cx (ptr dst/State)) (out (ptr Compiled)) (debug bool)] (-> void)
   (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx) (.unwind cx) (ArrayList::new [i64] (.a s)))
-  ; Each frame object is so far below the frame register; one nothing
-  ; reads is nowhere.
+  ; Each frame object is so far below the frame register, or is a variable
+  ; that has a register instead; one nothing reads is nowhere.
   (when debug
     (clear! (mut (.objects out)))
     (for [v (.allocas (.f s))]
-      (push! (mut (.objects out)) (- 0 (dregs/object-distance cx (cast i32 (+ (cast i64 v) 1))))))
+      (push! (mut (.objects out)) (dwalk/object-place cx (cast i32 (+ (cast i64 v) 1)))))
     ; Each change of where a followed value is, from the row of code it holds
     ; from (one past the last row: from the end of the code).
     (for [i (range 0 (len (.loc-row cx)))]
@@ -3643,14 +3688,17 @@
 ;;; place in the assembler's text and the place in the source the code there
 ;;; came from; `marks`, pairs of a CIR value and where in the function's code
 ;;; the code for it starts; `objects`, for each frame object in CIR's order
-;;; how far from the frame register it is (below is negative; 0 if unused);
+;;; how far from the frame register it is (below is negative; 0 if unused),
+;;; or, for a variable kept in a register for the whole of the function (only
+;;; below -O2), 1 << 56 | the register;
 ;;; and `locs`, for the CIR values `track` names, triples of which (its place
 ;;; in `track`), where in the assembler's text, and where it is from there on:
 ;;; 1 << 56 | a register, 2 << 56 | how far from the frame register (32 bits),
-;;; or 0, nowhere. Above -O1 no value is followed.
+;;; or 0, nowhere. Above -O1 no value is followed. `frame` and `frame-at` are
+;;; what it is told of the function's frame (frame-changes!), if anything.
 (defn compile-debug! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32)
                       (rows (mut (ArrayList u64))) (marks (mut (ArrayList u64))) (objects (mut (ArrayList i64)))
-                      (track (ArrayList u32)) (locs (mut (ArrayList u64)))
+                      (track (ArrayList u32)) (locs (mut (ArrayList u64))) (frame (mut Buf)) (frame-at (mut (ArrayList i64)))
                       (work (ptr Work))]
   (-> void)
   (clear! (mut (.track work)))
@@ -3665,6 +3713,7 @@
       (push! (mut marks) (get (.marks out) (* i 2)))
       (push! (mut marks) (+ base (get (.marks out) (+ (* i 2) 1)))))
     (for [o (.objects out)] (push! (mut objects) o))
+    (frame-changes! (mut frame) (mut frame-at) base (.unwind out))
     (for [i (range 0 (/ (len (.locs out)) 3))]
       (push! (mut locs) (get (.locs out) (* i 3)))
       (push! (mut locs) (+ base (get (.locs out) (+ (* i 3) 1))))
@@ -4106,7 +4155,7 @@
 ;;; are added to as `compile-debug!` does. What was put in place of a call has
 ;;; the place of that call in the function itself.
 (defn place-debug! [(m (ptr Module)) (ta (ptr asm/Asm)) (symbol u32)
-                    (rows (mut (ArrayList u64))) (objects (mut (ArrayList i64)))] (-> void)
+                    (rows (mut (ArrayList u64))) (objects (mut (ArrayList i64))) (frame (mut Buf)) (frame-at (mut (ArrayList i64)))] (-> void)
   (let [c (elem (mut (.compiled m)) (cast i64 symbol))]
     (place-code! ta symbol c)
     (let [base (cast u64 (.off (asm/sym-at ta symbol)))]
@@ -4116,5 +4165,6 @@
             (set! place (get (.inlined c) (+ (* 2 (cast i64 (^ place INLINED))) 1))))
           (push! (mut rows) (+ base (get (.rows c) (* i 2))))
           (push! (mut rows) place)))
+      (frame-changes! (mut frame) (mut frame-at) base (.unwind c))
       (for [o (.objects c)] (push! (mut objects) o)))
     (compiled-free! c)))
