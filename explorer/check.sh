@@ -115,6 +115,14 @@ of = json.load(sys.stdin)["instructions"]
 if not any("mul" in i["instruction"] or "madd" in i["instruction"] or "mla" in i["instruction"] for i in of): sys.exit("no product is from line 1")
 if not any(i["inlined at"] == "a.c:2" for i in of): sys.exit("nothing of line 1 says it was inlined at line 2")
 ' || wrong "lines and instructions are not tied"
+# So is each product by itself, those of the loop that does several rounds at once too.
+"$e" code "$work/a.c.trace" total --json | python3 -c '
+import json, sys
+products = [i for i in json.load(sys.stdin)["instructions"] if "mul" in i["instruction"]]
+if not products: sys.exit("total has no product by itself")
+for i in products:
+    if i["line"] != "a.c:1": sys.exit("%s is said to be from %s" % (i["instruction"], i["line"] or "no line"))
+' || wrong "a product is from another line"
 
 # Two traces that are not of the same program: what is other is said, and only that.
 sed 's/, 12)/, 13)/; s/return 9/return total(\&c, 1) + 9/' "$work/a.c" > "$work/a2.c"
