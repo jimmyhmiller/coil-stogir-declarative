@@ -86,6 +86,10 @@ its objects and its guesses stay its own.
 
 [`tests/maps.coil`](../tests/maps.coil) runs random programs with a collector that moves
 every object at every such call, at both levels, against the interpreter.
+`stogir-lox` (a project of its own, beside this one) is a whole language on this: Lox, its interpreter
+taken out, with both tiers, functions put in place of calls, and clox's own collector, which finds what
+frames hold by the maps. Its `src/jit.coil` is the place to begin for a language of one's own.
+
 [`tests/dynamic.coil`](../tests/dynamic.coil) is a small dynamic language in about a
 thousand lines: objects that get fields as it runs, integers that become floats,
 functions replaced while they run, inline caches, functions put in place of calls, and
