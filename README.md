@@ -178,6 +178,8 @@ LLVM verification and Wasm execution. CI runs both `--clients` and
 `--outputs`. [Output validation](OUTPUTS.md#validation) lists the tools
 and cross-target checks.
 
+The [explorer](explorer/) shows what the backend did to a program: each pass, each rule that fired, the graph after every step and the code, in a Mac window or as text and JSON.
+
 Coil runs the same tests on the commit it pins with `scripts/tests/native-backend.py`. The other tools in [`tools/`](tools/) run from a Coil checkout.
 
 ## License and credits

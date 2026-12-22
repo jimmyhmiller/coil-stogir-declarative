@@ -1,0 +1,492 @@
+;;; What a compile did, written down as it is done: for `explorer/`, and for
+;;; anything else that reads lines of JSON (explorer/TRACE.md has the format).
+;;;
+;;;   DECLARATIVE_TRACE=FILE      where to write it, after what FILE has
+;;;   DECLARATIVE_TRACE_OF=f,g    of these functions only
+;;;   DECLARATIVE_TRACE_FACTS=0   without what the passes keep in their columns
+;;;
+;;; Nothing here knows a pass, a rule or a node by name, and none of them knows of
+;;; this. What the languages make of their files says what there is: a plan tells
+;;; of each step it did, a rewrite of each rule that fired, a unit what its columns
+;;; hold. The graph and the columns are compared with what they were after the
+;;; step before, and what is new in them is written.
+;;;
+;;; One thread compiles while a trace is asked for, so there is one of everything.
+(module native-backend.rt.trace)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.libc" :as libc)
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str :use [StringBuilder format!])
+(import "coil.var" :use [var-static])
+(import "native-backend.rt.clock" :as clock)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.rt.lists" :as lists)
+
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+
+(const VERSION 1)
+
+;;; A file of the program compiled; `text` and where each of its lines starts are there if the
+;;; front end gave them. And a place in one.
+(defstruct Program [(path String) (text String) (starts (ArrayList i64)) (told bool)])
+(defstruct Position [(program i64) (line i64) (column i64) (told bool)])
+
+;;; `last` is, for each column and each key of it, what it held when it was last
+;;; looked at (a list: a number made from what is in it); `nodes` the same of the
+;;; graph's nodes. `described` is the unit last described.
+(defstruct Tracer
+  [(file i64) (facts bool) (only String) (started i64) (out StringBuilder)
+   (nodes (ArrayList u64)) (last (ArrayList (ArrayList i64))) (described String)
+   ; the column in hand: its number, and whether anything in it was new
+   (column i64) (any bool)
+   ; the program's files, and each place in them by the front end's number
+   (programs (ArrayList Program)) (known (HashMap u64 Position))])
+
+;;; 0 until it is known whether a trace is asked for; then 1 if not, 2 if it is.
+(def asking (var-static i64 0))
+;;; Whether what is being compiled now is to be told of.
+(def telling (var-static bool false))
+(def tracer (var-static (ptr Tracer) (primitive/cast (ptr Tracer) 0)))
+
+(defn on? :inline (Always) [] (-> bool) (get telling))
+(defn t [] (-> (ptr Tracer)) (get tracer))
+
+(defn given? [(p (ptr i8))] (-> bool) (and (!= (primitive/cast u64 p) 0) (!= (primitive/cast i64 (load p)) 0)))
+
+;;; Whether a trace was asked for. The first to ask opens its file.
+(defn asked? [] (-> bool)
+  (when (= (get asking) 0)
+    (let [path (getenv c"DECLARATIVE_TRACE")]
+      (if (not (given? path))
+          (set asking 1)
+          (do (begin! (str/from-cstr path)) (set asking 2)))))
+  (= (get asking) 2))
+
+(defn begin! [(path String)] (-> void)
+  (let [heap (malloc-allocator)
+        facts (getenv c"DECLARATIVE_TRACE_FACTS")
+        only (getenv c"DECLARATIVE_TRACE_OF")
+        file (match (fs/open-file heap path (| fs/O_WRONLY fs/O_CREAT fs/O_APPEND) 0o644)
+               (Ok [f] (cast i64 (.fd f)))
+               (Err [_] (panic "native backend: DECLARATIVE_TRACE names a file that cannot be written: {}" path)))
+        x (alloc/box! heap Tracer (Tracer :file file
+             :facts (not (and (given? facts) (= (str/from-cstr facts) "0")))
+             :only (if (given? only) (str/from-cstr only) "")
+             :started (clock/now) :out (StringBuilder::new heap)
+             :nodes (ArrayList::new [u64] heap) :last (ArrayList::new [(ArrayList i64)] heap)
+             :described "" :column 0 :any false
+             :programs (ArrayList::new [Program] heap) :known (HashMap::new [u64 Position] heap)))]
+    (set tracer x)
+    ; Another compiler may have written before: what this one numbers, it numbers anew.
+    (event! "run")
+    (end!)))
+
+;; ------------------------------------------------------------------ writing
+
+(defn write-out! [] (-> void)
+  (let [x (t)
+        text (as-str (.out x))
+        bytes (cast (slice u8) text)
+        (mut at) 0]
+    (while (< at (len text))
+      (let [n (libc/write (primitive/cast i32 (.file x))
+                          (primitive/index (primitive/cast (ptr i8) (data bytes)) at)
+                          (- (len text) at))]
+        (when (<= n 0) (panic "native backend: the trace cannot be written"))
+        (set! at (+ at n))))
+    (clear! (mut (.out x)))))
+
+(defn put! [(s String)] (-> void) (push-str! (mut (.out (t))) s))
+(defn int! [(n i64)] (-> void) (format! (mut (.out (t))) "{}" n))
+
+;;; The end of a line. What is complete is written now and then, and when a function ends.
+(defn end! [] (-> void)
+  (put! "}\n")
+  (when (> (len (as-str (.out (t)))) 1000000) (write-out!)))
+
+(defn quoted! [(s String)] (-> void)
+  (put! "\"")
+  (for [c (cast (slice u8) s)]
+    (cond (or (= c #\") (= c #\\)) (do (put! "\\") (push! (mut (.out (t))) c))
+          (= c #\newline) (put! "\\n")
+          (< c 32) (format! (mut (.out (t))) "\\u{:04x}" (cast i64 c))
+          :else (push! (mut (.out (t))) c)))
+  (put! "\""))
+
+(defn event! [(kind String)] (-> void) (put! "{\"e\":") (quoted! kind))
+(defn key! [(name String)] (-> void) (put! ",") (quoted! name) (put! ":"))
+(defn text! [(name String) (s String)] (-> void) (key! name) (quoted! s))
+(defn number! [(name String) (n i64)] (-> void) (key! name) (int! n))
+(defn flag! [(name String) (b bool)] (-> void) (key! name) (put! (if b "true" "false")))
+
+(defn words! [(name String) (xs (slice String))] (-> void)
+  (key! name)
+  (put! "[")
+  (for [i (range 0 (len xs))]
+    (when (> i 0) (put! ","))
+    (quoted! (get xs i)))
+  (put! "]"))
+
+(defn numbers! [(name String) (xs (slice i64))] (-> void)
+  (key! name)
+  (put! "[")
+  (for [i (range 0 (len xs))]
+    (when (> i 0) (put! ","))
+    (int! (get xs i)))
+  (put! "]"))
+
+;; ------------------------------------------------------------------ what is compiled
+
+(defn wanted? [(name String)] (-> bool)
+  (let [only (.only (t))
+        (mut found) (= only "")]
+    (for [one (split only ",")] (when (= one name) (set! found true)))
+    found))
+
+;;; Function `name` is begun, or gone on with (`part`). What was known of the graph
+;;; and the columns is of another.
+(defn function! [(name String) (symbol i64) (part String)] (-> void)
+  (when (asked?)
+    (set telling (wanted? name))
+    (when (on?)
+      (forget!)
+      (event! "function")
+      (number! "v" VERSION)
+      (text! "name" name)
+      (number! "symbol" symbol)
+      (text! "part" part)
+      (number! "at" (- (clock/now) (.started (t))))
+      (end!))))
+
+;;; The function as it came: what the graph is made from. `values` is of each line the number
+;;; of its value, from 1, or 0.
+(defn source! [(text String) (values (ArrayList i64))] (-> void)
+  (event! "source")
+  (text! "text" text)
+  (numbers! "values" (slice values))
+  (end!))
+
+(defn done! [] (-> void)
+  (when (on?)
+    (event! "done")
+    (number! "at" (- (clock/now) (.started (t))))
+    (end!)
+    (write-out!)
+    (set telling false)))
+
+;;; The time, for what is timed only for a trace.
+(defn now [] (-> i64) (if (asked?) (clock/now) 0))
+
+(defn forget! [] (-> void)
+  (clear! (mut (.nodes (t))))
+  (for [i (range 0 (len (.last (t))))] (lists/empty! (mut (elem (mut (.last (t))) i)))))
+
+;;; What the numbers of a unit's trace stand for. Once for each unit.
+(defn describe? [(unit String)] (-> bool)
+  (if (= (.described (t)) unit) false
+      (do (set! (.described (t)) unit) true)))
+
+;; ------------------------------------------------------------------ the program's own text
+
+;;; A front end that gives values places in its source (numbers of its own, which the backend
+;;; only hands on) says here what each means, if `asked?`. It need not be compiling for a
+;;; debugger. Only what a function told of has in it is written.
+
+;;; Place `token` is column `column` of line `line` of `path`, both from 1; 0 is unknown.
+(defn position! [(token u64) (path String) (line i64) (column i64)] (-> void)
+  (let [x (t)]
+    (match (get (.known x) token)
+      (Some [_] (do))
+      (None [] (do (insert! (mut (.known x)) token (Position :program (program-named! path) :line line :column column :told false)) (do))))))
+
+;;; The same by how many bytes into `text`, which is all of `path`, it is. For what is in no
+;;; file, or not as the file has it: the text is written too.
+(defn position-in! [(token u64) (path String) (text String) (offset i64)] (-> void)
+  (let [x (t)]
+    (match (get (.known x) token)
+      (Some [_] (do))
+      (None []
+        (let [heap (malloc-allocator) k (program-named! path) p (elem (mut (.programs x)) k)]
+          (when (= (len (.starts p)) 0)
+            (set! (.text p) (str/format heap "{}" text))
+            (push! (mut (.starts p)) 0)
+            (for [i (range 0 (len text))] (when (= (byte-at text i) #\newline) (push! (mut (.starts p)) (+ i 1)))))
+          (let [(mut low) 0 (mut high) (- (len (.starts p)) 1)]
+            (while (< low high)
+              (let [middle (/ (+ low high 1) 2)]
+                (if (<= (get (.starts p) middle) offset) (set! low middle) (set! high (- middle 1)))))
+            (insert! (mut (.known x)) token
+                     (Position :program k :line (+ low 1) :column (+ (- offset (get (.starts p) low)) 1) :told false))
+            (do)))))))
+
+(defn program-named! [(path String)] (-> i64)
+  (let [x (t) (mut found) -1 heap (malloc-allocator)]
+    (for [i (range 0 (len (.programs x)))] (when (= (.path (elem (mut (.programs x)) i)) path) (set! found i)))
+    (when (< found 0)
+      (set! found (len (.programs x)))
+      (push! (mut (.programs x)) (Program :path (str/format heap "{}" path) :text "" :starts (ArrayList::new [i64] heap) :told false)))
+    found))
+
+(defn program-name [(k i64)] (-> String) (.path (elem (mut (.programs (t))) k)))
+
+;;; What the origins of a graph's nodes are, from 1: the front end's number for the place, and
+;;; the origin of the call it was put in place of, or 0.
+(defn places! [(tokens (ArrayList i64)) (parents (ArrayList i64))] (-> void)
+  (let [x (t)]
+    (for [token tokens]
+      (when-let [(Some [p]) (get (.known x) (primitive/cast u64 token))]
+        (unless (.told p)
+          (let [program (elem (mut (.programs x)) (.program p))]
+            (unless (or (.told program) (= (len (.starts program)) 0))
+              (set! (.told program) true)
+              (event! "program")
+              (text! "path" (.path program))
+              (text! "text" (.text program))
+              (end!))
+            (event! "position")
+            (number! "token" token)
+            (text! "path" (.path program))
+            (number! "line" (.line p))
+            (number! "column" (.column p))
+            (end!)
+            (insert! (mut (.known x)) (primitive/cast u64 token)
+                     (Position :program (.program p) :line (.line p) :column (.column p) :told true))
+            (do)))))
+    (event! "places")
+    (numbers! "token" (slice tokens))
+    (numbers! "parent" (slice parents))
+    (end!)))
+
+;; ------------------------------------------------------------------ steps
+
+;;; A plan is begun: its steps, as `lang/pipeline.coil` writes them.
+(defn plan! [(name String) (steps (slice String)) (shape String)] (-> void)
+  (event! "plan")
+  (text! "name" name)
+  (words! "steps" steps)
+  (text! "shape" shape)
+  (end!))
+
+;;; Step `slot` of the plan in hand was done, in the time since `started`.
+(defn step! [(slot i64) (name String) (started i64) (ended i64)] (-> void)
+  (event! "step")
+  (text! "name" name)
+  (number! "slot" slot)
+  (number! "at" (- started (.started (t))))
+  (number! "ns" (- ended started))
+  (end!))
+
+(defn note! [(text String)] (-> void)
+  (event! "note")
+  (text! "text" text)
+  (end!))
+
+;;; Node `n` became `to`, by a rule of rewrite `where` or by what every rewrite does.
+(defn rule! [(g graph/Graph) (where String) (kind String) (name String) (n i32) (to i32)] (-> void)
+  (event! "rule")
+  (text! "in" where)
+  (text! "kind" kind)
+  (text! "name" name)
+  (number! "node" (cast i64 n))
+  (number! "to" (cast i64 to))
+  ; (what takes a branch out may be done with it before it says so)
+  (unless (graph/dead? g n) (key! "was") (node-of! g n))
+  (when (> to 0) (key! "is") (node-of! g to))
+  (end!))
+
+;; ------------------------------------------------------------------ the graph
+
+;;; [number, operation, type, payload, origin, [inputs]], and for one with parameters
+;;; [them], [[the arguments of each way in]]. The payload is text: it has 64 bits.
+(defn node-of! [(g graph/Graph) (n i32)] (-> void)
+  (format! (mut (.out (t))) "[{},{},{},\"{:x}\",{},[" (cast i64 n) (cast i64 (graph/op g n)) (cast i64 (graph/ty g n))
+           (graph/payload g n) (graph/origin g n))
+  (for [i (range 0 (graph/arity g n))]
+    (when (> i 0) (put! ","))
+    (int! (cast i64 (graph/input g n i))))
+  (put! "]")
+  (let [width (graph/block-param-count g n)]
+    (when (> width 0)
+      (put! ",[")
+      (for [k (range 0 width)]
+        (when (> k 0) (put! ","))
+        (int! (cast i64 (graph/block-param g n k))))
+      (put! "],[")
+      (for [way (range 0 (graph/arity g n))]
+        (put! (if (> way 0) ",[" "["))
+        (for [k (range 0 width)]
+          (when (> k 0) (put! ","))
+          (int! (cast i64 (graph/edge-arg g n way k))))
+        (put! "]"))
+      (put! "]")))
+  (put! "]"))
+
+(defn mix [(h u64) (v i64)] (-> u64)
+  (let [x (primitive/imul (^ h (primitive/cast u64 v)) (: 0x9E3779B97F4A7C15 u64))]
+    (^ x (>> x 29))))
+
+;;; A number made from all that is written of a node; never 0, which is no node.
+(defn sum-of [(g graph/Graph) (n i32)] (-> u64)
+  (let [(mut h) (: 0x51ED270B u64)
+        width (graph/block-param-count g n)]
+    (set! h (mix h (cast i64 (graph/op g n))))
+    (set! h (mix h (cast i64 (graph/ty g n))))
+    (set! h (mix h (primitive/cast i64 (graph/payload g n))))
+    (set! h (mix h (graph/origin g n)))
+    (for [i (range 0 (graph/arity g n))]
+      (set! h (mix h (cast i64 (graph/input g n i))))
+      (for [k (range 0 width)] (set! h (mix h (cast i64 (graph/edge-arg g n i k))))))
+    (for [k (range 0 width)] (set! h (mix h (cast i64 (graph/block-param g n k)))))
+    (| h (: 1 u64))))
+
+;;; The nodes that are new or not as they were, and those that are gone. Nothing is
+;;; written of a graph that is as it was.
+(defn graph! [(g graph/Graph)] (-> void)
+  (let [x (t)
+        size (graph/size g)
+        (mut some) false
+        (mut gone) false]
+    (when (< (len (.nodes x)) size) (extend-zeroed! (mut (.nodes x)) (- size (len (.nodes x)))))
+    (for [i (range 1 size)]
+      (let [n (cast i32 i)
+            now (if (graph/dead? g n) (: 0 u64) (sum-of g n))]
+        (when (!= now (get (.nodes x) i))
+          (if (= now 0) (set! gone true)
+              (do (if some (put! ",") (do (event! "graph") (number! "size" size) (key! "nodes") (put! "[") (set! some true)))
+                  (node-of! g n)
+                  (set! (mut (.nodes x)) i now))))))
+    (when some (put! "]"))
+    (when gone
+      (unless some (event! "graph") (number! "size" size))
+      (key! "gone")
+      (put! "[")
+      (let [(mut first) true]
+        (for [i (range 1 (len (.nodes x)))]
+          (when (and (!= (get (.nodes x) i) 0) (or (>= i size) (graph/dead? g (cast i32 i))))
+            (unless first (put! ","))
+            (set! first false)
+            (int! i)
+            (set! (mut (.nodes x)) i (: 0 u64)))))
+      (put! "]"))
+    (when (or some gone) (end!))))
+
+;;; The nodes from `first` up to `end` came with a copy of function `of`, in place of `call`.
+(defn spliced! [(call i64) (of String) (first i64) (end i64)] (-> void)
+  (event! "spliced")
+  (number! "node" call)
+  (text! "of" of)
+  (number! "first" first)
+  (number! "end" end)
+  (end!))
+
+;;; The nodes got other numbers: `to` has, by the old one, the new, or 0.
+(defn renumbered! [(why String) (to (ArrayList i32))] (-> void)
+  (when (on?)
+    (event! "renumbered")
+    (text! "why" why)
+    (key! "to")
+    (put! "[")
+    (for [i (range 0 (len to))]
+      (when (> i 0) (put! ","))
+      (int! (cast i64 (get to i))))
+    (put! "]")
+    (end!)))
+
+;; ------------------------------------------------------------------ the columns
+
+(defn facts? [] (-> bool) (.facts (t)))
+
+;;; Column `c`, which has `n` keys now. One with fewer than it had was begun again.
+(defn open! [(c i64) (n i64)] (-> void)
+  (let [x (t)]
+    (while (<= (len (.last x)) c) (push! (mut (.last x)) (ArrayList::new [i64] (malloc-allocator))))
+    (let [last (elem (mut (.last x)) c)]
+      (when (< n (len (load last)))
+        (event! "forgot")
+        (number! "column" c)
+        (end!)
+        (lists/empty! (mut last)))
+      (extend-zeroed! (mut last) (- n (len (load last)))))
+    (set! (.column x) c)
+    (set! (.any x) false)))
+
+;;; Whether `key` holds something new, as `sum` tells; its number is then written.
+(defn new? [(key i64) (sum i64)] (-> bool)
+  (let [x (t)
+        last (elem (mut (.last x)) (.column x))]
+    (if (= (get (load last) key) sum) false
+        (do (set! (mut last) key sum)
+            (if (.any x) (put! ",")
+                (do (event! "column") (number! "column" (.column x)) (key! "is") (put! "[") (set! (.any x) true)))
+            (int! key)
+            (put! ",")
+            true))))
+
+(defn holds! [(key i64) (v i64)] (-> void) (when (new? key v) (int! v)))
+
+;;; The list `key` has in `l`.
+(defn list! [(l lists/Lists) (key i64)] (-> void)
+  (let [(mut sum) (: 0 u64)
+        (mut i) (lists/first l (cast i32 key))]
+    (while (>= i 0)
+      (set! sum (mix (+ sum 1) (cast i64 (lists/at l i))))
+      (set! i (lists/after l i)))
+    (when (new? key (primitive/cast i64 sum))
+      (put! "[")
+      (set! i (lists/first l (cast i32 key)))
+      (let [(mut first) true]
+        (while (>= i 0)
+          (unless first (put! ","))
+          (set! first false)
+          (int! (cast i64 (lists/at l i)))
+          (set! i (lists/after l i))))
+      (put! "]"))))
+
+;;; A list that is the unit's own, element by element: `state!`, then `item!` for each
+;;; twice over: once to see whether it is as it was, and if not, once to write it.
+(defstruct Items [(sum u64) (writing bool) (first bool)])
+(defn items-new [] (-> Items) (Items :sum (: 0 u64) :writing false :first true))
+(defn item! [(s (mut Items)) (v i64)] (-> void)
+  (if (.writing s)
+      (do (unless (.first s) (put! ",")) (set! (.first s) false) (int! v))
+      (set! (.sum s) (mix (+ (.sum s) 1) v))))
+(defn write-items? [(s (mut Items))] (-> bool)
+  (when (new? 0 (primitive/cast i64 (.sum s)))
+    (put! "[")
+    (set! (.writing s) true))
+  (.writing s))
+(defn items-done! [(s (mut Items))] (-> void) (when (.writing s) (put! "]")))
+
+(defn shut! [] (-> void) (when (.any (t)) (put! "]") (end!)))
+
+;; ------------------------------------------------------------------ calls and code
+
+(defn call! [(call i64) (callee String) (size i64) (price i64) (limit i64) (why String)] (-> void)
+  (when (on?)
+    (event! "call")
+    (number! "node" call)
+    (text! "of" callee)
+    (number! "size" size)
+    (number! "price" price)
+    (number! "limit" limit)
+    (flag! "inlined" (= why ""))
+    (text! "why" why)
+    (end!)))
+
+;;; `at` and `from`: where the code of each origin starts, and that origin. `data`: where what is
+;;; in the code and is no instruction, a table or constants, begins and ends, one after another.
+(defn code! [(code (ArrayList u8)) (at (ArrayList i64)) (from (ArrayList i64)) (data (ArrayList i64))] (-> void)
+  (when (on?)
+    (event! "code")
+    (key! "bytes")
+    (put! "\"")
+    (for [b code] (format! (mut (.out (t))) "{:02x}" b))
+    (put! "\"")
+    (numbers! "at" (slice at))
+    (numbers! "from" (slice from))
+    (numbers! "data" (slice data))
+    (end!)))

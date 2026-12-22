@@ -1,0 +1,226 @@
+;;; A trace read back: which functions it is of, what its numbers stand for, and
+;;; the files the compiler was made from. TRACE.md says what each line is.
+(module explorer.trace.trace)
+(import "coil.arraylist" :use [ArrayList])
+(import "explorer.trace.room" :use [heap])
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.libc" :as libc)
+(import "coil.primitive" :as primitive)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.slice" :use [subslice])
+(import "explorer.trace.json" :as json)
+
+(const VERSION 1)
+
+;;; What a node is to the graph's structure, as rt/graph.coil numbers it.
+(const PURE 0) (const START 1) (const RETURN 2) (const REGION 3) (const LOOP 4) (const IF 5) (const TRUE 6)
+(const FALSE 7) (const BLOCK-PARAM 8) (const PARAM 9) (const CONST 10) (const CALL 11) (const RESULT 12)
+(const LOAD 13) (const STORE 14) (const OBJECT 15) (const SYMBOL 16) (const EXTERN 17) (const TRAP 18)
+(const SWITCH 19) (const CASE 20) (const DEFAULT 21) (const TAILCALL 22) (const ASIDE 29)
+
+(defsum Kind (FileLine) (Command) (UnitLine) (FunctionLine) (Source) (Plan) (Step) (Note) (Rule) (Graph) (Renumbered)
+             (Spliced) (Forgot) (Column) (Call) (Code) (Assembly) (Done) (ProgramLine) (Position) (Places) (RunLine) (Owners))
+(derive Eq Kind)
+
+(defstruct Line [(kind Kind) (text String)])
+(defstruct File [(path String) (text String)])
+
+;;; What a unit's numbers stand for: operations with what each input is called and the role
+;;; it has, types, columns (`keys`: what each is over, "" for a cell; `holds`: of what
+;;; type), the target's instructions and registers, and each selection rule's line.
+(defstruct Unit
+  [(name String) (operations (ArrayList String)) (operands (ArrayList String)) (roles (ArrayList i64))
+   (types (ArrayList String)) (columns (ArrayList String)) (keys (ArrayList String)) (holds (ArrayList String))
+   (instructions (ArrayList String)) (registers (ArrayList String)) (tiles (ArrayList i64))])
+
+;;; Lines from `first` up to `end`: a function is told of in one part, or in two
+;;; with others between them.
+(defstruct Part [(first i64) (end i64)])
+;;; `run` is which compiler's (`Trace`), `module` which module's: the numbers of symbols are its own.
+;;; `coded` if there is machine code of it: one put in place of every call has none.
+(defstruct Function [(name String) (symbol i64) (unit i64) (run i64) (module i64) (coded bool) (parts (ArrayList Part))])
+(defstruct Named [(name String) (symbol i64)])
+(derive Eq Named)
+(impl Hash Named (hash [(n Named)] (-> i64) (^ (hash (.name n)) (primitive/imul (.symbol n) 1099511628211))))
+
+;;; A place in the program compiled: which of its files (`programs`), line and column, from 1; a
+;;; column is 0 if it was not said, a file -1 if nothing is known.
+(defstruct Spot [(file i64) (line i64) (column i64)])
+(defn nowhere [] (-> Spot) (Spot :file -1 :line 0 :column 0))
+
+(defstruct Trace
+  [(programs (ArrayList File)) (path String)
+   ; The compiler can start others, for what is to run while it compiles: each `run` numbers its
+   ; places anew. `module` is the one in hand, and `symbols` which of its functions have begun.
+   (spots (ArrayList (HashMap i64 Spot))) (module i64) (symbols (HashMap i64 bool)) (lines (ArrayList Line)) (files (ArrayList File)) (units (ArrayList Unit))
+   (functions (ArrayList Function)) (command String)
+   ; where each name is in `functions` and in `programs`, and the file as it lies in memory
+   (named (HashMap Named i64)) (known (HashMap String i64))
+   ; the line that says whose each line of a program is, by the program's number
+   (owned (HashMap i64 String)) (all (slice u8))])
+
+
+(defn kind-of [(name String)] (-> (Option Kind))
+  (match name
+    ("column" (Some (Column))) ("forgot" (Some (Forgot))) ("graph" (Some (Graph))) ("rule" (Some (Rule)))
+    ("step" (Some (Step))) ("function" (Some (FunctionLine))) ("done" (Some (Done))) ("plan" (Some (Plan)))
+    ("note" (Some (Note))) ("call" (Some (Call))) ("spliced" (Some (Spliced))) ("renumbered" (Some (Renumbered)))
+    ("source" (Some (Source))) ("unit" (Some (UnitLine))) ("code" (Some (Code))) ("assembly" (Some (Assembly)))
+    ("run" (Some (RunLine))) ("owners" (Some (Owners))) ("program" (Some (ProgramLine))) ("position" (Some (Position))) ("places" (Some (Places)))
+    ("file" (Some (FileLine))) ("command" (Some (Command)))
+    (_ (None))))
+
+(defn words [(line String) (key String)] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (heap))]
+    (when-let [(Some [found]) (json/find-key line key)]
+      (let [(mut in) found]
+        (json/list! (mut in))
+        (while (json/more! (mut in)) (push! (mut out) (json/string! (mut in))))))
+    out))
+
+(defn numbers [(line String) (key String)] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] (heap))]
+    (when-let [(Some [found]) (json/find-key line key)]
+      (let [(mut in) found]
+        (json/list! (mut in))
+        (while (json/more! (mut in)) (push! (mut out) (json/int! (mut in))))))
+    out))
+
+(defn unit-of [(line String)] (-> Unit)
+  (Unit :name (json/text line "name") :operations (words line "operations") :operands (words line "operands")
+        :roles (numbers line "roles") :types (words line "types") :columns (words line "columns")
+        :keys (words line "keys") :holds (words line "holds") :instructions (words line "instructions")
+        :registers (words line "registers") :tiles (numbers line "tiles")))
+
+;;; A file as memory, read as it is looked at: a trace can be larger than one read may be, and
+;;; most of it is never looked at. Whoever writes a trace anew writes another file and gives it the
+;;; name, so this one stays as it is.
+(extern munmap :cc (cc/NativeCc::C) [(ptr i8) i64] (-> i32))
+(defn mapped [(path String)] (-> (Option (slice u8)))
+  (match (fs/open-file (heap) path fs/O_RDONLY 0)
+    (Err [_] (None))
+    (Ok [opened]
+      (let [(mut file) opened fd (primitive/cast i32 (fs/File::fd (mut file))) size (libc/lseek fd 0 2)
+            ; PROT_READ is 1 and MAP_PRIVATE 2, here and on Linux.
+            at (if (> size 0) (libc/mmap (primitive/cast (ptr i8) 0) size 1 2 fd 0) (primitive/cast (ptr i8) -1))]
+        (libc/close fd)
+        (cond (= size 0) (Some (cast (slice u8) ""))
+              (= (primitive/cast i64 at) -1) (None)
+              :else (Some (slice::new [u8] (primitive/cast (ptr u8) at) size)))))))
+
+;;; The trace is of no more use, nor any text that came from it.
+(defn close! [(t (ptr Trace))] (-> void)
+  (when (> (len (.all t)) 0)
+    (when (!= (munmap (primitive/cast (ptr i8) (data (.all t))) (len (.all t))) 0) (panic "a trace cannot be let go"))
+    (set! (.all t) (cast (slice u8) ""))))
+
+;;; The trace in file `path`, or why it is none.
+(defn load-trace [(path String)] (-> (Result Trace String))
+  (match (mapped path)
+    (None [] (Err "it cannot be read"))
+    (Some [bytes] (parse path (cast String bytes)))))
+
+;;; What a line says it is. The compiler writes that first, so it is not looked for.
+(defn event-of [(line String)] (-> String)
+  (if (starts-with? line "{\"e\":\"")
+      (let [(mut i) 6] (while (and (< i (len line)) (!= (byte-at line i) #\")) (set! i (+ i 1))) (sub line 6 i))
+      (match (json/find-key line "e") (Some [found] (let [(mut in) found] (json/string! (mut in)))) (None [] ""))))
+
+(defn parse [(path String) (all String)] (-> (Result Trace String))
+  (let [(mut t) (Trace :programs (ArrayList::new [File] (heap)) :spots (ArrayList::new [(HashMap i64 Spot)] (heap)) :module 0 :symbols (HashMap::new [i64 bool] (heap)) :path path :lines (ArrayList::new [Line] (heap)) :files (ArrayList::new [File] (heap))
+                       :units (ArrayList::new [Unit] (heap)) :functions (ArrayList::new [Function] (heap)) :command ""
+                       :named (HashMap::new [Named i64] (heap)) :known (HashMap::new [String i64] (heap)) :owned (HashMap::new [i64 String] (heap)) :all (cast (slice u8) all))
+        bytes (cast (slice u8) all)
+        (mut start) 0
+        (mut open) -1]                         ; the function in hand
+    (block :parsed
+      (while (< start (len bytes))
+        (let [from (primitive/index (data bytes) start)
+              found (libc/memchr (primitive/cast (ptr i8) from) 10 (primitive/cast isize (- (len bytes) start)))]
+          (when (= (primitive/cast i64 found) 0) (return-from :parsed (Err "it is cut short: its last line has no end")))
+          (let [i (+ start (- (primitive/cast i64 found) (primitive/cast i64 from))) line (cast String (subslice bytes start i))]
+            (set! start (+ i 1))
+            (when (or (= (len line) 0) (!= (byte-at line 0) #\{)) (return-from :parsed (Err "it is not a trace: a line is no JSON object")))
+            (let [name (event-of line)
+                  at (len (.lines t))]
+              (match (kind-of name)
+                ; What a newer compiler tells besides is left alone.
+                (None [] (do))
+                (Some [kind]
+                  (match kind
+                    (FileLine [] (push! (mut (.files t)) (File :path (json/text line "path") :text (json/text line "text"))))
+                    (ProgramLine [] (let [k (program-named! (mut t) (json/text line "path"))] (set! (.text (elem (mut (.programs t)) k)) (json/text line "text"))))
+                    (Position []
+                      (do (when (= (len (.spots t)) 0) (run! (mut t)))
+                          (insert! (elem (mut (.spots t)) (- (len (.spots t)) 1)) (json/number line "token")
+                                   (Spot :file (program-named! (mut t) (json/text line "path")) :line (json/number line "line") :column (json/number line "column")))
+                          (do)))
+                    (Command [] (set! (.command t) (json/text line "text")))
+                    (RunLine [] (run! (mut t)))
+                    (Owners [] (do (insert! (mut (.owned t)) (program-named! (mut t) (json/text line "path")) line) (do)))
+                    (UnitLine [] (push! (mut (.units t)) (unit-of line)))
+                    (FunctionLine []
+                      (when (!= (json/number line "v") VERSION)
+                        (return-from :parsed (Err "it is of another version of the format than this explorer reads")))
+                      (set! open (function-named! (mut t) (json/text line "name") (json/number line "symbol") (= (json/text line "part") "early")))
+                      (push! (mut (.parts (elem (mut (.functions t)) open))) (Part :first at :end at)))
+                    (Code [] (when (>= open 0) (set! (.coded (elem (mut (.functions t)) open)) true)))
+                    (_ (do)))
+                  (push! (mut (.lines t)) (Line :kind kind :text line))
+                  (when (>= open 0)
+                    (let [f (elem (mut (.functions t)) open)]
+                      ; A unit is described where the first function comes to it.
+                      (when (and (= kind (Plan)) (< (.unit f) 0)) (set! (.unit f) (- (len (.units t)) 1)))
+                      (set! (.end (elem (mut (.parts f)) (- (len (.parts f)) 1))) (+ at 1)))
+                    (when (= kind (Done)) (set! open -1)))))))))
+      (if (= (len (.functions t)) 0) (Err "it tells of no function") (Ok t)))))
+
+(defn run! [(t (mut Trace))] (-> void) (push! (mut (.spots t)) (HashMap::new [i64 Spot] (heap))) (module! (mut t)))
+(defn module! [(t (mut Trace))] (-> void) (set! (.module t) (+ (.module t) 1)) (clear! (mut (.symbols t))))
+
+;;; Where place `token` of a function's run is.
+(defn spot [(t (ptr Trace)) (f (ptr Function)) (token i64)] (-> Spot)
+  (match (get (elem (field t spots) (.run f)) token) (Some [x] x) (None [] (nowhere))))
+;;; Whether the compiler said where anything is from.
+(defn placed? [(t (ptr Trace))] (-> bool)
+  (let [(mut any) false] (for [i (range 0 (len (.spots t)))] (when (> (len (load (elem (field t spots) i))) 0) (set! any true))) any))
+
+(defn program-named! [(t (mut Trace)) (path String)] (-> i64)
+  (match (get (.known t) path)
+    (Some [k] k)
+    (None []
+      (do (push! (mut (.programs t)) (File :path path :text ""))
+          (insert! (mut (.known t)) path (- (len (.programs t)) 1))
+          (- (len (.programs t)) 1)))))
+
+;;; A function begins with its early part. Another of the same name and symbol is of another module:
+;;; a program can have more than one, as where some of it runs while the rest is compiled.
+(defn function-named! [(t (mut Trace)) (name String) (symbol i64) (begins bool)] (-> i64)
+  (match (if begins (: (None) (Option i64)) (get (.named t) (Named :name name :symbol symbol)))
+    (Some [k] k)
+    (None []
+      (do (when (= (len (.spots t)) 0) (run! (mut t)))
+          ; A symbol a second time is another module's.
+          (when (match (get (.symbols t) symbol) (Some [_] true) (None [] false)) (module! (mut t)))
+          (insert! (mut (.symbols t)) symbol true)
+          (push! (mut (.functions t)) (Function :name name :symbol symbol :unit -1 :run (- (len (.spots t)) 1) :module (.module t) :coded false :parts (ArrayList::new [Part] (heap))))
+          (insert! (mut (.named t)) (Named :name name :symbol symbol) (- (len (.functions t)) 1))
+          (- (len (.functions t)) 1)))))
+
+;;; The function named so, or the only one whose name has `name` in it.
+(defn find-function [(t (ptr Trace)) (name String)] (-> (Result i64 String))
+  (let [(mut whole) -1 (mut part) -1 (mut several) false]
+    (for [i (range 0 (len (.functions t)))]
+      (let [f (elem (mut (.functions t)) i)]
+        (when (= (.name f) name) (set! whole i))
+        (when (contains? (.name f) name) (when (>= part 0) (set! several true)) (set! part i))))
+    (cond (>= whole 0) (Ok whole)
+          several (Err "more than one function has that in its name")
+          (>= part 0) (Ok part)
+          :else (Err "the trace is of no such function"))))
+
+(defn index-in [(xs (ref (ArrayList String))) (x String)] (-> i64)
+  (let [(mut found) -1]
+    (for [i (range 0 (len xs))] (when (and (< found 0) (= (get xs i) x)) (set! found i)))
+    found))

@@ -1,0 +1,441 @@
+;;; Compiles a program with a compiler that tells what it does, and adds to what that told
+;;; what else a reader wants: the compiler's own files, and the code disassembled.
+(module explorer.trace.record)
+(import "coil.args" :as args)
+(import "explorer.trace.room" :use [heap])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cancellation" :as cancellation)
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.libc" :as libc)
+(import "coil.io" :use [stderr])
+(import "coil.os" :as os)
+(import "coil.primitive" :as primitive)
+(import "coil.result" :use [ok?])
+(import "coil.string" :as str :use [StringBuilder])
+(import "coil.subprocess" :as subprocess)
+(import "coil.temp" :as temp)
+(import "coil.time" :as time)
+(import "explorer.trace.json" :as json)
+(import "explorer.trace.links" :as links)
+(import "explorer.trace.trace" :as trace :use [Trace])
+
+
+;;; What to record: `file` compiled with `more` arguments after the usual ones, or the
+;;; command `more` alone if there is no file. `of` names functions, with commas between.
+(defstruct Wanted
+  [(file String) (out String) (of String) (facts bool) (compiler String) (home String) (more (ArrayList String))])
+
+(defstruct Ran [(ok bool) (out String) (err String)])
+
+(defn run [(words (ref (ArrayList String)))] (-> (Result Ran String))
+  (let [(mut result) (zeroed subprocess/RunResult)
+        (mut rest) (ArrayList::new [String] (heap))]
+    (for [i (range 1 (len words))] (push! (mut rest) (get words i)))
+    (match (subprocess/run (heap) (mut result)
+             (subprocess/RunOptions::new (get words 0) (slice rest) "" 268435456 268435456 (None)
+               (cast (ptr cancellation/Cancellation) 0) (match (time/Duration::millis 100) (Ok [d] d) (Err [_] (unreachable)))))
+      (Err [_] (Err (str/format (heap) "{} could not be run" (get words 0))))
+      (Ok [r]
+        (Ok (Ran :ok (match (.status r) (Exited [code] (= code 0)) (_ false))
+                 :out (cast String (.stdout r)) :err (cast String (.stderr r))))))))
+
+(defn exists? [(path String)] (-> bool) (match (fs/exists? (heap) path) (Ok [b] b) (Err [_] false)))
+
+;; ------------------------------------------------------------------ where the backend is
+
+(extern _NSGetExecutablePath :cc (cc/NativeCc::C) [(ptr i8) (ptr u32)] (-> i32))
+(extern readlink :cc (cc/NativeCc::C) [(ptr i8) (ptr i8) isize] (-> isize))
+
+;;; Where this program is, or "".
+(defn own-path [] (-> String)
+  ; The room is zeroed, and one byte more than may be written.
+  (let [(mut room) (zeroed (array i8 4097)) (mut size) (: 4096 u32) at (primitive/cast (ptr i8) (mut room))]
+    (if (os/os-pick (> (primitive/cast i64 (readlink c"/proc/self/exe" at 4096)) 0) (= (_NSGetExecutablePath at (mut size)) 0) false)
+        (str/format (heap) "{}" (str/from-cstr at))
+        "")))
+
+(defn parent [(path String)] (-> String)
+  (let [(mut last) 0]
+    (for [i (range 0 (len path))] (when (= (byte-at path i) #\/) (set! last i)))
+    (sub path 0 last)))
+
+;;; The checkout of the backend at or above `from`, or "".
+(defn above [(from String)] (-> String)
+  (let [(mut at) from]
+    (while (and (!= at "") (not (exists? (str/format (heap) "{}/rt/trace.coil" at)))) (set! at (parent at)))
+    at))
+
+(defn home [(given String)] (-> (Result String String))
+  (let [here (match (os/current-dir (heap)) (Ok [d] d) (Err [_] ""))
+        (mut found) given]
+    (when (= found "") (set! found (above here)))
+    (when (= found "") (set! found (above (parent (own-path)))))
+    (cond (= found "") (Err "the backend's checkout is not above here: name it with --home")
+          (not (exists? (str/format (heap) "{}/rt/trace.coil" found))) (Err (str/format (heap) "{} is no checkout of a backend that writes traces" found))
+          :else (Ok found))))
+
+;; ------------------------------------------------------------------ the compile
+
+(defn words-of [(xs (slice String))] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (heap))] (for [x xs] (push! (mut out) x)) out))
+
+;;; The command that compiles `w`. By what the file is, one of the compilers that
+;;; `compilers.sh` builds against this checkout; or the one that is named.
+(defn command [(w (ref Wanted)) (home String) (scratch String)] (-> (Result (ArrayList String) String))
+  (let [f (.file w)
+        named (.compiler w)
+        (mut out) (ArrayList::new [String] (heap))
+        (mut wrong) ""]
+    (cond
+      (= f "") (do)
+      (ends-with? f ".coil")
+        (extend-words! (mut out) [(named-or named (str/format (heap) "{}/out/coil/build/bin/coil-candidate" home)) "build" f "-O2" "--no-debug" "-o" (str/format (heap) "{}.out" scratch)])
+      (or (ends-with? f ".cir") (ends-with? f ".scir"))
+        (do
+          (extend-words! (mut out) [(named-or named (str/format (heap) "{}/out/cir" home)) f "--backend" "native" "-O2" "-o" (str/format (heap) "{}.o" scratch)])
+          (unless (says? (.more w) "--target") (extend-words! (mut out) ["--target" (host-triple)])))
+      (or (ends-with? f ".c") (!= named ""))
+        (extend-words! (mut out) [(named-or named (str/format (heap) "{}/out/c/out/bin/stogir-cc" home)) "-O2" "-c" f "-o" (str/format (heap) "{}.o" scratch)])
+      :else (set! wrong (str/format (heap) "{} is no .c, .coil, .cir or .scir file: give the whole command after --" f)))
+    (for [i (range 0 (len (.more w)))] (push! (mut out) (get (.more w) i)))
+    (cond (!= wrong "") (Err wrong)
+          (= (len out) 0) (Err "no file and no command to record")
+          :else (Ok out))))
+
+(defn says? [(words (ref (ArrayList String))) (one String)] (-> bool)
+  (let [(mut found) false] (for [w words] (when (= w one) (set! found true))) found))
+(defn host-triple [] (-> Code)
+  (match (target-arch) (Aarch64 [] `"arm64-apple-macosx") (X86_64 [] `"x86_64-unknown-linux-gnu") (_ (panic "the explorer runs on arm64 and x86-64"))))
+
+(defn named-or [(named String) (otherwise String)] (-> String) (if (= named "") otherwise named))
+(defn extend-words! [(out (mut (ArrayList String))) (xs (slice String))] (-> void) (for [x xs] (push! (mut out) x)))
+
+(defn setenv! [(name String) (value String)] (-> void)
+  (if (= value "")
+      (unless (ok? (os/unset-env! (heap) name)) (panic "the environment cannot be changed"))
+      (unless (ok? (os/set-env! (heap) name value true)) (panic "the environment cannot be changed"))))
+
+;;; Compiles, and writes the trace to `(.out w)`. What went wrong is said in words.
+(defn record [(w (ref Wanted))] (-> (Result i64 String))
+  (block :recorded
+    (let [place (match (home (.home w)) (Ok [h] h) (Err [e] (return-from :recorded (Err e))))
+          scratch (match (temp/path "compiled") (Ok [p] p) (Err [_] (return-from :recorded (Err "there is no room for temporary files"))))
+          ; It is written where it will be, by another name until it is whole.
+          told (absolute (str/format (heap) "{}.new" (.out w)))
+          words (match (command w place scratch) (Ok [c] c) (Err [e] (return-from :recorded (Err e))))]
+      (when (and (= (byte-at (get words 0) 0) #\/) (not (exists? (get words 0))))
+        (return-from :recorded (Err (str/format (heap) "there is no {}: explorer/compilers.sh builds the compilers" (get words 0)))))
+      (when (and (!= (.file w) "") (not (exists? (.file w)))) (return-from :recorded (Err (str/format (heap) "there is no {}" (.file w)))))
+      (discard! told)
+      (unless (append! told (told-command words)) (return-from :recorded (Err (str/format (heap) "{} cannot be written" (.out w)))))
+      (setenv! "DECLARATIVE_TRACE" told)
+      (setenv! "DECLARATIVE_TRACE_OF" (.of w))
+      (setenv! "DECLARATIVE_TRACE_FACTS" (if (.facts w) "" "0"))
+      (let [ran (run words)]
+        (setenv! "DECLARATIVE_TRACE" "")
+        (match ran
+          (Err [e] (do (discard! told) (Err e)))
+          (Ok [r]
+            (cond
+              (not (.ok r)) (do (discard! told) (Err (str/format (heap) "the compiler failed:\n{}{}" (.out r) (.err r))))
+              (not (longer? told (len (told-command words))))
+                (do (discard! told) (Err (str/format (heap) "{} wrote no trace. Either it was not built with this backend, or it made nothing with it: at -O0 both languages use another way to code{}"
+                                 (get words 0) (if (= (.of w) "") "" ", and --of may name no function there is"))))
+              :else (do (when (stale? place words) (warn (str/format (heap) "the backend's sources are newer than the compiler, so what is shown of them may not be what ran: explorer/compilers.sh builds it again")))
+                        (finish w place told words)))))))))
+
+;;; Whether a source of the backend is newer than the compiler that was run.
+(defn stale? [(home String) (words (ref (ArrayList String)))] (-> bool)
+  (let [compiler (get words 0) (mut find) (ArrayList::new [String] (heap))]
+    (and (exists? compiler)
+      (do
+        (push! (mut find) "/usr/bin/find")
+        (for [d ["backend" "targets" "direct" "lang" "rt" "adapter" "native" "cir" "policies"]] (push! (mut find) (str/format (heap) "{}/{}" home d)))
+        (extend-words! (mut find) ["-type" "f" "-newer" compiler])
+        (match (run find) (Ok [r] (!= (trim (.out r)) "")) (Err [_] false))))))
+
+(defn warn [(what String)] (-> void)
+  (when-let [(Err [_]) (fmt (stderr) "explorer: {}\n" what)] (panic "standard error cannot be written")))
+
+(defn told-command [(words (ref (ArrayList String)))] (-> String)
+  (let [(mut o) (StringBuilder::new (heap)) (mut line) (StringBuilder::new (heap))]
+    (push-str! (mut o) "{\"e\":\"command\",\"text\":")
+    (for [i (range 0 (len words))] (when (> i 0) (push-str! (mut line) " ")) (push-str! (mut line) (get words i)))
+    (quoted! (mut o) (as-str line))
+    (push-str! (mut o) "}\n")
+    (finish! (mut o))))
+
+(defn absolute [(path String)] (-> String)
+  (if (starts-with? path "/") path
+      (match (os/current-dir (heap)) (Ok [d] (str/format (heap) "{}/{}" d path)) (Err [_] path))))
+
+(defn discard! [(path String)] (-> void)
+  (when (exists? path)
+    (when (!= (libc/unlink (primitive/cast (ptr i8) (data (cast (slice u8) (str/format (heap) "{}\0" path))))) 0) (warn (str/format (heap) "{} is left over, and cannot be taken away" path)))))
+
+(defn longer? [(path String) (n i64)] (-> bool)
+  (match (trace/mapped path) (Some [all] (> (len all) n)) (None [] false)))
+
+;;; Adds `text` to the file; whether it could.
+(defn append! [(path String) (text String)] (-> bool)
+  (match (fs/open-file (heap) path (| fs/O_WRONLY fs/O_CREAT fs/O_APPEND) 0o644)
+    (Err [_] false)
+    (Ok [opened]
+      (let [(mut file) opened fd (primitive/cast i32 (fs/File::fd (mut file))) bytes (cast (slice u8) text) (mut at) 0 (mut fine) true]
+        (while (and fine (< at (len bytes)))
+          ; One write may be of less than 2 GB.
+          (let [left (- (len bytes) at) n (primitive/cast i64 (libc/write fd (primitive/cast (ptr i8) (primitive/index (data bytes) at)) (if (> left 1073741824) 1073741824 left)))]
+            (if (<= n 0) (set! fine false) (set! at (+ at n)))))
+        (and (= (libc/close fd) 0) fine)))))
+
+;;; Adds what the compiler did not say, and gives the trace its name.
+(defn finish [(w (ref Wanted)) (place String) (told String) (words (ref (ArrayList String)))] (-> (Result i64 String))
+  (match (trace/load-trace told)
+    (Err [e] (Err e))
+    (Ok [t]
+      (let [(mut kept) t (mut o) (StringBuilder::new (heap))]
+        (programs! (mut kept) (mut o))
+        (owners! (mut kept) (mut o))
+        (disassembled! (mut kept) (mut o))
+        (files! (mut kept) place (mut o))
+        (if (and (append! told (as-str o)) (ok? (fs/rename (heap) told (.out w))))
+            (Ok (len (.functions kept)))
+            (Err (str/format (heap) "{} cannot be written" (.out w))))))))
+
+(defn quoted! [(o (mut StringBuilder)) (s String)] (-> void)
+  (push-str! (mut o) "\"")
+  (for [c (cast (slice u8) s)]
+    (cond (or (= c #\") (= c #\\)) (do (push! (mut o) #\\) (push! (mut o) c))
+          (= c #\newline) (push-str! (mut o) "\\n")
+          (< c 32) (str/format! (mut o) "\\u{:04x}" (cast i64 c))
+          :else (push! (mut o) c)))
+  (push-str! (mut o) "\""))
+
+;; ------------------------------------------------------------------ what is added
+
+;;; The files of the program that places are in. The compiler gives the text of some: what is in no
+;;; file, or was made from one by a language of its own. Such a language may keep every place and
+;;; blank the words, and then the file's own text is what to show.
+(defn programs! [(t (mut Trace)) (o (mut StringBuilder))] (-> void)
+  (for [i (range 0 (len (.programs t)))]
+    (let [p (elem (mut (.programs t)) i) given (.text p)]
+      (match (fs/read-file (heap) (.path p))
+        (Err [_] (when (= given "") (warn (str/format (heap) "{}, which code comes from, cannot be read: its lines are known by number only" (.path p)))))
+        (Ok [bytes]
+          (when (or (= given "") (and (!= given (cast String bytes)) (laid-out-alike? given (cast String bytes))))
+            (set! (.text p) (cast String bytes))
+            (push-str! (mut o) "{\"e\":\"program\",\"path\":")
+            (quoted! (mut o) (.path p))
+            (push-str! (mut o) ",\"text\":")
+            (quoted! (mut o) (cast String bytes))
+            (push-str! (mut o) "}\n")))))))
+
+;;; Whose each line is, which takes looking at every function there is.
+(defn owners! [(t (mut Trace)) (o (mut StringBuilder))] (-> void)
+  (let [all (links/owners t)]
+    (for [i (range 0 (len all))]
+      (push-str! (mut o) "{\"e\":\"owners\",\"path\":")
+      (quoted! (mut o) (.path (elem (mut (.programs t)) i)))
+      (push-str! (mut o) ",\"functions\":[")
+      (let [of (get all i)] (for [k (range 0 (len of))] (str/format! (mut o) "{}{}" (if (= k 0) "" ",") (get of k))))
+      (push-str! (mut o) "]}\n"))))
+
+;;; Whether two texts have the same lines, each as long in one as in the other: counted in bytes, or
+;;; in characters, as whoever blanked one of them did.
+(defn laid-out-alike? [(a String) (b String)] (-> bool)
+  (or (same-numbers? (line-lengths a false) (line-lengths b false)) (same-numbers? (line-lengths a true) (line-lengths b true))))
+(defn same-numbers? [(a (ArrayList i64)) (b (ArrayList i64))] (-> bool)
+  (let [(mut same) (= (len a) (len b))]
+    (for [i (range 0 (len a))] (when (and same (!= (get a i) (get b i))) (set! same false)))
+    same))
+(defn line-lengths [(s String) (runes bool)] (-> (ArrayList i64))
+  (let [(mut out) (ArrayList::new [i64] (heap)) (mut n) 0]
+    (for [c (cast (slice u8) s)]
+      (cond (= c #\newline) (do (push! (mut out) n) (set! n 0))
+            ; A byte that goes on with a character is no character.
+            (and runes (= (& c 0xC0) 0x80)) (do)
+            :else (set! n (+ n 1))))
+    (push! (mut out) n)
+    out))
+
+;;; `native-backend.a64.unit` is of targets/a64.
+(defn target-of [(unit String)] (-> String)
+  (let [(mut out) "" (mut i) 0]
+    (for [w (split unit ".")] (when (= i 1) (set! out w)) (set! i (+ i 1)))
+    out))
+
+(defn files! [(t (mut Trace)) (place String) (o (mut StringBuilder))] (-> void)
+  (folder! place "backend" (mut o))
+  (for [i (range 0 (len (.units t)))]
+    (folder! place (str/format (heap) "targets/{}" (target-of (.name (elem (field t units) i)))) (mut o))))
+
+;;; Each file of a folder but those that only name another (`same ../..`).
+(defn folder! [(place String) (folder String) (o (mut StringBuilder))] (-> void)
+  (match (fs/Directory::list (heap) (str/format (heap) "{}/{}" place folder))
+    (Err [_] (panic "{}/{} cannot be read" place folder))
+    (Ok [names]
+      (for [i (range 0 (len names))]
+        (let [name (get names i)]
+          (when-let [(Ok [bytes]) (fs/read-file (heap) (str/format (heap) "{}/{}/{}" place folder name))]
+            (let [text (cast String bytes)]
+              (unless (or (starts-with? name ".") (and (starts-with? text "same ") (< (len text) 200)))
+                (push-str! (mut o) "{\"e\":\"file\",\"path\":")
+                (quoted! (mut o) (str/format (heap) "{}/{}" folder name))
+                (push-str! (mut o) ",\"text\":")
+                (quoted! (mut o) text)
+                (push-str! (mut o) "}\n")))))))))
+
+;;; Where the code of a `code` line has data, or nothing where an older trace does not say.
+(defn data-of [(line String)] (-> (ArrayList i64)) (if (json/has? line "data") (trace/numbers line "data") (ArrayList::new [i64] (heap))))
+
+;;; The code in hex with FILLER for its data, which taken for instructions could run on into the
+;;; code after it.
+(defn without-data [(line String)] (-> String)
+  (let [bytes (json/text line "bytes") data (data-of line) (mut b) (StringBuilder::new (heap)) (mut at) 0]
+    (for [k (range 0 (/ (len data) 2))]
+      (let [from (get data (* 2 k)) end (get data (+ (* 2 k) 1))]
+        (push-str! (mut b) (sub bytes at (* 2 from)))
+        (for [_ (range from end)] (push-str! (mut b) FILLER))
+        (set! at (* 2 end))))
+    (push-str! (mut b) (sub bytes at (len bytes)))
+    (finish! (mut b))))
+;;; `nop` on x86-64, one byte long. On AArch64 every instruction is four bytes whatever it is.
+(const FILLER "90")
+
+;;; Every function's code in one file (or a few), each under a label, taken apart in one go. Without the
+;;; tools that do it the code is still there, by the names the target gives instructions.
+(defn disassembled! [(t (mut Trace)) (o (mut StringBuilder))] (-> void)
+  (let [(mut s) (StringBuilder::new (heap))
+        (mut arch) "" (mut taken) false]
+    ; The assembler may put a label of its own where the section starts, and that one is what is
+    ; listed; so no function starts there.
+    (push-str! (mut s) ".text\n.long 0\n")
+    (for [f (range 0 (len (.functions t)))]
+      (let [x (elem (field t functions) f)]
+        (set! arch (target-of (.name (elem (field t units) (if (< (.unit x) 0) 0 (.unit x))))))
+        (for [p (range 0 (len (.parts x)))]
+          (let [part (elem (field x parts) p)]
+            (for [l (range (.first part) (.end part))]
+              (let [line (elem (field t lines) l)]
+                (when (= (.kind line) (Code))
+                  (set! taken true)
+                  (str/format! (mut s) ".globl _f{}\n_f{}:\n" f f)
+                  (let [bytes (without-data (.text line)) step (if (= arch "a64") 8 2) (mut i) 0]
+                    (while (< i (len bytes))
+                      (if (and (= step 8) (<= (+ i 8) (len bytes)))
+                          (str/format! (mut s) ".inst 0x{}{}{}{}\n" (sub bytes (+ i 6) (+ i 8)) (sub bytes (+ i 4) (+ i 6)) (sub bytes (+ i 2) (+ i 4)) (sub bytes i (+ i 2)))
+                          (str/format! (mut s) ".byte 0x{}\n" (sub bytes i (+ i 2))))
+                      (set! i (+ i (if (<= (+ i step) (len bytes)) step 2)))))))))))
+      ; What the tools say comes back in one piece, which is not to be too large.
+      (when (or (> (len (as-str s)) 50000000) (= f (- (len (.functions t)) 1)))
+        (when taken (listed! (mut t) (as-str s) arch (mut o)))
+        (set! taken false)
+        (clear! (mut s))
+        (push-str! (mut s) ".text\n.long 0\n")))))
+
+(defn listed! [(t (mut Trace)) (s String) (arch String) (o (mut StringBuilder))] (-> void)
+    (when (or (= arch "a64") (= arch "x64"))
+      (match (objdump s arch)
+        (Ok [listing] (listing! (mut t) listing (mut o)))
+        (Err [why] (warn (str/format (heap) "clang and objdump could not take the code apart ({}), so instructions are shown by the names the target gives them" why))))))
+
+(defn scratch-file [(name String)] (-> String)
+  (match (temp/path name) (Ok [p] p) (Err [_] (panic "there is no room for temporary files"))))
+
+;;; Both tools are LLVM's. On Linux `objdump` is another, which writes otherwise.
+(defn assembler [(arch String) (source String) (object String)] (-> (ArrayList String))
+  (let [wide (= arch "a64")]
+    (os/os-pick (words-of ["clang" "-c" (if wide "--target=aarch64-unknown-linux-gnu" "--target=x86_64-unknown-linux-gnu") source "-o" object])
+                (words-of ["/usr/bin/clang" "-c" "-arch" (if wide "arm64" "x86_64") source "-o" object])
+                (words-of ["clang"]))))
+(defn disassembler [(arch String) (object String)] (-> (ArrayList String))
+  (let [(mut words) (words-of [(os/os-pick "llvm-objdump" "/usr/bin/objdump" "llvm-objdump") "-d" "--no-show-raw-insn"])]
+    (unless (= arch "a64") (push! (mut words) "--x86-asm-syntax=intel"))
+    (push! (mut words) object)
+    words))
+
+(defn objdump [(text String) (arch String)] (-> (Result String String))
+  (let [source (scratch-file "code.s") object (scratch-file "code.o")]
+    (if (not (append! source text)) (Err "there is no room for its text")
+        (match (run (assembler arch source object))
+          (Err [e] (Err e))
+          (Ok [made]
+            (if (not (.ok made)) (Err (first-line (.err made)))
+                (match (run (disassembler arch object))
+                  (Err [e] (Err e))
+                  (Ok [r] (if (.ok r) (Ok (.out r)) (Err (first-line (.err r))))))))))))
+(defn first-line [(s String)] (-> String) (match (find s "\n") (Some [i] (sub s 0 i)) (None [] s)))
+
+(defn hex [(s String)] (-> i64)
+  (let [(mut v) 0] (for [i (range 0 (len s))] (set! v (+ (* v 16) (json/hex-digit (byte-at s i))))) v))
+
+;;; Lines such as `0000000000000008 <_f1>:` and `       8:   	bl	0x8 <_f1>`. Places are
+;;; written from the function's own start.
+(defn listing! [(t (mut Trace)) (listing String) (o (mut StringBuilder))] (-> void)
+  (let [(mut start) 0 (mut f) -1
+        (mut ats) (StringBuilder::new (heap)) (mut texts) (StringBuilder::new (heap))
+        (mut code) "" (mut data) (ArrayList::new [i64] (heap))]
+    (for [line (split listing "\n")]
+      (match (find line "<_f")
+        (Some [i]
+          (when (and (> (len line) 0) (ends-with? line ">:"))
+            (assembly! (mut t) f (as-str ats) (as-str texts) (mut o))
+            (clear! (mut ats)) (clear! (mut texts))
+            (set! start (hex (sub line 0 16)))
+            (set! f (match (parse-int (sub line (+ i 3) (- (len line) 2))) (Some [n] n) (None [] (panic "a label is not as it was written: {}" line))))
+            (set! code (code-line (mut t) f))
+            (set! data (data-of code))
+            (set! code (json/text code "bytes"))))
+        (None [] (do)))
+      (when-let [(Some [tab]) (find line ":")]
+        (when (and (>= f 0) (> (len line) 0) (= (byte-at line 0) #\space) (not (ends-with? line ">:")))
+          (let [at (- (hex (trim (sub line 0 tab))) start) end (data-end data at)]
+            ; Of data there is a row for each four bytes, whatever was put in its place.
+            (when (or (< end 0) (= (% (- at (data-start data at)) 4) 0))
+              (unless (= (len (as-str ats)) 0) (push-str! (mut ats) ",") (push-str! (mut texts) ","))
+              (str/format! (mut ats) "{}" at)
+              (quoted! (mut texts) (if (< end 0) (local (trim (sub line (+ tab 1) (len line))) start) (data-text code at end))))))))
+    (assembly! (mut t) f (as-str ats) (as-str texts) (mut o))))
+
+;;; The text of the `code` line of function `f`.
+(defn code-line [(t (mut Trace)) (f i64)] (-> String)
+  (let [x (elem (field t functions) f) (mut out) ""]
+    (for [p (range 0 (len (.parts x)))]
+      (let [part (elem (field x parts) p)]
+        (for [l (range (.first part) (.end part))]
+          (let [line (elem (field t lines) l)] (when (= (.kind line) (Code)) (set! out (.text line)))))))
+    (when (= out "") (panic "{} was taken apart and has no code" (.name x)))
+    out))
+
+;;; Where the data that byte `at` is in begins and ends, or -1 if it is code.
+(defn data-side [(data (ref (ArrayList i64))) (at i64) (side i64)] (-> i64)
+  (let [(mut out) -1]
+    (for [k (range 0 (/ (len data) 2))]
+      (when (and (>= at (get data (* 2 k))) (< at (get data (+ (* 2 k) 1)))) (set! out (get data (+ (* 2 k) side)))))
+    out))
+(defn data-start [(data (ref (ArrayList i64))) (at i64)] (-> i64) (data-side data at 0))
+(defn data-end [(data (ref (ArrayList i64))) (at i64)] (-> i64) (data-side data at 1))
+
+;;; Four bytes of data, or the fewer there are left, as an assembler is told them. The first
+;;; byte is the lowest.
+(defn data-text [(code String) (at i64) (end i64)] (-> String)
+  (let [n (if (< (- end at) 4) (- end at) 4) (mut v) 0]
+    (for [i (range 0 n)] (set! v (+ v (<< (hex (sub code (* 2 (+ at i)) (* 2 (+ at i 1)))) (* 8 i)))))
+    (str/format (heap) "{} {:#x}" (match n (4 ".long") (_ (if (= n 1) ".byte" ".bytes"))) v)))
+
+;;; `b.eq	0x3c <_f1+0x1c>` as `b.eq +0x1c`: a place in the function.
+(defn local [(text String) (start i64)] (-> String)
+  (let [(mut b) (StringBuilder::new (heap)) cut (match (find text " <") (Some [i] i) (None [] (len text)))
+        whole (sub text 0 cut)
+        from (if (< cut (len text)) (match (find whole "0x") (Some [i] i) (None [] -1)) -1)]
+    (for [c (cast (slice u8) (if (>= from 0) (sub whole 0 from) whole))] (push! (mut b) (if (= c 9) #\space c)))
+    (when (>= from 0) (str/format! (mut b) "{:#x}" (- (hex (sub whole (+ from 2) (len whole))) start)))
+    (finish! (mut b))))
+
+(defn assembly! [(t (mut Trace)) (f i64) (ats String) (texts String) (o (mut StringBuilder))] (-> void)
+  (when (>= f 0)
+    (push-str! (mut o) "{\"e\":\"assembly\",\"of\":")
+    (quoted! (mut o) (.name (elem (field t functions) f)))
+    (str/format! (mut o) ",\"function\":{},\"at\":[{}],\"text\":[{}]" f ats texts)
+    (push-str! (mut o) "}\n")))
