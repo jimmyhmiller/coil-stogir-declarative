@@ -15,6 +15,7 @@ wrong() { echo "explorer: $*" >&2; exit 1; }
 cat > "$work/a.c" <<'C'
 static int scale(int x, int k) { return x * k + 3; }
 int total(const int *xs, int n) { int t = 0; for (int i = 0; i < n; i++) t += scale(xs[i], 12); return t; }
+int bit(int c) { if (c & 32) return total(&c, 1); return 0; }
 int classify(int c) { switch (c) { case 1: return 7; case 5: return 9; case 9: return total(&c, 1); default: return c & 3; } }
 C
 cat > "$work/b.coil" <<'C'
@@ -50,7 +51,7 @@ try() {
   case $f in *.cir) line=only:1,click:500:300 ;; *) line=line:2 ;; esac
   "$e" record "$work/$f" -o "$t" "$@"
   python3 - "$e" "$t" <<'PY'
-import json, subprocess, sys
+import json, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 e, t = sys.argv[1:]
 def ask(*a):
@@ -66,6 +67,13 @@ for f in s["functions"][:4]:
     if not 0 < float(f["ms"]) < 60000: sys.exit(f"{name} took {f['ms']} ms")
     if f.get("code bytes") and '"e":"assembly","of":%s,"function":' % json.dumps(name) not in text: sys.exit(f"{name} was not taken apart")
     for w in ("source", "input", "code", "calls", "passes", "rules"): ask(w, t, name)
+    # A branch goes to an instruction of the function.
+    code = ask("code", t, name)["instructions"]
+    places = {int(i["at"]) for i in code}
+    for i in code:
+        to = re.fullmatch(r"(?:b|b\.\w+|cbn?z|tbn?z|j\w+)\s(?:.*[ ,])?(0x[0-9a-f]+)", i["instruction"])
+        if to and int(to[1], 16) not in places: sys.exit(f"{name}: {i['instruction']} goes nowhere")
+        if re.match("tbn?z", i["instruction"]) and i["instruction"].count(",") != 2: sys.exit(f"{name}: {i['instruction']} is not whole")
     # What is found at the end is what the last graph has, and the code has no data taken for code.
     last = ask("graph", t, name)
     branches = sum(n["operation"] == "IF" for n in last["nodes"])
