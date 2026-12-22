@@ -116,7 +116,10 @@ means the producer must supply the platform's C argument classification.
 | `llvm` | Targets registered with the selected LLVM, including native targets and both Wasm widths. Requires 16-, 32- or 64-bit data pointers. | `object` or `llvm-ir` |
 | `wasm` | wasm32 or wasm64, including triples with a host suffix | `object` or `wasm` |
 
-`.level` accepts 0 through 3. Set `.features` to comma-separated tokens
+`.level` accepts 0 through 3. At level 2, `.size` asks for small code: 1 for
+code little slower than usual (`-Os`), 2 for the smallest (`-Oz`). LLVM
+gets the attributes `optsize` and `minsize`, and the direct Wasm writer
+makes the same code for each. Set `.features` to comma-separated tokens
 such as `"+m,+a"` or `"-bulk-memory,-sign-ext"`. Native accepts `lzcnt`
 on x86-64 and `lse` on arm64. LLVM accepts `.cpu`, target-specific
 features and `.relocation` values `"default"`, `"pic"` and `"static"`.
