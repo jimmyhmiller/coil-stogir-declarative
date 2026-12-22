@@ -70,7 +70,11 @@
    (codes code/Codes) (doors (ArrayList code/Made))
    (waiting (ArrayList Job)) (done (ArrayList Job)) (given-up (ArrayList (ptr Version)))
    (working i64)
+   (paused i64)              ; above 0 nothing more is begun
    (broken (ArrayList u64))  ; what stopped holding while something was being made
+   ; How a client is told that better code of a function is waited for, by its data, and that it is not any
+   ; more: till then it and all it may have been seen to call are to stay (`keeps!`). 0 if it does not ask.
+   (keep u64) (let-go u64) (kept (ArrayList u64))
    (lock Mutex) (arrival Condition) (thread Thread) (threaded bool) (closing bool)
    ; What there was of it all.
    (made i64) (entered i64) (exits i64) (deepest i64) (abandoned i64)])   ; `deepest`: functions put in one another that were left at once
@@ -101,6 +105,7 @@
     (set! (.done t) (ArrayList::new [Job] a))
     (set! (.given-up t) (ArrayList::new [(ptr Version)] a))
     (set! (.broken t) (ArrayList::new [u64] a))
+    (set! (.kept t) (ArrayList::new [u64] a))
     (sure! (Mutex::init (field t lock)))
     (sure! (Condition::init (field t arrival)))
     (when threaded
@@ -109,6 +114,30 @@
         (panic "the tiers cannot start their thread"))
       (set! (.threaded t) true))
     t))
+
+;;; For a client whose functions may go at any time. What it is to do is done on the threads that run the
+;;; program, with nothing here held, so that letting go may free functions.
+(defn keeps! [(t (ptr Tiers)) (keep (fnptr (cc/NativeCc::C) [u64 u64] void)) (let-go (fnptr (cc/NativeCc::C) [u64 u64] void))] (-> void)
+  (set! (.keep t) (primitive/cast u64 (primitive/cast (ptr i8) keep)))
+  (set! (.let-go t) (primitive/cast u64 (primitive/cast (ptr i8) let-go))))
+(defn let-kept-go! [(t (ptr Tiers))] (-> void)
+  (while (> (len (.kept t)) 0)
+    (lock! t)
+    (let [data (get (.kept t) (- (len (.kept t)) 1)) go (primitive/cast (fnptr (cc/NativeCc::C) [u64 u64] void) (primitive/cast (ptr i8) (.let-go t)))]
+      (pop! (field t kept))
+      (unlock! t)
+      (go (.client t) data))))
+;;; With the lock held: `f` is not waited for any more.
+(defn waited! [(t (ptr Tiers)) (f (ptr Function))] (-> void)
+  (set! (.waiting f) (- (.waiting f) 1))
+  (when (and (.threaded t) (!= (.let-go t) 0)) (push! (field t kept) (.data f))))
+;;; Nothing is made from here on, and nothing kept.
+(defn finish! [(t (ptr Tiers))] (-> void)
+  (drop! t (primitive/cast (ptr Function) 0))
+  (set! (.closing t) true)
+  (sure! (Condition::notify-all! (field t arrival)))
+  (unlock! t)
+  (let-kept-go! t))
 
 ;;; What compiled code calls or names, for both makers: they number it alike.
 (defn name! [(t (ptr Tiers)) (name String) (address u64)] (-> u32)
@@ -199,7 +228,7 @@
   (let [t (primitive/cast (ptr Tiers) x)]
     (lock! t)
     (while (not (.closing t))
-      (if (= (len (.waiting t)) 0)
+      (if (or (= (len (.waiting t)) 0) (> (.paused t) 0))
           (sure! (Condition::wait! (field t arrival) (field t lock)))
           (let [j (get (.waiting t) 0)]
             (for [i (range 1 (len (.waiting t)))] (set! (field t waiting) (- i 1) (get (.waiting t) i)))
@@ -219,7 +248,7 @@
 (defn install! [(t (ptr Tiers))] (-> void)
   (for [j (.done t)]
     (let [f (.function j) v (.version j)]
-      (set! (.waiting f) (- (.waiting f) 1))
+      (waited! t f)
       (cond
         (none? v) (set! (.refused f) true)
         (not (holds? t v)) (do (free-version! v true) (set! (.count f) (.threshold t)))
@@ -242,13 +271,32 @@
   (lock! t)
   (while (or (> (len (.waiting t)) 0) (!= (.working t) 0)) (sure! (Condition::wait! (field t arrival) (field t lock))))
   (install! t)
-  (unlock! t))
+  (unlock! t)
+  (let-kept-go! t))
+
+;;; Nothing is asked for any more that is for `f`, or for anyone if that is none, and nothing is being
+;;; made, for that may look at whatever is let go of next. The lock is held from here on.
+(defn drop! [(t (ptr Tiers)) (f (ptr Function))] (-> void)
+  (lock! t)
+  (let [every (= (primitive/cast u64 f) 0) (mut keep) 0]
+    (for [i (range 0 (len (.waiting t)))]
+      (let [j (get (.waiting t) i) of (.function j)]
+        (if (or every (= (primitive/cast u64 of) (primitive/cast u64 f)))
+            (waited! t of)
+            (do (set! (field t waiting) keep j)
+                (set! keep (+ keep 1))))))
+    (while (> (len (.waiting t)) keep) (do (pop! (field t waiting)) (do))))
+  (set! (.paused t) (+ (.paused t) 1))
+  (while (!= (.working t) 0) (sure! (Condition::wait! (field t arrival) (field t lock))))
+  (set! (.paused t) (- (.paused t) 1))
+  (install! t)
+  (sure! (Condition::notify-all! (field t arrival))))
 
 ;;; ---- going to better code ----------------------------------------------------------------
 
 ;;; Whether better code of `f` is worth making: not if it was too often left, nor while some is.
 (defn can-ask? [(t (ptr Tiers)) (f (ptr Function))] (-> bool)
-  (and (not (.refused f)) (and (< (.left f) (.attempts t)) (= (.waiting f) 0))))
+  (and (not (or (.refused f) (.closing t))) (and (< (.left f) (.attempts t)) (= (.waiting f) 0))))
 
 ;;; What the first code of `f` calls when its count is below 0, at START or where a loop
 ;;; begins: the better code to go on in from there, or 0 to stay.
@@ -274,13 +322,16 @@
     (when (not (none? better)) (set! (.entered t) (+ (.entered t) 1)))
     (let [at (if (none? better) (: 0 u64) (.at (.made better)))]
       (unlock! t)
+      (let-kept-go! t)
       at)))
 
 (defn ask! [(t (ptr Tiers)) (f (ptr Function)) (place i64)] (-> void)
   (let [j (Job :function f :place place :begun-at (len (.broken t)) :version (no-version))]
     (set! (.waiting f) (+ (.waiting f) 1))
     (if (.threaded t)
-        (do (push! (field t waiting) j)
+        (do (when (!= (.keep t) 0)
+              (let [keep (primitive/cast (fnptr (cc/NativeCc::C) [u64 u64] void) (primitive/cast (ptr i8) (.keep t)))] (keep (.client t) (.data f))))
+            (push! (field t waiting) j)
             (sure! (Condition::notify-all! (field t arrival))))
         (push! (field t done) (make! t (.here t) j)))))
 
@@ -399,8 +450,9 @@
         (set! v next)))))
 ;;; None of its code runs any more.
 (defn free-function! [(t (ptr Tiers)) (f (ptr Function))] (-> void)
-  (settle! t)
-  (lock! t)
+  ; One that is kept while it is waited for is not waited for.
+  (if (= (.keep t) 0) (drop! t f) (lock! t))
+  (when (!= (.waiting f) 0) (panic "a function goes that better code is being made of"))
   (for [first [(.first f) (.better f)]]
     (let [(mut v) first]
       (while (not (none? v)) (do (code/remove! (field t codes) (field v made)) (set! v (.next v)))))
@@ -410,7 +462,7 @@
 
 ;;; After its functions.
 (defn free-tiers! [(t (ptr Tiers))] (-> void)
-  (settle! t)
+  (when (not (.closing t)) (finish! t))
   (release! t)
   (when (.threaded t)
     (lock! t)
@@ -425,6 +477,7 @@
   (free! (field t done))
   (free! (field t given-up))
   (free! (field t broken))
+  (free! (field t kept))
   (code/free-codes! (field t codes))
   (for [i (range 0 (len (.doors t)))] (code/free-code! (elem (field t doors) i)))
   (free! (field t doors))
