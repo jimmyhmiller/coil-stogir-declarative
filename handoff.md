@@ -207,4 +207,14 @@ What p107 changed, with no change in how fast programs run (80 changed code; the
 - `goes-round?` (machine.coil) asks for a direct call of itself, not one through others: in sqlite that inlined far too much.
 - `reload.after-loops` looks only at loads of what a deeper loop writes, and uses the blocks as `loops.run` left them.
 
-Checked on the Mac: optimized tests, 4x1500 cir-fuzz. **Not run on Linux yet.**
+## What the full checks found before landing (p109)
+
+Benchmarks and small fuzz runs had passed over three wrong answers. Run `tools/check.py` whole, on both machines, before believing a change:
+- a64: a compare of a masked value of 8 or 16 bits took the mask with the ones a narrow constant has above its own bits (`narrow`).
+- mach.pass: `zeros-above?` trusted such a constant to clear what is above (`none-above?` now; `narrow`, "made up"; stogir-c's 18_atomic_conversions).
+- x64: OR and XOR of 8 or 16 bits of memory into a register leave its top half alone, where a 32-bit operation clears it. Eleven of 30,000 fuzz
+  programs; those rules now want `width == 64 or clean(a)`. check.py runs seed 715 whatever its count.
+
+Linux, all 247 programs timed on this code: 13 names were timed again with fewer beside them, and the last four alone. Those four are
+consumer-lame 1.100, yacr2 1.09, nussinov 1.03 and mvt 1.02. nussinov, mvt, heapsort and jacobi-2d swing by tens of percent when
+something else uses memory there, so time them alone.

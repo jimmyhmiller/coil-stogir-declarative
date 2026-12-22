@@ -595,6 +595,9 @@ def main() -> int:
     # Keep that seed in the short run even when the full range is smaller.
     if args.count < 17398:
         run([fuzz, 1, 17398], "fuzz rounding regression", timeout=60)
+    # 16 bits of memory put over a word on x86-64 left what was above the word there.
+    if args.count < 715:
+        run([fuzz, 1, 715], "fuzz memory operand regression", timeout=60)
     fired: dict[str, int] = {}
     chunks = [(start, min(CHUNK, args.count + 1 - start)) for start in range(1, args.count + 1, CHUNK)]
     # Ways through a loop are parted in one program of some thousands: that one is in the short run too.
