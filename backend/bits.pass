@@ -382,7 +382,23 @@ fn reads-of(n: Node, k: Int) -> Word {
     let top = low(n.bits) ^ (low(n.bits) >> by)
     return ((want << by) & all) | (if n is SAR and (want & top) != word(0) then word(1) << word(x.bits - 1) else word(0))
   }
+  if k == 0 and (n is SHL or n is SHR or n is SAR) and want != word(0) and x.bits == n.bits {
+    # Shifted by no more than so far: what comes from there to where something is read.
+    let far = most-shift(n)
+    let from = lowest-bit(want)
+    let to = highest-bit(want) + 1
+    if n is SHL { return low(to) ^ low(max(from - far, 0)) }
+    return (low(min(to + far, n.bits)) ^ low(from)) | (if n is SAR and to + far > n.bits then word(1) << word(n.bits - 1) else word(0))
+  }
   all
+}
+
+# The most that shift `n` can be by.
+fn most-shift(n: Node) -> Int {
+  let y = n.in(1)
+  if not whole?(y) { return n.bits - 1 }
+  let may = zeros(y, 0) ^ word(-1)
+  if may >= word(n.bits) then n.bits - 1 else int(may)
 }
 
 # How many of the low bits of `n` those that may matter are within.
@@ -521,13 +537,168 @@ fn turn-at-once(n: Node) {
 
 fn any-unread?() -> Bool = bits-let-go > 0
 
+# ---- short variables in whole words
+#
+# A variable of a byte or a half word that is changed in a loop, or on one of some ways, is a
+# block parameter that short, and each time it is worked with it is extended first. If who
+# reads what is made of it does not read above that many bits, that is for nothing. Such
+# block parameters are made whole words, with what is given to them, of which only the low
+# bits say something: where that is not enough it is extended still, and no more often.
+# What is extended may be the variable, or a sum it is part of.
+
+column whole-form: Node -> Node          # of a short value, a whole word with the same low bits,
+column whole-seen: Node -> Int32         # == `whole-walk`: met in the walk in hand
+state whole-walk: Int
+state shorts: [Node]                     # the block parameters, and sums and the like of them, of the walk
+tally made-whole: Int
+
+fn short?(n: Node) -> Bool = whole?(n) and (n.bits == 8 or n.bits == 16)
+
+# Whether short `n` works in a whole word as it does: its low bits come of the low bits.
+fn low-made?(n: Node) -> Bool = n is OR or n is XOR or n is AND or n is ADD or n is SUB or n is MUL
+
+# Notes what `from` is made of that would be made whole with it. False if something would
+# have to be extended for that, by an instruction, that is not now.
+fn gather-shorts(from: Node) -> Bool {
+  whole-walk = whole-walk + 1
+  shorts.clear()
+  shorts.push(from)
+  from.whole-seen = whole-walk
+  var at = 0
+  while at < shorts.len {
+    let n = shorts[at]
+    at = at + 1
+    for k in (if n is BLOCK-PARAM then 1 else 0)..n.dependency-count {
+      let x = n.dependency(k)
+      if x == none or x.whole-seen == whole-walk or x.whole-form != none or x is CONST or x is LOAD or (x is TRUNC and x.in(0).bits >= 32) { }
+      else if short?(x) and (x is BLOCK-PARAM or low-made?(x)) and shorts.len < 256 {
+        x.whole-seen = whole-walk
+        shorts.push(x)
+      } else { return false }
+    }
+  }
+  true
+}
+
+fn as-whole(x: Node) -> Node =
+  if x.whole-form != none then x.whole-form
+  else if x is CONST then ir.make-const!(mut graph, ir.T-PTR, x.payload & low(x.bits))
+  else if x is TRUNC and x.in(0).bits == 64 then (if x.in(0).type == ir.T-PTR then x.in(0) else ir.bitcast!(mut graph, ir.T-PTR, x.in(0)))
+  else ir.zext!(mut graph, ir.T-PTR, if x is TRUNC then x.in(0) else x)
+
+# Makes what `gather-shorts` found whole.
+fn make-whole() {
+  for n in shorts {
+    if n is BLOCK-PARAM {
+      let p = ir.block-param!(mut graph, ir.T-PTR, n.in(0))
+      grow-nodes()
+      n.whole-form = p
+    }
+  }
+  # Each is made after what it is made of, but for block parameters, which are there.
+  var left = shorts.len
+  while left > 0 {
+    left = 0
+    for n in shorts {
+      if n.whole-form == none {
+        if short-inputs-made?(n) {
+          let a = as-whole(n.in(0))
+          let b = as-whole(n.in(1))
+          let v = if n is OR then ir.or!(mut graph, ir.T-PTR, a, b)
+                  else if n is XOR then ir.xor!(mut graph, ir.T-PTR, a, b)
+                  else if n is AND then ir.and!(mut graph, ir.T-PTR, a, b)
+                  else if n is ADD then ir.add!(mut graph, ir.T-PTR, a, b)
+                  else if n is SUB then ir.sub!(mut graph, ir.T-PTR, a, b)
+                  else ir.mul!(mut graph, ir.T-PTR, a, b)
+          grow-nodes()
+          n.whole-form = v
+        } else { left = left + 1 }
+      }
+    }
+  }
+  for n in shorts {
+    if n is BLOCK-PARAM {
+      for i in 0..n.ways {
+        let v = as-whole(n.arg(i))
+        grow-nodes()
+        pass-arg(n.whole-form, i, v)
+      }
+    }
+  }
+  for n in shorts {
+    let cut = ir.trunc!(mut graph, n.type, n.whole-form)
+    grow-nodes()
+    replace-uses(n, cut)
+    made-whole = made-whole + 1
+  }
+}
+
+fn short-inputs-made?(n: Node) -> Bool = all k in 0..2: n.in(k).whole-seen != whole-walk or n.in(k).whole-form != none
+
+# Whether something extends `p` for one who does not read above what it is.
+fn extended-for-nothing?(p: Node) -> Bool {
+  let above = low(p.bits) ^ word(-1)
+  any u in users(p): (u is ZEXT or u is SEXT) and u.uses <= 64 and (any e in edges(u): reads-of(edge-user(e), edge-slot(e)) != word(0) and (reads-of(edge-user(e), edge-slot(e)) & above) == word(0))
+}
+
+state past-user: [Node]                # who `read-past` has read what is below,
+state past-slot: [Int]                 # and in which place
+
+# Who does not read what mask or extension `n` takes off reads what it is taken off.
+fn read-past(n: Node) {
+  var x = n.in(0)
+  var kept = word(0)
+  if n is AND { kept = n.in(1).payload }
+  else {
+    kept = low(x.bits)
+    if not (x is TRUNC) or not whole?(x.in(0)) or x.in(0).type != n.type { return }
+    x = x.in(0)
+  }
+  past-user.clear()
+  past-slot.clear()
+  for e in edges(n) {
+    let want = reads-of(edge-user(e), edge-slot(e))
+    if not edge-user(e).dead and (want & low(n.bits) & (kept ^ word(-1))) == word(0) {
+      past-user.push(edge-user(e))
+      past-slot.push(edge-slot(e))
+    }
+  }
+  if past-user.len == 0 or past-user.len == n.uses { return }
+  for i in 0..past-user.len {
+    tell-bits(x, reads-of(past-user[i], past-slot[i]))
+    set-dependency(past-user[i], past-slot[i], x)
+  }
+  tell-inputs()
+  bits-let-go = bits-let-go + 1
+}
+
+fn whole-shorts() -> Bool {
+  var some: [Node] = []
+  for n in Node { if not n.dead and n.uses > 0 and short?(n) and (n is BLOCK-PARAM or low-made?(n)) { some.push(n) } }
+  if some.len == 0 { return false }
+  for n in Node { n.whole-form = none }
+  var made = false
+  for n in some {
+    if n.whole-form == none and extended-for-nothing?(n) and gather-shorts(n) {
+      make-whole()
+      made = true
+    }
+  }
+  made
+}
+
 fn unread() {
   bits-let-go = 0
   if not cfg.on?(11) or debugging { return }
   begin-telling()
   tell-inputs()
+  if whole-shorts() {
+    begin-telling()
+    tell-inputs()
+  }
   for n in Node {
     if not n.dead and n.uses > 0 and whole?(n) and n.read-bits != word(0) and (n.read-bits & low(n.bits)) != low(n.bits) { with-less(n, n.read-bits) }
+    if not n.dead and n.uses > 1 and n.uses <= 64 and whole?(n) and ((n is AND and n.in(1) is CONST) or n is ZEXT) { read-past(n) }
   }
   if bits-let-go == 0 { return }
   # What was said of a sum was said of all its bits, and those that are not read may be others now.
