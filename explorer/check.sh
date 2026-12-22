@@ -25,7 +25,26 @@ cat > "$work/b.coil" <<'C'
 (defn main [] (-> i64)
   (let [(mut a) (: [1 2 3 4] (array i64 4))] (sum (cast (ptr i64) (mut a)) 4)))
 C
-cp "$here/tests/cir-text/sum.cir" "$work/c.cir"
+# A sum that no formula gives, so that its loop stays.
+cat > "$work/c.cir" <<'C'
+fn @sum(%n: i64) -> i64 {
+entry:
+    br loop(1, 0)
+
+loop(%i: i64, %total: i64):
+    %more = icmp %i, %n [predicate=sle]
+    condbr %more, body, exit
+
+body:
+    %next = add %i, 1
+    %mixed = xor %i, 5
+    %sum = add %total, %mixed
+    br loop(%next, %sum)
+
+exit:
+    ret %total
+}
+C
 
 cc=$here/out/c/out/bin/stogir-cc
 "$cc" -O2 -c "$work/a.c" -o "$work/plain.o"
@@ -130,18 +149,22 @@ sed 's/, 12)/, 13)/; s/return 9/return total(\&c, 1) + 9/' "$work/a.c" > "$work/
 "$e" compare "$work/a.c.trace" "$work/a2.trace" --json > "$work/all.json"
 "$e" compare "$work/a.c.trace" "$work/a2.trace" classify --json > "$work/one.json"
 "$e" compare "$work/a.c.trace" "$work/a.c.trace" --json > "$work/same.json"
-"$e" find "$work/c.cir.trace" 'ADD(_, CONST 8)' --in-loop --json > "$work/found.json"
-"$e" find "$work/x64.cir.trace" add --code --json > "$work/adds.json"
+"$e" find "$work/c.cir.trace" 'ADD(_, CONST)' --json > "$work/anywhere.json"
+"$e" find "$work/c.cir.trace" 'ADD(_, CONST)' --in-loop --json > "$work/found.json"
+"$e" code "$work/x64.cir.trace" sum --json > "$work/x64.json"
 python3 - "$work" <<'PY' || wrong "compare or find is wrong"
 import json, sys
-all, one, same, found, adds = (json.load(open(f"{sys.argv[1]}/{n}.json")) for n in ("all", "one", "same", "found", "adds"))
+whole, one, same, anywhere, found, x64 = (json.load(open(f"{sys.argv[1]}/{n}.json")) for n in ("all", "one", "same", "anywhere", "found", "x64"))
 def need(what, why):
     if not what: sys.exit(why)
-need({"total", "classify"} <= {f["function"] for f in all["functions with other code"]}, f"compare misses a function: {all}")
+need({"total", "classify"} <= {f["function"] for f in whole["functions with other code"]}, f"compare misses a function: {whole}")
 need(one["the same code"] is False and "they part at step" in one, f"compare does not say where classify parts: {one}")
 need(not same["functions with other code"] and not same["rules"] and not same["calls"], "a trace is not the same as itself")
-need(found["found"] and not [x for x in found["found"] if int(x["loops around it"]) < 1], f"find --in-loop: {found}")
-need(0 < int(adds["times in all"]) < 12, f"the constants of sum are taken for instructions: {adds}")
+inside = [x["node"] for x in anywhere["found"] if int(x["loops around it"]) > 0]
+need(0 < len(inside) < len(anywhere["found"]) and [x["node"] for x in found["found"]] == inside, f"find --in-loop: {found} of {anywhere}")
+# The constants are behind the code on x86-64, and are not taken for instructions.
+data = [i["instruction"].startswith(".long") for i in x64["instructions"]]
+need(True in data and all(data[data.index(True):]), f"the constants of sum are taken for instructions: {x64}")
 PY
 for p in 'NO-SUCH(_)' 'ADD(_, ' '_' 'ADD(_)x'; do
   if "$e" find "$work/c.cir.trace" "$p" > /dev/null 2>&1; then wrong "find takes the pattern $p"; fi
