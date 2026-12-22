@@ -40,7 +40,9 @@ the runtime with the address of a frame.
 ## Frames
 
 [`stack.coil`](stack.coil) walks the frames of compiled code on a thread's stack, from the
-innermost out, past frames of the runtime that it says it put between them.
+innermost out, past frames of the runtime that it says it put between them. With what each
+call says of the functions it is in ([`states.coil`](states.coil)) that is a stack trace, of
+functions put in place of calls too.
 
 ## Leaving and entering code in the middle
 
