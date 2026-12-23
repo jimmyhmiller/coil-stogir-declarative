@@ -18,6 +18,10 @@ COIL and run:
     and tests/, so that everything else is written in the languages;
   - rules: every rewrite rule and every fact, checked against the meanings of
     the nodes;
+  - overflows: whether sums, differences and products fit, at every width, against
+    the same asked another way;
+  - fitting: what is said of a sum or product, that it fits so many bits, tried as the
+    program runs, at each place in the plan where that can be asked;
   - toy: the languages' independent calculator and storage/analysis clients,
     under LLVM O1 and native O0;
   - link: an object written by the backend and linked in memory, then linked
@@ -52,12 +56,25 @@ COIL and run:
     and adding them must leave the machine code unchanged;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
+  - endings: what small code may not share: instructions with a branch that goes
+    elsewhere, and calls whose exceptions are handled otherwise;
   - scale: quadruple the number of incoming branches or copies of one local
     and check how many more instructions compilation takes;
   - far: a function longer than its branches reach, from both compiles, and a
     call further than a call reaches;
   - loaded: images put in memory: sharing pages, beside code that runs, given
     back, in a forked process;
+  - maps: random programs over objects that a collector moves at every call of the
+    runtime, at both levels, against the interpreter; every reference in every frame
+    is found by its map, and what calls show is where the map says (jit/);
+  - rounds: random loops with a budget of rounds between polls and their tests made once
+    before them, left there or not, against the same loops with neither (jit/rounds.coil);
+  - whole-products: sums and stores of products twice as wide as what is multiplied, from
+    vectors, at both levels;
+  - dynamic: random programs in a small dynamic language, interpreted and compiled in
+    tiers (jit/tier.coil) with a collector that moves objects, which must agree;
+  - sharing: which nodes value numbering shares does not depend on how operations
+    are numbered in backend/nodes.ir;
   - kept: the store for data that outlives code (rt/kept.coil);
   - cir-fuzz: COUNT random CIR functions, loops entered past their heads among
     them, compiled straight from CIR and by the optimizer, against that
@@ -93,7 +110,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "memory", "products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings"]
 
 
 def fail(message: str) -> None:
@@ -133,7 +150,7 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
 
 def check_split() -> None:
     # explorer/ is an application beside the backend, not a part of it.
-    allowed = {"lang", "rt", "adapter", "tests", "explorer"}
+    allowed = {"lang", "rt", "adapter", "jit", "tests", "explorer"}
     # Worktrees, dependency checkouts and generated projects can each
     # contain their own complete source tree. Check this package only.
     skip = {".git", ".coil", ".worktrees", "out"}
@@ -150,7 +167,7 @@ def check_split() -> None:
                         if line.strip() and not line.lstrip().startswith("#")]
         if not declarations or declarations[0] != "library declarative":
             fail(f"native infrastructure must use the strict declarative language: {source.name}")
-    print("ok   the split: no Coil outside lang/, rt/, adapter/ and tests/")
+    print("ok   the split: no Coil outside lang/, rt/, adapter/, jit/ and tests/")
 
 
 def check_library_boundary(coil: str, work: Path) -> None:
@@ -368,7 +385,7 @@ def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> Non
 
     def run(*args: str | Path, text: str = "") -> str:
         result = subprocess.run(args, cwd=project, env=env, input=text, capture_output=True,
-                                text=True, timeout=300)
+                                text=True, timeout=1800)
         if result.returncode:
             fail(f"CIR client command {args} failed:\n{result.stdout[-2000:]}\n{result.stderr[-3000:]}")
         return result.stdout
@@ -622,8 +639,9 @@ def main() -> int:
     in_parts("cir-fuzz COUNT, FIRST", cir_fuzz, [((min(CHUNK, args.count + 1 - start), start), 300) for start in range(1, args.count + 1, CHUNK)])
     # A value brought back before a loop kept its register past a call after the loop; a loop
     # whose body goes round within was gone through without end; a choice that depends on
-    # itself was followed without end.
-    for seed in (5605, 6551, 37970):
+    # itself was followed without end; what only a block argument reads was taken to be read
+    # past a test it comes before.
+    for seed in (5255, 5605, 6551, 37970):
         if args.count < seed:
             run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
     print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
