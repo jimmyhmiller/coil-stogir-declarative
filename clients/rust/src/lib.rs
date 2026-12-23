@@ -159,6 +159,7 @@ pub struct FunctionOptions {
     pub pops: bool,
     pub sse41: bool,
     pub avx: bool,
+    pub avx2: bool,
     pub bmi2: bool,
 }
 
@@ -224,6 +225,7 @@ impl Builder {
             pops: x.pops,
             sse41: x.sse41,
             avx: x.avx,
+            avx2: x.avx2,
             bmi2: x.bmi2,
         };
         unsafe { ffi::cir_raw_configure(self.0.ptr(), options) };
