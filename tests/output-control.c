@@ -15,6 +15,10 @@ extern int64_t dense(int64_t);
 extern int64_t countdown(int64_t, int64_t);
 extern int64_t reuse_slot(int64_t);
 extern int64_t lent(int64_t, int64_t);
+#if !defined __wasm__ && (defined __x86_64__ || defined __aarch64__)
+#define TAIL_CONVENTION
+extern int64_t grows(int64_t, int64_t);
+#endif
 
 #ifdef __wasm__
 extern int64_t at_zero(int64_t);
@@ -59,6 +63,10 @@ int check_control(void) {
     for (int i = 0; i < 9; i++)
         if (lent(i, 42) != 1042 + i * (i + 1) / 2) return 11;
     if (lent(1000000, 42) != 500000501042LL) return 12;
+#ifdef TAIL_CONVENTION
+    /* Each round adds itself and 1 to 12. */
+    if (grows(1000000, 42) != 42 + 500000500000LL + 78000000LL + 42 + 1 + 78) return 14;
+#endif
     return 0;
 }
 
