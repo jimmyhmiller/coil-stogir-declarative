@@ -37,9 +37,10 @@ The backend is developed here. [Coil](https://github.com/jimmyhmiller/coil) runs
 | AArch64 macOS | AAPCS64 with Apple platform conventions | Mach-O |
 | x86-64 Linux | System V AMD64 | ELF |
 
-- **`-O0` and `-O1` compile directly from CIR.** The backend walks each function, matches CIR operations against instruction-selection rules, and assigns registers as it emits code.
+- **`-O0` and `-O1` compile directly from CIR.** The backend walks each function, matches CIR operations against instruction-selection rules, and assigns registers as it emits code. The scalar variables used most keep a register for the whole function. With debug information a debugger is told where each variable is, in the frame or in a register, and how to find each function's caller (`native/cfi.pass`).
 - **`-O2` uses an optimizing graph pipeline.** Any higher level is the same. The backend translates CIR into a graph, simplifies it with rewrites and inferred facts, and runs passes such as memory forwarding and loop transforms. It then schedules the graph, selects instructions, allocates registers, and lays out stack frames.
 - **Optimized code can be made small.** `module-size!` takes 1 for code little slower than usual, as `-Os` asks of a C compiler, or 2 for the smallest, as `-Oz` does. Blocks that end alike share one ending (`backend/endings.pass`), functions start right after one another, and unrolling, block layout, saved registers and inline copies are weighed by their bytes. A function said to be aligned with `module-aligned!` still is.
+- **A client may ask for the light plan in place of the default one** (`module-light!`, `work-light!` in `adapter/machine.coil`; `backend/plans.pipeline`), for a compile that costs about twice the direct one: frame objects become values, stores are forwarded to loads and the graph is simplified, with no loop, range or vector passes. stogir-c and Coil use it for their `-O1`.
 - **Both targets support object emission and in-memory execution.** The backend handles C calling conventions, including variadic calls and aggregate arguments and results. In Coil, the native backend also provides code generation for metaprograms, JIT sessions, and the REPL, and can emit DWARF debug information.
 
 The optimizing adapter can turn a call in return position into a jump,
