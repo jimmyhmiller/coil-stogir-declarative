@@ -80,7 +80,8 @@ COIL and run:
   - kept: the store for data that outlives code (rt/kept.coil);
   - cir-fuzz: COUNT random CIR functions, loops entered past their heads among
     them, compiled straight from CIR and by the optimizer, against that
-    interpreter;
+    interpreter; that there is nothing in CIR they are not made of; and that what is said
+    to fit so many bits does, at each place in the plan where that can be tried;
   - fuzz: COUNT random graphs, in chunks under a
     time limit so that code that never returns fails, a failing chunk run again
     a seed at a time to name the seeds; every transformation must have fired,
@@ -566,9 +567,9 @@ def main() -> int:
         begun = ahead.pop((name, backend, level, checked), None)
         return begun.result() if begun else build_now(name, backend, level, checked)
 
-    def in_parts(label: str, exe: Path, parts: list) -> None:
+    def in_parts(label: str, exe: Path, parts: list, env: dict | None = None) -> None:
         # Each part's arguments, and the seconds it has.
-        for part in [pool.submit(run, [exe, *argv], f"{label} {argv}", timeout=timeout) for argv, timeout in parts]:
+        for part in [pool.submit(run, [exe, *argv], f"{label} {argv}", env, timeout) for argv, timeout in parts]:
             part.result()
 
     def build_now(name: str, backend: str | None, level: int, checked: bool) -> Path:
@@ -647,6 +648,13 @@ def main() -> int:
         if args.count < seed:
             run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
     print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
+    print("ok   cir-fuzz, covered:", run([cir_fuzz, "covered"], "cir-fuzz covered", timeout=120).strip().splitlines()[-1])
+    # What is said to fit so many bits is tried as the programs run, at each place in the plan.
+    few = min(args.count, 500)
+    for place in range(1, 6):
+        in_parts(f"cir-fuzz, doubting at place {place}, COUNT, FIRST", cir_fuzz,
+                 [((min(CHUNK, few + 1 - start), start), 300) for start in range(1, few + 1, CHUNK)], {"DECLARATIVE_DOUBT": str(place)})
+    print(f"ok   cir-fuzz, doubting: {few} CIR programs at each of 5 places, 0 failed")
 
     # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
     # took a vector made already was weighed by what lies past the end of one.
