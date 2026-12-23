@@ -9,6 +9,7 @@ extern int64_t sparse(int64_t);
 extern int64_t dense(int64_t);
 extern int64_t countdown(int64_t, int64_t);
 extern int64_t reuse_slot(int64_t);
+extern int64_t lent(int64_t, int64_t);
 
 int check_control(void) {
     const int64_t hi = INT64_MAX, lo = INT64_MIN;
@@ -35,6 +36,9 @@ int check_control(void) {
     if (edge_order(1LL << 43, 17, 6) != 16 || edge_address(1LL << 42, 17, 6) != 15) return 10;
     /* Neither a Wasm nor an ordinary machine stack can hold this many calls. */
     if (countdown(1000000, 42) != 500000500042LL) return 7;
+    for (int i = 0; i < 9; i++)
+        if (lent(i, 42) != 1042 + i * (i + 1) / 2) return 11;
+    if (lent(1000000, 42) != 500000501042LL) return 12;
     return 0;
 }
 
