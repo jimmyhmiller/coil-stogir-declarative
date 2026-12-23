@@ -3,7 +3,11 @@
 write() gives the CIR, and a C header with a line for each: X(name, what it gives), that being
 'i' for a word, and 'd' and 's' for the bits of a double and of a single, whose NaNs are all one.
 Every function takes three words. operations.c calls them with values from a list and sums up
-what they give, so that two machines, or two levels, are compared by their sums."""
+what they give, so that two machines, or two levels, are compared by their sums.
+
+Each that is one block is there again as NAME_crowded: computed while more integers and floating
+values than there are registers for are to be read after it, of which it gives the sum as well. An
+operation that writes a register nobody knows it writes changes that."""
 
 INTEGER = "add sub mul and or xor shl lshr ashr sdiv udiv srem urem".split()
 SHIFTS = ("shl", "lshr", "ashr")
@@ -21,6 +25,29 @@ def memory(n):
             f"%p = addi %m [offset={8 - n if n < 8 else 0}]"]
 AFTER = ["%u: i64 = load %m [bytes=8]", "%v: i64 = load %m [offset=8, bytes=8]", "%w = mul %u, 31",
          "%x = add %w, %v", "%y = mul %x, 31", "%r = add %y, %q"]
+
+
+CROWD = 34
+
+
+def crowded(body, gives):
+    """The one block `body`, with what is said above around it. The floating values are whole
+    numbers small enough for their sums to be exact."""
+    before = [line for v in "abc" for line in (f"%{v}_low = and %{v}, 4095", f"%{v}_d: f64 = sitofp %{v}_low")]
+    after = []
+    for i in range(CROWD):
+        v = "abc"[i % 3]
+        before += [f"%i_{i} = add %{v}, {i * 37 + 1}", f"%n_{i} = add %{v}_low, {i * 37 + 1}", f"%d_{i}: f64 = sitofp %n_{i}"]
+    # What is a NaN on one machine is one on another, but not the same one.
+    after += ["%sum_0 = copy %r"] if gives == "i" else [
+        f"%size = and %r, {(1 << (63 if gives == 'd' else 31)) - 1}",
+        f"%sum_0 = icmp %size, {0x7ff << 52 if gives == 'd' else 0xff << 23} [predicate=ult]"]
+    after += ["%all_0: f64 = fadd %d_0, %d_0"]
+    for i in range(CROWD):
+        after += [f"%by_{i} = mul %sum_{i}, 31", f"%sum_{i + 1} = add %by_{i}, %i_{i}"]
+        after += [f"%twice_{i}: f64 = fadd %all_{i}, %all_{i}", f"%all_{i + 1}: f64 = fadd %twice_{i}, %d_{i}"] if i < 24 else [
+                  f"%all_{i + 1}: f64 = fadd %all_{i}, %d_{i}"]
+    return before + body + after + [f"%whole: i64 = fptosi %all_{CROWD} [bits=64]", f"%crowd = xor %sum_{CROWD}, %whole"]
 
 
 def functions():
@@ -134,13 +161,14 @@ def functions():
                            "%k = dynalloca 48 [align=16]", "store %k, %a [bytes=8, offset=40]",
                            "%x: i64 = load %m [bytes=8]", "%y: i64 = load %at [bytes=8, offset=8]",
                            f"%low = and %m, {align - 1}", "%w = mul %x, 31", "%v = add %w, %y", "%r = add %v, %low"])
-    return made
+    return made + [(name + "_crowded", crowded(body, gives), "i") for name, body, gives in made
+                   if name != "far" and not any(line.endswith(":") for line in body)]
 
 
 def write():
     cir, header = [], []
     for name, body, gives in functions():
         lines = "".join(f"{'' if not line or line.endswith(':') else '    '}{line}\n" for line in body)
-        cir.append(f"fn @{name}(%a: i64, %b: i64, %c: i64) -> i64 {{\nentry:\n{lines}    ret %r\n}}\n")
+        cir.append(f"fn @{name}(%a: i64, %b: i64, %c: i64) -> i64 {{\nentry:\n{lines}    ret %{'crowd' if name.endswith('_crowded') else 'r'}\n}}\n")
         header.append(f"X({name}, '{gives}')\n")
     return "\n".join(cir), "".join(header)
