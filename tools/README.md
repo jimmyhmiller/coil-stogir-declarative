@@ -75,6 +75,23 @@ does not. A quarter of the programs, by a hash of the name, are marked `held`:
 do not tune for them. They say whether a rule helps programs it was not made for.
 Cycles come from macOS's own count per process, so timing works only there.
 
+## Checking a change before it lands
+
+`survey.py` compares two compilers over the same programs on Linux, and fails if
+one is no longer built, says something else, or got slower:
+
+```sh
+python3 tools/survey.py OLD_CC NEW_CC --suite SUITE/src --applications DIR \
+    --drivers ../stogir-c/benchmarks/programs --work NEW_FOLDER --lock FILE
+```
+
+It counts instructions first, for every program whose code changed. It times
+those that changed by over 1%, and the 20 others whose cycles seemed to move
+most, one at a time and beside a second run of the old one. It was written after
+a fix that made one program 25% slower, with 2% more instructions, had landed
+unseen. Programs left untimed when its minutes are over are named. `flip.py
+compare` looks harder at a few programs: it moves the code about.
+
 ## Measuring the size of code
 
 `size.py` compiles whole programs and compares the bytes of their code, for
