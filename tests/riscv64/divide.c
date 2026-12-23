@@ -1,7 +1,9 @@
-// Division of 128-bit numbers, which the compiler calls the runtime library for.
+// Division of 128-bit numbers, which the compiler calls the runtime library for, and
+// never by zero, which each library does something else of.
 typedef unsigned __int128 U;
 typedef __int128 I;
 static U divide(U a, U b, U *rest) {
+    if (b == 0) __builtin_trap();
     U q = 0, m = 0;
     for (int i = 127; i >= 0; i--) {
         int over = m >> 127;

@@ -1,0 +1,128 @@
+;;; 128-bit division by the optimizer: by zero the quotient is 0 and the remainder the
+;;; dividend, and the runtime's routines, which may do anything of it, are not asked; the
+;;; smallest number by -1 is itself, and leaves nothing. By a constant other than zero,
+;;; nothing is tested.
+(module tests.divided)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.asm" :as asm)
+(import "native-backend.rt.image" :as image)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.target" :as target)
+(target/machine-import "native-backend.machine-{}" :as machine)
+(target/machine-import "native-backend.{}.target" :as isa)
+
+;;; The instruction whose symbol is filled in as the assembler's relocation KIND says.
+(defn reloc-op [(kind i64)] (-> i64)
+  (target/machine-pick
+    a64 (cond (= kind asm/R-BRANCH26) isa/BL
+          (= kind asm/R-PAGE21) isa/ADRP
+          (= kind asm/R-PAGEOFF12) isa/ADD-SYMBOL
+          (= kind asm/R-GOT-PAGE21) isa/ADRP-GOT
+          (= kind asm/R-GOT-PAGEOFF12) isa/LDR-GOT
+          :else (panic "a relocation of kind {}" kind))
+    x64 (cond (= kind asm/R-PLT32) isa/CALL
+          (= kind asm/R-PCREL32) isa/LEA-SYMBOL
+          (= kind asm/R-GOTPCREL32) isa/MOV-GOT
+          :else (panic "a relocation of kind {}" kind))))
+
+(defn asked [(b u128)] (-> void) (when (= b 0) (panic "a routine was asked for a division by zero")))
+(defn divti :cc (cc/NativeCc::C) [(a i128) (b i128)] (-> i128) (do (asked (cast u128 b)) (/ a b)))
+(defn udivti :cc (cc/NativeCc::C) [(a u128) (b u128)] (-> u128) (do (asked b) (/ a b)))
+(defn modti :cc (cc/NativeCc::C) [(a i128) (b i128)] (-> i128) (do (asked (cast u128 b)) (% a b)))
+(defn umodti :cc (cc/NativeCc::C) [(a u128) (b u128)] (-> u128) (do (asked b) (% a b)))
+
+(defn routine-at [(name String)] (-> u64)
+  (primitive/cast u64
+    (cond (= name "__divti3") (primitive/cast (ptr i8) (fnptr-of divti))
+          (= name "__udivti3") (primitive/cast (ptr i8) (fnptr-of udivti))
+          (= name "__modti3") (primitive/cast (ptr i8) (fnptr-of modti))
+          (= name "__umodti3") (primitive/cast (ptr i8) (fnptr-of umodti))
+          :else (panic "a division calls {}" name))))
+
+;;; Half HIGH of (a1:a0) OP (b1:b0), or OP the constant BY if FIXED.
+(defn division [(op i64) (high bool) (fixed bool) (by i64)] (-> cir/Func)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))]
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [a0 (cir/arg! fp cop/T-I64 false)
+          a1 (cir/arg! fp cop/T-I64 false)
+          b0 (cir/arg! fp cop/T-I64 false)
+          b1 (cir/arg! fp cop/T-I64 false)
+          a (cir/op2! fp cop/OP-PAIR cop/T-I128 a0 a1 0 0)
+          b (if fixed (cir/op1! fp cop/OP-SEXT cop/T-I128 (cir/iconst! fp by) 64 0)
+                (cir/op2! fp cop/OP-PAIR cop/T-I128 b0 b1 0 0))]
+      (cir/ret1! fp (cir/op1! fp (if high cop/OP-HI cop/OP-LO) cop/T-I64 (cir/op2! fp op cop/T-I128 a b 0 0) 0 0)))
+    (cir/finish! fp)
+    f))
+
+(defn wanted [(op i64) (a u128) (b u128)] (-> u128)
+  (cond (or (= op cop/OP-UDIV) (= op cop/OP-SDIV))
+          (cond (= b 0) 0
+                (= op cop/OP-UDIV) (/ a b)
+                :else (cast u128 (/ (cast i128 a) (cast i128 b))))
+        (= b 0) a
+        (= op cop/OP-UREM) (% a b)
+        :else (cast u128 (% (cast i128 a) (cast i128 b)))))
+
+;;; How many choices between two registers there are in CODE.
+(defn choices [(code (slice u8))] (-> i64)
+  (let [(mut n) 0]
+    (target/machine-pick
+      a64 (for [i (range 0 (/ (len code) 4))]
+            (when (and (= (& (get code (+ (* i 4) 3)) 0x7F) 0x1A) (= (& (get code (+ (* i 4) 2)) 0xE0) 0x80)) (set! n (+ n 1))))
+      x64 (for [i (range 0 (- (len code) 2))]
+            (when (and (= (& (get code i) 0xF0) 0x40) (and (= (get code (+ i 1)) 0x0F) (= (& (get code (+ i 2)) 0xF0) 0x40))) (set! n (+ n 1)))))
+    n))
+
+(defn check-one [(op i64) (high bool) (fixed bool) (by i64) (level i32)] (-> i64)
+  (let [(mut f) (division op high fixed by)
+        (mut out) (machine/compiled-none)
+        (mut im) (image/create (malloc-allocator))
+        (mut symbols) (ArrayList::new [i64] (malloc-allocator))
+        (mut ops) (ArrayList::new [i64] (malloc-allocator))
+        (mut outside) (ArrayList::new [u64] (malloc-allocator))
+        (mut bad) 0
+        smallest (<< (: 1 u128) 127)
+        values [(: 0 u128) 1 7 (<< (: 1 u128) 64) (primitive/isub (: 0 u128) 1) smallest (+ smallest 3)
+                (: 0x0123456789abcdef_fedcba9876543210 u128)]]
+    (machine/compile-to! (primitive/cast (ptr machine/Module) 0) (machine/settings-read) (primitive/cast (ptr cir/Func) (mut f))
+                         (primitive/cast (ptr asm/Asm) 0) 0 level -1 false (mut out))
+    (for [i (range 0 (len (.reloc-at out)))]
+      (let [name (machine/routine-name (- (get (.reloc-symbol out) i) machine/RUNTIME))
+            symbol (image/symbol! (mut im) name)]
+        (push! (mut symbols) symbol)
+        (while (<= (len outside) symbol) (push! (mut outside) 0))
+        (set! (mut outside) symbol (routine-at name))
+        (push! (mut ops) (reloc-op (get (.reloc-kind out) i)))))
+    (let [itself (image/symbol! (mut im) "f")]
+      (push! (mut outside) 0)
+      (image/add-function! (mut im) itself (slice (.code out)) (slice (.reloc-at out)) (slice symbols) (slice ops) isa/ALIGN)
+      (let [loaded (jit/load-image im (slice outside) (fnptr-of isa/patch))
+            g (primitive/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64] u64) (primitive/cast (ptr i8) (jit/address-of loaded itself)))]
+        (for [a values]
+          (for [other values]
+            (let [b (if fixed (cast u128 (cast i128 by)) other)
+                  got (g (cast u64 a) (cast u64 (>> a 64)) (cast u64 b) (cast u64 (>> b 64)))
+                  want (cast u64 (if high (>> (wanted op a b) 64) (wanted op a b)))]
+              (when (!= got want)
+                (println "128-bit op {} at level {}, of {:x} by {:x}, high {}: {:x}, not {:x}" op level a b high got want)
+                (set! bad (+ bad 1))))))
+        (jit/unload! loaded)))
+    (when (and fixed (and (!= by 0) (!= (choices (slice (.code out))) 0)))
+      (println "128-bit op {} at level {} by {}: something is chosen by whether that is zero" op level by)
+      (set! bad (+ bad 1)))
+    bad))
+
+(defn check [] (-> i64)
+  (let [(mut bad) 0]
+    (for [level [(: 2 i32) 3]]
+      (for [op [cop/OP-SDIV cop/OP-UDIV cop/OP-SREM cop/OP-UREM]]
+        (for [high [false true]]
+          (set! bad (+ bad (check-one op high false 0 level)))
+          (for [by [0 7 -1]] (set! bad (+ bad (check-one op high true by level)))))))
+    bad))
