@@ -15,7 +15,7 @@ extern int64_t dense(int64_t);
 extern int64_t countdown(int64_t, int64_t);
 extern int64_t reuse_slot(int64_t);
 extern int64_t lent(int64_t, int64_t);
-#if !defined __wasm__ && (defined __x86_64__ || defined __aarch64__)
+#if !defined __wasm__ && (defined __x86_64__ || defined __AARCH64EL__)
 #define TAIL_CONVENTION
 extern int64_t grows(int64_t, int64_t);
 #endif
