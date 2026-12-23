@@ -710,7 +710,6 @@ def main() -> int:
         fail("fuzz: never fired, so not tested by these programs: " + " ".join(never))
     print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
     shutil.rmtree(work, ignore_errors=True)
-    print("native-backend: PASS")
     if args.riscv64:
         result = subprocess.call([sys.executable, str(SOURCES / "tools/riscv64.py"), coil, "--count", str(args.count)])
         if result != 0:
@@ -719,7 +718,10 @@ def main() -> int:
         extra = ["--cross-ports"] if args.cross_ports else []
         if args.embedded:
             extra.append("--embedded")
-        return subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])
+        result = subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])
+        if result != 0:
+            return result
+    print("native-backend: PASS")
     return 0
 
 
