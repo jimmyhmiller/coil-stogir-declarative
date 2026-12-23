@@ -73,6 +73,22 @@ does not. A quarter of the programs, by a hash of the name, are marked `held`:
 do not tune for them. They say whether a rule helps programs it was not made for.
 Cycles come from macOS's own count per process, so timing works only there.
 
+## Measuring the size of code
+
+`size.py` compiles whole programs and compares the bytes of their code, for
+compilers given as `NAME=PATH,FLAG,FLAG`. The first is what the others are
+compared with. `@KEY=VALUE` among the flags sets `DECLARATIVE_KEY`:
+
+```sh
+python3 tools/size.py compare clang=clang,-Os small=stogir-cc,-Os \
+    smallest=stogir-cc,-Oz --applications DIR --drivers ../stogir-c/benchmarks/programs
+```
+
+`functions` lists the functions that grew most, `choices` turns each of the 64
+choices off and measures what that does to size, and `run` checks that every
+build of the programs says the same and counts its instructions and cycles.
+Tables of jumps are in the code on AArch64 here, and beside it in Clang's.
+
 ## Timing the optimizer
 
 Run the same compile a second time with `DECLARATIVE_TIMES=1`. For example,
