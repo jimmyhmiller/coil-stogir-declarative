@@ -16,7 +16,15 @@ extern int64_t countdown(int64_t, int64_t);
 extern int64_t reuse_slot(int64_t);
 extern int64_t lent(int64_t, int64_t);
 
+#ifdef __wasm__
+extern int64_t at_zero(int64_t);
+#endif
+
 int check_control(void) {
+#ifdef __wasm__
+    int64_t before = at_zero(0);
+    if (at_zero(5) != before + 5 || at_zero(7) != before + 17 || at_zero(-12) != before + 12) return 13;
+#endif
     const int64_t hi = INT64_MAX, lo = INT64_MIN;
     const int64_t keys[] = {hi, lo, 0, 1, -1, -128, 2147483648LL, -2147483648LL, 262145, lo+1};
     const int64_t near[] = {hi,hi-3,hi-1,hi-5,hi-4,hi-8};
