@@ -34,6 +34,8 @@ COIL and run:
   - counted: how many rounds such a loop inside goes, by a pointer that has a step of its own, against
     code of the compiler straight from CIR too;
   - leaving: a function that ends by jumping to another, with vectors, doubles, floats and words on the stack;
+  - stacked: what a call puts on the stack: records copied there, words from there in another order, under
+    room reserved as the function runs, by a tail call, past what an instruction reaches, and in a ring;
   - toy: the languages' independent calculator and storage/analysis clients,
     under LLVM O1 and native O0;
   - link: an object written by the backend and linked in memory, then linked
@@ -134,7 +136,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
 
 
 def fail(message: str) -> None:
