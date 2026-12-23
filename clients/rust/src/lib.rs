@@ -154,6 +154,7 @@ pub struct FunctionOptions {
     pub no_updates: bool,
     pub sse41: bool,
     pub avx: bool,
+    pub bmi2: bool,
 }
 
 impl Builder {
@@ -214,6 +215,7 @@ impl Builder {
             no_updates: x.no_updates,
             sse41: x.sse41,
             avx: x.avx,
+            bmi2: x.bmi2,
         };
         unsafe { ffi::cir_raw_configure(self.0.ptr(), options) };
         self.0.check()
