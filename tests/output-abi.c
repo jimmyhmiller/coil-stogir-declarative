@@ -68,7 +68,7 @@ struct Lone { _Alignas(16) word a; };
   F(6, (FIVE, struct Pair p, word x, struct Pair q, word y), SUM5 + PAIR(p) + 19*x + 5*PAIR(q) + 23*y)
 #define DEFINE(N, PARAMS, VALUE) __attribute__((noinline)) word host_records_##N PARAMS { return VALUE; } extern word records_##N PARAMS;
 EACH(DEFINE)
-extern word records_last(FIVE, struct Pair, word, struct Pair, word);
+extern word records_last(FIVE, struct Pair, word, struct Pair, word) __attribute__((weak)); /* not of LLVM before 23 */
 __attribute__((noinline)) word host_records_4(word a, ...) {
     va_list v; va_start(v, a);
     word s = a;
@@ -93,7 +93,7 @@ static int check_records(word n) {
     if (records_4(n, 2, n*3, 4, n*5, p, n*8, n*9, f, n*10) != host_records_4(n, (word)2, n*3, (word)4, n*5, p, n*8, n*9, f, n*10)) return 5;
     SAME(5, n, 2, n*3, 4, n*5, f, n*8, g, n*9)
     SAME(6, n, 2, n*3, 4, n*5, p, n*8, q, n*9)
-    if (records_last(n, 2, n*3, 4, n*5, p, n*8, q, n*9) != host_records_6(n*5, 2, n*3, 4, n, q, n*9, p, n*8)) return 8;
+    if (records_last && records_last(n, 2, n*3, 4, n*5, p, n*8, q, n*9) != host_records_6(n*5, 2, n*3, 4, n, q, n*9, p, n*8)) return 8;
     return 0;
 }
 #else
