@@ -29,6 +29,7 @@ extern uint16_t hint_u16(word);
 extern word round_trip(word);
 extern struct Big make_big(word);
 extern word consume_big(struct Big);
+extern word record_lent(word);
 extern struct Pair make_c_pair(word, word);
 extern word unpack(word);
 extern word mixed_args(const word *, word);
@@ -36,7 +37,24 @@ extern word invoke(Callback, word);
 extern Callback callback(void);
 static word triple(word a) { return a * 3; }
 
+#if !__STDC_HOSTED__
+// A copy of a record may be a call of this, which no library gives here.
+#ifndef __APPLE__  // Where a weak one is the loader's to bind.
+__attribute__((weak))
+#endif
+void *memcpy(void *to, const void *from, __SIZE_TYPE__ n) {
+    volatile char *t = to;
+    for (const char *f = from; n > 0; n--) *t++ = *f++;
+    return to;
+}
+#endif
+
 int check_abi(void) {
+    for (word n = -3; n <= 3; n++) {
+        word sum = n;
+        for (int i = 0; i < 8; i++) sum = sum * 3 + n * (i + 5);
+        if (record_lent(n) != sum) return 15;
+    }
     for (word x = -2048; x <= 2048; x++) {
         if (extended(x, x * 7) != (word)(int8_t)x - (uint16_t)(x * 7)) return 1;
         if (advance((char *)&x) != (char *)&x + 3) return 2;
