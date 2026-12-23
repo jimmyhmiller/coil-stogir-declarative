@@ -246,7 +246,8 @@ several results, an indirect call and a shim with inline code and a relocation.
 
 - Use `trace-pc=@callback` to name a block coverage callback. Other
   function attributes include `needs-low`, `needs-high`,
-  `frame-escapes`, `returns-twice`, `unkept`, `elsewhere`, `no-routines`,
+  `frame-escapes`, `returns-twice`, `unkept`, `keeps-none`, `elsewhere`,
+  `no-routines`,
   `no-contract`, `no-lzcnt`, `no-updates`, `sse41` and `avx`. The native builder can also
   infer that a frame address escapes. The program printer preserves the
   original hint even when the builder infers additional escapes.
@@ -348,6 +349,10 @@ such as one that says what the object is. The optimizer then reuses the
 value, and what a branch on it decided, wherever the first load comes
 before. It says nothing of the time before the first load, so no such load
 is moved above the tests that guard it.
+
+Grant bit 3, only together with bit 2, promises that the bytes are there to be
+read, and are what they will be, wherever the address is not zero. A pass
+that knows that much (`native/cir-rounds.pass`) may make the load earlier.
 
 ```cir
 store %p, %n [bytes=4, access=(1, 7, 0, 4, 3)]

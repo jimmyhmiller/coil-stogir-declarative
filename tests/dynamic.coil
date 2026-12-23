@@ -1,0 +1,815 @@
+;;; The runtime side of a compiler for a dynamic language (jit/), all of it: a small
+;;; language of the kind, whose objects get their fields as it runs, whose numbers are 32-bit
+;;; integers till they are too large, and whose functions are replaced while they run.
+;;; First code has every way there is; better code has what was seen so far, with other
+;;; functions put in place of calls, and leaves where it sees something else. A collector
+;;; moves every object. Random programs are run by an interpreter of a few lines, and by
+;;; compiled code that goes to better code after a few turns, made at once or on another
+;;; thread, and they must agree.
+;;;
+;;;     dynamic [COUNT [FIRST]]; with one seed, its program is shown.
+(module tests.dynamic)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.string" :as str)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [var-static])
+(import "native.cir" :as cir)
+(import "native.cir-maps" :as cir-maps)
+(import "native.cir-ops" :as cop)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.jit.stack" :as stack)
+(import "native-backend.jit.states" :as states)
+(import "native-backend.jit.tier" :as tier)
+(import "native-backend.dump" :as dump)
+
+(extern memory :as "malloc" :cc (cc/NativeCc::C) [i64] (-> (ptr u8)))
+
+;;; ---- the language ------------------------------------------------------------------------
+;;; A value is a word: twice an integer, one more than an object's address, or nothing. An
+;;; object is its shape, as an integer, and four words more: its fields, or the bits of a
+;;; number that is no 32-bit integer.
+(const NOTHING (: 7 u64))
+(const EMPTY 0)
+(const NUMBER 1)
+(const SLOTS 4)
+(const BYTES 40)
+
+;;; Functions have two parameters, in their first registers, and give back one value.
+(const INT 0)        ; a := b
+(const MOVE 1)       ; a := b's
+(const ADD 2)        ; a := b + c, nothing if either is no number
+(const SUB 3)
+(const MUL 4)
+(const LESS 5)       ; a := 1 or 0
+(const JUMP 6)       ; to b
+(const UNLESS 7)     ; to b if a is 0 or nothing
+(const NEW 8)        ; a := an object with no fields
+(const FIELD 9)      ; a := field c of b, nothing if it has none
+(const PUT 10)       ; field b of a := c; without effect if a is no object, or has too many
+(const CALL 11)      ; a := function that global b has, of registers c and c + 1
+(const SET 12)       ; global a has function b from now on
+(const RETURN 13)    ; a
+(defstruct Instr [(op i64) (a i64) (b i64) (c i64)])
+
+;;; What was seen at an instruction. Of an operation on numbers these; of a field the shape
+;;; and slot last seen (`seen-field`), or that there were several.
+(const LARGE 1)      ; a number that is no 32-bit integer went in
+(const OVER 2)       ; one came out
+(const ODD 4)        ; something else went in
+(const MANY -1)
+
+(defstruct Fun [(code (ArrayList Instr)) (registers i64) (seen (ArrayList i64)) (tiered (ptr tier/Function))])
+;;; Fields in the order in which they came, and where each next one leads.
+(defstruct Shape [(count i64) (names (array i64 4)) (leads (array i64 8))])
+
+(const NAMES 6)
+(const GLOBALS 5)
+
+(def heap (var-static u64 0))
+(def space (var-static i64 0))         ; bytes in each half
+(def half (var-static i64 0))
+(def used (var-static i64 0))
+(def moving (var-static bool false))   ; whether compiled code runs
+(def every (var-static i64 0))         ; collect at every one of so many calls that make something
+(def turn (var-static i64 0))
+(def moves (var-static i64 0))
+(def steps (var-static i64 0))
+(def deepest (var-static i64 0))
+(def functions (var-static (ptr (ArrayList Fun)) (p/cast (ptr (ArrayList Fun)) 0)))
+(def shapes (var-static (ptr (ArrayList Shape)) (p/cast (ptr (ArrayList Shape)) 0)))
+(def globals (var-static (ptr i64) (p/cast (ptr i64) 0)))      ; of each, the function
+(def entries (var-static (ptr u64) (p/cast (ptr u64) 0)))      ; and that one's tier/Function
+(def all-tiers (var-static (ptr tier/Tiers) (p/cast (ptr tier/Tiers) 0)))
+(def frames (var-static (ptr stack/Stack) (p/cast (ptr stack/Stack) 0)))
+
+(defn fun [(i i64)] (-> (ptr Fun)) (elem (get functions) i))
+(defn at [(o u64) (k i64)] (-> (ptr u64)) (p/index (p/cast (ptr u64) (p/isub o 1)) k))
+(defn reference? [(v u64)] (-> bool) (= (& v 7) 1))
+(defn int? [(v u64)] (-> bool) (= (& v 1) 0))
+(defn int [(n i64)] (-> u64) (p/cast u64 (* n 2)))
+(defn int-of [(v u64)] (-> i64) (>> (p/cast i64 v) 1))
+(defn shape-of [(v u64)] (-> i64) (int-of (p/load (at v 0))))
+(defn number? [(v u64)] (-> bool) (or (int? v) (and (reference? v) (= (shape-of v) NUMBER))))
+(defn number-of [(v u64)] (-> f64) (if (int? v) (cast f64 (int-of v)) (p/load (p/cast (ptr f64) (at v 1)))))
+
+(defn start-of [(side i64)] (-> u64) (p/iadd (get heap) (cast u64 (* side (get space)))))
+(defn new! [(shape i64) (word u64)] (-> u64)
+  (when (> (+ (get used) BYTES) (get space)) (panic "the heap is full"))
+  (let [o (p/iadd (p/iadd (start-of (get half)) (cast u64 (get used))) 1)]
+    (set used (+ (get used) BYTES))
+    (p/store! (at o 0) (int shape))
+    (p/store! (at o 1) word)
+    (for [k (range 2 (+ SLOTS 1))] (p/store! (at o k) NOTHING))
+    o))
+(defn number! [(x f64)] (-> u64)
+  (let [o (new! NUMBER 0)]
+    (p/store! (p/cast (ptr f64) (at o 1)) x)
+    o))
+
+;;; ---- what every way of running it does -----------------------------------------------------
+(defn small? [(n i64)] (-> bool) (and (>= n -2147483648) (<= n 2147483647)))
+(defn note! [(seen (ptr i64)) (what i64)] (-> void) (when (!= (& (load seen) what) what) (store! seen (| (load seen) what))))
+
+(defn arithmetic! [(op i64) (x u64) (y u64) (seen (ptr i64))] (-> u64)
+  (cond
+    (not (and (number? x) (number? y))) (do (note! seen ODD) (if (= op LESS) (int 0) NOTHING))
+    (and (int? x) (int? y))
+      (let [a (int-of x) b (int-of y)]
+        (if (= op LESS)
+            (int (if (< a b) 1 0))
+            (let [n (cond (= op ADD) (+ a b) (= op SUB) (- a b) :else (* a b))]
+              (if (small? n) (int n) (do (note! seen OVER) (number! (cast f64 n)))))))
+    :else
+      (let [a (number-of x) b (number-of y)]
+        (note! seen LARGE)
+        (if (= op LESS)
+            (int (if (< a b) 1 0))
+            (number! (cond (= op ADD) (+ a b) (= op SUB) (- a b) :else (* a b)))))))
+
+(defn slot-of [(shape i64) (name i64)] (-> i64)
+  (let [s (elem (get shapes) shape) (mut slot) -1]
+    (for [i (range 0 (.count s))] (when (= (get (.names s) i) name) (set! slot i)))
+    slot))
+(defn seen-field [(shape i64) (slot i64)] (-> i64) (+ (+ (* shape 8) slot) 1))
+(defn note-field! [(seen (ptr i64)) (shape i64) (slot i64)] (-> void)
+  (let [now (seen-field shape slot)]
+    (when (!= (load seen) now) (store! seen (if (= (load seen) 0) now MANY)))))
+
+(defn field-of [(o u64) (name i64) (seen (ptr i64))] (-> u64)
+  (if (or (not (reference? o)) (= (shape-of o) NUMBER))
+      (do (store! seen MANY) NOTHING)
+      (let [slot (slot-of (shape-of o) name)]
+        (if (< slot 0)
+            (do (store! seen MANY) NOTHING)
+            (do (note-field! seen (shape-of o) slot) (p/load (at o (+ slot 1))))))))
+
+(defn with-field! [(shape i64) (name i64)] (-> i64)
+  (let [to (get (.leads (elem (get shapes) shape)) name)]
+    (if (!= to 0)
+        to
+        (let [(mut s) (get (get shapes) shape) new (len (get shapes))]
+          (set! (.names s) (.count s) name)
+          (set! (.count s) (+ (.count s) 1))
+          (set! (.leads s) (zeroed (array i64 8)))
+          (push! (get shapes) s)
+          (set! (.leads (elem (get shapes) shape)) name new)
+          new))))
+(defn put! [(o u64) (name i64) (v u64) (seen (ptr i64))] (-> void)
+  (if (or (not (reference? o)) (= (shape-of o) NUMBER))
+      (store! seen MANY)
+      (let [slot (slot-of (shape-of o) name)]
+        (cond
+          (>= slot 0) (do (note-field! seen (shape-of o) slot) (p/store! (at o (+ slot 1)) v))
+          (< (.count (elem (get shapes) (shape-of o))) SLOTS)
+            (let [to (with-field! (shape-of o) name)]
+              (store! seen MANY)
+              (p/store! (at o 0) (int to))
+              (p/store! (at o (.count (elem (get shapes) to))) v))
+          :else (store! seen MANY)))))
+
+;;; ---- the interpreter --------------------------------------------------------------------------
+(const TOO-LONG 300000)
+(defn interpret [(f i64) (x u64) (y u64)] (-> u64)
+  (let [me (fun f)
+        (mut r) (zeroed (array u64 32))
+        (mut unused) 0
+        (mut pc) 0]
+    (for [i (range 0 32)] (set! r i NOTHING))
+    (set! r 0 x)
+    (set! r 1 y)
+    (loop
+      (let [i (get (.code me) pc) op (.op i) a (.a i) b (.b i) c (.c i)]
+        (set steps (+ (get steps) 1))
+        (set! pc (+ pc 1))
+        (cond
+          (= op INT) (set! r a (int b))
+          (= op MOVE) (set! r a (get r b))
+          (<= op LESS) (set! r a (arithmetic! op (get r b) (get r c) (mut unused)))
+          (= op JUMP) (set! pc b)
+          (= op UNLESS) (when (or (= (get r a) (int 0)) (= (get r a) NOTHING)) (set! pc b))
+          (= op NEW) (set! r a (new! EMPTY NOTHING))
+          (= op FIELD) (set! r a (field-of (get r b) c (mut unused)))
+          (= op PUT) (put! (get r a) b (get r c) (mut unused))
+          (= op CALL) (set! r a (interpret (p/load (p/index (get globals) b)) (get r c) (get r (+ c 1))))
+          (= op SET) (p/store! (p/index (get globals) a) b)
+          :else (break (get r a)))
+        (when (> (get steps) TOO-LONG) (break NOTHING))))))
+
+;;; ---- the collector ------------------------------------------------------------------------------
+(defn moved! [(v u64)] (-> u64)
+  (if (not (reference? v))
+      v
+      (let [from (start-of (- 1 (get half)))]
+        (when (or (< v from) (>= v (p/iadd from (cast u64 (get space))))) (panic "{:x} is no reference to an object" v))
+        (if (reference? (p/load (at v 0)))
+            (p/load (at v 0))
+            (let [to (p/iadd (p/iadd (start-of (get half)) (cast u64 (get used))) 1)]
+              (set used (+ (get used) BYTES))
+              (for [k (range 0 (+ SLOTS 1))] (p/store! (at to k) (p/load (at v k))))
+              (p/store! (at v 0) to)
+              to)))))
+
+(defn collect! [(record u64) (held (slice u64))] (-> void)
+  (let [before (get used)
+        (mut done) 0
+        (mut depth) 0
+        (mut w) (stack/walk (field (get all-tiers) codes) (get frames) record)]
+    (set moves (+ (get moves) 1))
+    (set half (- 1 (get half)))
+    (set used 0)
+    (while (stack/next! (mut w))
+      (let [c (.code w) site (code/site-of c (.frame w))]
+        (set! depth (+ depth 1))
+        (tier/seen! (p/cast (ptr tier/Version) c))
+        (for [i (range (cast i64 (.root site)) (cast i64 (+ (.root site) (.roots site))))]
+          (when (.register (get (.roots (.table c)) i)) (panic "dynamic: a root in a register at a call that does not see registers"))
+          (let [place (code/word-at (.base (.frame w)) (cast i64 (.offset (get (.roots (.table c)) i))))]
+            (p/store! place (moved! (p/load place)))))))
+    (for [i (range 0 (len held))] (set! held i (moved! (get held i))))
+    (when (= depth 0) (panic "the runtime was called from no known code"))
+    (when (> depth (get deepest)) (set deepest depth))
+    (while (< done (get used))
+      (let [o (p/iadd (p/iadd (start-of (get half)) (cast u64 done)) 1)]
+        (when (!= (shape-of o) NUMBER) (for [k (range 1 (+ SLOTS 1))] (p/store! (at o k) (moved! (p/load (at o k))))))
+        (set! done (+ done BYTES))))
+    (for [k (range 0 (/ before 8))] (p/store! (p/index (p/cast (ptr u64) (start-of (- 1 (get half)))) k) 0xfffffffffffffff1))
+    (tier/release! (get all-tiers))))
+
+;;; Before anything that may make an object: what compiled code gave the runtime is in
+;;; `held`, which is no frame of compiled code.
+(defn room! [(record u64) (held (slice u64))] (-> void)
+  (set turn (+ (get turn) 1))
+  (when (or (= (% (get turn) (get every)) 0) (> (+ (get used) (* 4 BYTES)) (get space))) (collect! record held)))
+
+;;; ---- what compiled code calls -----------------------------------------------------------------------
+(defn rt-arithmetic :cc (cc/NativeCc::C) [(record u64) (op i64) (x u64) (y u64) (seen (ptr i64))] (-> u64)
+  (let [(mut held) [x y]] (room! record held) (arithmetic! op (get held 0) (get held 1) seen)))
+(defn rt-number :cc (cc/NativeCc::C) [(record u64) (bits u64)] (-> u64) (room! record []) (new! NUMBER bits))
+(defn rt-new :cc (cc/NativeCc::C) [(record u64)] (-> u64) (room! record []) (new! EMPTY NOTHING))
+(defn rt-field :cc (cc/NativeCc::C) [(o u64) (name i64) (seen (ptr i64))] (-> u64) (field-of o name seen))
+(defn rt-put :cc (cc/NativeCc::C) [(o u64) (name i64) (v u64) (seen (ptr i64))] (-> u64) (put! o name v seen) (: 0 u64))
+(defn rt-set :cc (cc/NativeCc::C) [(global i64) (f i64)] (-> u64)
+  (when (!= (p/load (p/index (get globals) global)) f)
+    (p/store! (p/index (get globals) global) f)
+    (p/store! (p/index (get entries) global) (p/cast u64 (.tiered (fun f))))
+    (tier/broken! (get all-tiers) (cast u64 global)))
+  (: 0 u64))
+(defn rt-used :cc (cc/NativeCc::C) [(f (ptr tier/Function)) (place i64)] (-> u64) (tier/used! (get all-tiers) f place))
+(defn function-of :cc (cc/NativeCc::C) [(_ u64) (f u64)] (-> (ptr tier/Function)) (.tiered (fun (cast i64 f))))
+(defn rt-leave :cc (cc/NativeCc::C) [(record u64)] (-> u64) (tier/leave! (get all-tiers) (get frames) record (fnptr-of function-of)))
+
+(defstruct Symbols [(arithmetic u32) (number u32) (new u32) (field u32) (put u32) (set u32) (used u32) (leave u32)])
+(def symbols (var-static Symbols (zeroed Symbols)))
+
+;;; ---- the compiler -------------------------------------------------------------------------------------
+;;; A place in a function is an instruction: twice its number before it, and one more after
+;;; it, where it is a call whose result is still to be put into its register.
+(const WORD 1)       ; the one kind of tracked value
+(const DEPTH 2)      ; how many functions deep others are put in place of calls
+(const SHORT 24)     ; and how long they may be
+
+;;; A function being compiled into another: its variables, and who called it from where.
+(defstruct Scope [(fun i64) (vars (ArrayList u32)) (blocks (ArrayList u32)) (outer (ptr Scope)) (pc i64) (done u32) (result u32) (depth i64)])
+(defstruct Build
+  [(f (ptr cir/Func)) (maps (ptr cir-maps/Maps)) (version (ptr tier/Version)) (better bool)])
+
+(defn op [(b (ptr Build)) (o i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) o cop/T-I64 x y 0 0))
+(defn compare [(b (ptr Build)) (how i64) (x u32) (y u32)] (-> u32) (cir/op2! (.f b) cop/OP-ICMP cop/T-I64 x y how 0))
+(defn const! [(b (ptr Build)) (n i64)] (-> u32) (cir/iconst! (.f b) n))
+(defn word! [(b (ptr Build)) (n u64)] (-> u32) (cir/iconst! (.f b) (p/cast i64 n)))
+(defn tracked! [(b (ptr Build)) (v u32)] (-> u32) (cir-maps/track! (.maps b) v (: 1 u32)) v)
+(defn load! [(b (ptr Build)) (from u32) (offset i64)] (-> u32) (cir/load-mem! (.f b) cop/T-I64 from offset 8 false))
+(defn use [(b (ptr Build)) (s (ptr Scope)) (register i64)] (-> u32) (cir/use-var! (.f b) (get (.vars s) register)))
+(defn def! [(b (ptr Build)) (s (ptr Scope)) (register i64) (v u32)] (-> void) (cir/def-var! (.f b) (get (.vars s) register) v))
+(defn block! [(b (ptr Build))] (-> u32) (cir/new-block! (.f b)))
+(defn cold! [(b (ptr Build))] (-> u32) (let [x (cir/new-block! (.f b))] (cir/mark-cold! (.f b) x) x))
+(defn at! [(b (ptr Build)) (x u32)] (-> void) (cir/set-block! (.f b) x))
+
+(defn call! [(b (ptr Build)) (symbol u32) (callee u32) (args (slice u32)) (shown (slice u32)) (mapped bool)] (-> u32)
+  (let [heap (malloc-allocator)
+        (mut all) (ArrayList::new [u32] heap)
+        (mut flags) (ArrayList::new [u32] heap)
+        (mut types) (ArrayList::new [u8] heap)]
+    (for [a args] (do (push! (mut all) a) (push! (mut flags) (: 0 u32))))
+    (for [a shown] (do (push! (mut all) a) (push! (mut flags) (cast u32 cir/AF-SHOWN))))
+    (push! (mut types) (cast u8 cop/T-I64))
+    (let [c (cir/call! (.f b) symbol callee (p/cast (ptr (ArrayList u32)) (mut all)) (p/cast (ptr (ArrayList u32)) (mut flags))
+                       (p/cast (ptr (ArrayList u8)) (mut types)) false)]
+      (when mapped (do (cir-maps/site! (.maps b) c) (do)))
+      (free! (mut all))
+      (free! (mut flags))
+      (free! (mut types))
+      c)))
+(defn runtime! [(b (ptr Build)) (symbol u32) (args (slice u32))] (-> u32) (call! b symbol (cir/none) args [] true))
+
+;;; Leave: this function, and those it is in, go on from where they are in first code.
+(defn describe! [(b (ptr Build)) (s (ptr Scope)) (place i64) (shown (mut (ArrayList u32)))] (-> void)
+  (when (!= (p/cast u64 (.outer s)) 0) (describe! b (.outer s) (+ (* 2 (.pc s)) 1) (mut shown)))
+  (states/activation! (field (.version b) states) (cast u64 (.fun s)) place)
+  (for [r (range 0 (len (.vars s)))]
+    (states/value! (field (.version b) states) (: 1 u32))
+    (push! (mut shown) (use b s r))))
+(defn leave! [(b (ptr Build)) (s (ptr Scope)) (place i64)] (-> void)
+  (let [(mut shown) (ArrayList::new [u32] (malloc-allocator))
+        states (field (.version b) states)
+        from (len (.activations states))]
+    (describe! b s place (mut shown))
+    (let [r (call! b (.leave (get symbols)) (cir/none) [] (slice shown) true)]
+      (states/described! states (cast u32 (- (len (.sites (.maps b))) 1)) from)
+      (cir/ret1! (.f b) r))
+    (free! (mut shown))))
+;;; Go on if `c`, and leave if not: before instruction `pc`, which first code does again.
+(defn need! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (c u32)] (-> void)
+  (let [on (block! b) off (cold! b)]
+    (cir/condbr! (.f b) c on off)
+    (at! b off)
+    (leave! b s (* 2 pc))
+    (at! b on)))
+
+;;; What a call of something unknown may have done: made this version hold no longer.
+(defn still! [(b (ptr Build)) (s (ptr Scope)) (pc i64)] (-> void)
+  (when (.better b)
+    (let [on (block! b) off (cold! b)]
+      (cir/condbr! (.f b) (load! b (word! b (p/cast u64 (field (.version b) valid))) 0) on off)
+      (at! b off)
+      (leave! b s (* 2 (+ pc 1)))
+      (at! b on))))
+
+;;; To better code, if there is some for `place`: with `words` in an array, or the parameters.
+(defn count! [(b (ptr Build)) (s (ptr Scope)) (place i64)] (-> void)
+  (when (not (.better b))
+    (let [f (.f b)
+          me (.function (.version b))
+          count (word! b (p/cast u64 (field me count)))
+          n (op b cop/OP-SUB (load! b count 0) (const! b 1))
+          on (block! b) ask (cold! b) go (cold! b)]
+      (cir/store-mem! f count n 0 8)
+      (cir/condbr! f (compare b cir/P-SLT n (const! b 0)) ask on)
+      (at! b ask)
+      (let [to (runtime! b (.used (get symbols)) [(word! b (p/cast u64 me)) (const! b place)])]
+        (cir/condbr! f (compare b cir/P-NE to (const! b 0)) go on)
+        (at! b go)
+        (if (= place tier/START)
+            (cir/ret1! f (call! b (cir/none) to [(use b s 0) (use b s 1)] [] true))
+            (let [words (cir/alloca! f (* 8 (len (.vars s))) 8)]
+              (for [r (range 0 (len (.vars s)))] (do (cir/store-mem! f words (use b s r) (* 8 r) 8) (do)))
+              (cir/ret1! f (call! b (cir/none) to [words] [] true))))
+        (at! b on)))))
+
+(defn both-ints [(b (ptr Build)) (x u32) (y u32)] (-> u32)
+  (compare b cir/P-EQ (op b cop/OP-AND (op b cop/OP-OR x y) (const! b 1)) (const! b 0)))
+;;; The operation on integers, and whether the result is one.
+(defstruct Exact [(value u32) (small u32)])
+(defn exact! [(b (ptr Build)) (o i64) (x u32) (y u32)] (-> Exact)
+  (let [v (cond (= o ADD) (op b cop/OP-ADD x y)
+                (= o SUB) (op b cop/OP-SUB x y)
+                :else (op b cop/OP-MUL (op b cop/OP-ASHR x (const! b 1)) y))]
+    (Exact :value v :small (compare b cir/P-ULT (op b cop/OP-ADD v (const! b 4294967296)) (const! b 8589934592)))))
+(defn less! [(b (ptr Build)) (x u32) (y u32)] (-> u32) (op b cop/OP-SHL (compare b cir/P-SLT x y) (const! b 1)))
+
+(defn seen-at [(s (ptr Scope)) (pc i64)] (-> (ptr i64)) (elem (field (fun (.fun s)) seen) pc))
+
+;;; A number as one of 64 bits, of whichever kind it is; or leave.
+(defn double! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (v u32)] (-> u32)
+  (let [f (.f b)
+        small (block! b) large (block! b) join (block! b)
+        x (cir/new-var! f cop/T-F64)]
+    (cir/condbr! f (compare b cir/P-EQ (op b cop/OP-AND v (const! b 1)) (const! b 0)) small large)
+    (at! b small)
+    (cir/def-var! f x (cir/op1! f cop/OP-SITOFP cop/T-F64 (op b cop/OP-ASHR v (const! b 1)) 64 0))
+    (cir/br! f join)
+    (at! b large)
+    (need! b s pc (compare b cir/P-EQ (op b cop/OP-AND v (const! b 7)) (const! b 1)))
+    (need! b s pc (compare b cir/P-EQ (load! b v -1) (word! b (int NUMBER))))
+    (cir/def-var! f x (cir/load-mem! f cop/T-F64 v 7 8 false))
+    (cir/br! f join)
+    (at! b join)
+    (cir/use-var! f x)))
+
+(defn arithmetic-op! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o i64) (x u32) (y u32)] (-> u32)
+  (let [f (.f b)
+        seen (load (seen-at s pc))]
+    (cond
+      (and (.better b) (!= (& seen ODD) 0))
+        (tracked! b (runtime! b (.arithmetic (get symbols)) [(const! b o) x y (word! b (p/cast u64 (seen-at s pc)))]))
+      (and (.better b) (= seen 0))
+        (do (need! b s pc (both-ints b x y))
+            (if (= o LESS)
+                (less! b x y)
+                (let [r (exact! b o x y)] (need! b s pc (.small r)) (tracked! b (.value r)))))
+      (.better b)
+        (let [a (double! b s pc x) c (double! b s pc y)]
+          (if (= o LESS)
+              (op b cop/OP-SHL (cir/op2! f cop/OP-FCMP cop/T-I64 a c cir/F-OLT 0) (const! b 1))
+              ; Two integers make one again, if it is not too large.
+              (let [v (cir/new-var! f cop/T-I64) whole (block! b) float (block! b) join (block! b)]
+                (cir/condbr! f (both-ints b x y) whole float)
+                (at! b whole)
+                (let [r (exact! b o x y)]
+                  (cir/def-var! f v (tracked! b (.value r)))
+                  (cir/condbr! f (.small r) join float))
+                (at! b float)
+                (let [r (cir/op2! f (cond (= o ADD) cop/OP-FADD (= o SUB) cop/OP-FSUB :else cop/OP-FMUL) cop/T-F64 a c 0 0)]
+                  (cir/def-var! f v (tracked! b (runtime! b (.number (get symbols)) [(cir/op1! f cop/OP-BITCAST cop/T-I64 r 0 0)])))
+                  (cir/br! f join))
+                (at! b join)
+                (cir/use-var! f v))))
+      :else
+        (let [quick (block! b) slow (block! b) join (block! b) v (cir/new-var! f cop/T-I64)]
+          (cir/condbr! f (both-ints b x y) quick slow)
+          (at! b quick)
+          (if (= o LESS)
+              (do (cir/def-var! f v (less! b x y)) (cir/br! f join))
+              (let [r (exact! b o x y)] (cir/def-var! f v (tracked! b (.value r))) (cir/condbr! f (.small r) join slow)))
+          (at! b slow)
+          (cir/def-var! f v (tracked! b (runtime! b (.arithmetic (get symbols)) [(const! b o) x y (word! b (p/cast u64 (seen-at s pc)))])))
+          (cir/br! f join)
+          (at! b join)
+          (cir/use-var! f v)))))
+
+;;; Where a field was always found in one place, the address of its object with that shape.
+(defn shape! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (o u32) (seen i64)] (-> void)
+  (need! b s pc (compare b cir/P-EQ (op b cop/OP-AND o (const! b 7)) (const! b 1)))
+  (need! b s pc (compare b cir/P-EQ (load! b o -1) (word! b (int (/ (- seen 1) 8))))))
+(defn field-at [(seen i64)] (-> i64) (+ (* 8 (% (- seen 1) 8)) 7))
+
+(defn call-op! [(b (ptr Build)) (s (ptr Scope)) (pc i64) (i Instr)] (-> void)
+  (let [f (.f b)
+        now (p/load (p/index (get globals) (.b i)))
+        x (use b s (.c i)) y (use b s (+ (.c i) 1))]
+    (if (and (.better b) (and (< (.depth s) DEPTH) (<= (len (.code (fun now))) SHORT)))
+        (let [(mut inner) (scope b now s pc)]
+          (tier/assume! (.version b) (cast u64 (.b i)))
+          (def! b (mut inner) 0 x)
+          (def! b (mut inner) 1 y)
+          (body! b (mut inner) 0)
+          (at! b (.done inner))
+          (def! b s (.a i) (cir/use-var! f (.result inner)))
+          (free-scope! (mut inner)))
+        (let [callee (load! b (load! b (word! b (p/cast u64 (p/index (get entries) (.b i)))) 0) 0)]
+          (def! b s (.a i) (tracked! b (call! b (cir/none) callee [x y] [] true)))
+          (still! b s pc)))))
+
+;;; Whether the next instruction comes after it.
+(defn instruction! [(b (ptr Build)) (s (ptr Scope)) (pc i64)] (-> bool)
+  (let [f (.f b)
+        i (get (.code (fun (.fun s))) pc)
+        o (.op i)
+        seen (load (seen-at s pc))
+        noted (seen-at s pc)
+        known (and (.better b) (!= seen MANY))]
+    (cond
+      (= o INT) (def! b s (.a i) (word! b (int (.b i))))
+      (= o MOVE) (def! b s (.a i) (use b s (.b i)))
+      (<= o LESS) (def! b s (.a i) (arithmetic-op! b s pc o (use b s (.b i)) (use b s (.c i))))
+      (= o JUMP)
+        (do (when (<= (.b i) pc) (count! b s (* 2 (.b i))))
+            (cir/br! f (get (.blocks s) (.b i))))
+      (= o UNLESS)
+        (let [v (use b s (.a i)) maybe (block! b)]
+          (cir/condbr! f (compare b cir/P-EQ v (const! b 0)) (get (.blocks s) (.b i)) maybe)
+          (at! b maybe)
+          (cir/condbr! f (compare b cir/P-EQ v (word! b NOTHING)) (get (.blocks s) (.b i)) (get (.blocks s) (+ pc 1))))
+      (= o NEW) (def! b s (.a i) (tracked! b (runtime! b (.new (get symbols)) [])))
+      (= o FIELD)
+        (let [v (use b s (.b i))]
+          (def! b s (.a i)
+                (tracked! b (if known
+                                (do (when (= seen 0) (need! b s pc (const! b 0)))
+                                    (when (!= seen 0) (shape! b s pc v seen))
+                                    (load! b v (field-at (max seen 1))))
+                                (call! b (.field (get symbols)) (cir/none) [v (const! b (.c i)) (word! b (p/cast u64 noted))] [] false)))))
+      (= o PUT)
+        (let [v (use b s (.a i)) x (use b s (.c i))]
+          (if (and known (!= seen 0))
+              (do (shape! b s pc v seen) (cir/store-mem! f v x (field-at seen) 8) (do))
+              (do (call! b (.put (get symbols)) (cir/none) [v (const! b (.b i)) x (word! b (p/cast u64 noted))] [] false) (do))))
+      (= o CALL) (call-op! b s pc i)
+      (= o SET)
+        (do (call! b (.set (get symbols)) (cir/none) [(const! b (.a i)) (const! b (.b i))] [] false)
+            (still! b s pc))
+      :else
+        (let [v (use b s (.a i))]
+          (if (= (p/cast u64 (.outer s)) 0)
+              (cir/ret1! f v)
+              (do (cir/def-var! f (.result s) v) (cir/br! f (.done s))))))
+    (not (or (= o JUMP) (or (= o UNLESS) (= o RETURN))))))
+
+(defn scope [(b (ptr Build)) (which i64) (outer (ptr Scope)) (pc i64)] (-> Scope)
+  (let [heap (malloc-allocator)
+        inside (!= (p/cast u64 outer) 0)
+        (mut s) (Scope :fun which :vars (ArrayList::new [u32] heap) :blocks (ArrayList::new [u32] heap) :outer outer :pc pc
+                       :done (if inside (block! b) (cir/none)) :result (if inside (cir/new-var! (.f b) cop/T-I64) (cir/none))
+                       :depth (if inside (+ (.depth outer) 1) 0))]
+    (for [_ (range 0 (.registers (fun which)))]
+      (let [v (cir/new-var! (.f b) cop/T-I64)]
+        (push! (mut (.vars s)) v)
+        (cir/def-var! (.f b) v (word! b NOTHING))))
+    s))
+(defn free-scope! [(s (ptr Scope))] (-> void) (free! (field s vars)) (free! (field s blocks)))
+
+;;; The instructions that lead from `from`, from the block being filled.
+(defn body! [(b (ptr Build)) (s (ptr Scope)) (from i64)] (-> void)
+  (let [all (.code (fun (.fun s)))
+        heap (malloc-allocator)
+        (mut reached) (ArrayList::new [bool] heap)
+        (mut again) true]
+    (extend-zeroed! (mut reached) (len all))
+    (set! (mut reached) from true)
+    (while again
+      (set! again false)
+      (for [pc (range 0 (len all))]
+        (when (get reached pc)
+          (let [i (get all pc)]
+            (for [to [(if (or (= (.op i) JUMP) (= (.op i) RETURN)) -1 (+ pc 1)) (if (or (= (.op i) JUMP) (= (.op i) UNLESS)) (.b i) -1)]]
+              (when (and (>= to 0) (not (get reached to))) (set! (mut reached) to true) (set! again true)))))))
+    (for [pc (range 0 (len all))] (push! (field s blocks) (if (get reached pc) (block! b) (cir/none))))
+    (cir/br! (.f b) (get (.blocks s) from))
+    (for [pc (range 0 (len all))]
+      (when (get reached pc)
+        (at! b (get (.blocks s) pc))
+        (when (instruction! b s pc) (cir/br! (.f b) (get (.blocks s) (+ pc 1))))))
+    (free! (mut reached))))
+
+(def shown (var-static bool false))
+(defn compile :cc (cc/NativeCc::C) [(_ u64) (me (ptr tier/Function)) (place i64) (level i64) (m (ptr code/Maker)) (v (ptr tier/Version))] (-> bool)
+  (let [which (cast i64 (.data me))
+        (mut func) (cir/Func::new)
+        f (p/cast (ptr cir/Func) (mut func))
+        (mut build) (Build :f f :maps (code/mapping! m f level) :version v :better (= level tier/BETTER))
+        b (p/cast (ptr Build) (mut build))]
+    (cir/reset! f "function")
+    (at! b (block! b))
+    (if (= place tier/START)
+        (let [x (tracked! b (cir/arg! f cop/T-I64 false)) y (tracked! b (cir/arg! f cop/T-I64 false))
+              (mut s) (scope b which (p/cast (ptr Scope) 0) 0)]
+          (def! b (mut s) 0 x)
+          (def! b (mut s) 1 y)
+          (count! b (mut s) tier/START)
+          (body! b (mut s) 0)
+          (free-scope! (mut s)))
+        (let [words (cir/arg! f cop/T-I64 false)
+              (mut s) (scope b which (p/cast (ptr Scope) 0) 0)
+              n (len (.vars s))
+              pc (/ place 2)]
+          (for [r (range 0 n)] (def! b (mut s) r (tracked! b (load! b words (* 8 r)))))
+          (when (= (% place 2) 1) (def! b (mut s) (.a (get (.code (fun which)) pc)) (tracked! b (load! b words (* 8 n)))))
+          (body! b (mut s) (+ pc (% place 2)))
+          (free-scope! (mut s))))
+    (cir/finish! f)
+    (cir-maps/params! (.maps b))
+    (cir-maps/check! (.maps b))
+    (when (get shown) (do (println "function {} at {}, level {}:" which place level) (dump/cir f)))
+    (set! (.made v) (code/make! m f level))
+    (cir/func-free! f)
+    true))
+
+;;; ---- programs ------------------------------------------------------------------------------------------
+;;; Of a function's registers the first ten hold anything, objects mostly in the first five;
+;;; two are for what calls are given, then come the counters of loops and the number one.
+(const ARGUMENTS 10)
+(const COUNTERS 12)
+(const ONE 15)
+(const REGISTERS 16)
+(defstruct Gen [(state u64) (budget i64) (code (ptr (ArrayList Instr))) (level i64)])
+(defn below! [(g (ptr Gen)) (n i64)] (-> i64)
+  (set! (.state g) (^ (.state g) (<< (.state g) 13)))
+  (set! (.state g) (^ (.state g) (>> (.state g) 7)))
+  (set! (.state g) (^ (.state g) (<< (.state g) 17)))
+  (cast i64 (% (>> (.state g) 11) (cast u64 n))))
+(defn emit! [(g (ptr Gen)) (o i64) (a i64) (b i64) (c i64)] (-> i64)
+  (push! (.code g) (Instr :op o :a a :b b :c c))
+  (- (len (load (.code g))) 1))
+(defn here [(g (ptr Gen))] (-> i64) (len (load (.code g))))
+(defn lead! [(g (ptr Gen)) (from i64) (to i64)] (-> void) (set! (.b (elem (.code g) from)) to))
+(defn thing! [(g (ptr Gen))] (-> i64) (if (= (below! g 12) 0) (below! g 10) (below! g 5)))
+(defn amount! [(g (ptr Gen))] (-> i64) (if (= (below! g 25) 0) (below! g 10) (+ 5 (below! g 5))))
+
+(defn statement! [(g (ptr Gen)) (depth i64)] (-> void)
+  (let [what (below! g 24)]
+    (set! (.budget g) (- (.budget g) 1))
+    (cond
+      (< what 2) (do (emit! g INT (amount! g) (if (= (below! g 6) 0) 2000000000 (- (below! g 20) 5)) 0) (do))
+      (< what 9) (let [a (amount! g) b (amount! g) c (amount! g) o (+ ADD (below! g 4))] (do (emit! g o a b c) (do)))
+      (= what 9) (let [a (below! g 10) b (below! g 10)] (do (emit! g MOVE a b 0) (do)))
+      (< what 12)
+        (let [a (thing! g)]
+          (emit! g NEW a 0 0)
+          (for [k (range 0 (+ 1 (below! g 3)))] (emit! g PUT a k (amount! g)))
+          (do))
+      (< what 14) (let [a (thing! g) b (below! g NAMES) c (below! g 10)] (do (emit! g PUT a b c) (do)))
+      (< what 17) (let [a (if (= (below! g 3) 0) (thing! g) (amount! g)) b (thing! g) c (below! g (if (= (below! g 4) 0) NAMES 3))] (do (emit! g FIELD a b c) (do)))
+      (< what 20)
+        (when (> (.level g) 0)
+          (emit! g MOVE ARGUMENTS (below! g 10) 0)
+          (emit! g MOVE (+ ARGUMENTS 1) (amount! g) 0)
+          (emit! g CALL (below! g 10) (below! g (.level g)) ARGUMENTS)
+          (do))
+      (= what 20)
+        (when (and (> (.level g) 1) (= (below! g 3) 0))
+          (let [to (below! g (.level g))] (do (emit! g SET to (below! g (+ to 1)) 0) (do))))
+      (> depth 1) (do)
+      (= what 21)
+        (let [c (amount! g) unless (emit! g UNLESS c 0 0)]
+          (statements! g (+ depth 1))
+          (let [jump (emit! g JUMP 0 0 0)]
+            (lead! g unless (here g))
+            (when (= (below! g 2) 0) (statements! g (+ depth 1)))
+            (lead! g jump (here g))))
+      :else
+        (let [counter (+ COUNTERS depth)]
+          (emit! g INT counter (+ 1 (below! g (if (= (.level g) GLOBALS) 40 6))) 0)
+          (let [head (emit! g UNLESS counter 0 0)]
+            (statements! g (+ depth 1))
+            (emit! g INT ONE 1 0)
+            (emit! g SUB counter counter ONE)
+            (emit! g JUMP 0 head 0)
+            (lead! g head (here g)))))))
+(defn statements! [(g (ptr Gen)) (depth i64)] (-> void)
+  (for [_ (range 0 (+ 1 (below! g 7)))] (when (> (.budget g) 0) (statement! g depth))))
+
+(defn empty-program! [] (-> void)
+  (for [k (range 0 (len (load (get functions))))]
+    (free! (field (fun k) code))
+    (free! (field (fun k) seen)))
+  (clear! (get functions))
+  (clear! (get shapes))
+  (for [_ (range 0 2)] (push! (get shapes) (zeroed Shape))))
+(defn function! [] (-> (ptr (ArrayList Instr)))
+  (let [a (malloc-allocator)]
+    (push! (get functions) (Fun :code (ArrayList::new [Instr] a) :registers REGISTERS :seen (ArrayList::new [i64] a) :tiered (p/cast (ptr tier/Function) 0)))
+    (field (fun (- (len (load (get functions))) 1)) code)))
+(defn program! [(seed u64)] (-> void)
+  (empty-program!)
+  (let [(mut g) (Gen :state (| (p/imul seed (: 0x9E3779B97F4A7C15 u64)) 1) :budget 0 :code (p/cast (ptr (ArrayList Instr)) 0) :level 0)]
+    (for [_ (range 0 4)] (below! (mut g) 2))
+    (for [level (range 0 (+ GLOBALS 1))]
+      (set! (.code g) (function!))
+      (set! (.level g) level)
+      (set! (.budget g) (if (= level GLOBALS) (+ 10 (below! (mut g) 40)) (+ 2 (below! (mut g) 14))))
+      (when (= level GLOBALS) (for [k (range 2 10)] (emit! (mut g) INT k k 0)))
+      (while (> (.budget g) 0) (statements! (mut g) 0))
+      (if (< level GLOBALS)
+          (emit! (mut g) RETURN (below! (mut g) 10) 0 0)
+          ; Everything there is, in the end.
+          (do (for [part [0 1 2]]
+                (emit! (mut g) NEW (+ ARGUMENTS part) 0 0)
+                (for [k (range 0 3)] (emit! (mut g) PUT (+ ARGUMENTS part) k (+ (* part 3) k))))
+              (emit! (mut g) PUT 10 3 11)
+              (emit! (mut g) PUT 11 3 12)
+              (emit! (mut g) PUT 12 3 9)
+              (emit! (mut g) RETURN 10 0 0))))))
+
+(defn show-program [] (-> void)
+  (for [k (range 0 (len (load (get functions))))]
+    (println "function {}:" k)
+    (for [i (range 0 (len (.code (fun k))))]
+      (let [x (get (.code (fun k)) i)
+            names ["int" "move" "add" "sub" "mul" "less" "jump" "unless" "new" "field" "put" "call" "set" "return"]]
+        (println "  {}: {} {} {} {}" i (get names (.op x)) (.a x) (.b x) (.c x))))))
+
+(defn mix [(h u64) (x u64)] (-> u64) (p/imul (^ (p/imul h 31) x) (: 0x9E3779B97F4A7C15 u64)))
+(defn digest [(v u64) (depth i64)] (-> u64)
+  (cond
+    (int? v) (mix 1 v)
+    (= v NOTHING) (: 2 u64)
+    (not (reference? v)) (panic "{:x} is no value" v)
+    (= (shape-of v) NUMBER) (let [x (number-of v)] (if (= x x) (mix 3 (p/load (at v 1))) (: 4 u64)))
+    (= depth 0) (: 5 u64)
+    :else
+      (let [s (get (get shapes) (shape-of v)) (mut h) (: 6 u64)]
+        (for [k (range 0 (.count s))]
+          (set! h (mix (mix h (cast u64 (get (.names s) k))) (digest (p/load (at v (+ k 1))) (- depth 1)))))
+        h)))
+
+;;; ---- running them ------------------------------------------------------------------------------------------
+(const ROUNDS 4)
+(defn begin! [] (-> void)
+  (for [k (range 0 GLOBALS)] (p/store! (p/index (get globals) k) k))
+  (set steps 0))
+(defn argument [(round i64)] (-> u64)
+  (set half 0)
+  (set used 0)
+  (if (= round 2) (number! 1.5) (int (+ round 3))))
+
+(defn enter! [(f i64) (x u64) (y u64)] (-> u64)
+  (set moving true)
+  (let [at (tier/ready! (get all-tiers) (.tiered (fun f)))
+        go (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) (p/cast (ptr u8) at))
+        r (go x y)]
+    (set moving false)
+    r))
+
+;;; Tiers for the program there is, each of whose functions can be called.
+(defn with-tiers! [(threshold i64) (threaded bool)] (-> void)
+  (let [t (tier/tiers 0 (fnptr-of compile) threshold threaded)]
+    (set all-tiers t)
+    (set symbols (Symbols
+      :arithmetic (tier/door! t "arithmetic" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-arithmetic))) 4)
+      :number (tier/door! t "number" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-number))) 1)
+      :new (tier/door! t "new" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-new))) 0)
+      :field (tier/name! t "field" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-field))))
+      :put (tier/name! t "put" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-put))))
+      :set (tier/name! t "set" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-set))))
+      :used (tier/name! t "used" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-used))))
+      :leave (tier/door! t "leave" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-leave))) 0)))
+    (for [k (range 0 (len (load (get functions))))]
+      (let [f (fun k)]
+        (clear! (field f seen))
+        (extend-zeroed! (field f seen) (len (.code f)))
+        (set! (.tiered f) (tier/function! t (cast u64 k)))
+        (tier/ready! t (.tiered f))
+        (do)))
+    (for [k (range 0 GLOBALS)] (p/store! (p/index (get entries) k) (p/cast u64 (.tiered (fun k)))))))
+(defn without-tiers! [] (-> void)
+  (let [t (get all-tiers)]
+    (tier/settle! t)
+    (set made (+ (get made) (.made t)))
+    (set entered (+ (get entered) (.entered t)))
+    (set exits (+ (get exits) (.exits t)))
+    (set inside (max (get inside) (.deepest t)))
+    (set abandoned (+ (get abandoned) (.abandoned t)))
+    (for [k (range 0 (len (load (get functions))))] (tier/free-function! t (.tiered (fun k))))
+    (tier/free-tiers! t)))
+(def made (var-static i64 0))
+(def entered (var-static i64 0))
+(def abandoned (var-static i64 0))
+(def exits (var-static i64 0))
+(def inside (var-static i64 0))
+
+;;; One program each way. Whether they agree; None if it takes too long.
+(defn agree? [(seed i64) (threaded bool)] (-> (Option bool))
+  (program! (cast u64 seed))
+  (when (get shown) (show-program))
+  (let [(mut want) (zeroed (array u64 4)) (mut ok) true]
+    (begin!)
+    (set moving false)
+    (for [i (range 0 ROUNDS)] (let [x (argument i)] (set! want i (digest (interpret GLOBALS x (int 7)) 5))))
+    (if (> (get steps) TOO-LONG)
+        (None)
+        (do
+    (begin!)
+    (set every (+ 1 (% seed 7)))
+    (with-tiers! (+ 1 (% seed 5)) threaded)
+    (for [i (range 0 ROUNDS)]
+      (let [x (argument i) got (digest (enter! GLOBALS x (int 7)) 5)]
+        (when (!= got (get want i))
+          (println "seed {}{} round {}: compiled gave {:x}, the interpreter {:x}" seed (if threaded " threaded" "") i got (get want i))
+          (set! ok false))))
+    (without-tiers!)
+    (Some ok)))))
+
+;;; A function whose loop uses up every count is soon better from its start too, so that calls of it no
+;;; longer begin in first code.
+(defn loops-begin-better? [] (-> bool)
+  (empty-program!)
+  (for [_ (range 0 (+ GLOBALS 1))]
+    (let [code (function!)]
+      (for [i [(Instr :op INT :a 2 :b 0 :c 0) (Instr :op INT :a 3 :b 40 :c 0) (Instr :op INT :a 4 :b 1 :c 0)
+               (Instr :op LESS :a 5 :b 2 :c 3) (Instr :op UNLESS :a 5 :b 7 :c 0)
+               (Instr :op ADD :a 2 :b 2 :c 4) (Instr :op JUMP :a 0 :b 3 :c 0) (Instr :op RETURN :a 2 :b 0 :c 0)]]
+        (push! code i))))
+  (begin!)
+  (with-tiers! 100 false)
+  (let [(mut ok) true]
+    (for [_ (range 0 200)] (when (!= (enter! 0 (int 1) (int 7)) (int 40)) (set! ok false)))
+    (let [entered (.entered (get all-tiers))]
+      (when (> entered 4) (do (println "a function called 200 times went on in better code from its loop {} times" entered) (set! ok false))))
+    (without-tiers!)
+    ok))
+
+(defn number-in [(argc i32) (argv (ptr (ptr i8))) (k i64) (otherwise i64)] (-> i64)
+  (if (> (cast i64 argc) k)
+      (match (parse-int (str/from-cstr (p/load (p/index argv k)))) (Some [n] n) (None [] otherwise))
+      otherwise))
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [a (malloc-allocator)
+        count (number-in argc argv 1 200)
+        first (number-in argc argv 2 1)
+        (mut all) (ArrayList::new [Fun] a)
+        (mut forms) (ArrayList::new [Shape] a)
+        (mut named) (zeroed (array i64 8))
+        (mut called) (zeroed (array u64 8))
+        (mut on) (stack/stack)
+        (mut failed) 0
+        (mut long) 0]
+    (set functions (mut all))
+    (set shapes (mut forms))
+    (set globals (p/cast (ptr i64) (mut named)))
+    (set entries (p/cast (ptr u64) (mut called)))
+    (set frames (mut on))
+    (set space 33554432)
+    (set heap (& (p/iadd (p/cast u64 (memory (+ (* 2 (get space)) 64))) 63) (: 0xffffffffffffffc0 u64)))
+    (set shown (= count 1))
+    (for [seed (range first (+ first count))]
+      (for [threaded [false true]]
+        (match (agree? seed threaded)
+          (Some [ok] (when (not ok) (set! failed (+ failed 1))))
+          (None [] (set! long (+ long 1))))))
+    (when (not (loops-begin-better?)) (set! failed (+ failed 1)))
+    (println "{} collections, up to {} frames deep; {} better versions made, entered from loops or calls {} times, left {} times, up to {} functions at once, {} given up"
+             (get moves) (get deepest) (get made) (get entered) (get exits) (get inside) (get abandoned))
+    (println "{} programs in a dynamic language ({} runs too long), {} failures" count long failed)
+    (if (= failed 0) 0 1)))

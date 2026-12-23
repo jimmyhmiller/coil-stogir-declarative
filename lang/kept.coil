@@ -1,0 +1,121 @@
+;;; What a language keeps from one file to the next.
+;;;
+;;; Every pass of a unit asks what the whole unit declares, which means reading all the
+;;; unit's files. The readers' code is loaded once a compile and its statics last as long,
+;;; so what one file made of a unit is kept here for the rest. The compiler says which
+;;; compile a file is read for (`read-build` in the read context); what was kept in
+;;; another is let go, as its files may have changed. A compiler that does not say has
+;;; nothing kept for it.
+;;;
+;;;   (match (kept/find [Decls] "unit" file)
+;;;     (Some [d] d)
+;;;     (None []
+;;;       (do (kept/begin!)
+;;;           (kept/end! [Decls] "unit" file (load ...)))))
+;;;
+;;; What is allocated between `begin!` and `end!`, by this module's `expansion-allocator`,
+;;; lasts as what is kept does. So nothing that was there before may be part of it: a text
+;;; it holds is copied (`text`). Code is the compiler's and cannot be kept.
+(module lang.kept)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [Allocator AllocRequest malloc-allocator raw-alloc raw-free create unwrap-ptr])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.meta" :as meta)
+
+;;; Memory given back all at once: blocks from malloc, filled one after another. A list
+;;; that grows in it leaves its old place unused.
+(defstruct Block [(memory (ptr i8)) (request AllocRequest)])
+(defstruct Room [(blocks (ArrayList Block)) (at i64) (end i64)])
+(const BLOCK 1048576)
+
+(defn block! [(self (ptr Room)) (bytes i64)] (-> bool)
+  (let [request (AllocRequest :type-id 0 :count bytes :bytes bytes :align 16)]
+    (match (raw-alloc (malloc-allocator) request)
+      (None [] false)
+      (Some [memory]
+        (do (push! (mut (.blocks self)) (Block :memory memory :request request))
+            (set! (.at self) (cast i64 memory))
+            (set! (.end self) (+ (cast i64 memory) bytes))
+            true)))))
+
+(defn take! [(self (ptr Room)) (bytes i64) (align i64)] (-> (Option (ptr i8)))
+  (let [start (* (/ (+ (.at self) (- align 1)) align) align)]
+    (if (<= (+ start bytes) (.end self))
+        (do (set! (.at self) (+ start bytes)) (Some (cast (ptr i8) start)))
+        (if (block! self (+ bytes align BLOCK)) (take! self bytes align) (None)))))
+
+(impl Allocator Room
+  (allocate [(self (ptr Room)) (request (ref AllocRequest))] (-> (Option (ptr i8)))
+    (take! self (.bytes request) (.align request)))
+  (resize [(self (ptr Room)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
+    (let [start (cast i64 memory)]
+      (cond (<= (.bytes new) (.bytes old)) true
+            ; The last thing taken grows where it is.
+            (and (= (+ start (.bytes old)) (.at self)) (<= (+ start (.bytes new)) (.end self)))
+              (do (set! (.at self) (+ start (.bytes new))) true)
+            :else false)))
+  (remap [(self (ptr Room)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> (Option (ptr i8)))
+    (if (resize self memory old new) (Some memory) (None)))
+  (deallocate [(self (ptr Room)) (memory (ptr i8)) (request (ref AllocRequest))] (-> i64) 0))
+;;; What is kept: the compile it was made in (0, none yet), where, and each thing by what
+;;; it is and what it is of. `depth` counts the `begin!`s not ended.
+(defstruct Thing [(kind String) (of String) (value (ptr i8))])
+(defstruct Kept [(build i64) (depth i64) (things (ArrayList Thing))])
+
+(defn kept [] (-> (ptr Kept)) (primitive/alloc-static Kept))
+(defn room [] (-> (ptr Room)) (primitive/alloc-static Room))
+
+;;; A file is about to be read, for the compile CONTEXT says. What was begun and not
+;;; ended, by a reading that failed, is not begun any more.
+(defn start! [(context Code)] (-> void)
+  (let [k (kept) build (build-of context)]
+    (set! (.depth k) 0)
+    (when (!= build (.build k))
+      (when (!= (.build k) 0)
+        (for [block (.blocks (room))] (raw-free (malloc-allocator) (.memory block) (.request block)))
+        (free! (mut (.blocks (room))))
+        (free! (mut (.things k))))
+      (set! (.build k) build)
+      (when (!= build 0)
+        (store! (room) (Room :blocks (ArrayList::new [Block] (malloc-allocator)) :at 0 :end 0))
+        (set! (.things k) (ArrayList::new [Thing] (malloc-allocator)))))))
+
+;;; coil.meta's `read-context-build`, which an older Coil has not.
+(defn build-of [(context Code)] (-> i64)
+  (let [(mut found) 0]
+    (for [i (range 1 (len context))]
+      (let [item (get context i)]
+        (when (and (primitive/code-list? item) (> (len item) 1) (primitive/code-eq (get item 0) 'read-build))
+          (set! found (primitive/code-int (get item 1))))))
+    found))
+
+(defn begin! [] (-> void)
+  (when (!= (.build (kept)) 0) (set! (.depth (kept)) (+ (.depth (kept)) 1))))
+
+;;; What is kept of KIND, a language's own name for a T, and OF, a file.
+(defn find [T] [(kind String) (of String)] (-> (Option T))
+  (let [(mut found) (None [T])]
+    (when (!= (.build (kept)) 0)
+      (for [thing (.things (kept))]
+        (when (and (= (.of thing) of) (= (.kind thing) kind))
+          (set! found (Some (load (cast (ptr T) (.value thing))))))))
+    found))
+
+;;; VALUE, made since `begin!`, kept from here on.
+(defn end! [T] [(kind String) (of String) (value T)] (-> T)
+  (when (> (.depth (kept)) 0)
+    (let [at (unwrap-ptr (create [T] (lasting)))]
+      (store! at value)
+      (push! (mut (.things (kept))) (Thing :kind kind :of (text of) :value (cast (ptr i8) at)))
+      (set! (.depth (kept)) (- (.depth (kept)) 1))))
+  value)
+
+(defn lasting [] (-> (dyn Allocator)) (primitive/make-dyn Allocator (room)))
+
+;;; Where a language's own data goes: with what is being kept, or gone when this file is
+;;; read, as coil.meta's is.
+(defn expansion-allocator [] (-> (dyn Allocator))
+  (if (> (.depth (kept)) 0) (lasting) (meta/expansion-allocator)))
+
+;;; S, of its own memory.
+(defn text [(s String)] (-> String) (String::copy (expansion-allocator) (cast (slice u8) s)))

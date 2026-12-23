@@ -1,0 +1,164 @@
+;;; Maps of a compiled function's calls, for a runtime that has control while they run:
+;;; what is in the frame, by where a call returns to.
+;;;
+;;; native/cir-maps.pass puts what each mapped call wants kept in the frame, and the compile
+;;; says where in the code each returns to and how far from the frame register everything
+;;; is (adapter/machine.coil, `shown`). This puts the two together in a table of its own,
+;;; which outlives the compile and holds no address, so it can be written out and read back.
+;;;
+;;; Nothing here knows a language, a collector or an object: a kind is the client's number.
+(module native-backend.jit.maps)
+(import "coil.alloc" :use [Allocator malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.cir" :as cir)
+(import "native.cir-maps" :as cir-maps)
+(import "native-backend.machine" :as machine)
+
+;;; A word the runtime has to find: how far from the frame register it is, and what it is;
+;;; or, at a call that sees registers (cir/shim-sees!), the register it is in as the target
+;;; numbers them, which the runtime has as it was and may change.
+(defstruct Root [(offset i32) (kind u32) (register bool)])
+
+;;; A value that a call shows: a constant, or how far from the frame register it is; or,
+;;; of a call that sees registers (cir/shim-sees!), the register it is in as the target
+;;; numbers them, which only a runtime that has the registers as they were can read. Of an
+;;; `object` in the frame that is where it is itself, and the value is its address.
+(defstruct Place [(framed bool) (register bool) (object bool) (value i64)])
+
+;;; A call. `at` is where in the code it returns to, and `site` its number (maps/site!).
+;;; A compile can write one call in several places, which are as many of these.
+(defstruct Site [(at i64) (site u32) (root u32) (roots u32) (place u32) (places u32)])
+
+(defstruct Table
+  [(sites (ArrayList Site))        ; by where they return to
+   (roots (ArrayList Root))
+   (places (ArrayList Place))
+   ; How far the frame register is above the stack pointer at each call.
+   (frame i64)])
+
+(defn table [(a (dyn Allocator))] (-> Table)
+  (Table :sites (ArrayList::new [Site] a) :roots (ArrayList::new [Root] a)
+         :places (ArrayList::new [Place] a) :frame 0))
+
+(defn free-table! [(t (ptr Table))] (-> void)
+  (free! (mut (.sites t)))
+  (free! (mut (.roots t)))
+  (free! (mut (.places t))))
+
+(defn none [] (-> u32) (: 0xffffffff u32))
+
+;;; What was told of each shown operand, in the order of the function's list; and of one
+;;; in a register that the runtime may change, whether it is in the frame too, and where.
+(defstruct Told [(what i64) (value i64) (also bool) (also-at i64)])
+
+(defn tell! [(told (mut (ArrayList Told))) (out (ptr machine/Compiled))] (-> void)
+  (for [i (range 0 (/ (len (.shown out)) 3))]
+    (let [number (get (.shown out) (* i 3))
+          what (get (.shown out) (+ (* i 3) 1))
+          value (get (.shown out) (+ (* i 3) 2))
+          before (get told number)]
+      (if (= what 5)
+          (do (when (and (.also before) (!= (.also-at before) value))
+                (panic "a call that shows values was copied, and they are in different places"))
+              (set! (mut told) number (Told :what (.what before) :value (.value before) :also true :also-at value)))
+          (do (when (and (!= (.what before) 0) (or (!= (.what before) what) (!= (.value before) value)))
+                (panic "a call that shows values was copied, and they are in different places"))
+              (set! (mut told) number (Told :what what :value value :also (.also before) :also-at (.also-at before))))))))
+
+;;; The maps `m` made of `f`, as `out` was compiled, into `t`. A call the compile found is
+;;; never made is in none.
+(defn read! [(t (mut Table)) (m (ptr cir-maps/Maps)) (f (ptr cir/Func)) (out (ptr machine/Compiled))] (-> void)
+  (clear! (mut (.sites t)))
+  (clear! (mut (.roots t)))
+  (clear! (mut (.places t)))
+  (set! (.frame t) (.frame out))
+  (let [heap (malloc-allocator)
+        count (len (.sites m))
+        (mut told) (ArrayList::new [Told] heap)
+        (mut roots) (ArrayList::new [i64] heap)
+        (mut items) (ArrayList::new [i64] heap)
+        (mut site-of) (ArrayList::new [i64] heap)
+        (mut made) (ArrayList::new [Site] heap)]
+    (extend-zeroed! (mut told) (len (.operands f)))
+    (tell! (mut told) out)
+    (for [_ (range 0 (len (.operands f)))] (push! (mut site-of) -1))
+    (for [k (range 0 count)]
+      (when (!= (get (.marks m) k) (none)) (set! (mut site-of) (cast i64 (get (.marks m) k)) k)))
+    ; Where in the maps' lists each call's own begin: they are together, call by call.
+    (for [_ (range 0 count)] (do (push! (mut roots) -1) (push! (mut items) -1)))
+    (for [i (range 0 (len (.roots m)))]
+      (let [k (cast i64 (.site (get (.roots m) i)))] (when (< (get roots k) 0) (set! (mut roots) k i))))
+    (for [i (range 0 (len (.items m)))]
+      (let [k (cast i64 (.site (get (.items m) i)))] (when (< (get items k) 0) (set! (mut items) k i))))
+    (for [_ (range 0 count)] (push! (mut made) (Site :at -1 :site 0 :root 0 :roots 0 :place 0 :places 0)))
+    (for [i (range 0 (/ (len (.returns out)) 2))]
+      (let [mark (get (.returns out) (* i 2))
+            k (get site-of mark)]
+        (when (>= k 0)
+          (when (< (.at (get made k)) 0)
+            (set! (mut made) k (site! (mut t) m f (slice told) k mark (get roots k) (get items k))))
+          (let [(mut site) (get made k)]
+            (set! (.at site) (get (.returns out) (+ (* i 2) 1)))
+            (set! (mut made) k site)
+            (insert! (mut (.sites t)) site)))))
+    (free! (mut told))
+    (free! (mut roots))
+    (free! (mut items))
+    (free! (mut site-of))
+    (free! (mut made))))
+
+;;; The `k`th call, but for where it is.
+(defn site! [(t (mut Table)) (m (ptr cir-maps/Maps)) (f (ptr cir/Func)) (told (slice Told)) (k i64) (mark i64)
+             (root i64) (item i64)] (-> Site)
+  (let [first-root (len (.roots t))
+        first-place (len (.places t))
+        call (cir/val f (get (.sites m) k))
+        ; With nothing in the frame that is not there anyway, a constant stands for the object.
+        object (get told mark)
+        (mut r) root
+        (mut next) item]
+    (while (and (>= r 0) (and (< r (len (.roots m))) (= (cast i64 (.site (get (.roots m) r))) k)))
+      (let [x (get (.roots m) r)]
+        (if (= (.operand x) (none))
+            (push! (mut (.roots t)) (Root :offset (cast i32 (+ (.value object) (* 8 (cast i64 (.slot x))))) :kind (.kind x) :register false))
+            (operand-root! (mut (.roots t)) (get told (cast i64 (.operand x))) (.kind x))))
+      (set! r (+ r 1)))
+    ; Those it shows of its own, which are before what it keeps where it is and the object.
+    (for [i (range (cast i64 (.opb call)) (cast i64 (get (.owns m) k)))]
+      (when (!= (& (get (.argflags f) i) (cast u32 cir/AF-SHOWN)) (: 0 u32))
+        (let [it (if (and (>= next 0) (< next (len (.items m)))) (get (.items m) next) (cir-maps/Item :site 0 :operand (none) :slot 0))]
+          (if (and (= (cast i64 (.site it)) k) (= (cast i64 (.operand it)) i))
+              (do (push! (mut (.places t)) (Place :framed true :register false :object false :value (+ (.value object) (* 8 (cast i64 (.slot it))))))
+                  (set! next (+ next 1)))
+              (let [x (get told i)]
+                (when (= (.what x) 0) (panic "a compile did not say where a value is that a call shows"))
+                (push! (mut (.places t)) (Place :framed (or (= (.what x) 2) (= (.what x) 3)) :register (= (.what x) 4) :object (= (.what x) 3) :value (.value x))))))))
+    (Site :at 0 :site (cast u32 k) :root (cast u32 first-root) :roots (cast u32 (- (len (.roots t)) first-root))
+          :place (cast u32 first-place) :places (cast u32 (- (len (.places t)) first-place)))))
+
+;;; A root that a call that sees registers shows: wherever the compile said it is, every
+;;; place. A constant is none: the runtime changes no constant.
+(defn operand-root! [(roots (mut (ArrayList Root))) (x Told) (kind u32)] (-> void)
+  (cond (= (.what x) 4) (push! (mut roots) (Root :offset (cast i32 (.value x)) :kind kind :register true))
+        (= (.what x) 2) (push! (mut roots) (Root :offset (cast i32 (.value x)) :kind kind :register false))
+        (= (.what x) 1) (do)
+        :else (panic "a compile said a tracked value a call shows is where no runtime can change it ({})" (.what x)))
+  (when (.also x) (push! (mut roots) (Root :offset (cast i32 (.also-at x)) :kind kind :register false))))
+
+;;; In the order of the code. They nearly come in it.
+(defn insert! [(sites (mut (ArrayList Site))) (site Site)] (-> void)
+  (push! (mut sites) site)
+  (let [(mut i) (- (len sites) 1)]
+    (while (and (> i 0) (> (.at (get sites (- i 1))) (.at site)))
+      (set! (mut sites) i (get sites (- i 1)))
+      (set! i (- i 1)))
+    (set! (mut sites) i site)))
+
+;;; Which of the table's sites returns to `at`, or -1.
+(defn site-at [(t (ptr Table)) (at i64)] (-> i64)
+  (let [(mut low) 0
+        (mut high) (len (.sites t))]
+    (while (< low high)
+      (let [middle (/ (+ low high) 2)]
+        (if (< (.at (get (.sites t) middle)) at) (set! low (+ middle 1)) (set! high middle))))
+    (if (and (< low (len (.sites t))) (= (.at (get (.sites t) low)) at)) low -1)))

@@ -8,6 +8,9 @@ Stogir can select the native object writer, use an optional LLVM toolchain
 for other triples or write WebAssembly modules and linkable objects directly.
 The existing single-function native and JIT APIs still work without LLVM.
 
+For a language runtime that compiles as it runs, [`jit/`](jit/README.md) has maps of the
+references and other values in a frame at each call.
+
 [Project optimization rules](APPLICATION_RULES.md) let an application adjust
 native compiler decisions without rebuilding the compiler. Start with
 [a profile-free SQLite policy](policies/sqlite-index.rules) or edit the

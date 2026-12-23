@@ -113,6 +113,9 @@
 ;;;   DECLARATIVE_NEAR=N       from -O2, a branch that has a jump that goes further
 ;;;                            is taken to reach no more than N bytes, to try what
 ;;;                            is done in a function too long for it
+;;;   DECLARATIVE_DOUBT=N      from -O2, what is said to fit so many bits is tried
+;;;                            as the program runs, at place N of 1 to 5 in the plan:
+;;;                            one that does not gives a wrong number (bits.pass)
 ;;;   DECLARATIVE_SHOW=NAME    that function's graph, before and after, and its
 ;;;                            code are printed; `?` names each with its number.
 ;;;                            With DECLARATIVE_TIMES, also after each step
@@ -154,7 +157,7 @@
 (defstruct Settings
   [(policy (ptr app/Plan)) (check bool) (show (ptr i8)) (only i64) (trial i64) (off i64) (off-at i64) (off-for String)
    (small i64) (small-in String) (small-of String) (growth i64) (threads i64) (once i64) (hinted i64) (few i64) (spread i64) (round i64)
-   (calls bool) (light bool) (times bool) (totals (slice i64)) (near i64) (literals (ptr graph/Literals)) (align-loops i64) (nothing-at-zero bool) (size i64)])
+   (calls bool) (doubt i64) (light bool) (times bool) (totals (slice i64)) (near i64) (literals (ptr graph/Literals)) (align-loops i64) (nothing-at-zero bool) (size i64)])
 
 (extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
 
@@ -225,6 +228,7 @@
             :threads (tuned c"DECLARATIVE_THREADS" 0)
             :once (tuned c"DECLARATIVE_ONCE" ONCE-SIZE)
             :calls (!= (primitive/cast u64 (getenv c"DECLARATIVE_CALLS")) 0)
+            :doubt (tuned c"DECLARATIVE_DOUBT" 0)
             :light false
             :times (!= (primitive/cast u64 (getenv c"DECLARATIVE_TIMES")) 0)
             :totals (zeroed (slice i64))
@@ -244,7 +248,7 @@
 (defn work-settings [] (-> Settings)
   (let [(mut s) (settings-read)]
     (when (.times s)
-      (match (alloc/alloc [i64] (malloc-allocator) (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) (len plans/LATE-STEPS))))
+      (match (alloc/alloc [i64] (malloc-allocator) (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) (+ (len plans/LATE-STEPS) (len plans/JIT-STEPS)))))
         (Some [totals]
           (for [i (range 0 (len totals))] (set! totals i 0))
           (set! (.totals s) totals))
@@ -262,7 +266,10 @@
         (eprintln "  optimized early{}.{} {}" i (get plans/EARLY-STEPS i) (get totals (+ TOTAL-STEPS i))))
       (for [i (range 0 (len plans/LATE-STEPS))]
         (eprintln "  optimized late{}.{} {}" i (get plans/LATE-STEPS i)
-                  (get totals (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) i))))))
+                  (get totals (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) i)))))
+      (for [i (range 0 (len plans/JIT-STEPS))]
+        (eprintln "  optimized jit{}.{} {}" i (get plans/JIT-STEPS i)
+                  (get totals (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) (+ (len plans/LATE-STEPS) i)))))))
     (alloc/free [i64] (malloc-allocator) totals)
     (do)))
 
@@ -303,6 +310,7 @@
     (given (mut sb) "spread" c"DECLARATIVE_SPREAD")
     (given (mut sb) "round" c"DECLARATIVE_ROUND")
     (given (mut sb) "near" c"DECLARATIVE_NEAR")
+    (given (mut sb) "doubt" c"DECLARATIVE_DOUBT")
     (given (mut sb) "size" c"DECLARATIVE_SIZE")
     (finish! (mut sb))))
 
@@ -341,9 +349,15 @@
    ; the compile straight from CIR notes it).
    (locs (ArrayList u64))
    ; What calls show (cir/AF-SHOWN): by threes, the value's place in CIR's list
-   ; of operands; 1 and the constant it is, or 2 and how far from the frame
-   ; register it is. `objects` is then filled as for a debugger.
+   ; of operands; 1 and the constant it is, 2 and how far from the frame
+   ; register it is, or 3 and how far the frame object is whose address it is.
+   ; `objects` is then filled as for a debugger.
    (shown (ArrayList i64))
+   ; By twos, of each call that shows anything, the place of the last it shows and
+   ; where in the code it returns to.
+   (returns (ArrayList i64))
+   ; How far the frame register is above the stack pointer as anything is called.
+   (frame i64)
    ; Where variables are, as far as it was said (cir.ops, SAID): as
    ; backend/locate.pass has it, but the place as `rows` has them.
    (said (ArrayList i64))
@@ -356,7 +370,7 @@
               :rows (ArrayList::new [u64] a) :marks (ArrayList::new [u64] a)
               :inlined (ArrayList::new [u64] a) :inlined-at (HashMap::new [Inlining i64] a) :objects (ArrayList::new [i64] a)
               :unwind (ArrayList::new [i64] a) :tables (ArrayList::new [i64] a)
-              :locs (ArrayList::new [u64] a) :shown (ArrayList::new [i64] a)
+              :locs (ArrayList::new [u64] a) :shown (ArrayList::new [i64] a) :returns (ArrayList::new [i64] a) :frame 0
               :said (ArrayList::new [i64] a) :by-line false :close false :done false)))
 
 (defn compiled-free! [(c (ptr Compiled))] (-> void)
@@ -373,6 +387,7 @@
   (free! (mut (.objects c)))
   (free! (mut (.locs c)))
   (free! (mut (.shown c)))
+  (free! (mut (.returns c)))
   (free! (mut (.said c)))
   (set! (.done c) false))
 
@@ -1219,6 +1234,12 @@
        (if (!= (& flags (cast u32 cir/AF-SRET)) (: 0 u32)) graph/PASS-INDIRECT (: 0 u64))
        (if (!= (& flags (cast u32 cir/AF-VARIADIC)) (: 0 u32)) graph/PASS-UNNAMED (: 0 u64)))))
 
+;;; Operand `i` of call `v` is shown, not passed: its number is its place in CIR's list.
+(defn shown-as [(f (ptr cir/Func)) (v u32) (i i64)] (-> u64)
+  (let [at (+ (i64-of (.opb (cir/val f v))) i)
+        changed (!= (& (get (.argflags f) at) (cast u32 cir/AF-CHANGED)) (: 0 u32))]
+    (| (| graph/PASS-SHOWN (if changed graph/PASS-CHANGED (: 0 u64))) (<< (cast u64 at) 32))))
+
 ;;; The arguments of call `v` as the graph passes them, into `values` and `how`:
 ;;; a 128-bit integer as two words that go in registers together, an integer
 ;;; the C function takes as a narrower one as that. Returns whether the
@@ -1237,9 +1258,9 @@
         (when unnamed (set! variadic true))
         (cond
           (!= (& flags (cast u32 cir/AF-SHOWN)) (: 0 u32))
-            (do (when (and (!= ty cop/T-I64) (!= ty cop/T-F64)) (fail f "a value shown in the frame is not of 64 bits"))
+            (do (when (> (cop/type-bits ty) 64) (fail f "a value shown in the frame is of more than 64 bits"))
                 (push! (mut values) (value (mut s) a))
-                (push! (mut how) (| graph/PASS-SHOWN (<< (cast u64 (+ (i64-of (.opb x)) i)) 32))))
+                (push! (mut how) (shown-as f v i)))
           ; The address of bytes the convention copies onto the stack.
           (cir/af-byval? flags)
             (do (push! (mut values) (value (mut s) a))
@@ -1396,7 +1417,7 @@
         (result! (mut s) call r (cast i64 (.ty (cir/val f r))))))))
 
 ;;; A call under a convention of its own: each argument in the register the
-;;; flags name, the registers it may write, and the register of each result.
+;;; flags name or the next word on the stack (cir/AF-STACKED), the registers it may write, and the register of each result.
 ;;; It is a call of a symbol, or machine code from the function's bytes.
 (defn pinned-call! [(s (mut Adapter)) (v u32)] (-> void)
   (let [f (.f s)
@@ -1412,13 +1433,17 @@
       (push! (mut results) (cast u8 (view/pinned-result f (i64-of v) i))))
     (for [i (range 0 count)]
       (graph/shape-arg! (mut (.g s)) shape
-                        (| graph/PASS-PINNED (cast u64 (get (.argflags f) (+ (i64-of (.opb x)) i)))))
+                        (let [flags (get (.argflags f) (+ (i64-of (.opb x)) i))]
+                          (cond (!= (& flags (cast u32 cir/AF-SHOWN)) (: 0 u32)) (shown-as f v i)
+                                (cir/af-stacked? flags) (view/stacked-as flags)
+                                :else (| graph/PASS-PINNED (cast u64 flags)))))
       (graph/set-input! (mut (.g s)) call (+ i 2) (value (mut s) (cir/operand f x (cast u32 i)))))
     (when inline
       (for [i (range (i64-of (.block x)) (+ (i64-of (.block x)) (i64-of (.next x))))]
         (push! (mut code) (get (.bytes f) i))))
     (graph/shape-pin! (mut (.g s)) shape (cast u64 (.imm2 x)) (slice results) (slice code))
     (when (cir/shim-throws? f v) (graph/shape-mark! (mut (.g s)) shape graph/CALL-THROWS))
+    (when (cir/shim-sees? f v) (graph/shape-mark! (mut (.g s)) shape graph/CALL-SEES))
     (for [i (range 0 (len code))]
       (let [fix (view/inline-fix f (i64-of v) i)]
         (when (>= fix 0)
@@ -2238,6 +2263,15 @@
               pinned (ir/observe! (mut (.g s)) (graph/ty (.g s) x0) (.c s) x0)]
           (set! (.c s) pinned)
           (define! (mut s) v pinned))
+      (= op cop/OP-AGAIN)
+        (let [x0 (value (mut s) a)
+              pinned (ir/again! (mut (.g s)) (graph/ty (.g s) x0) (.c s) x0)]
+          (set! (.c s) pinned)
+          (define! (mut s) v pinned))
+      (= op cop/OP-HELD)
+        (let [read (ir/held! (mut (.g s)) (cast u64 (.imm x)) (.c s))]
+          (set! (.c s) read)
+          (define! (mut s) v read))
       (= op cop/OP-PREFETCH)
         (set! (.c s) (ir/prefetch! (mut (.g s)) (cast u64 (.imm x)) (.c s) (value (mut s) a)))
       (= op cop/OP-ORDER) (set! (.c s) (ir/order! (mut (.g s)) (.c s)))
@@ -2407,6 +2441,7 @@
     (set! (.omit-frame-pointer cx) (and (!= (primitive/cast u64 (.ta s)) 0) (.omit-frame-pointer (.ta s))))
     (set! (.checking cx) (.check settings))
     (set! (.near cx) (.near settings))
+    (set! (.doubting cx) (.doubt settings))
     (set! (.for-size cx) (.size settings))
     (set! (.align-loops cx) (.align-loops settings))
     (set! (.nothing-at-zero cx) (.nothing-at-zero settings))
@@ -2440,10 +2475,14 @@
     (set! (.fixed-registers cx) (if (= (primitive/cast u64 (.ta s)) 0) 0 (.fixed-registers (.ta s))))
     (set! (.returning-twice cx) (.returns-twice (.f s)))
     (set! (.unkept cx) (.unkept (.f s)))
+    (set! (.keeps-none cx) (.keeps-none (.f s)))
+    (set! (.far-tables cx) false)
     (set! (.calls-return cx) (or (no-sibling-calls? (.ta s)) (keep-branches? (.ta s))))
     (set! (.trace-pc cx) (.trace-pc (.f s)))
     (set! (.self-symbol cx) (+ (.self s) 1))
     (set! (.copy-routine cx) (+ (cast i64 (routine "memcpy")) 1))
+    (set! (.move-routine cx) (+ (cast i64 (routine "memmove")) 1))
+    (graph/routine-is! (mut (.g cx)) (routine "memmove") graph/MOVES)
     (set! (.fill-routine cx) (+ (cast i64 (routine "memset")) 1))
     (set! (.gives-nothing cx) (gives-nothing? (.f s)))
     (set! (.zero-routine cx) (if (and (macos? (.ta s)) (not (fills-itself? (.ta s) (.self s)))) (+ (cast i64 (routine "bzero")) 1) 0))
@@ -2527,11 +2566,30 @@
 (defn finish! [(s (mut Adapter)) (cx (ptr st/State)) (objects (ArrayList i32)) (out (ptr Compiled))] (-> void)
   (when (said/any? (.said (.g cx))) (parents-said! (mut s) (mut (.parents (.said (.g cx))))))
   (run-plan! (mut s) cx false)
+  (finished! (mut s) cx objects out))
+
+;;; The plan for a compiler of hot functions (plans.pipeline's `jit`), on the graph of `s`.
+(defn run-jit-plan! [(s (mut Adapter)) (cx (ptr st/State))] (-> void)
+  (in/find-alone! (mut (.g cx)) (.a s))
+  (if (not (timed? (mut s)))
+      (plans/jit cx)
+      (let [totals (.totals (.settings s))
+            count (len plans/JIT-STEPS)
+            base (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) (len plans/LATE-STEPS)))
+            (mut steps) (ArrayList::new [i64] (.a s))]
+        (for [_ (range 0 count)] (push! (mut steps) 0))
+        (plans/jit-timed cx (mut steps))
+        (for [i (range 0 count)]
+          (atomic/add (primitive/index (data totals) (+ base i)) (get steps i))))))
+
+;;; The code of `cx`'s graph, which a plan has made all there is to make of, into `out`.
+(defn finished! [(s (mut Adapter)) (cx (ptr st/State)) (objects (ArrayList i32)) (out (ptr Compiled))] (-> void)
   ;; The plan can append nodes and grow the graph's backing arrays.
   ;; Dump the final graph, including newly introduced block parameters.
   (show-graph! (mut s) (.g cx) "as compiled")
   (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx) (.unwind cx) (.tables-at cx))
   (for [x (.told cx)] (push! (mut (.shown out)) x))
+  (set! (.frame out) (.record-at cx))
   (for [x (.tables-at cx)] (push! (mut (.tables out)) x))
   (set! (.by-line out) (.by-line cx))
   ; What x86-64 reads sixteen bytes at a time from beside the code is at a multiple of as many.
@@ -2559,6 +2617,11 @@
     (for [v (.allocas (.f s))] (push! (mut objects) (get (.node s) (i64-of v))))
     objects))
 
+(defn extend-shown! [(out (ptr Compiled)) (number i64) (what i64) (where i64)] (-> void)
+  (push! (mut (.shown out)) number)
+  (push! (mut (.shown out)) what)
+  (push! (mut (.shown out)) where))
+
 ;;; What a compiled function is, from whichever unit compiled it: its code,
 ;;; the words that depend on a symbol's address, and for a debugger where
 ;;; each place in the source starts and how far each frame object is from the
@@ -2577,7 +2640,6 @@
     (clear! (mut (.tables out)))
     (set! (.by-line out) false)
     (set! (.close out) false)
-    (for [item unwind] (push! (mut (.unwind out)) item))
     (clear! (mut (.reloc-at out)))
     (clear! (mut (.reloc-symbol out)))
     (clear! (mut (.reloc-kind out)))
@@ -2595,6 +2657,13 @@
     (clear! (mut (.inlined-at out)))
     (clear! (mut (.objects out)))
     (clear! (mut (.shown out)))
+    (clear! (mut (.returns out)))
+    ; Where calls return to is told with what they show, not to an unwinder.
+    (for [i (range 0 (/ (len unwind) 3))]
+      (let [at (get unwind (* i 3)) what (get unwind (+ (* i 3) 1)) more (get unwind (+ (* i 3) 2))]
+        (if (= what -5)
+            (for [item [more at]] (push! (mut (.returns out)) item))
+            (for [item [at what more]] (push! (mut (.unwind out)) item)))))
     (clear! (mut (.said out)))
     (clear! (mut (.locs out)))
     (when (.debug s)
@@ -2930,7 +2999,8 @@
 
 ;;; The last call in block `b` if the function returns its results directly,
 ;;; or discards a scalar at a void return. A chain of blocks passing on the
-;;; results as block arguments may intervene. Otherwise return `none-value`.
+;;; results as block arguments may intervene. Otherwise return `none-value`; also of a
+;;; call that shows something, which is in the frame while it runs.
 (defn ends-in-call [(s (mut Adapter)) (b u32)] (-> u32)
   (let [f (.f s)
         bb (cir/blk f b)
@@ -2948,7 +3018,7 @@
               x (cir/val f v)
               results (cast i64 (.aux x))]
           (when (or (!= (cast i64 (.op x)) cop/OP-CALL)
-                    (or (local-placeholder? (.ta s) (.imm x)) (written-out? (mut s) v)))
+                    (or (local-placeholder? (.ta s) (.imm x)) (or (written-out? (mut s) v) (>= (view/last-shown f (cast i64 v)) 0))))
             (return-from :no (none-value)))
           (cond
             (= op cop/OP-RET)
@@ -3369,6 +3439,19 @@
               cx (simplify! (mut s) index saved)]
           (finish! (mut s) cx objects out)))))
 
+;;; One function on its own, as a compiler of hot functions wants it: the optimizations
+;;; of the plan `jit`, which are those its code gets most of. `module` says what is known of what it
+;;; calls, or is 0.
+(defn compile-light! [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32)
+                      (out (ptr Compiled)) (saved (ptr st/State)) (work (ptr scratch/ScratchArena))] (-> void)
+  (scratch/ScratchArena::recycle! work)
+  (let [(mut s) (build! module settings f ta symbol level -1 false (allocator work))
+        objects (objects-of (mut s))
+        cx (begin-passes! (mut s) -1 saved)]
+    (set! (.far-tables cx) true)
+    (run-jit-plan! (mut s) cx)
+    (finished! (mut s) cx objects out)))
+
 ;;; The first half of compiling a function of a module: simplified, and kept
 ;;; if something may want it again. One that is needed whatever becomes of the
 ;;; calls of it is compiled at once, if `finishing`.
@@ -3616,7 +3699,7 @@
     (cond
       (= why 3) (fail f "a call returns more values than the calling convention has result registers for")
       (= why 8) (fail f "a return gives back more values than the calling convention has result registers for")
-      (= why 12) (panic "native backend: {}: a call shows values in the frame (cir/AF-SHOWN), which is for -O2 and above" (.name f))
+      (= why 12) (panic "native backend: {}: a call shows values that are not constants or frame objects (cir/AF-SHOWN), which is for -O2 and above" (.name f))
       (= why 10) (panic "native backend: {}: no rule computes {}" (.name f) (cops/name (.refused-op cx)))
       :else (panic "native backend: {}: the compile straight from CIR refused it for a reason numbered {}, which has no message" (.name f) why))))
 
@@ -3633,6 +3716,7 @@
 ;;; What the compile straight from CIR is told before it compiles `f` into `cx`.
 (defn direct-setup! [(cx (ptr dst/State)) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (debug bool)] (-> void)
   (set! (.unkept cx) (.unkept f))
+  (set! (.keeps-none cx) (.keeps-none f))
   (set! (.keep-local-rel32 cx) (keep-branches? ta))
   (set! (.return-signing cx) (if (= (primitive/cast u64 ta) 0) 0 (.return-signing ta)))
   (set! (.unwind-tables cx) (and (!= (primitive/cast u64 ta) 0) (.unwind-tables ta)))
@@ -3661,7 +3745,23 @@
 
 ;;; The code the compile straight from CIR left in `cx`, into `out`. It puts no table in the code.
 (defn direct-output! [(s (mut Adapter)) (cx (ptr dst/State)) (out (ptr Compiled)) (debug bool)] (-> void)
+  ; A call is told of by the last operand it shows, as by the other compile.
+  (for [i (range 0 (/ (len (.unwind cx)) 3))]
+    (when (= (get (.unwind cx) (+ (* i 3) 1)) -5)
+      (set! (mut (.unwind cx)) (+ (* i 3) 2) (view/last-shown (.f s) (- (get (.unwind cx) (+ (* i 3) 2)) 1)))))
   (output! (mut s) out (.code cx) (.reloc-at cx) (.reloc-symbol cx) (.reloc-op cx) (.row-at cx) (.row-from cx) (.unwind cx) (ArrayList::new [i64] (.a s)))
+  (set! (.frame out) (.record-at cx))
+  ; Constants and frame objects that calls show, as `shown` has them.
+  (when (> (len (.returns out)) 0)
+    (let [f (.f s)]
+      (for [call (.insts f)]
+        (when (let [op (cast i64 (.op (cir/val f call)))] (or (= op cop/OP-CALL) (= op cop/OP-SHIMCALL)))
+          (for [i (range (i64-of (.opb (cir/val f call))) (+ (i64-of (.opb (cir/val f call))) (i64-of (.nops (cir/val f call)))))]
+            (when (view/shown-operand? f i)
+              (let [v (get (.operands f) i)]
+                (if (= (cast i64 (.op (cir/val f v))) cop/OP-CONST)
+                    (extend-shown! out i 1 (.imm (cir/val f v)))
+                    (extend-shown! out i 3 (- 0 (dregs/object-distance cx (cast i32 (+ (cast i64 v) 1)))))))))))))
   ; Each frame object is so far below the frame register, or is a variable
   ; that has a register instead; one nothing reads is nowhere.
   (when debug
