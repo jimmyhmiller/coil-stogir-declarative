@@ -18,6 +18,7 @@ static const W v[] = {
     /* As doubles: 1, -1, 0.5, 1.5, 2.5, -2.5, infinities, NaNs, */
     0x3ff0000000000000, 0xbff0000000000000, 0x3fe0000000000000, 0x3ff8000000000000, 0x4004000000000000,
     0xc004000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000001,
+    0x7ff0000000000001, 0xfff4000000000000, /* and as singles, the same signaling, */ 0x7f800001, 0xffa00000,
     /* the ends of the integers, the least and the greatest single, and either side of a half. */
     0x41e0000000000000, 0xc1e0000000200000, 0x43e0000000000000, 0x43f0000000000000, 0x4330000000000001,
     0x36a0000000000000, 0x47efffffe0000000, 0x3fdfffffffffffff, 0xbfdfffffffffffff, 0x40091eb851eb851f,

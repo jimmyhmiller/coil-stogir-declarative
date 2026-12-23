@@ -115,6 +115,10 @@ def functions():
         back = ["%r: i64 = bitcast %f"]
         for o in "fadd fsub fmul fdiv fmin fmax fminnm fmaxnm".split():
             f(f"{o}_{t}", given + [f"%f = {o} %af, %bf"] + back, gives)
+        if t == "f32":   # Of the bits as given: a conversion would make a signaling NaN quiet.
+            bits = [line for v in "ab" for line in (f"%{v}f: f32 = bitcast %{v}",)]
+            for o in "fmin fmax fminnm fmaxnm".split():
+                f(f"{o}_bits", bits + [f"%f = {o} %af, %bf"] + back, gives)
         for o in "fneg fabs fsqrt".split():
             f(f"{o}_{t}", given + [f"%f = {o} %af"] + back, gives)
         for mode in "even up down zero away".split():
