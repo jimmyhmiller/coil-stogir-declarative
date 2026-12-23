@@ -73,6 +73,8 @@ COIL and run:
     vectors, at both levels;
   - dynamic: random programs in a small dynamic language, interpreted and compiled in
     tiers (jit/tier.coil) with a collector that moves objects, which must agree;
+  - sharing: which nodes value numbering shares does not depend on how operations
+    are numbered in backend/nodes.ir;
   - kept: the store for data that outlives code (rt/kept.coil);
   - cir-fuzz: COUNT random CIR functions, loops entered past their heads among
     them, compiled straight from CIR and by the optimizer, against that
@@ -108,7 +110,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings"]
 
 
 def fail(message: str) -> None:
