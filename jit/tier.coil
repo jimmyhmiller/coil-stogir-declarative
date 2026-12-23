@@ -25,8 +25,10 @@
 (import "coil.atomic" :as atomic)
 (import "coil.cc" :as cc)
 (import "coil.os" :as os)
-(import "coil.sync" :use [Mutex Condition])
+(import "coil.sync" :use [Mutex Condition WaitResult])
+(import "coil.time" :as time)
 (import "coil.thread" :use [Thread ThreadConfig current-id])
+(import "native-backend.machine" :as machine)
 (import "native-backend.jit.code" :as code)
 (import "native-backend.rt.jit" :as jit)
 (import "native-backend.jit.stack" :as stack)
@@ -406,18 +408,62 @@
   (atomic/store (field t news) 1)
   (do))
 
+;;; What code is made in is large, and a program that has the code it needs may go on for long: a thread that had nothing
+;;; to make for that long lets go of what it works in, and of the makers that nobody has.
+(const RESTS 1000)            ; milliseconds
+;;; A number of milliseconds that is one.
+(defn sure-of [E] [(r (Result time/Duration E))] (-> time/Duration) (match r (Ok [d] d) (Err [_] (panic "that is no time to wait"))))
+;;; Waits until something is said, but no longer than that: whether that long nothing was.
+(defn rests! [(t (ptr Tiers))] (-> bool)
+  (atomic/store (field t holder) 0)
+  (let [said (Condition::wait-for! (field t arrival) (field t lock) (sure-of (time/Duration::millis RESTS)))]
+    (atomic/store (field t holder) (current-id))
+    (match said (Ok [how] (match how (Notified [_] false) (Timeout [] true))) (Err [_] (panic "the tiers' lock or condition cannot be used")))))
+;;; Linux's C library keeps what is freed, for what is allocated next; where it has a call for it, the system gets that back.
+(defn give-back-pages! [] (-> void)
+  (os/os-pick
+    (let [at (os/dlsym-cached (primitive/alloc-static (ptr i8)) c"malloc_trim" (primitive/cast (ptr i8) 0))]
+      (when (!= (primitive/cast i64 at) 0)
+        (let [trim (primitive/cast (fnptr (cc/NativeCc::C) [u64] i32) at)] (trim 0) (do))))
+    (do)
+    (do)))
+;;; With the lock held, which is given back meanwhile.
+(defn let-rest! [(t (ptr Tiers)) (work (ptr machine/Work))] (-> void)
+  (let [(mut makers) (ArrayList::new [(ptr code/Maker)] (malloc-allocator))]
+    (for [m (.idle t)] (push! (mut makers) m))
+    (clear! (field t idle))
+    (unlock! t)
+    (code/free-work! work)
+    (for [m makers] (code/free-maker! m))
+    (free! (mut makers))
+    (give-back-pages!)
+    (lock! t)))
+
+;;; A few functions are far larger than the rest, and what a thread works in grows with the largest it ever made: after
+;;; one of so many bytes of code it lets go of that at once.
+(const LARGE 131072)
+(defn large? [(j Job) (made bool)] (-> bool) (and made (> (.size (.made (.version j))) LARGE)))
+
 (defn work :cc (cc/NativeCc::C) [(x (ptr i8))] (-> (ptr i8))
   (let [t (primitive/cast (ptr Tiers) x) (mut work) (code/no-work)]
     (lock! t)
     (while (not (.closing t))
       (if (or (= (len (.waiting t)) 0) (> (.paused t) 0))
-          (wait! t)
+          (if (= (primitive/cast u64 work) 0)
+              (wait! t)
+              (when (and (rests! t) (= (len (.waiting t)) 0))
+                (let [had work]
+                  (set! work (code/no-work))
+                  (let-rest! t had))))
           (let [j (next-job! t)]
             (push! (field t busy) j)
             (unlock! t)
             (set! work (code/swap-work! (.maker j) work))
             (let [made (compile! t (.level j) (.maker j) (.version j))]
               (set! work (code/swap-work! (.maker j) work))
+              (when (large? j made)
+                (code/free-work! work)
+                (set! work (code/no-work)))
               (lock! t)
               (no-more-busy! t j)
               (push! (field t idle) (.maker j))
