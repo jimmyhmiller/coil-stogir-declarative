@@ -2,6 +2,7 @@
 // each invocation. The oracle and imports are the same as for native code.
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
+import { libm } from "./numeric.mjs";
 
 const [, , path, first, n, oracle = path + ".expected"] = process.argv;
 const count = Number(n);
@@ -14,6 +15,8 @@ const env = {
     helper12: (a, b, c, d, e, f, g, h, i, j, k, l) =>
         (a+d*3n+h*5n) ^ (i*7n+j*11n+k*13n-l),
 };
+// LLVM's code calls the target's library to round away from zero and to fuse; ours has all in it.
+if (path.endsWith("-llvm.wasm")) Object.assign(env, libm);
 const {instance} = await WebAssembly.instantiate(binary, {env});
 const exports = instance.exports;
 assert.equal(expected.length, count * 1800);
