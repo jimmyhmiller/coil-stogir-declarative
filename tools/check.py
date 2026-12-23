@@ -2,12 +2,14 @@
 """The native backend's own tests (tests/). Coil runs the same as
 scripts/tests/native-backend.py, over its src/native-backend.
 
-    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded] [--riscv64] [--jobs N]
+    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded] [--riscv64] [--csmith CC] [--jobs N]
     tools/check.py <coil> --clients-only
 
 With --outputs, also run the module writers' ABI, cross-target,
 WebAssembly execution and interpreter comparisons (tools/outputs.py).
 With --riscv64, also run RISC-V code under QEMU (tools/riscv64.py).
+With --csmith CC, also compare 300 random C programs compiled by CC, a stogir-cc built with
+this backend, with clang's (tools/csmith.py); csmith has to be on PATH, or named by CSMITH.
 With --jobs N, N tests are built at once, and N parts of a fuzzer run; what is checked is the same.
 
 On the host's machine (macOS on AArch64, Linux on x86-64), each test built by
@@ -533,11 +535,16 @@ def main() -> int:
     parser.add_argument("--embedded", action="store_true",
                         help="include the output tests and AVR and MSP430 execution")
     parser.add_argument("--riscv64", action="store_true", help="also run RISC-V code under QEMU")
+    parser.add_argument("--csmith", metavar="CC", help="also compare random C programs compiled by CC, a stogir-cc built with this backend")
     args = parser.parse_args()
-    if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded or args.riscv64):
-        parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports, --embedded or --riscv64")
+    if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded or args.riscv64 or args.csmith):
+        parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports, --embedded, --riscv64 or --csmith")
     if (args.cross_ports or args.embedded) and sys.platform != "linux":
         parser.error("--cross-ports and --embedded need a Linux host")
+    csmith = ["--csmith", os.environ["CSMITH"]] if "CSMITH" in os.environ else []
+    # What it needs is looked for before the hour the rest may take.
+    if args.csmith and subprocess.call([sys.executable, str(SOURCES / "tools/csmith.py"), args.csmith, "--look", *csmith]) != 0:
+        return 1
     host = (sys.platform, platform.machine().lower())
     if host not in {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64")}:
         fail(f"the backend compiles for macOS on AArch64 and Linux on x86-64 and AArch64, not {host}")
@@ -712,6 +719,10 @@ def main() -> int:
     shutil.rmtree(work, ignore_errors=True)
     if args.riscv64:
         result = subprocess.call([sys.executable, str(SOURCES / "tools/riscv64.py"), coil, "--count", str(args.count)])
+        if result != 0:
+            return result
+    if args.csmith:
+        result = subprocess.call([sys.executable, str(SOURCES / "tools/csmith.py"), args.csmith, "--jobs", str(args.jobs), *csmith])
         if result != 0:
             return result
     if args.outputs or args.cross_ports or args.embedded:

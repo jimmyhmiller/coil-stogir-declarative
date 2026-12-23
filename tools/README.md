@@ -15,6 +15,8 @@ after `python3 scripts/dev.py build candidate` (they use
   wrong in, by halving how many functions it is on for.
 - `debugger.sh [stops]` — what lldb shows in the corpus built with `-g` by the
   backend against LLVM's `-O0 -g` build (`debugger-trace.py` takes one trace).
+- `csmith.py STOGIR-CC` — random C programs of csmith's at every level, against
+  clang (`check.py --csmith STOGIR-CC` runs it after the other tests).
 - `disasm.py [a64|x64]` — disassemble the `code:` line a fuzzer seed prints.
 - The sweep against LLVM over the corpus, demos, stdlib suites and examples is
   `scripts/tests/stogir-x86-sweep.py`.
