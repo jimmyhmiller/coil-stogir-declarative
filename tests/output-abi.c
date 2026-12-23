@@ -47,6 +47,13 @@ void *memcpy(void *to, const void *from, __SIZE_TYPE__ n) {
     for (const char *f = from; n > 0; n--) *t++ = *f++;
     return to;
 }
+#ifdef __hexagon__
+// LLVM calls this instead for 32 bytes or more, in eights, of what is aligned to 8. A program
+// for Hexagon has it from compiler-rt's builtins.
+void *__hexagon_memcpy_likely_aligned_min32bytes_mult8bytes(void *to, const void *from, __SIZE_TYPE__ n) {
+    return memcpy(to, from, n);
+}
+#endif
 #endif
 
 #if defined(__x86_64__) && defined(__LP64__) && !defined(_WIN32)

@@ -287,6 +287,12 @@ level of the IR and the other code generation passes stays at O0.
 These 16-bit targets are available to CIR clients. Coil's language
 runtime requires 32- or 64-bit pointers.
 
+LLVM treats a load of memory nobody wrote as `undef`, which may be another
+value at each use. The writer does not freeze loads: that costs time, slows
+some loops, and would not make two loads agree. See
+[what a program may do with such bits](cir/README.md#memory-nobody-wrote).
+The writer does freeze a divisor, which it has to read twice.
+
 An embedder with an LLVM TargetMachine can set the backend to `"llvm"`,
 use `target/describe opts layout major`, then `llvm/ir m`. This returns
 validated CIR translated to text. The embedder must verify and optimize

@@ -184,6 +184,29 @@ state the return types after `->` or type every binding. A call with
 neither has no results. A tail call can use the enclosing function's
 result signature. `!N` on a call argument preserves its ABI flags.
 
+### Memory nobody wrote
+
+A load from a slot or other memory that nothing has written gives no
+particular value. Through LLVM it may even be a different one at each use:
+
+```cir
+fn @same(%p: i64) -> i64 {
+entry:
+    %s = alloca [size=8, align=8]
+    %v: i64 = load %s [bytes=8]
+    store %p, %v [bytes=8]
+    store %p, %v [offset=8, bytes=8]
+    ret 0
+}
+```
+
+The two words at `%p` need not be equal. A program may still read such
+bits if its result does not depend on them: to set one bit-field of a fresh
+record with `and` and `or`, to copy a record with gaps by words, or to load
+or divide before it knows whether the value is wanted. It must not branch
+on them, use them as an address, or count on two uses agreeing. So setting
+a field with `x ^ ((x ^ v) & mask)` needs `x` to have been written.
+
 ### Integer widths
 
 Use `i1`, `i8`, `i16` and `i32` for signless values in a function, including
@@ -246,7 +269,7 @@ several results, an indirect call and a shim with inline code and a relocation.
 
 - Use `trace-pc=@callback` to name a block coverage callback. Other
   function attributes include `needs-low`, `needs-high`,
-  `frame-escapes`, `returns-twice`, `unkept`, `keeps-none`, `elsewhere`,
+  `frame-escapes`, `returns-twice`, `unkept`, `pops`, `keeps-none`, `elsewhere`,
   `no-routines`, `memory-routine`,
   `no-contract`, `no-lzcnt`, `no-tzcnt`, `no-popcnt`, `no-rounding` and
   `no-updates`. The native builder can also

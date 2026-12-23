@@ -15,8 +15,20 @@ extern int64_t dense(int64_t);
 extern int64_t countdown(int64_t, int64_t);
 extern int64_t reuse_slot(int64_t);
 extern int64_t lent(int64_t, int64_t);
+#if !defined __wasm__ && (defined __x86_64__ || defined __AARCH64EL__)
+#define TAIL_CONVENTION
+extern int64_t grows(int64_t, int64_t);
+#endif
+
+#ifdef __wasm__
+extern int64_t at_zero(int64_t);
+#endif
 
 int check_control(void) {
+#ifdef __wasm__
+    int64_t before = at_zero(0);
+    if (at_zero(5) != before + 5 || at_zero(7) != before + 17 || at_zero(-12) != before + 12) return 13;
+#endif
     const int64_t hi = INT64_MAX, lo = INT64_MIN;
     const int64_t keys[] = {hi, lo, 0, 1, -1, -128, 2147483648LL, -2147483648LL, 262145, lo+1};
     const int64_t near[] = {hi,hi-3,hi-1,hi-5,hi-4,hi-8};
@@ -51,6 +63,10 @@ int check_control(void) {
     for (int i = 0; i < 9; i++)
         if (lent(i, 42) != 1042 + i * (i + 1) / 2) return 11;
     if (lent(1000000, 42) != 500000501042LL) return 12;
+#ifdef TAIL_CONVENTION
+    /* Each round adds itself and 1 to 12. */
+    if (grows(1000000, 42) != 42 + 500000500000LL + 78000000LL + 42 + 1 + 78) return 14;
+#endif
     return 0;
 }
 
