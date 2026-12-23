@@ -12,6 +12,12 @@
 ;;; state; nothing else is shared, so plans may run on as many threads as there
 ;;; are states.
 ;;;
+;;; `let-go` gives back the memory of every column that no later step of the plan may use,
+;;; if it is large. What whoever runs the plan still reads after it is named:
+;;; `let-go but (object-at)`. A plan within another has it only for its own steps to come, so
+;;; what comes after it in the other is named as well: a step that may use a column that was
+;;; let go of, before the plan starts over, stops the compile with that column's name.
+;;;
 ;;; A late step can use an observation from the first run to try a second
 ;;; order once. For example, after selection and liveness the native plan has
 ;;;
@@ -46,8 +52,13 @@
               ; it starts over, and between a word and `}` what is done in `plan NAME {`,
               ; `loop {`, `when STEP {` or `retry {`.
               (shape t/Out)
+              ; The columns that the steps read since it was last emptied may use, and those
+              ; that each plan may.
+              (used pass/Columns) (plan-uses (ArrayList pass/Columns))
               ; Whether every step of the list read last reports its changes.
-              (reports bool) (retries bool)])
+              (reports bool) (retries bool)
+              ; How deep the list being read is: 1 for a plan's own steps.
+              (depth i64)])
 
 ;;; The steps repeated until none of them changes anything. `quiet*` counts the
 ;;; steps in a row that found nothing to change.
@@ -93,10 +104,14 @@
                                  (pass/columns-used (.project p) (.d p) module function (mut (.known p))))))
     (let [i (t/index-of (.modules p) module)
           uses (get (.uses p) (t/index-of (.labels p) label))]
+      (pass/add-columns! (mut (.used p)) uses)
       (Step :label label :result result
             ; What the step before made has its place in the columns, whether or not it saw to that.
             :ready (t/cat2 (if (pass/ops-mode? (.d p)) "" " (st/grow-nodes! (mut cx))")
-                           (if (pass/no-columns? uses) "" (t/cat3 " (st/need! (mut cx) " (pass/columns-text uses) ")")))
+                           (let [over (if (pass/ops-mode? (.d p)) uses (pass/over-nodes (.d p) uses))]
+                             (t/cat2
+                             (if (or (pass/ops-mode? (.d p)) (pass/no-columns? uses)) "" (t/cat4 " (st/still! (mut cx)" (pass/columns-text uses) " " (t/cat3 "\"" label "\")")))
+                             (if (pass/no-columns? over) "" (t/cat3 " (st/need! (mut cx) " (pass/columns-text over) ")")))))
             :call (t/cat4 "(" (t/cat3 "m" (t/int-text i) "/")
                           (if (pass/pass-module? (.d p) module) (pass/local-name function) function)
                           (if feedback " (mut cx) observation*)" " (mut cx))"))))))
@@ -161,6 +176,7 @@
 ;;; The steps up to `}`, as Coil, one text for each. `counted` wraps each step
 ;;; so that what it changed is added to `changed*`.
 (defn step-list [(p (mut P)) (counted bool) (timed bool)] (-> (ArrayList String))
+  (set! (.depth p) (+ (.depth p) 1))
   (let [(mut list) (ArrayList::new [String] (expansion-allocator))
         (mut reporting) 0]
     (while (not (t/accept! (mut (.c p)) "}"))
@@ -170,6 +186,8 @@
             plan (t/index-of (.plans p) name)
             (mut label) name]
         (let [first (len list)]
+        (when (and (= name "let-go") (or guard counted (> (.depth p) 1)))
+          (t/die (mut (.c p)) tok "let-go is a step of a plan itself, in no loop and under no guard"))
         (when (and guard (or (= name "retry") (= name "until-stable") (= name "start-over") (>= plan 0)))
           (t/die (mut (.c p)) tok "a guard must be a boolean pass function"))
         (cond
@@ -183,17 +201,24 @@
           ; `start-over`: forget everything the passes have worked out, keeping
           ; the graph, as after a pass that changed it.
           (= name "start-over") (do (when timed (t/emit! (mut (.shape p)) " forget")) (push! (mut list) (if (pass/ops-mode? (.d p)) " (st/begin! (mut cx))" " (st/begin-bare! (mut cx))")))
+          ; `let-go`: the memory of what no step from here on uses is given back. It is found by
+          ; reading on to the end of the plan, and what is read after the plan is named: a step
+          ; that uses any other is an error as it is about to run (still!).
+          (= name "let-go") (push! (mut list) (let-go (mut p)))
           ; Only the timed form expands a subplan here, so its steps can
           ; use slots in this plan's list. Only earlier plans are in scope.
           (>= plan 0)
             (if timed
-                (let [resume (.c p)]
+                (let [resume (.c p) depth (.depth p)]
+                  (set! (.depth p) 0)
                   (set! (.c p) (get (.starts p) plan))
                   (t/emit! (mut (.shape p)) (t/cat3 " plan " name " {"))
                   (push! (mut list) (steps (mut p) false true))
                   (t/emit! (mut (.shape p)) " }")
-                  (set! (.c p) resume))
-                (push! (mut list) (t/cat3 " (" name " (mut cx))")))
+                  (set! (.c p) resume)
+                  (set! (.depth p) depth))
+                (do (pass/add-columns! (mut (.used p)) (get (.plan-uses p) plan))
+                    (push! (mut list) (t/cat3 " (" name " (mut cx))"))))
           :else
             (let [s (step (mut p) tok false) result (.result s) call (.call s)]
               (set! label (.label s))
@@ -209,7 +234,7 @@
                                        (if counted group (t/cat3 " (let [(mut changed*) 0]" group ")")) ")")))
                        (and counted (= result "Int")) (t/cat3 " (set! changed* (+ changed* " call "))")
                        :else (t/cat2 " " call))))))
-        (when (and timed (not guard) (< plan 0) (!= name "until-stable") (!= name "retry"))
+        (when (and timed (not guard) (< plan 0) (!= name "let-go") (!= name "until-stable") (!= name "retry"))
           (let [i (- (len list) 1)
                 slot (t/int-text (len (.names p)))]
             (push! (mut (.names p)) label)
@@ -219,7 +244,31 @@
                                        (traced (mut p) slot label))))
         (when (> (len list) first) (set! (mut list) first (t/cat2 (t/mark tok) (get list first))))))))
     (set! (.reports p) (and (> (len list) 0) (= reporting (len list))))
+    (set! (.depth p) (- (.depth p) 1))
     list))
+
+(defn let-go [(p (mut P))] (-> String)
+  (when (pass/ops-mode? (.d p)) (t/die (mut (.c p)) (t/peek (mut (.c p))) "let-go is of a plan over a graph"))
+  (let [names (pass/column-names (.d p))
+        (mut kept) (pass/column-set (len names) false)]
+    (when (t/accept! (mut (.c p)) "but")
+      (t/expect! (mut (.c p)) "(")
+      (while (not (t/accept! (mut (.c p)) ")"))
+        (let [tok (t/peek (mut (.c p)))
+              at (t/index-of names (t/name! (mut (.c p)) "a column"))]
+          (when (< at 0) (t/die (mut (.c p)) tok (t/cat2 "no column " (.text tok))))
+          (pass/add-column! (mut kept) at))))
+    (let [here (.c p) used (.used p) shape (.shape p) depth (.depth p)]
+      (set! (.used p) (pass/column-set (len names) false))
+      (set! (.depth p) 0)
+      ; As the plain plan is read, where a plan within is one call.
+      (steps (mut p) false false)
+      (pass/add-columns! (mut kept) (.used p))
+      (set! (.c p) here)
+      (set! (.shape p) shape)
+      (set! (.depth p) depth)
+      (set! (.used p) used)
+      (t/cat3 " (st/let-go! (mut cx)" (pass/columns-text kept) ")"))))
 
 ;;; Whether a unit has a `tracing`, which says if a plan is to show what it does.
 (defn traces? [(d pass/Decls)] (-> bool)
@@ -294,7 +343,9 @@
                      :project project
                      :names (ArrayList::new [String] (expansion-allocator))
                      :shape (t/out-new)
-                     :reports false :retries false)
+                     :used (pass/column-set (len (.columns d)) false)
+                     :plan-uses (ArrayList::new [pass/Columns] (expansion-allocator))
+                     :reports false :retries false :depth 0)
           (mut body) (t/out-new)
           (mut o) (t/out-new)]
       (while (not (t/eof? (mut (.c p))))
@@ -305,10 +356,13 @@
             (clear! (mut (.names p)))
             (set! (.shape p) (t/out-new))
             (let [start (.c p)
-                  plain (prepared d adapter (steps (mut p) false false))
+                  plain (do (set! (.used p) (pass/column-set (len (.columns d)) false))
+                            (prepared d adapter (steps (mut p) false false)))
+                  uses (.used p)
                   timed (do (set! (.c p) start) (prepared d adapter (steps (mut p) false true)))
                   (mut names) (t/out-new)]
               (push! (mut (.starts p)) start)
+              (push! (mut (.plan-uses p)) uses)
               (for [i (range 0 (len (.names p)))]
                 (t/emit! (mut names) (t/cat3 " \"" (get (.names p) i) "\"")))
               (t/emit! (mut body) (t/mark tok))

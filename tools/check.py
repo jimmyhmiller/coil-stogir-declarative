@@ -295,6 +295,48 @@ def check_column_sets(coil: str, work: Path) -> None:
     subprocess.run([coil, "build", str(source), "--debug-checks", "-o", str(exe)], cwd=project, check=True)
     subprocess.run([str(exe)], cwd=project, check=True)
     print("ok   250 lazy node columns across five words, including reset")
+    # What a plan lets go of: a step that reads it all the same is stopped, however few nodes
+    # there are, and after starting over all is zero again. In a release build, as it ships.
+    with (project / "measure.pass").open("a") as measure:
+        measure.write(
+            "entity Thing\n" + "".join(f"column part-{i}: Thing -> Int\n" for i in range(4)) + "column many: Thing -> [Int]\n"
+            "fn fresh() { for n in Node { if n.slot-186 != 0 { panic(\"old value of a node\") } } }\n"
+            "fn things() { for n in Node { let t = Thing.new()  if t.part-3 != 0 or t.many.len != 0 { panic(\"old value of a thing\") }  t.part-3 = int(n)  t.many.push(int(n)) } }\n"
+            "fn read-kept() { for n in Node { if n.slot-61 != 62 { panic(\"lost a kept column\") } } }\n"
+            "fn read-other() { for n in Node { if n.slot-186 != 187 { panic(\"lost a column\") } } }\n"
+            "fn read-row() { for t in Thing { if t.part-3 == 0 { panic(\"lost a row\") } } }\n"
+            "fn read-list() { for t in Thing { if t.many.len != 1 { panic(\"lost a list\") } } }\n")
+    (project / "steps.pipeline").write_text(
+        "pipeline in unit\nplan visit { measure.fresh  measure.mark  measure.things }\n"
+        "plan part { visit  let-go but (slot-61) }\n"
+        "plan derived { visit  let-go  measure.read-other  measure.read-row  measure.read-list }\n"
+        "plan named { part  measure.read-kept }\n"
+        "plan again { part  start-over  visit  measure.read-other  measure.read-row  measure.read-list }\n"
+        "plan node { part  measure.read-other }\nplan row { part  measure.read-row }\nplan list { part  measure.read-list }\n")
+    plans = ["derived", "named", "again", "node", "row", "list"]
+    source.write_text(
+        '(module test.check)\n(import "coil.alloc" :use [malloc-allocator])\n(import "coil.primitive" :as primitive)\n(import "coil.string" :as str)\n'
+        '(import "native-backend.rt.graph" :as graph)\n(import "test.calc" :as calc)\n'
+        '(import "test.unit" :as st)\n(import "test.steps" :as steps)\n'
+        '(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)\n'
+        '  (let [plan (str/from-cstr (primitive/load (primitive/index argv 1)))\n'
+        '        (mut cx) (st/create (graph/create (malloc-allocator)) (malloc-allocator))]\n'
+        '    (for [size [1 60000 2 60000]]\n'
+        '      (let [(mut g) (graph/create (malloc-allocator))]\n'
+        '        (calc/begin! (mut g))\n'
+        '        (for [i (range 0 size)] (calc/lit! (mut g) calc/T-NUM (cast u64 i)))\n'
+        '        (st/begin-graph! (mut cx) g (malloc-allocator))\n'
+        '        (cond ' + " ".join(f'(= plan "{plan}") (steps/{plan} (mut cx))' for plan in plans) + ' :else (panic "no plan"))))\n'
+        '    0))\n')
+    subprocess.run([coil, "build", str(source), "--release", "-o", str(exe)], cwd=project, check=True)
+    for plan, message in [("derived", ""), ("named", ""), ("again", ""),
+                          ("node", "measure.read-other may use column slot-186, which the plan let go of before it"),
+                          ("row", "measure.read-row may use column part-3, which the plan let go of before it"),
+                          ("list", "measure.read-list may use column many, which the plan let go of before it")]:
+        result = subprocess.run([str(exe), plan], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if (result.returncode == 0) != (message == "") or message not in result.stdout:
+            fail(f"plan {plan}, of columns let go of, gave {result.returncode} and not {message!r}:\n{result.stdout[-2000:]}")
+    print("ok   columns let go of: kept as the steps need them, clean after starting over and for the next graph, and an error to read")
 
 
 def check_translate_boundary(coil: str, work: Path) -> None:
