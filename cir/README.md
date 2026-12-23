@@ -109,7 +109,8 @@ out/cir --target x86_64-unknown-linux-gnu --to llvm-ir \
   Use `-o -` for binary or IR
   output on standard output. The driver only replaces an output file
   after successfully compiling and writing the entire result.
-- Optimization levels are `-O0` through `-O3`. LLVM uses matching `opt`
+- Optimization levels are `-O0` through `-O3`. `-Os` is `-O2` with small code
+  that is little slower, `-Oz` with the smallest. LLVM uses matching `opt`
   and `llc` (version 21 or newer) on the search path or in `--llvm-bin DIR`.
   Set `--relocation pic` or `--relocation static` for LLVM objects.
 - Functions may call other definitions in the file, including forward

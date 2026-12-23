@@ -16,25 +16,6 @@
 (import "native-backend.view" :as view)
 (import "native-backend.rt.image" :as image)
 (import "native-backend.rt.graph" :as graph)
-(import "native-backend.x64.elf" :as elf)
-(import "native-backend.a64.macho" :as macho)
-(import "native-backend.x64.target" :as x)
-(import "native-backend.a64.target" :as arm)
-
-(defn instruction [(x64 bool) (kind i64)] (-> i64)
-  (if x64
-      (cond (= kind asm/R-PLT32) x/CALL
-            (= kind asm/R-PCREL32) x/LEA-SYMBOL
-            (= kind asm/R-GOTPCREL32) x/MOV-GOT
-            (= kind asm/R-ABS32S) x/MOV-SYMBOL
-            (= kind asm/R-GOTTPOFF) x/MOV-TLS
-            :else -1)
-      (cond (= kind asm/R-BRANCH26) arm/BL
-            (= kind asm/R-PAGE21) arm/ADRP
-            (= kind asm/R-PAGEOFF12) arm/ADD-SYMBOL
-            (= kind asm/R-GOT-PAGE21) arm/ADRP-GOT
-            (= kind asm/R-GOT-PAGEOFF12) arm/LDR-GOT
-            :else -1)))
 
 (defn narrow? [(flags i64)] (-> bool)
   (and (not (mod/byval? flags))
@@ -44,11 +25,19 @@
 ;;; a C return are defined. Give both existing native paths the same CIR
 ;;; extension, without changing the borrowed body or its value numbers.
 (defn extend-result! [(e (ptr cir/Edits)) (before i64) (value i64) (flags i64)] (-> u32)
+  (extend! e before value flags (mod/signed? flags)))
+
+(defn extend! [(e (ptr cir/Edits)) (before i64) (value i64) (flags i64) (signed bool)] (-> u32)
   (let [width (if (!= (& flags mod/RESULT-BIT) 0) 1 (* 8 (mod/width flags)))
-        id (cir/detached1! (.f e) (if (and (> width 1) (mod/signed? flags)) op/SEXT op/ZEXT)
+        id (cir/detached1! (.f e) (if (and (> width 1) signed) op/SEXT op/ZEXT)
                            op/T-I64 (cast u32 value) width 0)]
     (cir/insert-before! e (cast u32 before) id)
     id))
+
+;;; What a function gives back, as its callers want it: some machines have
+;;; every 32-bit integer with its sign, whatever its type.
+(defn leaving! [(e (ptr cir/Edits)) (before i64) (value i64) (flags i64) (signed bool)] (-> u32)
+  (extend! e before value flags (or (mod/signed? flags) (and signed (= (mod/width flags) 4)))))
 
 (defn adapt? [(m (ptr Module)) (s (ptr mod/Symbol))] (-> bool)
   (block :found
@@ -68,7 +57,7 @@
 
 ;;; Rewrite only placed value operands. A pass can leave an unplaced
 ;;; Value with an obsolete operand range or a retired callee number.
-(defn replace-inputs! [(e (ptr cir/Edits)) (v i64) (map (slice u32)) (own i64)] (-> void)
+(defn replace-inputs! [(e (ptr cir/Edits)) (v i64) (map (slice u32)) (own i64) (signed bool)] (-> void)
   (let [f (.f e)]
     (for [i (range 0 (view/nops f v))]
       (let [k (+ (cast i64 (.opb (view/value f v))) i)
@@ -76,7 +65,7 @@
             x (if (= new (: 0 u32)) old (cast i64 new))]
         (when (!= new (: 0 u32)) (set! (mut (.operands f)) k new))
         (when (and (= (view/op f v) op/RET) (narrow? own))
-          (set! (mut (.operands f)) k (extend-result! e v x own)))))
+          (set! (mut (.operands f)) k (leaving! e v x own signed)))))
     ; A call result may be passed on either of two edges to the same
     ; block. Its extension must reach every live argument position.
     (for [t (range 0 (view/targets f v))]
@@ -90,7 +79,7 @@
 ;;; match. A direct jump would leave the high bits of a narrow return
 ;;; unspecified. Keep the terminator's value number, moving the original
 ;;; single-result call (including its operands and action) before it.
-(defn adapt-tail! [(e (ptr cir/Edits)) (v i64) (site mod/Call) (own i64)] (-> void)
+(defn adapt-tail! [(e (ptr cir/Edits)) (v i64) (site mod/Call) (own i64) (signed bool)] (-> void)
   (let [from (.result-flags site)]
     (when (and (.tail-hint site) (!= from own) (or (narrow? from) (narrow? own)))
       (let [f (.f e) id (cast u32 v)]
@@ -102,14 +91,15 @@
           (set! (.has-calls f) true)
           (cir/insert-before! e id call)
           (let [word (if (narrow? from) (extend-result! e v (cast i64 call) from) call)
-                value (if (narrow? own) (extend-result! e v (cast i64 word) own) word)]
+                value (if (narrow? own) (leaving! e v (cast i64 word) own signed) word)]
             (set! (mut (.operands f)) (cast i64 (.opb ret)) value)
             (primitive/store! (cir/val f id) ret)))))))
 
 (defn adapt! [(m (ptr Module)) (s (ptr mod/Symbol)) (f (ptr cir/Func))] (-> void)
   (let [(mut edits) (cir/edits-new) e (cast (ptr cir/Edits) (mut edits))
         (mut replacements) (ArrayList::new [u32] (.a m))
-        n (view/value-count f) own (.result-flags (.signature s))]
+        n (view/value-count f) own (.result-flags (.signature s))
+        signed (native/words-signed? (.arch (.target m)))]
     (defer (cir/edits-free! e))
     (cir/edit! e f)
     (extend-zeroed! (mut replacements) n)
@@ -138,13 +128,14 @@
                         (cast u32 (| flags cir/AF-SIGNED))))))))))
     (for [k (range 0 (len (.insts f)))]
       (let [v (view/inst f k)]
-        (replace-inputs! e v (slice replacements) own)
-        (when (= (view/op f v) op/TAILCALL) (adapt-tail! e v (mod/call-abi m s v) own))))
+        (replace-inputs! e v (slice replacements) own signed)
+        (when (= (view/op f v) op/TAILCALL) (adapt-tail! e v (mod/call-abi m s v) own signed))))
     (cir/place! e)))
 
-(defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (x64 bool)] (-> void)
-  (let [work (native/work-create x64) opts (.options (.target m)) features (.features opts)]
+(defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (arch String)] (-> void)
+  (let [work (native/work-create arch) opts (.options (.target m)) features (.features opts)]
     (defer (native/work-free! work))
+    (native/work-size! work (.size opts))
     (for [s (.symbols m)]
       (let [b (cast u8 (cond (= (.binding s) mod/LOCAL) asm/BIND-LOCAL
                             (= (.binding s) mod/WEAK) asm/BIND-WEAK :else asm/BIND-GLOBAL))
@@ -186,7 +177,7 @@
 
 (defn write [(m (ptr Module))] (-> (Result (slice u8) String))
   (block :compile
-    (let [x64 (= (.arch (.target m)) "x86_64") a (.a m)
+    (let [arch (.arch (.target m)) listed (native/addends-listed? arch) a (.a m)
           (mut assembly) (asm/Asm::new) ta (cast (ptr asm/Asm) (mut assembly))
           (mut im) (image/create a)
           (mut bases) (ArrayList::new [i64] a)
@@ -201,13 +192,13 @@
           (mut thread-addends) (ArrayList::new [i64] a)
           (mut pointers) (ArrayList::new [i64] a)]
       (defer (asm/asm-free! ta))
-      (assemble! m ta x64)
-      ; Mach-O keeps the addend in the pointer itself. Include the
+      (assemble! m ta arch)
+      ; Unless the file lists it, the addend is in the pointer itself. Include the
       ; assembler's own jump tables here as well as user initializers.
       (for [r (.relocs ta)]
         (when (and (!= (.sect r) asm/SEC-TEXT) (= (cast i64 (.kind r)) asm/R-ABS64))
           (buf/patch64! (asm/sect-buf ta (.sect r)) (.off r)
-                        (if x64 (: 0 u64) (primitive/cast u64 (.addend r))))))
+                        (if listed (: 0 u64) (primitive/cast u64 (.addend r))))))
       (for [k (range 0 asm/SEC-COUNT)]
         (let [sec (asm/sect-at ta k) b (.data sec) align (<< 1 (.align sec))]
           (when (or (= k asm/SEC-CONST) (= k asm/SEC-DATA-CONST))
@@ -252,8 +243,8 @@
         (let [kind (cast i64 (.kind r)) id (get mapping (cast i64 (.sym r)))
               off (+ (get bases (.sect r)) (.off r))]
           (if (= (.sect r) asm/SEC-TEXT)
-              (let [operation (instruction x64 kind)]
-                (when (or (< operation 0) (and (not x64) (!= (.addend r) 0)))
+              (let [operation (native/carrier arch kind)]
+                (when (or (< operation 0) (and (not listed) (!= (.addend r) 0)))
                   (return-from :compile (Err (format a "native: unrepresentable text relocation {} at {}" kind off))))
                 (push! (mut (.reloc-at im)) off)
                 (push! (mut (.reloc-symbol im)) id)
@@ -270,11 +261,11 @@
                           (do (image/add-pointer! (mut im) off id)
                               (push! (mut pointers) (.addend r))))))))
       (let [info (image/Metadata :bindings (slice bindings) :extents (slice sizes)
-                                 :min-os (if x64 0 (target/macos-version (.triple (.options (.target m)))))
+                                 :min-os (target/macos-version (.triple (.options (.target m))))
                                  :addends (slice addends) :pointer-addends (slice pointers)
                                  :thread-addends (slice thread-addends) :regions (slice regions)
                                  :constants (region ta asm/SEC-CONST) :relro (region ta asm/SEC-DATA-CONST)
                                  :relocations (image/Pointers :at (slice frozen-at) :symbols (slice frozen-to)
                                                               :addends (slice frozen-addends)))
-            bytes (if x64 (elf/write-with im info a) (macho/write-with im info a))]
+            bytes (native/write-object arch im info a)]
         (Ok (slice bytes))))))

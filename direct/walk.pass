@@ -255,7 +255,7 @@ inline fn reads(x: Value, b: Block, kept: Bool, at: Int, calls: Int) {
   if loops and b.depth + 1 > x.deep { x.deep = min(b.depth + 1, 127) }
   if x.home == b and not kept { return }
   if regs.remade?(x) {
-    if x is ALLOCA { with-frame = true }
+    if x is ALLOCA and x.kept-in == 0 { with-frame = true }
     return
   }
   if x.home == none { panic("a value is read in a block written before the block that computes it") }
@@ -345,7 +345,7 @@ fn survey() {
     for k in b.first..b.end {
       let v = inst-at(k)
       if v.type == REF { refuse(11) }
-      if v is CALL or v is ALLOCA or v is FRAMEADDR or v is TAILCALL or v is MEMCPY or v is MEMZERO or v is MEMCPYV or v is MEMMOVEV or v is MEMSETV { with-frame = true }
+      if v is CALL or (v is ALLOCA and v.kept-in == 0) or v is FRAMEADDR or v is TAILCALL or v is MEMCPY or v is MEMZERO or v is MEMCPYV or v is MEMMOVEV or v is MEMSETV { with-frame = true }
       if v is CALL or v is TAILCALL or v is MEMCPYV or v is MEMMOVEV or v is MEMSETV or (v is MEMCPY and v.imm > 128) or (v is MEMZERO and v.imm > 128) or wide-division?(v) { calling = true }
       # The stack pointer moved as the function runs: the frame is found from
       # a register of its own.
@@ -400,6 +400,7 @@ fn survey() {
           refuse(10)
         }
       }
+      if v is STORE and of-variable?(v) { make-there(v, k, b) }
       if v is CALL or v is TAILCALL or v is RET { exits-at.push(k) }
       # A call's later results are computed where it is.
       if v is CALL {
@@ -470,6 +471,174 @@ fn survey() {
   frames.align-outgoing()
 }
 
+# ---------------------------------------------------------------- variables kept in registers
+
+# A stack variable that is only ever loaded and stored whole keeps a register for
+# the whole function, so that neither is an instruction: a load is what is in the
+# register, and what is stored is made there if nothing else reads it. That takes no
+# account of where the variable is alive, which is all that finding it would cost. The
+# ones read and written the most have them, counting a loop as eight rounds.
+# A debugger is told of the register as it is of a place in the frame (object-place).
+# None has one where a call that returns twice may come back to what they were.
+column kept-in: Value -> Int8          # the register + 1
+column wide-as: Value -> Int8          # how many bytes each load and store of it is of
+column taken-as: Value -> Int8         # what loads and stores take it for: 1 unsigned, 2 signed, 4 floating, 8 a word
+column worth: Value -> Int32
+column pinned: Value -> Bool           # something else is done with it
+state variables: [Int]
+
+fn of-variable?(v: Value) -> Bool = (v is LOAD or v is STORE) and v.in(0).kept-in != 0
+
+fn touched(o: Value, v: Value, bytes: Int, as: Int, worth: Int) {
+  if o.pinned { return }
+  if v.imm != 0 or volatile?(v) or (o.wide-as != 0 and o.wide-as != bytes) {
+    o.pinned = true
+    return
+  }
+  if o.wide-as == 0 {
+    o.wide-as = bytes
+    variables.push(int(o))
+  }
+  o.taken-as = o.taken-as | as
+  o.worth = min(o.worth + worth, 1073741824)
+}
+
+fn pin(x: Value) {
+  if x is ALLOCA { x.pinned = true }
+}
+
+fn keep-variables() {
+  if returns-twice() { return }
+  var calls = false
+  # Whether an argument on the stack may want it aligned as the caller's is not, and the
+  # frame then found from a register of its own (room-for-arguments).
+  var moving = false
+  for i in 0..layout.len {
+    let b = block-at(i)
+    let worth = 1 << (3 * min(b.depth, 7))
+    for k in b.first..b.end {
+      let v = inst-at(k)
+      if v is LOAD and v.in(0) is ALLOCA {
+        let bytes = v.imm2 & 255
+        if v.float and v.type != V128 { touched(v.in(0), v, bytes, 4, worth) }
+        else if v.type == I64 and bytes <= 8 { touched(v.in(0), v, bytes, if bytes == 8 then 8 else if (v.imm2 >> 8) & 1 == 1 then 2 else 1, worth) }
+        else { pin(v.in(0)) }
+      } else if v is STORE and v.in(0) is ALLOCA {
+        let x = v.in(1)
+        pin(x)
+        if x.float and x.type != V128 and v.imm2 == bytes-of(x) { touched(v.in(0), v, v.imm2, 4, worth) }
+        else if x.type == I64 and v.imm2 <= 8 { touched(v.in(0), v, v.imm2, 8, worth) }
+        else { pin(v.in(0)) }
+      } else {
+        # A frame laid out as it runs, and registers written by name, are left alone.
+        if v is SHIMCALL or v is DYNALLOCA or v is STACKSAVE or v is STACKRESTORE or calls-unkept?(v) { return }
+        if calls?(v) or v is TAILCALL { calls = true }
+        if abi.RETURN-SLOTS == 1 and (v is CALL or v is TAILCALL) and may-stack?(v) { moving = true }
+        for j in 0..v.arity { pin(v.in(j)) }
+      }
+    }
+    for k in 0..exits(b) {
+      for p in block-params(b.term.target(k)) { pin(target-arg(b.term, k, p.imm)) }
+    }
+  }
+  if variables.len == 0 { return }
+  let kept-out = word(fixed-registers) | passed()
+  let mine = regs.without(isa.ALLOCATABLE, if moving then set-bit(kept-out, frames.anchor()) else kept-out)
+  for c in 0..2 {
+    var saved = mine & isa.CALLEE-SAVED & isa.class-registers(c)
+    for k in 0..2 { if saved != word(0) { saved = clear-bit(saved, highest-bit(saved)) } }
+    var free = if calls then word(0) else mine & isa.CALLER-SAVED & isa.class-registers(c)
+    # One is left for what is computed between them.
+    if free != word(0) { free = clear-bit(free, highest-bit(free)) }
+    while free | saved != word(0) {
+      let o = most-wanted(c)
+      if o == none { break }
+      if free == word(0) and o.worth < 3 { break }
+      let r = if free != word(0) then lowest-bit(free) else lowest-bit(saved)
+      free = clear-bit(free, r)
+      saved = clear-bit(saved, r)
+      o.kept-in = r + 1
+      reserved = set-bit(reserved, r)
+    }
+  }
+}
+
+# The variable of class `c` that is worth the most of those with no register yet; none
+# that loads take now for signed and now for unsigned, or for an integer and for another thing.
+fn most-wanted(c: Int) -> Value {
+  var best: Value = none
+  for x in variables {
+    let o: Value = id(x)
+    if not o.pinned and o.kept-in == 0 and (best == none or o.worth > best.worth) {
+      let as = o.taken-as
+      if (if c == 1 then as == 4 else as & 4 == 0 and as & 3 != 3) { best = o }
+    }
+  }
+  best
+}
+
+# The value that `v`, the `k`-th instruction, stores is made in the variable's register if
+# it is computed just before: nothing reads the variable between.
+fn make-there(v: Value, k: Int, b: Block) {
+  let x = v.in(1)
+  if k > b.first and inst-at(k - 1) == x and not of-variable?(x) and x.uses == 1 { x.into = v.in(0).kept-in }
+}
+
+fn read-variable(v: Value) {
+  let r = v.in(0).kept-in - 1
+  if v.uses == 0 { return }
+  if v.shared or v.fixed != 0 {
+    let to = 0 - regs.write(v) - 1
+    frames.copy(to, r)
+    regs.finish(v, 0)
+  } else { regs.borrow(v, r) }
+}
+
+fn write-variable(v: Value) {
+  let o = v.in(0)
+  let r = o.kept-in - 1
+  let x = v.in(1)
+  let signed = if o.taken-as & 2 != 0 then 1 else 0
+  if x.reg == r + 1 {
+    # Made here, or what was here already.
+    if x.into == r + 1 and not whole?(x, o) { lower.extend(marker(r), marker(r), o.wide-as, signed) }
+    regs.done(x)
+  } else {
+    regs.give-back(r)
+    if regs.remade?(x) {
+      sel.emit(x, sel.choose(x), marker(r))
+      if not whole?(x, o) { lower.extend(marker(r), marker(r), o.wide-as, signed) }
+    } else {
+      let from = sel.read-value(x)
+      if whole?(x, o) { frames.copy(r, 0 - from - 1) }
+      else { lower.extend(marker(r), from, o.wide-as, signed) }
+    }
+    regs.done(x)
+  }
+  busy = word(0)
+  forbidden = word(0)
+  mach.done-temps()
+}
+
+# Whether the whole word `x` is what a load of variable `o` it was stored in would make of it.
+fn whole?(x: Value, o: Value) -> Bool {
+  if x.float or o.wide-as == 8 or o.taken-as & 3 == 0 { return true }
+  let signed = o.taken-as & 2 != 0
+  let bits = o.wide-as * 8
+  if x is CONST {
+    let k = x.imm
+    return if signed then k >= 0 - (1 << (bits - 1)) and k < 1 << (bits - 1) else k >= 0 and k < 1 << bits
+  }
+  if x is ICMP or x is FCMP { return true }
+  if x is SEXT { return signed and x.imm <= bits }
+  if x is ZEXT { return x.imm < bits or (not signed and x.imm == bits) }
+  if x is LOAD {
+    let wide = (x.imm2 & 255) * 8
+    return if (x.imm2 >> 8) & 1 == 1 then signed and wide <= bits else wide < bits or (not signed and wide == bits)
+  }
+  false
+}
+
 # ---------------------------------------------------------------- fixed registers
 
 # A value read in more than one region keeps a register of its own wherever it
@@ -485,7 +654,7 @@ fn fixable?(v: Value) -> Bool =
 fn pool(c: Int) -> Word {
   var set = isa.ALLOCATABLE & isa.class-registers(c)
   if dynamic { set = clear-bit(set, frames.anchor()) }
-  set = regs.without(set, pinned-writes | word(fixed-registers))
+  set = regs.without(set, pinned-writes | word(fixed-registers) | reserved)
   if calling {
     set = regs.without(set & isa.CALLEE-SAVED, passed())
     for k in 0..2 { if set != word(0) { set = clear-bit(set, highest-bit(set)) } }
@@ -786,7 +955,8 @@ fn hint-results(v: Value, at: Int) {
 # An instruction this compile writes by a procedure of its own, not a rule.
 fn unruled?(v: Value) -> Bool =
   v is CALL or v is RET or v is BR or v is SWITCH or v is TAILCALL or v is MEMCPY or v is MEMZERO or
-  v is MEMCPYV or v is MEMMOVEV or v is MEMSETV or v is DYNALLOCA or v is STACKSAVE or v is STACKRESTORE or v is SHIMCALL or wide-division?(v)
+  v is MEMCPYV or v is MEMMOVEV or v is MEMSETV or v is DYNALLOCA or v is STACKSAVE or v is STACKRESTORE or v is SHIMCALL or wide-division?(v) or
+  of-variable?(v)
 
 # A 128-bit division or remainder: a routine of the runtime's.
 fn wide-division?(v: Value) -> Bool =
@@ -800,7 +970,18 @@ column def-calls: Value -> Int32       # and before it is computed
 # `x` into machine register `r`, for a call or a return: made there, moved
 # there, or loaded there.
 fn read-into(x: Value, r: Int) {
-  if regs.remade?(x) {
+  if regs.wide?(x) {
+    # Its low half: the high one has been put on the stack.
+    if regs.remade?(x) {
+      regs.set-given-high(marker(isa.SCRATCH1))
+      sel.emit(x, sel.choose(x), marker(r))
+    } else if x.reg != 0 { frames.copy(r, x.reg - 1) }
+    else { frames.fetch(r, regs.slot-of(x), false) }
+  } else if x.float and not frames.floating?(r) {
+    if regs.remade?(x) { sel.emit(x, sel.choose(x), marker(isa.FSCRATCH)) }
+    else if x.reg == 0 { frames.fetch(isa.FSCRATCH, regs.slot-of(x), false) }
+    lower.integer-from-float(marker(r), marker(if x.reg != 0 and not regs.remade?(x) then x.reg - 1 else isa.FSCRATCH), bytes-of(x))
+  } else if regs.remade?(x) {
     sel.emit(x, sel.choose(x), marker(r))
   } else if x.reg != 0 {
     if x.reg - 1 != r { frames.copy(r, x.reg - 1) }
@@ -869,6 +1050,8 @@ fn write-block(b: Block, next: Block, last: Bool) {
       # A branch's rule is written with the labels its ways go to.
       if v is CONDBR { branch-out(b, v, next) }
       else if v.rule != 0 { sel.emit(v, v.rule, 0) }
+      else if v is LOAD { read-variable(v) }
+      else if v is STORE { write-variable(v) }
       else if v is BR { jump-out(b, v) }
       else if v is SWITCH { switch-out(b, v) }
       else if v is RET { return-out(v, last and k + 1 == b.end) }
@@ -1210,6 +1393,7 @@ state floats: Int
 state stack-bytes: Int
 state widest: Int                     # what bytes copied onto the stack are aligned to, the most of them
 state following: Int
+state in-integers: Bool               # and whether they are in integer registers whatever they are
 state placed-bytes: Int                # how many bytes the last one takes on the stack
 state placed-width: Int                # how many of them hold its value, read back
 state placed-copy: Bool                # and whether it is bytes copied there, it being their address
@@ -1280,7 +1464,27 @@ fn place(float: Bool, bytes: Int, how: Word) -> Int {
   if has-bit(how, 8) and abi.INDIRECT-RESULT >= 0 { return abi.INDIRECT-RESULT }
   let unnamed = has-bit(how, 9)
   let grouped = following > 0 or with > 0
-  if following > 0 { following = following - 1 }
+  if abi.FULL-FLOATS-IN-INTEGERS and not has-bit(how, 14) {
+    # The first of a group says for all of it: each in a register of its own kind, or all
+    # in integer ones, an unnamed one of 16 bytes from an even one on, and then the stack.
+    if following > 0 { following = following - 1 }
+    else {
+      let other = int((how >> word(24)) & word(255))
+      in-integers = unnamed or floats + (if float then 1 + with - other else other) > abi.FLOAT-ARGS or
+        ints + (if float then other else 1 + with - other) > abi.INT-ARGS
+      if in-integers { following = with }
+      if unnamed and has-bit(how, 10) { ints = (ints + 1) & (0 - 2) }
+    }
+    if float and not in-integers {
+      floats = floats + 1
+      return abi.float-arg(floats - 1)
+    }
+    if ints < abi.INT-ARGS {
+      ints = ints + 1
+      return if placing-unkept then abi.unkept-arg(ints - 1) else abi.int-arg(ints - 1)
+    }
+  }
+  else if following > 0 { following = following - 1 }
   else if not has-bit(how, 14) and not (unnamed and abi.VARIADIC-ON-STACK and not aapcs64) {
     # AAPCS64 C.8 rounds a 16-byte-aligned integral argument up to
     # the next even general-purpose register, even for an unnamed arg.
@@ -1338,7 +1542,10 @@ fn caller-arguments() -> Int = ((if abi.LINK >= 0 then 2 else 1) + abi.RETURN-SL
 state stacked: [Int]                   # the parameters on the stack that are read: which,
 state stacked-at: [Int]                # where above the caller's stack pointer,
 state stacked-bytes: [Int]             # how many bytes,
-state stacked-how: [Int]               # and 1 if bytes copied there, + 2 if signed, + 4 if 128 bits
+state stacked-how: [Int]               # and 1 if bytes copied there, + 2 if signed, + 4 if 128 bits,
+                                       # or 8 if it is the high half of what has its low one in a register
+state crossing: [Int]                  # the floating parameters that come in integer registers: which,
+state crossing-from: [Int]             # and where
 
 # A 128-bit parameter: in two registers, or two words on the stack.
 fn wide-param(a: Value, k: Int) {
@@ -1355,7 +1562,13 @@ fn wide-param(a: Value, k: Int) {
     stacked-at.push(0 - r - 1)
     stacked-bytes.push(8)
     stacked-how.push(4)
-  } else { panic("a 128-bit parameter is split between a register and the stack") }
+  } else {
+    regs.give(a, r)
+    stacked.push(k)
+    stacked-at.push(0 - r2 - 1)
+    stacked-bytes.push(8)
+    stacked-how.push(8)
+  }
 }
 
 fn params() {
@@ -1366,6 +1579,8 @@ fn params() {
     if not a.shared { a.left = a.uses }
   }
   begin-placing(unkept)
+  crossing.clear()
+  crossing-from.clear()
   stacked.clear()
   for k in 0..arg-count() {
     let a = arg-value(k)
@@ -1378,6 +1593,11 @@ fn params() {
         stacked-at.push(0 - r - 1)
         stacked-bytes.push(placed-width)
         stacked-how.push((if placed-copy then 1 else 0) + (if placed-signed then 2 else 0))
+      }
+    } else if a.float and not frames.floating?(r) {
+      if a.uses > 0 {
+        crossing.push(k)
+        crossing-from.push(r)
       }
     } else if a.uses > 0 {
       if not a.float and placed-width < 8 {
@@ -1392,27 +1612,46 @@ fn params() {
     }
     }
   }
+  # Those that cross to a floating register, once all that come in one are there.
+  for j in 0..crossing.len {
+    let a = arg-value(crossing[j])
+    let r = if a.fixed != 0 then a.fixed - 1 else regs.take(regs.class-of(a), word(0), regs.preferred-by(a))
+    lower.float-from-integer(marker(r), marker(crossing-from[j]), bytes-of(a))
+    if a.fixed == 0 {
+      regs.give(a, r)
+      a.clean = false
+      if a.shared { regs.store(a) }
+    }
+  }
   # Those on the stack, once those in registers are where they are: read from
   # the caller's frame, or for bytes copied there, their address.
   for j in 0..stacked.len {
     let a = arg-value(stacked[j])
     let at = caller-arguments() + added-room + stacked-at[j]
-    let r = if a.fixed != 0 then a.fixed - 1 else regs.take(regs.class-of(a), word(0), regs.preferred-by(a))
-    let how = stacked-how[j]
-    if how % 2 == 1 { lower.frame-address(marker(r), marker(abi.FRAME), at) }
-    else if a.float { lower.load-float(marker(r), marker(abi.FRAME), at, stacked-bytes[j]) }
-    else { lower.load-word(marker(r), marker(abi.FRAME), at, stacked-bytes[j], (how / 2) % 2) }
-    if a.fixed == 0 {
-      # A 128-bit one: its high half is the word after, in a register that
-      # `r`, not yet given, is kept from being.
-      let r2 = if how / 4 == 1 then regs.take(0, set-bit(word(0), r), regs.preferred-by(a)) else -1
-      regs.give(a, r)
-      if r2 >= 0 {
-        lower.load-word(marker(r2), marker(abi.FRAME), at + 8, 8, 0)
-        regs.give-high(a, r2)
-      }
+    if stacked-how[j] == 8 {
+      let high = regs.take(0, set-bit(word(0), a.reg - 1), regs.preferred-by(a))
+      lower.load-word(marker(high), marker(abi.FRAME), at, 8, 0)
+      regs.give-high(a, high)
       a.clean = false
       if a.shared { regs.store(a) }
+    } else {
+      let r = if a.fixed != 0 then a.fixed - 1 else regs.take(regs.class-of(a), word(0), regs.preferred-by(a))
+      let how = stacked-how[j]
+      if how % 2 == 1 { lower.frame-address(marker(r), marker(abi.FRAME), at) }
+      else if a.float { lower.load-float(marker(r), marker(abi.FRAME), at, stacked-bytes[j]) }
+      else { lower.load-word(marker(r), marker(abi.FRAME), at, stacked-bytes[j], (how / 2) % 2) }
+      if a.fixed == 0 {
+        # A 128-bit one: its high half is the word after, in a register that
+        # `r`, not yet given, is kept from being.
+        let r2 = if how / 4 == 1 then regs.take(0, set-bit(word(0), r), regs.preferred-by(a)) else -1
+        regs.give(a, r)
+        if r2 >= 0 {
+          lower.load-word(marker(r2), marker(abi.FRAME), at + 8, 8, 0)
+          regs.give-high(a, r2)
+        }
+        a.clean = false
+        if a.shared { regs.store(a) }
+      }
     }
   }
   # What no instruction of the entry block reads is let go.
@@ -1671,10 +1910,16 @@ fn tail-out(v: Value, last: Bool) {
 state arg-regs: [Int]
 
 state arg-highs: [Int]                 # for a 128-bit argument, where its high half goes
+state arg-short: [Bool]                # it goes as an integer of 32 bits with its sign, being no more in C
+
+# Whether argument `x`, just placed, is no more than 32 bits in C, which this machine
+# passes with their sign whatever their type.
+fn shortened?(x: Value) -> Bool = isa.WORDS-SIGNED == 1 and not x.float and not placed-copy and placed-width < 8
 
 fn pass-arguments(v: Value, first: Int) {
   arg-regs.clear()
   arg-highs.clear()
+  arg-short.clear()
   begin-placing(calls-unkept?(v))
   let writes = call-writes(v)
   var left = 0
@@ -1698,9 +1943,14 @@ fn pass-arguments(v: Value, first: Int) {
       else if r >= 0 and r2 >= 0 {
         left = left + 1
         targets = set-bit(set-bit(targets, r), r2)
-      } else { panic("a 128-bit argument is split between a register and the stack") }
+      } else {
+        high-onto-stack(x, 0 - r2 - 1)
+        left = left + 1
+        targets = set-bit(targets, r)
+      }
       arg-regs.push(r)
       arg-highs.push(r2)
+      arg-short.push(false)
     } else {
       let r = place(x.float, bytes-of(x), operand-passing(v, i))
       if r < 0 { onto-stack(x, 0 - r - 1) }
@@ -1718,6 +1968,7 @@ fn pass-arguments(v: Value, first: Int) {
       }
       arg-regs.push(r)
       arg-highs.push(-1)
+      arg-short.push(shortened?(x))
     }
   }
   regs.calls(keep, writes)
@@ -1740,6 +1991,7 @@ fn pass-arguments(v: Value, first: Int) {
           }
         } else if not has-bit(keep, r) or (from == r and source-reads[r] == 1) {
           read-into(x, r)
+          if arg-short[i] { lower.sign-extend(marker(r), marker(r), 32) }
           arg-regs[i] = -1
           left = left - 1
           progress = true
@@ -1794,6 +2046,22 @@ fn pass-arguments(v: Value, first: Int) {
   }
 }
 
+# The high half of 128-bit argument `x` to `at` bytes above the stack pointer; the low one
+# is still to be read.
+fn high-onto-stack(x: Value, at: Int) {
+  if regs.remade?(x) {
+    regs.set-given-high(marker(isa.SCRATCH1))
+    sel.emit(x, sel.choose(x), marker(isa.SCRATCH0))
+    to-arguments(isa.SCRATCH1, at, 8, false)
+  } else if x.reg != 0 {
+    to-arguments(x.high - 1, at, 8, false)
+  } else {
+    frames.fetch(isa.SCRATCH0, regs.slot-of(x) + 1, false)
+    to-arguments(isa.SCRATCH0, at, 8, false)
+  }
+  mach.done-temps()
+}
+
 # 128-bit argument `x` to `at` bytes above the stack pointer, a word for each half.
 fn onto-stack-wide(x: Value, at: Int) {
   if regs.remade?(x) {
@@ -1845,6 +2113,10 @@ fn onto-stack(x: Value, at: Int) {
       }
       width = width / 2
     }
+  }
+  else if shortened?(x) {
+    lower.sign-extend(marker(isa.SCRATCH1), marker(from), 32)
+    to-arguments(isa.SCRATCH1, at, placed-bytes, false)
   }
   else { to-arguments(from, at, placed-bytes, x.float) }
   regs.done(x)
@@ -2157,6 +2429,10 @@ fn write-stub(j: Int) {
 fn reset(again: Bool) {
   if again {
     for v in Value {
+      if v.borrowed {
+        v.fixed = 0
+        v.borrowed = false
+      }
       v.reg = v.fixed
       v.slot = 0
       v.clean = false
@@ -2164,7 +2440,10 @@ fn reset(again: Bool) {
       v.across = false
       v.written = false
     }
-    for r in 0..holder.len { holder[r] = 0 }
+    for r in 0..holder.len {
+      holder[r] = 0
+      borrows[r] = 0
+    }
     # Where frame objects are, with how much room they take, start over
     # together (a rule's guard may have placed one as it was chosen).
     object-bytes = if guarded then 8 else 0
@@ -2298,6 +2577,11 @@ fn where-is(v: Value) -> Word {
   if v.slot != 0 { return (word(3) << word(56)) | word(out-slots + v.slot - 1) }
   word(0)
 }
+
+# Where the variable or frame object `v` is in the whole of the function: 1 << 56 | the
+# register it is kept in, or how far from the frame register it is; 0 if nothing reads it.
+fn object-place(v: Value) -> Int =
+  if v.kept-in != 0 then int((word(1) << word(56)) | word(v.kept-in - 1)) else 0 - v.object-at
 
 fn sample() {
   # The row the next code starts: the instruction held back, if it begins one,

@@ -29,7 +29,7 @@ In these benchmarks, we generated code 8–10× as fast as LLVM at `-O0`, and ou
 
 ## How it’s built
 
-The backend describes its internals in small domain-specific languages (DSLs). The files in [`backend/`](backend/), [`targets/a64/`](targets/a64/), [`targets/x64/`](targets/x64/), [`direct/`](direct/), [`cir/`](cir/) and [`native/`](native/) define the IR, optimization rules, pass algorithms, calling conventions, and instruction encodings. Coil readers in [`lang/`](lang/) turn those descriptions into Coil modules as Coil compiles them ([`Coil.toml`](Coil.toml) maps each extension to its reader), and [`rt/`](rt/) provides the runtime they use. [`adapter/`](adapter/) takes Coil’s CIR to the backend.
+The backend describes its internals in small domain-specific languages (DSLs). The files in [`backend/`](backend/), [`targets/a64/`](targets/a64/), [`targets/x64/`](targets/x64/), [`targets/riscv64/`](targets/riscv64/), [`direct/`](direct/), [`cir/`](cir/) and [`native/`](native/) define the IR, optimization rules, pass algorithms, calling conventions, and instruction encodings. Coil readers in [`lang/`](lang/) turn those descriptions into Coil modules as Coil compiles them ([`Coil.toml`](Coil.toml) maps each extension to its reader), and [`rt/`](rt/) provides the runtime they use. [`adapter/`](adapter/) takes Coil’s CIR to the backend.
 
 The backend is developed here. [Coil](https://github.com/jimmyhmiller/coil) runs it as `--backend native`, and takes it as a git dependency pinned to a commit, in its `Coil.toml` and `src/compiler/Coil.toml`. [`tools/`](tools/) are the tools that were Coil’s `scripts/native-backend/`. See Coil’s [native backend reference](https://github.com/jimmyhmiller/coil/blob/main/docs/reference/NATIVE_BACKEND.md) for how Coil uses it.
 
@@ -39,10 +39,36 @@ The backend is developed here. [Coil](https://github.com/jimmyhmiller/coil) runs
 | --- | --- | --- |
 | AArch64 macOS | AAPCS64 with Apple platform conventions | Mach-O |
 | x86-64 Linux | System V AMD64 | ELF |
+| RV64GC Linux | RISC-V lp64d | ELF, as an object only |
 
-- **`-O0` and `-O1` compile directly from CIR.** The backend walks each function, matches CIR operations against instruction-selection rules, and assigns registers as it emits code.
+- **`-O0` and `-O1` compile directly from CIR.** The backend walks each function, matches CIR operations against instruction-selection rules, and assigns registers as it emits code. The scalar variables used most keep a register for the whole function. With debug information a debugger is told where each variable is, in the frame or in a register, and how to find each function's caller (`native/cfi.pass`).
 - **`-O2` uses an optimizing graph pipeline.** Any higher level is the same. The backend translates CIR into a graph, simplifies it with rewrites and inferred facts, and runs passes such as memory forwarding and loop transforms. It then schedules the graph, selects instructions, allocates registers, and lays out stack frames.
-- **Both targets support object emission and in-memory execution.** The backend handles C calling conventions, including variadic calls and aggregate arguments and results. In Coil, the native backend also provides code generation for metaprograms, JIT sessions, and the REPL, and can emit DWARF debug information.
+- **Optimized code can be made small.** `module-size!` takes 1 for code little slower than usual, as `-Os` asks of a C compiler, or 2 for the smallest, as `-Oz` does. Blocks that end alike share one ending (`backend/endings.pass`), functions start right after one another, and unrolling, block layout, saved registers and inline copies are weighed by their bytes. A function said to be aligned with `module-aligned!` still is.
+- **A client may ask for the light plan in place of the default one** (`module-light!`, `work-light!` in `adapter/machine.coil`; `backend/plans.pipeline`), for a compile that costs about twice the direct one: frame objects become values, stores are forwarded to loads and the graph is simplified, with no loop, range or vector passes. stogir-c and Coil use it for their `-O1`.
+- **AArch64 and x86-64 support object emission and in-memory execution.** The backend handles C calling conventions, including variadic calls and aggregate arguments and results. In Coil, the native backend also provides code generation for metaprograms, JIT sessions, and the REPL, and can emit DWARF debug information.
+
+RISC-V is made for and never run on: Coil has no compiler that runs there. It has no vectors
+or half-precision floats, which are refused with an error, so a module for it goes to LLVM
+unless the native backend is asked for by name.
+
+### Adding a machine
+
+A machine is a directory in [`targets/`](targets/) and a line in
+[`targets/all.machines`](targets/all.machines). [`targets/riscv64/`](targets/riscv64/) is the
+smallest to start from. What is written for each:
+
+| File | What it says |
+| --- | --- |
+| `M.machine` | The triples it is for, its object format, and the host it runs on, if Coil runs there. |
+| `M.isa`, `M.abi` | Its registers and instructions, and its C calling convention. |
+| `M.lower` | The instructions for each graph node, and the templates the passes ask for by name. |
+| `direct/M.select` | The instructions for each CIR operation, at `-O0` and `-O1`. |
+| `elf.layout` or another | Its object file. |
+| `room.pass`, `peephole.pass`, `simd.pass` | The passes that are the machine's own. |
+
+Every other pass there is one line, `same ../../backend/X.pass`: the shared pass, compiled for
+this machine. The last piece is `adapter/machine-M.instance`, and `Coil.toml` names that
+and `M.isa` (`native-backend.machine-M` and `native-backend.M.target`). A template or an instruction that is missing is an error that names it.
 
 The optimizing adapter can turn a call in return position into a jump,
 including when a void wrapper discards a scalar result. It keeps the
@@ -143,6 +169,7 @@ are generated from the same [operation declarations](cir/cir.ops).
 | [`.lower`](targets/a64/a64.lower) | Rules that match graph nodes and emit target instructions, plus reusable instruction templates. |
 | [`.select`](targets/a64/direct/a64.select) | Rules that select instructions directly from CIR during the `-O0` and `-O1` walk. |
 | [`.layout`](targets/a64/macho.layout) | The ordered blocks and fields that make up an object file, including headers and relocation records. Also how the file writes a C name, and whether another image may replace a definition it exports. |
+| [`.machine`](targets/a64/a64.machine), [`.machines`](targets/all.machines) | What a machine is chosen by, and the list of them. |
 | [`.unit`](targets/a64/a64.unit) | The set of schemas, target descriptions, rules, and passes that make up a compiler. |
 | [`.pipeline`](backend/plans.pipeline) | Named plans that order the passes. A plan can repeat a group of steps until it stops changing the graph. |
 
@@ -180,6 +207,13 @@ API, textual driver, target-aware C and Rust clients, external C callers,
 LLVM verification and Wasm execution. CI runs both `--clients` and
 `--outputs`. [Output validation](OUTPUTS.md#validation) lists the tools
 and cross-target checks.
+
+Add `--riscv64` to run RISC-V code too, or run [`tools/riscv64.py`](tools/riscv64.py) by itself.
+It compares every CIR operation with the host's own code, random calls to and from C with
+Clang's, and random CIR programs with the interpreter, at every level under QEMU. It needs a
+Clang that knows RISC-V, `ld.lld` and `qemu-system-riscv64`.
+
+The [explorer](explorer/) shows what the backend did to a program: each pass, each rule that fired, the graph after every step and the code, in a Mac window or as text and JSON.
 
 Coil runs the same tests on the commit it pins with `scripts/tests/native-backend.py`. The other tools in [`tools/`](tools/) run from a Coil checkout.
 

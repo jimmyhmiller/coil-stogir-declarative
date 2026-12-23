@@ -45,6 +45,8 @@ column seen-from: Inst -> Int          # for a call that sees registers (graph C
 column seen-count: Inst -> Int         # what it shows that is in no fixed place begins, and how many
 column came-from: Inst -> Int               # where the node it computes came from (`origin`), or 0
 state emitting-from: Int               # that, for the instructions being emitted
+column computes: Inst -> Node          # the node it is for, or none; only a trace asks
+state emitting-for: Node               # that, for the instructions being emitted
 column exact: Inst -> Bool             # it reads or writes what is to be read and written just as it was asked
 state emitting-exact: Bool             # that, for the instructions being emitted
 column first-inst: Block -> Int       # a block's instructions are first..last
@@ -85,6 +87,7 @@ state wide-temps: [Int]               # the fresh registers that hold sixteen by
 fn emit(op: Int, a: Int, b: Int, c: Int, d: Int, e: Int) {
   let i = Inst.new()
   i.came-from = emitting-from
+  i.computes = emitting-for
   i.exact = emitting-exact
   i.inst-op = op
   i.a0 = a
@@ -124,10 +127,14 @@ fn target(n: Node, taken: Int) -> Int {
   int(proj.block-of)
 }
 
+# A sum of two registers that is only ever where something is read or written, by what takes both of
+# them: each such place adds them for itself, and the sum is never made (select.places).
+column at-each: Node -> Bool
+
 # A node a rule may compute as part of its root: nothing else reads it, and it
 # was not moved to a block that runs less often than the root's.
 fn fusable(inner: Node, root: Node) -> Bool =
-  inner.block-of == root.block-of and
+  inner.at-each or inner.block-of == root.block-of and
     (if inner is LOAD then inner.memory-group > 0 and inner.memory-group == root.memory-group
      else inner.uses == 1)
 
@@ -160,17 +167,37 @@ fn fits?(n: Node, width: Int) -> Bool =
   else if n is AND and n.in(1) is CONST then (n.in(1).payload >> word(width)) == word(0)
   else n.bits <= width
 
+# Whether word `i` is read from memory with its sign extended, for one who has it so in a register:
+# read as it is too, for who can extend it, it would be read twice.
+fn read-whole?(i: Node) -> Bool {
+  if not (i is LOAD) or i.float or not cfg.on?(43) { return false }
+  let whole = first u in users(i): u is SEXT and u.bits == 64
+  whole != none and not (any u in users(i): u != whole and not cfg.control?(u)) and
+    (any e in edges(whole): cfg.wanted-whole?(edge-user(e), edge-slot(e)))
+}
+
 fn clean?(n: Node) -> Bool = zeros-above?(n, 3)
 
 column fuse-first: Node -> Bool           # a product to be fused with a sum before the sum's other one is (products.fuse)
 
 fn fused-first?(n: Node) -> Bool = n.fuse-first
 
+column stands-apart: Node -> Bool         # a product not to be fused with the sum it goes to (products.fuse)
+
+fn apart?(n: Node) -> Bool = n.stands-apart
+
+# Whether somewhere it is either `n` or `other` that is gone on with: in one register, best.
+fn meets?(n: Node, other: Node) -> Bool =
+  any p in users(n): p is BLOCK-PARAM and (any k in 0..p.in(0).arity: p.arg(k) == other)
+
 state supposed: [Node]                 # block parameters taken to be clean while what they bring is looked at
 
 fn zeros-above?(n: Node, deep: Int) -> Bool {
   if n.float or n.bits > 64 { return false }
-  if n.bits == 1 or n is LOAD { return true }
+  if n.bits == 1 { return true }
+  # (What is above it is as its own top bit has it, not as its type does.)
+  if isa.WORDS-SIGNED == 1 and n.bits == 32 { return false }
+  if n is LOAD { return true }
   if n is BITCAST and n.in(0).bits == n.bits { return zeros-above?(n.in(0), deep) }
   if n.bits >= 64 { return false }
   # A constant is held as its type says it is extended.
@@ -191,6 +218,11 @@ fn zeros-above?(n: Node, deep: Int) -> Bool {
   if isa.CLEARS-ABOVE == 1 {
     if cfg.update?(n) or n is ATOMIC-LOAD { return true }
     if n.bits == 32 and (n is CLZ or n is CTZ or n is POPCNT or n is BITREV or n is CRC32 or n is INSERT) { return true }
+    # A shorter value is shifted up by the bitfield instruction that takes only its own bits.
+    if n is SHL and n.in(1) is CONST and n.bits >= 8 { return true }
+    # And of two such values these make no bit above that neither has.
+    if deep > 0 and n.bits >= 8 and (n is OR or n is XOR) { return none-above?(n.in(0), deep - 1) and none-above?(n.in(1), deep - 1) }
+    if deep > 0 and n.bits >= 8 and n is AND { return none-above?(n.in(0), deep - 1) or none-above?(n.in(1), deep - 1) }
   }
   if deep == 0 { return false }
   if n is COND { return zeros-above?(n.in(1), deep - 1) and zeros-above?(n.in(2), deep - 1) }
@@ -203,6 +235,11 @@ fn zeros-above?(n: Node, deep: Int) -> Bool {
   }
   false
 }
+
+# The same of what is put together with another value: a constant is then part of the instruction as
+# it is written, and one written with ones above its own bits (0xff00 of 16 bits, as -256) has them there.
+fn none-above?(n: Node, deep: Int) -> Bool =
+  (not (n is CONST) or n.bits >= 64 or n.payload < (word(1) << word(n.bits))) and zeros-above?(n, deep)
 
 fn safe-divisor(y: Node, root-node: Node, signed: Bool) -> Bool =
   cfg.safe-divisor(y, root-node.block-of, signed)
@@ -226,7 +263,17 @@ fn kept?(n: Node) -> Bool = n.kept
 fn remade-sum?(n: Node) -> Bool =
   n is ADD and n.bits == 64 and not n.float and (n.in(0) is PARAM or n.in(0) is SYMBOL) and n.in(1) is CONST and
   int(n.in(1).payload) > -4096 and int(n.in(1).payload) < 4096 and
-  not (any c in users(n.in(0)): c is SADDO or c is UADDO or c is SSUBO or c is USUBO)
+  not n.in(0).overflow-read
+
+# What reads each node is asked once for all: a function can make thousands of such sums of one
+# parameter, and thousands of others read it. As the graph is when this is called.
+column overflow-read: Node -> Bool   # by an operation that says whether it went over
+fn note-overflows() {
+  for n in Node { n.overflow-read = false }
+  for c in Node {
+    if not c.dead and (c is SADDO or c is UADDO or c is SSUBO or c is USUBO) { for i in inputs(c) { if i != none { i.overflow-read = true } } }
+  }
+}
 
 fn local(n: Node) -> Int = if n.local-block == emitting then n.local-reg else 0
 

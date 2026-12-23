@@ -1,0 +1,241 @@
+;;; What is left when all is done that looks like a pattern: a node with inputs, as rules are
+;;; written with them, or an instruction. `IF(_, ULT(_, _))` is a branch on a comparison.
+;;;
+;;;   _            anything, or nothing
+;;;   x            any node; a second x is the same one
+;;;   CONST 8      that constant; CONST alone is any
+;;;   ADD(x, _)    an operation with just these inputs; `...` last lets it have more
+;;;   ADD          an operation, whatever its inputs
+;;;
+;;; Inputs are in the order the graph has them. The first of one that is in a chain, a load or a
+;;; branch say, is what it comes after.
+(module explorer.ask.find)
+(import "coil.alloc" :use [malloc-allocator] :as alloc)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.slice" :as slices)
+(import "coil.string" :as str)
+(import "explorer.ask.out" :as out :use [Out])
+(import "explorer.trace.blocks" :as blocks)
+(import "explorer.trace.facts" :as facts)
+(import "explorer.trace.json" :as json)
+(import "explorer.trace.links" :as links)
+(import "explorer.trace.room" :as room :use [heap])
+(import "explorer.trace.story" :as story :use [World])
+(import "explorer.trace.trace" :as trace :use [Trace])
+
+(const ANY 0) (const SAME 1) (const CONSTANT 2) (const OPERATION 3)
+;;; `name` is of the operation or of what a node is called; `bare` an operation with no inputs
+;;; said, `open` one that may have more than are.
+(defstruct Pattern [(kind i64) (name String) (value i64) (bare bool) (open bool) (inputs (ArrayList i64))])
+(defstruct Reading [(text String) (at i64) (all (ArrayList Pattern)) (wrong String)])
+
+(defn letter? [(c u8)] (-> bool)
+  (or (and (>= c #\a) (<= c #\z)) (and (>= c #\A) (<= c #\Z)) (and (>= c #\0) (<= c #\9)) (= c #\-) (= c #\_) (= c #\?)))
+(defn capital? [(c u8)] (-> bool) (and (>= c #\A) (<= c #\Z)))
+
+(defn blanks! [(r (mut Reading))] (-> void)
+  (while (and (< (.at r) (len (.text r))) (= (byte-at (.text r) (.at r)) #\space)) (set! (.at r) (+ (.at r) 1))))
+(defn next-is? [(r (mut Reading)) (s String)] (-> bool) (blanks! (mut r)) (starts-with? (sub (.text r) (.at r) (len (.text r))) s))
+(defn take! [(r (mut Reading)) (s String)] (-> bool)
+  (if (next-is? (mut r) s) (do (set! (.at r) (+ (.at r) (len s))) true) false))
+(defn word! [(r (mut Reading))] (-> String)
+  (blanks! (mut r))
+  (let [from (.at r)]
+    (while (and (< (.at r) (len (.text r))) (letter? (byte-at (.text r) (.at r)))) (set! (.at r) (+ (.at r) 1)))
+    (sub (.text r) from (.at r))))
+(defn wrong! [(r (mut Reading)) (why String)] (-> i64)
+  (when (= (.wrong r) "") (set! (.wrong r) (str/format (heap) "the pattern {}: {}, at character {}" (.text r) why (+ (.at r) 1))))
+  -1)
+
+(defn add! [(r (mut Reading)) (p Pattern)] (-> i64) (push! (mut (.all r)) p) (- (len (.all r)) 1))
+(defn pattern-new [(kind i64) (name String)] (-> Pattern)
+  (Pattern :kind kind :name name :value 0 :bare true :open false :inputs (ArrayList::new [i64] (heap))))
+
+(defn known? [(t (ptr Trace)) (op String)] (-> bool)
+  (let [(mut found) false]
+    (for [i (range 0 (len (.units t)))] (when (>= (trace/index-in (.operations (elem (field t units) i)) op) 0) (set! found true)))
+    found))
+
+;;; The pattern at hand, as its number among `all`, or -1 if it is none.
+(defn read! [(t (ptr Trace)) (r (mut Reading))] (-> i64)
+  (let [w (word! (mut r))]
+    (cond
+      (= w "") (wrong! (mut r) "an operation, a name, or _ is missing")
+      (= w "_") (add! (mut r) (pattern-new ANY ""))
+      (= w "CONST")
+        (let [v (word! (mut r))]
+          (if (= v "") (add! (mut r) (pattern-new OPERATION "CONST"))
+              (match (number v)
+                (None [] (wrong! (mut r) (str/format (heap) "{} is no number" v)))
+                (Some [n] (let [(mut p) (pattern-new CONSTANT "")] (set! (.value p) n) (add! (mut r) p))))))
+      (not (capital? (byte-at w 0))) (add! (mut r) (pattern-new SAME w))
+      (not (known? t w)) (wrong! (mut r) (str/format (heap) "the compiler has no operation {}" w))
+      (not (take! (mut r) "(")) (add! (mut r) (pattern-new OPERATION w))
+      :else
+        (let [(mut p) (pattern-new OPERATION w) (mut going) (not (take! (mut r) ")"))]
+          (set! (.bare p) false)
+          (while going
+            (if (take! (mut r) "...")
+                (do (set! (.open p) true)
+                    (unless (take! (mut r) ")") (wrong! (mut r) "after ... comes )"))
+                    (set! going false))
+                (do (push! (mut (.inputs p)) (read! t (mut r)))
+                    (cond (!= (.wrong r) "") (set! going false)
+                          (take! (mut r) ",") (do)
+                          (take! (mut r) ")") (set! going false)
+                          :else (do (wrong! (mut r) "a comma or ) is missing") (set! going false))))))
+          (add! (mut r) p)))))
+
+(defn number [(s String)] (-> (Option i64))
+  (if (and (> (len s) 2) (starts-with? s "0x"))
+      (let [(mut fine) (<= (len s) 18)]
+        (for [c (cast (slice u8) (sub s 2 (len s)))]
+          (unless (or (and (>= c #\0) (<= c #\9)) (and (>= c #\a) (<= c #\f)) (and (>= c #\A) (<= c #\F))) (set! fine false)))
+        (if fine (Some (story/hex-value (sub s 2 (len s)))) (None)))
+      (parse-int s)))
+
+;;; The low `width` bits of a number: a constant's type says how many of them count.
+(defn low [(v i64) (type String)] (-> i64)
+  (let [w (match type ("bool" 1) ("i1" 1) ("i8" 8) ("u8" 8) ("i16" 16) ("u16" 16) ("i32" 32) ("u32" 32) (_ 64))]
+    (if (= w 64) v (& v (- (<< 1 w) 1)))))
+
+(defstruct Bound [(name String) (node i64)])
+
+;;; Whether node `n` is as pattern `p` has it. `bound` is what the names stand for so far.
+(defn like? [(w World) (all (ref (ArrayList Pattern))) (p i64) (n i64) (bound (mut (ArrayList Bound)))] (-> bool)
+  (let [x (at all p)]
+    (cond
+      (= (.kind x) ANY) true
+      (not (story/there? w n)) false
+      (= (.kind x) SAME)
+        (let [(mut found) -1]
+          (for [i (range 0 (len bound))] (when (= (.name (get bound i)) (.name x)) (set! found (.node (get bound i)))))
+          (when (< found 0) (push! (mut bound) (Bound :name (.name x) :node n)))
+          (or (< found 0) (= found n) (same-constant? w found n)))
+      (= (.kind x) CONSTANT)
+        (let [node (story/elem-of w n) type (story/type-name (.unit (.story w)) (.type node))]
+          (and (= (story/role-of w n) trace/CONST) (= (low (story/hex-value (.payload node)) type) (low (.value x) type))))
+      :else
+        (let [node (story/elem-of w n) wanted (len (.inputs x)) has (len (.inputs node)) (mut fine) true]
+          (and (= (story/op-name (.unit (.story w)) (.op node)) (.name x))
+               (or (.bare x) (= has wanted) (and (.open x) (> has wanted)))
+               (do
+                 (for [i (range 0 wanted)] (when fine (set! fine (like? w all (get (.inputs x) i) (get (.inputs node) i) (mut bound)))))
+                 fine))))))
+
+;;; A constant can be in the graph more than once.
+(defn same-constant? [(w World) (a i64) (b i64)] (-> bool)
+  (let [x (story/elem-of w a) y (story/elem-of w b)]
+    (and (= (story/role-of w a) trace/CONST) (= (.op x) (.op y)) (= (.type x) (.type y)) (= (.payload x) (.payload y)))))
+
+(defn wanted? [(t (ptr Trace)) (f i64) (text String)] (-> bool) (contains? (.name (elem (field t functions) f)) text))
+
+(defn find! [(t (ptr Trace)) (pattern String) (text String) (in-loop bool) (code bool) (top i64) (o (mut Out))] (-> (Result i64 String))
+  (if code
+      (if in-loop (Err "--in-loop is of the graph: what loop an instruction is in is not known") (do (in-code! t pattern text top (mut o)) (Ok 0)))
+      (let [(mut r) (Reading :text pattern :at 0 :all (ArrayList::new [Pattern] (heap)) :wrong "") p (read! t (mut r))]
+        (blanks! (mut r))
+        (when (< (.at r) (len pattern)) (wrong! (mut r) "nothing is to come after it"))
+        (cond (!= (.wrong r) "") (Err (.wrong r))
+              (< (.kind (get (.all r) p)) CONSTANT) (Err "a pattern begins with an operation, or it is any node there is")
+              :else (do (in-graphs! t pattern (.all r) p text in-loop top (mut o)) (Ok 0))))))
+
+;; ------------------------------------------------------------------ in the graphs
+
+(defstruct Found [(function i64) (node i64) (text String) (depth i64) (line String) (through String)])
+(defstruct PerFunction [(function i64) (times i64)])
+
+(defn in-graphs! [(t (ptr Trace)) (pattern String) (all (ref (ArrayList Pattern))) (p i64) (text String) (in-loop bool) (top i64) (o (mut Out))] (-> void)
+  (let [(mut found) (ArrayList::new [Found] (heap)) (mut per) (ArrayList::new [PerFunction] (heap)) (mut looked) 0 (mut times) 0
+        (mut arena) (zeroed ScratchArena)]
+    (ScratchArena::init (mut arena) (malloc-allocator))
+    (for [f (range 0 (len (.functions t)))]
+      ; One put in place of all its calls has no code, and what is left of it is not run.
+      (when (and (.coded (elem (field t functions) f)) (wanted? t f text))
+        (set! looked (+ looked 1))
+        (ScratchArena::reset! (mut arena))
+        (let [was (room/use! (mut arena)) s (story/ending-of t f) w (story/last-world s) (mut nodes) (ArrayList::new [i64] (heap)) (mut mine) 0]
+          (for [n (range 1 (len (.state w)))]
+            (when (story/there? w n)
+              (let [(mut bound) (ArrayList::new [Bound] (heap))] (when (like? w all p n (mut bound)) (push! (mut nodes) n)))))
+          (when (> (len nodes) 0)
+            (let [bs (blocks/build-with w (facts/facts-at s (- (len (.steps s)) 1))) places (links/places-of t (elem (field t functions) f))]
+              (for [n nodes]
+                (let [b (if (< n (len (.of bs))) (get (.of bs) n) -1) depth (if (< b 0) 0 (.depth (at (.blocks bs) b)))]
+                  (when (or (not in-loop) (> depth 0))
+                    (set! mine (+ mine 1))
+                    (when (or (= top 0) (< (len found) top))
+                      (let [origin (.origin (story/elem-of w n)) k (if (and (> origin 0) (< origin (len places))) origin 0)
+                            words (story/described w n) line (links/spot-text t (.spot (get places k))) up (.parent (get places k))
+                            through (if (> up 0) (links/spot-text t (.spot (get places up))) "")]
+                        (room/use! (room/for-good))
+                        (push! (mut found) (Found :function f :node n :text (kept words) :depth depth :line (kept line) :through (kept through)))
+                        (room/use! (mut arena)))))))))
+          (room/use! was)
+          (when (> mine 0) (set! times (+ times mine)) (push! (mut per) (PerFunction :function f :times mine))))))
+    (ScratchArena::close! (mut arena))
+    (out/say! (mut o) "pattern" pattern)
+    (out/count! (mut o) "functions looked at" looked)
+    (out/count! (mut o) "functions with it" (len per))
+    (out/count! (mut o) "times in all" times)
+    (per-function! t (mut per) top (mut o))
+    (out/table! (mut o) "found" ["function" "node" "loops around it" "line" "inlined at" "text"])
+    (for [x found]
+      (out/cell! (mut o) (.name (elem (field t functions) (.function x))))
+      (out/num! (mut o) (.node x)) (out/num! (mut o) (.depth x))
+      (out/cell! (mut o) (.line x)) (out/cell! (mut o) (.through x)) (out/cell! (mut o) (.text x)))
+    (out/end-table! (mut o))))
+
+(defn kept [(s String)] (-> String) (str/format (heap) "{}" s))
+
+;;; The functions with the most of it first.
+(defn per-function! [(t (ptr Trace)) (per (mut (ArrayList PerFunction))) (top i64) (o (mut Out))] (-> void)
+  (slices/sort (slice per) (fnptr-of by-times))
+  (out/table! (mut o) "functions" ["function" "times"])
+  (for [i (range 0 (if (or (= top 0) (< (len per) top)) (len per) top))]
+    (out/cell! (mut o) (.name (elem (field t functions) (.function (get per i)))))
+    (out/num! (mut o) (.times (get per i))))
+  (out/end-table! (mut o)))
+(defn by-times [(a (ref PerFunction)) (b (ref PerFunction))] (-> i64) (- (.times b) (.times a)))
+
+;; ------------------------------------------------------------------ in the code
+
+;;; Whether `word` is in `text` by itself: `add` is not in `adds`.
+(defn has-word? [(text String) (word String)] (-> bool)
+  (let [(mut from) 0 (mut found) false]
+    (while (and (not found) (<= from (- (len text) (len word))))
+      (match (find (sub text from (len text)) word)
+        (None [] (set! from (len text)))
+        (Some [i]
+          (let [a (+ from i) b (+ a (len word))]
+            (if (and (or (= a 0) (not (letter? (byte-at text (- a 1))))) (or (= b (len text)) (not (letter? (byte-at text b))))) (set! found true)
+                (set! from (+ a 1)))))))
+    found))
+
+(defn in-code! [(t (ptr Trace)) (word String) (text String) (top i64) (o (mut Out))] (-> void)
+  (let [(mut per) (ArrayList::new [PerFunction] (heap)) (mut looked) 0 (mut times) 0 (mut found) (ArrayList::new [Found] (heap))]
+    (for [l (range 0 (len (.lines t)))]
+      (let [line (elem (field t lines) l)]
+        (when (= (.kind line) (Assembly))
+          (let [f (json/number (.text line) "function")]
+            (when (wanted? t f text)
+              (set! looked (+ looked 1))
+              ; Most have it nowhere, which is seen without taking the line apart.
+              (when (contains? (.text line) word)
+                (let [ats (trace/numbers (.text line) "at") texts (trace/words (.text line) "text") (mut mine) 0]
+                  (for [i (range 0 (len ats))]
+                    (when (has-word? (get texts i) word)
+                      (set! mine (+ mine 1))
+                      (when (or (= top 0) (< (len found) top))
+                        (push! (mut found) (Found :function f :node (get ats i) :text (get texts i) :depth 0 :line "" :through "")))))
+                  (when (> mine 0) (set! times (+ times mine)) (push! (mut per) (PerFunction :function f :times mine))))))))))
+    (out/say! (mut o) "word" word)
+    (out/count! (mut o) "functions looked at" looked)
+    (out/count! (mut o) "functions with it" (len per))
+    (out/count! (mut o) "times in all" times)
+    (per-function! t (mut per) top (mut o))
+    (out/table! (mut o) "found" ["function" "at" "instruction"])
+    (for [x found]
+      (out/cell! (mut o) (.name (elem (field t functions) (.function x)))) (out/num! (mut o) (.node x)) (out/cell! (mut o) (.text x)))
+    (out/end-table! (mut o))))

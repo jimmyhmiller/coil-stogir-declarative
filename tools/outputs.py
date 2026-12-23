@@ -197,7 +197,7 @@ def text_targets(exe):
                isolated=name == "native")
         run("clang", *flags, TESTS / "output-access.c", "access.o", "-o", "access-caller")
         run("./access-caller")
-        for level in LEVELS:
+        for level in (*LEVELS, "s", "z"):
             invoke("--backend", requested, "--target", HOST, f"-O{level}", "-o", "packed.o",
                    TESTS / "cir-text/packed.cir", isolated=name == "native")
             run("clang", *flags, TESTS / "output-packed.c", "packed.o", "-o", "packed-caller")

@@ -1,0 +1,139 @@
+;;; Lines of JSON read a value at a time, straight from their bytes: a trace is mostly
+;;; numbers, and most of it is passed over.
+(module explorer.trace.json)
+(import "explorer.trace.room" :use [heap])
+(import "coil.result" :use [some?])
+(import "coil.slice" :use [subslice])
+(import "coil.string" :use [StringBuilder])
+
+;;; Where the reading is: `at` is the next byte of `text`.
+(defstruct In [(text String) (at i64)])
+
+(defn peek [(in (mut In))] (-> u8)
+  (if (< (.at in) (len (.text in))) (byte-at (.text in) (.at in)) (: 0 u8)))
+
+(defn bad [(in (mut In)) (wanted String)] (-> never)
+  (let [from (.at in)
+        end (if (> (+ from 40) (len (.text in))) (len (.text in)) (+ from 40))]
+    (panic "the trace is not as it should be at byte {} of a line: expected {}, found {}" from wanted
+           (cast String (sub-bytes (.text in) from end)))))
+
+(defn sub-bytes [(s String) (from i64) (end i64)] (-> (slice u8))
+  (let [b (cast (slice u8) s)] (subslice b from end)))
+
+(defn accept! [(in (mut In)) (c u8)] (-> bool)
+  (if (= (peek (mut in)) c) (do (set! (.at in) (+ (.at in) 1)) true) false))
+
+(defn expect! [(in (mut In)) (c u8) (what String)] (-> void)
+  (unless (accept! (mut in) c) (bad (mut in) what)))
+
+(defn int! [(in (mut In))] (-> i64)
+  (let [minus (accept! (mut in) #\-)
+        start (.at in)
+        (mut n) 0]
+    (while (and (>= (peek (mut in)) #\0) (<= (peek (mut in)) #\9))
+      ; -2^63 has no opposite: count down instead of up.
+      (set! n (- (* n 10) (- (cast i64 (peek (mut in))) 48)))
+      (set! (.at in) (+ (.at in) 1)))
+    (when (= start (.at in)) (bad (mut in) "a number"))
+    (if minus n (- n))))
+
+;;; Past a string, to after its closing quote. Whether it has an escape in it.
+(defn past-string! [(in (mut In))] (-> bool)
+  (expect! (mut in) #\" "a string")
+  (let [(mut escaped) false]
+    (while (!= (peek (mut in)) #\")
+      (when (>= (.at in) (len (.text in))) (bad (mut in) "the end of a string"))
+      (when (= (peek (mut in)) #\\) (set! escaped true) (set! (.at in) (+ (.at in) 1)))
+      (set! (.at in) (+ (.at in) 1)))
+    (set! (.at in) (+ (.at in) 1))
+    escaped))
+
+;;; A string: a piece of the line, or with escapes a copy that is never given back.
+(defn string! [(in (mut In))] (-> String)
+  (let [start (+ (.at in) 1)
+        escaped (past-string! (mut in))
+        raw (cast String (sub-bytes (.text in) start (- (.at in) 1)))]
+    (if (not escaped) raw (unescaped raw))))
+
+(defn hex-digit [(c u8)] (-> i64)
+  (cond (<= c #\9) (- (cast i64 c) 48) (>= c #\a) (- (cast i64 c) 87) :else (- (cast i64 c) 55)))
+
+(defn unescaped [(raw String)] (-> String)
+  (let [(mut out) (StringBuilder::new (heap))
+        (mut i) 0]
+    (while (< i (len raw))
+      (let [c (byte-at raw i)]
+        (if (!= c #\\) (push! (mut out) c)
+            (do (set! i (+ i 1))
+                (let [e (byte-at raw i)]
+                  (cond (= e #\n) (push! (mut out) #\newline)
+                        (= e #\t) (push! (mut out) (: 9 u8))
+                        (= e #\r) (push! (mut out) (: 13 u8))
+                        (= e #\u)
+                          (let [(mut v) 0]
+                            (for [k (range 1 5)] (set! v (+ (* v 16) (hex-digit (byte-at raw (+ i k))))))
+                            (set! i (+ i 4))
+                            (when (> v 127) (panic "a trace says \\u only of what is less than a space"))
+                            (push! (mut out) (cast u8 v)))
+                        :else (push! (mut out) e))))))
+      (set! i (+ i 1)))
+    (finish! (mut out))))
+
+;;; Past a value of any kind.
+(defn skip! [(in (mut In))] (-> void)
+  (let [c (peek (mut in))]
+    (cond
+      (= c #\") (do (past-string! (mut in)) (do))
+      (or (= c #\{) (= c #\[))
+        (let [(mut depth) 0
+              (mut going) true]
+          (while going
+            (let [d (peek (mut in))]
+              (cond (= d #\") (do (past-string! (mut in)) (do))
+                    (= d (: 0 u8)) (bad (mut in) "the end of a list")
+                    :else
+                      (do (when (or (= d #\{) (= d #\[)) (set! depth (+ depth 1)))
+                          (when (or (= d #\}) (= d #\])) (set! depth (- depth 1)))
+                          (set! (.at in) (+ (.at in) 1))
+                          (when (= depth 0) (set! going false)))))))
+      :else
+        (while (and (!= (peek (mut in)) #\,) (!= (peek (mut in)) #\}) (!= (peek (mut in)) #\]) (!= (peek (mut in)) (: 0 u8)))
+          (set! (.at in) (+ (.at in) 1))))))
+
+;;; A value of any kind as it is written.
+(defn raw! [(in (mut In))] (-> String)
+  (let [start (.at in)]
+    (skip! (mut in))
+    (cast String (sub-bytes (.text in) start (.at in)))))
+
+;;; After `[` or an element: whether there is another. Takes the `[` with `list!`.
+(defn list! [(in (mut In))] (-> void) (expect! (mut in) #\[ "a list"))
+(defn more! [(in (mut In))] (-> bool)
+  (if (accept! (mut in) #\]) false
+      (do (accept! (mut in) #\,) true)))
+
+;; ------------------------------------------------------------------ a line, by key
+
+;;; The value of `key` in the object that is all of `line`, if it has one.
+(defn find-key [(line String) (key String)] (-> (Option In))
+  (let [(mut in) (In :text line :at 0)]
+    (block :found
+      (expect! (mut in) #\{ "an object")
+      (while (not (accept! (mut in) #\}))
+        (accept! (mut in) #\,)
+        (let [name (string! (mut in))]
+          (expect! (mut in) #\: "a colon")
+          (when (= name key) (return-from :found (Some in)))
+          (skip! (mut in))))
+      (None))))
+
+(defn at-key [(line String) (key String)] (-> In)
+  (match (find-key line key)
+    (Some [in] in)
+    (None [] (panic "a line of the trace has no {}: {}" key (if (> (len line) 200) (cast String (sub-bytes line 0 200)) line)))))
+
+(defn text [(line String) (key String)] (-> String) (let [(mut in) (at-key line key)] (string! (mut in))))
+(defn number [(line String) (key String)] (-> i64) (let [(mut in) (at-key line key)] (int! (mut in))))
+(defn flag [(line String) (key String)] (-> bool) (let [(mut in) (at-key line key)] (= (raw! (mut in)) "true")))
+(defn has? [(line String) (key String)] (-> bool) (some? (find-key line key)))

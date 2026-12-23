@@ -42,6 +42,53 @@ with index `-1`. It applies when the backend optimizes that function.
 Code already inlined into a different function follows its caller's
 settings. Check that the selected body changed before timing a variant.
 
+## Finding what is decided badly
+
+`flip.py search` makes each of those 64 choices the other way in each benchmark
+of llvm-test-suite, times whatever gives other code, and names the functions
+that a real gain comes from. A choice that is right in most programs and wrong
+in a few is a rule with something missing: the search says where to look, not
+what to write.
+
+```sh
+python3 -B tools/flip.py search STOGIR_CC --suite SUITE/src --programs Puzzle
+python3 -B tools/flip.py compare OLD_CC NEW_CC --suite SUITE/src
+```
+
+Where code lies can be worth more than what it does: a first look at nine gains
+found three that were only that. So a gain is timed again with the code in
+eight places, beside a second build of the unchanged code, and shown only if it
+is over 1% and over twice what that second build differs by. The machine need
+not be idle, but builds and runs should not outnumber its fast cores (`--jobs`).
+
+Both also take six applications: SQLite, Lua, QuickJS, zlib, bzip2 and CoreMark
+(`--programs app/` for only them). They need `--applications`, a directory of
+their sources, and `--drivers`, `benchmarks/programs` of stogir-c. Do not leave
+them out: a rule that no suite program was slowed by made CoreMark run 6% more
+instructions.
+
+`compare` checks that every program two compilers build differently still says
+the same, then times it the same way over four places. It exits with 1 if one
+does not. A quarter of the programs, by a hash of the name, are marked `held`:
+do not tune for them. They say whether a rule helps programs it was not made for.
+Cycles come from macOS's own count per process, so timing works only there.
+
+## Measuring the size of code
+
+`size.py` compiles whole programs and compares the bytes of their code, for
+compilers given as `NAME=PATH,FLAG,FLAG`. The first is what the others are
+compared with. `@KEY=VALUE` among the flags sets `DECLARATIVE_KEY`:
+
+```sh
+python3 tools/size.py compare clang=clang,-Os small=stogir-cc,-Os \
+    smallest=stogir-cc,-Oz --applications DIR --drivers ../stogir-c/benchmarks/programs
+```
+
+`functions` lists the functions that grew most, `choices` turns each of the 64
+choices off and measures what that does to size, and `run` checks that every
+build of the programs says the same and counts its instructions and cycles.
+Tables of jumps are in the code on AArch64 here, and beside it in Clang's.
+
 ## Timing the optimizer
 
 Run the same compile a second time with `DECLARATIVE_TIMES=1`. For example,

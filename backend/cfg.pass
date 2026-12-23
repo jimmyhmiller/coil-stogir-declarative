@@ -48,6 +48,11 @@ column loop-first: Block -> Int       # the loops in it, itself included, are nu
 column loop-count: Block -> Int       # this many on
 column loop-next: Block -> Int        # while they are numbered: the next of them
 state loop-total: Int
+column recursion-seen: Block -> Int    # == `recursion-walk`: come to in the walk in hand
+state recursion-walk: Int
+state done-param: Int
+state done-at: Block                   # the block that tells whether a function that calls itself is done,
+state done-way: Block                  # and where it goes then
 column usual: Block -> Block          # the way it more often goes on, as it was laid (`likely`)
 column laid: Block -> Bool            # given its place in the code
 column cold: Block -> Bool            # seldom reached
@@ -69,7 +74,8 @@ setting contract: Bool
 #   12 loads and stores in pairs   13 simplify conditional choices and unobserved high bits
 #   14 late frame opening and incoming stack reads   15 switches by table
 #   16 the last case of a switch that names every value is its default
-#   17 copies of records that need not be made   18 address counters and grouped integer recurrences
+#   17 copies of records that need not be made   18 address counters and grouped integer recurrences,
+#      and a loop's first round written out before it for a block parameter a round behind
 #   19 what only goes round computed before a loop's last test
 #   20 loads made of what was written the round before
 #   21 sums made by the branches that test them for overflow
@@ -108,6 +114,11 @@ setting off: Int
 # selects the target's default. Neither setting changes legality.
 setting branch-miss-penalty: Int
 setting select-budget: Int
+# What the code is for: 0 to be fast, 1 to be small where that makes it little slower, 2 to be
+# as small as it can be. Neither changes what the code does.
+setting for-size: Int
+fn small?() -> Bool = for-size > 0
+fn smallest?() -> Bool = for-size > 1
 # The program is to be looked at as it runs: frame objects stay in memory,
 # where what looks can find them.
 setting debugging: Bool
@@ -151,6 +162,15 @@ fn chain?(n: Node) -> Bool =
   n is CALL or n is LOAD or n is STORE or n is OBSERVE or n is AGAIN or n is HELD or n is XDIV or n is XCVTSS32 or
   n is PREFETCH or clobbers-memory?(n)
 
+fn word-extended?(n: Node) -> Bool = (n is SEXT or n is ZEXT) and n.in(0).bits <= 32
+
+# Whether `x` is to be in a register for `u`, at `k`: not what an address or a sum extends itself, which
+# it does to one of the two.
+fn wanted-whole?(u: Node, k: Int) -> Bool =
+  (u is ADD and k == 0 and word-extended?(u.in(0)) and word-extended?(u.in(1))) or (u is SUB and k == 0) or
+  u is BLOCK-PARAM or u is CALL or u is TAILCALL or u is RETURN or u is COND or u is SDIV or u is AND or u is OR or u is XOR or
+  (u is STORE and k == 2)
+
 fn control?(n: Node) -> Bool = head?(n) or end?(n) or chain?(n) or n is ENDED
 
 # The control node that follows `c` inside its block, if any.
@@ -160,6 +180,7 @@ state births: [Node]
 
 fn blocks() {
   for n in Node {
+    n.block-of = none
     if head?(n) {
       let b = Block.new()
       b.head = n
@@ -182,12 +203,14 @@ fn blocks() {
     if h is REGION or h is LOOP {
       var at = 0
       for c in inputs(h) {
+        if c.block-of == none { panic("blocks: a join is reached from control that is in no block") }
         c.block-of.way-at = at
         at = at + 1
         b.preds.push(c.block-of)
         c.block-of.succs.push(b)
       }
     } else if h is TRUE or h is FALSE or h is CASE or h is DEFAULT {
+      if h.in(0).block-of == none { panic("blocks: a branch leaves control that is in no block") }
       b.preds.push(h.in(0).block-of)
       h.in(0).block-of.succs.push(b)
     }
@@ -289,7 +312,10 @@ fn dominators() {
   for i in 1..order.len {
     let b = order[i]
     var best: Block = none
-    for p in b.preds { if p.rpo < b.rpo { best = join(best, p) } }
+    for p in b.preds {
+      if not p.seen { panic("dominators: a reached block is entered from one that is never reached") }
+      if p.rpo < b.rpo { best = join(best, p) }
+    }
     dominated(b, best)
   }
   number-dominated()
@@ -472,6 +498,19 @@ fn rejoins?(x: Block, j: Block, deep: Int) -> Bool {
   deep > 0 and x.last is IF and (any s in x.succs: rejoins?(s, j, deep - 1))
 }
 
+# Of the ways on from `b`, the one for two values that are not equal, if that is what it asks; or none.
+fn unequal-way(b: Block) -> Block {
+  if not (b.last is IF) or b.succs.len != 2 { return none }
+  let c = b.last.in(1)
+  if c is EQ or c is NE { if (b.succs[0].head is TRUE) == (c is NE) then b.succs[0] else b.succs[1] } else { none }
+}
+
+# Whether `x`, which may go on to `j`, more often goes elsewhere: then it is not on the way there.
+fn turns-off?(x: Block, j: Block) -> Bool {
+  let on = unequal-way(x)
+  on != none and not on.cold and not rejoins?(on, j, 0)
+}
+
 # Where block `b` parts in two, one of them, `y`, nothing but a way to where
 # they meet again: the other, if it is a short way there. Laid after `b` and
 # before where they meet, it is gone through without a jump, and passed over
@@ -483,13 +522,81 @@ fn detour(b: Block) -> Block {
     let y = b.succs[1 - k]
     if y.preds.len == 1 and y.succs.len == 1 and follower(y.head) == none {
       let j = y.succs[0]
-      if j.rpo > b.rpo and j.loop-depth == b.loop-depth and follower(x.head) != none and rejoins?(x, j, 1) {
+      if j.rpo > b.rpo and j.loop-depth == b.loop-depth and follower(x.head) != none and rejoins?(x, j, 1) and not turns-off?(x, j) {
         if j.aside == none { j.aside = y }
         return x
       }
     }
   }
   none
+}
+
+# Whether control node `n` is a call of the function itself.
+fn recurs?(n: Node) -> Bool = n is CALL and self-symbol != 0 and n.in(1) is SYMBOL and int(n.in(1).payload) + 1 == self-symbol
+
+# Whether `n`, a call of the function itself, may be done at once by the test of parameter
+# `done-param` (-1 if it is not of one): not if that is passed on as it is, which was told apart already.
+fn may-be-done?(n: Node) -> Bool {
+  if done-param < 0 or done-param + 2 >= n.arity { return true }
+  var given = n.in(done-param + 2)
+  while given is TRUNC or given is ZEXT or given is SEXT or given is BITCAST { given = given.in(0) }
+  not (given is PARAM or given is BLOCK-PARAM)
+}
+
+# How many calls of itself that may be done at once the function comes to from block `b` on, all ways
+# on taken together, where one in a loop is several.
+fn recursions(b: Block) -> Int {
+  if b.recursion-seen == recursion-walk { return 0 }
+  b.recursion-seen = recursion-walk
+  var count = 0
+  var n = follower(b.head)
+  while n != none {
+    if recurs?(n) and may-be-done?(n) { count = count + (if b.loop-depth > 0 then 2 else 1) }
+    n = follower(n)
+  }
+  for s in b.succs { count = count + recursions(s) }
+  count
+}
+
+# Whether the function is called again in block `b`, with nothing asked before.
+fn again-at-once?(b: Block) -> Bool {
+  var c = follower(b.head)
+  while c != none {
+    if recurs?(c) { return true }
+    if c == b.last { return false }
+    c = follower(c)
+  }
+  false
+}
+
+# Whether `b` is where a function that calls itself finds out that it is done.
+fn tells-done?(b: Block) -> Bool = b == done-at
+
+# A function that calls itself more than once unless it is done is done at once more often than not:
+# each call that is not leads to two more, and all but the first come of one. The test it is that
+# tells is the first with a way on that calls it no more.
+fn find-done() {
+  done-at = none
+  done-way = none
+  if self-symbol == 0 or not (any n in Node: recurs?(n) and not n.dead) { return }
+  var b = root
+  while b != none and b.loop-depth == 0 {
+    if b.succs.len == 1 { b = b.succs[0] }
+    else if b.succs.len != 2 or not (b.last is IF) { return }
+    else {
+      var asked = b.last.in(1)
+      while asked.arity > 0 and not (asked is LOAD or asked is CALL or asked is BLOCK-PARAM) { asked = asked.in(0) }
+      done-param = if asked is PARAM then int(asked.payload) else -1
+      recursion-walk = recursion-walk + 1
+      let x = recursions(b.succs[0])
+      recursion-walk = recursion-walk + 1
+      let y = recursions(b.succs[1])
+      if (x == 0) == (y == 0) or max(x, y) < 2 { return }
+      done-at = b
+      done-way = b.succs[if x == 0 then 0 else 1]
+      return
+    }
+  }
 }
 
 # The way a block more often goes on, guessed from its shape: not the way
@@ -506,6 +613,7 @@ fn likely(b: Block) -> Block {
     if x.cold != y.cold { return if x.cold then y else x }
     if stop?(x.last) and not stop?(y.last) { return y }
     if stop?(y.last) and not stop?(x.last) { return x }
+    if b == done-at { return done-way }
     # A compare-exchange usually succeeds on the first try. Keep the
     # success path contiguous, even when it exits a retry loop.
     let test = b.last.in(1)
@@ -544,6 +652,12 @@ fn likely(b: Block) -> Block {
         }
       }
     }
+    # In a loop, the way on which the function is called again is gone every time but the first that it is
+    # called at all, however short the other is.
+    if b.loop-depth > 0 and self-symbol != 0 and on?(62) {
+      let x-again = again-at-once?(x)
+      if x-again != again-at-once?(y) { return if x-again then x else y }
+    }
     let through = if on?(25) then detour(b) else none
     if through != none { return through }
     # A short path to a join can bypass a slow call or a retry loop.
@@ -565,12 +679,8 @@ fn likely(b: Block) -> Block {
         }
       }
     }
-    let c = b.last.in(1)
-    if c is EQ or c is NE {
-      let yes = if x.head is TRUE then x else y
-      let no = if x.head is TRUE then y else x
-      return if c is EQ then no else yes
-    }
+    let apart = unequal-way(b)
+    if apart != none { return apart }
   }
   b.succs[b.succs.len - 1]
 }
@@ -604,6 +714,7 @@ fn lay(cold: Bool) {
 # block is always after every block that dominates it, as no cold block
 # dominates one that is not.
 fn layout() {
+  if on?(62) { find-done() }
   lay(false)
   if laying.len < order.len { lay(true) }
   order.clear()
