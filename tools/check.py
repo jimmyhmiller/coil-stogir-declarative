@@ -56,6 +56,8 @@ COIL and run:
     and adding them must leave the machine code unchanged;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
+  - endings: what small code may not share: instructions with a branch that goes
+    elsewhere, and calls whose exceptions are handled otherwise;
   - scale: quadruple the number of incoming branches or copies of one local
     and check how many more instructions compilation takes;
   - far: a function longer than its branches reach, from both compiles, and a
@@ -106,7 +108,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings"]
 
 
 def fail(message: str) -> None:
