@@ -1,0 +1,325 @@
+;;; The tiers (jit/tier.coil) with several threads of the program and of their own, and forks.
+;;;
+;;;     tiers-crew [MODE A B C]; without a mode all of them.
+(module tests.tiers-crew)
+(import "coil.alloc" :use [malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
+(import "coil.var" :use [var-static])
+(import "coil.cc" :as cc)
+(import "coil.thread" :use [Thread])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.jit.tier" :as tier)
+
+(extern t-yield :as "sched_yield" :cc (cc/NativeCc::C) [] (-> i32))
+(extern t-sleep :as "usleep" :cc (cc/NativeCc::C) [u32] (-> i32))
+(extern c-fork :as "fork" :cc (cc/NativeCc::C) [] (-> i32))
+(extern c-alarm :as "alarm" :cc (cc/NativeCc::C) [u32] (-> u32))
+(extern c-exit :as "_exit" :cc (cc/NativeCc::C) [i32] (-> void))
+(extern c-waitpid :as "waitpid" :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+
+;;; ---- what is compiled: f(x) = x + the value its word has now. First code reads the word. Better code has
+;;; the value as a number, read by `build` where the program asks, and assumes that the word stays.
+(const WORDS 8)
+(def words (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(def the-tiers (var-static (ptr tier/Tiers) (p/cast (ptr tier/Tiers) 0)))
+(def slow (var-static i64 0))          ; microseconds a compile takes besides
+(def refuse (var-static i64 0))        ; 1: some are refused by `build`, some by `compile`; 2: all better by build; 3: by compile; 4, 5: first at other places
+(def names (var-static i64 0))         ; whether `compile` names something with its maker
+(defn word-of [(data u64)] (-> i64) (cast i64 (& data 7)))
+(defn at-word [(w i64)] (-> (ptr i64)) (p/index (get words) w))
+(defn refuses? [(data u64) (place i64) (level i64) (by i64)] (-> bool)
+  (let [k (get refuse) n (cast i64 (& (>> data 8) 15)) first (= level tier/FIRST)]
+    (cond (= place tier/START) (cond first false (= k 1) (= n by) (= k 2) (= by 0) (= k 3) (= by 1) :else false)
+          first (cond (= k 1) (= n (+ 2 by)) (= k 4) (= by 0) (= k 5) (= by 1) :else false)
+          :else (and (= k 1) (= n by)))))
+(defn build :cc (cc/NativeCc::C) [(_ u64) (f (ptr tier/Function)) (place i64) (level i64) (m (ptr code/Maker)) (v (ptr tier/Version))] (-> bool)
+  (set! (.data v) (p/cast u64 (atomic/read (at-word (word-of (.data f))))))
+  (not (refuses? (.data f) place level 0)))
+(defn compile :cc (cc/NativeCc::C) [(_ u64) (me (ptr tier/Function)) (place i64) (level i64) (m (ptr code/Maker)) (v (ptr tier/Version))] (-> bool)
+  (when (and (> (get slow) 0) (= level tier/BETTER)) (do (t-sleep (cast u32 (get slow))) (do)))
+  (when (= (get names) 1) (do (tier/name-for! (get the-tiers) m "named-late" 4096) (do)))
+  (if (refuses? (.data me) place level 1)
+      false
+      (let [(mut func) (cir/Func::new) f (p/cast (ptr cir/Func) (mut func))]
+        (code/mapping! m f level)
+        (cir/reset! f "function")
+        (cir/set-block! f (cir/new-block! f))
+        (let [x (cir/arg! f cop/T-I64 false)
+              w (if (= level tier/BETTER) (cir/iconst! f (p/cast i64 (.data v))) (cir/load-mem! f cop/T-I64 (cir/iconst! f (p/cast i64 (at-word (word-of (.data me))))) 0 8 false))]
+          (cir/ret1! f (cir/op2! f cop/OP-ADD cop/T-I64 x w 0 0)))
+        (cir/finish! f)
+        (when (= level tier/BETTER) (tier/assume! v (cast u64 (word-of (.data me)))))
+        (set! (.made v) (code/make! m f level))
+        (cir/func-free! f)
+        true)))
+(defn go [(at u64) (x i64)] (-> i64) (let [f (p/cast (fnptr (cc/NativeCc::C) [i64] i64) (p/cast (ptr u8) at))] (f x)))
+(defn start! [(threaded bool) (crew i64)] (-> (ptr tier/Tiers))
+  (when (= (p/cast i64 (get words)) 0) (set words (p/cast (ptr i64) (box! (malloc-allocator) (array i64 8) (zeroed (array i64 8))))))
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 threaded)]
+    (set! (.build t) (fnptr-of build))
+    (set! (.crew t) crew)
+    (set the-tiers t)
+    t))
+
+;;; ---- mix: threads that use, share, drop and break at random. All run code as readers; what a word is
+;;; changes, and given-up code is let go, only while nobody else is in any code.
+(def gate (var-static (ptr i64) (p/cast (ptr i64) 0)))     ; how many read, or -1
+(defn read-lock! [] (-> void)
+  (loop (let [n (atomic/read (get gate))] (if (and (>= n 0) (= (atomic/cas (get gate) n (+ n 1)) n)) (break) (do (t-yield) 0))))
+  (do))
+(defn read-unlock! [] (-> void) (atomic/sub (get gate) 1) (do))
+(defn write-lock! [] (-> void) (loop (if (= (atomic/cas (get gate) 0 -1) 0) (break) (do (t-yield) 0))) (do))
+(defn write-unlock! [] (-> void) (atomic/store (get gate) 0) (do))
+(def shared (var-static (ptr (ptr tier/Function)) (p/cast (ptr (ptr tier/Function)) 0)))
+(const SHARED 6)
+(def wrong (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(def rounds (var-static i64 0))
+(def with-waits (var-static i64 1))
+(defn below! [(s (ptr u64)) (n i64)] (-> i64)
+  (store! s (^ (load s) (<< (load s) 13)))
+  (store! s (^ (load s) (>> (load s) 7)))
+  (store! s (^ (load s) (<< (load s) 17)))
+  (cast i64 (% (>> (load s) 11) (cast u64 n))))
+(defn right! [(f (ptr tier/Function)) (at u64) (from String)] (-> void)
+  (let [x 1000 want (+ x (load (at-word (word-of (.data f))))) got (go at x)]
+    (when (!= got want)
+      (do (println "WRONG {}: {} and not {}" from got want) (atomic/add (get wrong) 1) (do)))))
+(defn mixer :cc (cc/NativeCc::C) [(seed (ptr i8))] (-> (ptr i8))
+  (let [t (get the-tiers) (mut state) (| (p/imul (p/cast u64 seed) 0x9E3779B97F4A7C15) 1) s (p/cast (ptr u64) (mut state))
+        (mut own) (tier/function! t (cast u64 (below! s 4096)))]
+    (for [_ (range 0 (get rounds))]
+      (let [what (below! s 40)]
+        (cond
+          (= what 0)
+            (do (write-lock!)
+                (let [w (below! s WORDS)] (store! (at-word w) (+ (load (at-word w)) 1)) (tier/broken! t (cast u64 w)))
+                (write-unlock!))
+          (= what 1) (do (write-lock!) (tier/release! t) (write-unlock!))
+          (= what 2) (do (read-lock!) (tier/free-function! t own) (set! own (tier/function! t (cast u64 (below! s 4096)))) (read-unlock!))
+          (= what 3) (when (= (get with-waits) 1) (do (read-lock!) (tier/settle! t) (read-unlock!)))
+          (< what 7) (tier/look! t)
+          :else
+            (let [f (if (< (below! s 3) 1) own (load (p/index (get shared) (below! s SHARED))))]
+              (read-lock!)
+              (cond
+                (< what 14)
+                  (let [v (tier/first-soon! t f (below! s 3))] (when (not (tier/none? v)) (right! f (.at (.made v)) "first-soon!")))
+                (< what 20) (right! f (tier/ready! t f) "ready!")
+                :else
+                  (let [at (tier/used! t f (if (< (below! s 2) 1) tier/START (below! s 3)))]
+                    (if (= at 0) (right! f (tier/ready! t f) "ready! after used!") (right! f at "used!"))))
+              (read-unlock!)))))
+    (read-lock!)
+    (tier/free-function! t own)
+    (read-unlock!)
+    seed))
+(defn mix [(seed i64) (many i64) (crew i64) (threaded bool)] (-> i64)
+  (let [a (malloc-allocator) t (start! threaded crew) (mut all) (ArrayList::new [(ptr Thread)] a)]
+    (set! (.attempts t) 1000)
+    (set refuse 1)
+    (set gate (box! a i64 0))
+    (set wrong (box! a i64 0))
+    (set shared (p/cast (ptr (ptr tier/Function)) (box! a (array u64 8) (zeroed (array u64 8)))))
+    (for [k (range 0 SHARED)] (store! (p/index (get shared) k) (tier/function! t (cast u64 (+ k (* 256 (+ k 1)))))))
+    (for [k (range 0 many)]
+      (let [h (box! a Thread (zeroed Thread))]
+        (when (!= (Thread::spawn h (fnptr-of mixer) (p/cast (ptr i8) (+ (* seed 100) (+ k 1)))) (: 0 i32)) (panic "no thread of the program's"))
+        (push! (mut all) h)))
+    (when (= many 0) (do (mixer (p/cast (ptr i8) (+ (* seed 100) 1))) (do)))
+    (for [h all] (do (Thread::join h) (do)))
+    (tier/settle! t)
+    (println "mix {}: {} threads, crew {}{}: {} made, {} given up, {} entered, {} tiers' threads, {} wrong" seed many crew (if threaded "" " not threaded")
+             (.made t) (.abandoned t) (.entered t) (len (.threads t)) (load (get wrong)))
+    (for [k (range 0 SHARED)] (tier/free-function! t (load (p/index (get shared) k))))
+    (tier/free-tiers! t)
+    (if (= (load (get wrong)) 0) 0 1)))
+
+;;; ---- forks. The child has five seconds, after which it is stopped by its alarm.
+(defn ended [(child i32) (which String) (k i64)] (-> i64)
+  (let [(mut status) (: 0 i32)]
+    (c-waitpid child (mut status) 0)
+    (if (= (load status) 0) 0 (do (println "{} {}: the child's status is {}{}" which k (load status) (if (= (& (load status) 127) 14) ", it did not end" "")) 1))))
+(defn forks [(n i64) (crew i64) (nothing bool)] (-> i64)
+  (let [(mut bad) 0]
+    (for [k (range 0 n)]
+      (let [t (start! true crew) (mut all) (ArrayList::new [(ptr tier/Function)] (malloc-allocator))]
+        (set slow (if (< (% k 3) 2) 0 300))
+        (for [j (range 0 12)] (push! (mut all) (tier/function! t (cast u64 j))))
+        (when (not nothing)
+          (for [f all] (do (tier/ready! t f) (tier/used! t f tier/START) (do))))
+        (when (not nothing) (do (t-sleep (cast u32 (% (* k 137) 3000))) (do)))
+        (tier/before-fork! t)
+        (let [child (c-fork)]
+          (when (= child (: 0 i32))
+            (do (c-alarm 5)
+                (tier/after-fork-in-child! t)
+                (when (not nothing)
+                  (do
+                    (for [f all] (do (tier/used! t f tier/START) (do)))
+                    (tier/settle! t)
+                    (for [f all] (let [at (tier/used! t f tier/START)] (when (!= (go (if (= at 0) (tier/ready! t f) at) 5) 5) (c-exit 3))))))
+                (for [f all] (tier/free-function! t f))
+                (tier/free-tiers! t)
+                (c-exit 0)))
+          (tier/after-fork! t)
+          (set! bad (+ bad (ended child "fork" k))))
+        (tier/settle! t)
+        (for [f all] (tier/free-function! t f))
+        (tier/free-tiers! t)))
+    (println "forks{}, crew {}: of {} children {} did not end well" (if nothing " with nothing asked for" "") crew n bad)
+    (if (= bad 0) 0 1)))
+
+;;; Another thread of the program lets functions go while this one forks.
+(def stop (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(defn dropper :cc (cc/NativeCc::C) [(x (ptr i8))] (-> (ptr i8))
+  (let [t (get the-tiers)]
+    (while (= (atomic/read (get stop)) 0)
+      (let [f (tier/function! t 1)] (tier/ready! t f) (tier/used! t f tier/START) (t-sleep 50) (tier/free-function! t f)))
+    x))
+(defn fork-drop [(n i64) (dropping bool)] (-> i64)
+  (set slow 300)
+  (set stop (box! (malloc-allocator) i64 0))
+  (let [t (start! true 1) h (box! (malloc-allocator) Thread (zeroed Thread)) (mut bad) 0]
+    (when dropping (do (Thread::spawn h (fnptr-of dropper) (p/cast (ptr i8) 0)) (do)))
+    (for [k (range 0 n)]
+      (let [f (tier/function! t 2)]
+        (tier/ready! t f)
+        (t-sleep (cast u32 (% (* k 37) 700)))
+        (tier/before-fork! t)
+        (let [paused (.paused t) child (c-fork)]
+          (when (= child (: 0 i32))
+            (do (c-alarm 5) (tier/after-fork-in-child! t) (tier/used! t f tier/START) (tier/settle! t) (c-exit 0)))
+          (tier/after-fork! t)
+          (let [b (ended child (if (= paused 0) "fork, none dropping," "fork while another drops,") k)] (set! bad (+ bad b))))
+        (tier/free-function! t f)))
+    (atomic/store (get stop) 1)
+    (when dropping (do (Thread::join h) (do)))
+    (println "fork-drop{}: of {} children {} did not end well" (if dropping "" " (nobody drops)") n bad)
+    (if (= bad 0) 0 1)))
+
+;;; What is kept for a job that is lost with the fork.
+(def kept (var-static i64 0))
+(defn keep :cc (cc/NativeCc::C) [(_ u64) (_d u64)] (-> void) (set kept (+ (get kept) 1)))
+(defn let-go :cc (cc/NativeCc::C) [(_ u64) (_d u64)] (-> void) (set kept (- (get kept) 1)))
+(defn fork-keep [(lost bool)] (-> i64)
+  (set slow 100000)
+  (let [t (start! true 1) f (tier/function! t 1)]
+    (tier/keeps! t (fnptr-of keep) (fnptr-of let-go))
+    (tier/ready! t f)
+    (tier/used! t f tier/START)
+    (when lost (do (t-sleep 30000) (do)))
+    (tier/before-fork! t)
+    (when (and lost (= (len (.busy t)) 0)) (panic "nothing is being made"))
+    (let [child (c-fork)]
+      (when (= child (: 0 i32))
+        (do (c-alarm 5)
+            (tier/after-fork-in-child! t)
+            (tier/settle! t)
+            (println "fork-keep: in the child, with nothing waited for, {} still kept" (get kept))
+            (c-exit (cast i32 (get kept)))))
+      (tier/after-fork! t)
+      (let [b (ended child "fork-keep" 0)]
+        (tier/settle! t)
+        (println "fork-keep: in the parent {} still kept" (get kept))
+        b))))
+
+;;; ---- a function goes whose first code is asked for
+(defn first-goes [(keeps bool)] (-> i64)
+  (let [t (start! true 1) f (tier/function! t 1)]
+    (when keeps (tier/keeps! t (fnptr-of keep) (fnptr-of let-go)))
+    (tier/ready! t f)
+    (tier/first-soon! t f 5)
+    (println "first-goes: free-function!")
+    (tier/free-function! t f)
+    (println "first-goes: gone")
+    (tier/free-tiers! t)
+    0))
+;;; ---- first code is asked for after finish!
+(defn late [] (-> i64)
+  (let [t (start! true 1) f (tier/function! t 1)]
+    (tier/ready! t f)
+    (tier/used! t f tier/START)
+    (tier/finish! t)
+    (tier/first-soon! t f 5)
+    (println "late: {} waiting, {} being made; settle!" (len (.waiting t)) (len (.busy t)))
+    (tier/settle! t)
+    (println "late: settled")
+    (tier/free-function! t f)
+    (tier/free-tiers! t)
+    0))
+
+;;; ---- refusals of each kind: what is asked for again, and what a call gives
+(defn refusals [(threaded bool)] (-> i64)
+  (let [(mut bad) 0]
+    (for [k [2 3 4 5]]
+      (set refuse k)
+      (let [t (start! threaded 2) f (tier/function! t 1)]
+        (for [_ (range 0 5)]
+          (tier/used! t f tier/START)
+          (tier/first-soon! t f 5)
+          (tier/settle! t))
+        (let [at (tier/ready! t f) better (not (tier/none? (.better f))) other (not (tier/none? (tier/at-place (.first f) 5)))]
+          (when (or (!= (go at 5) 5) (or (!= better (> k 3)) (or (!= other (< k 4)) (!= (+ (.waiting f) (.firsts f)) 0)))) (set! bad (+ bad 1)))
+          (println "refusals {}{}: gives {}, better code {}, first code at 5 {}, {} waited for" k (if threaded " threaded" "") (go at 5) better other (+ (.waiting f) (.firsts f))))
+        (tier/free-function! t f)
+        (tier/free-tiers! t)))
+    (if (= bad 0) 0 1)))
+
+;;; ---- one thread names while another asks
+(defn namer :cc (cc/NativeCc::C) [(x (ptr i8))] (-> (ptr i8))
+  (let [a (malloc-allocator)]
+    (for [k (range 0 (get rounds))] (do (tier/name! (get the-tiers) (str/format a "n{}" k) (cast u64 (+ 4096 k))) (do)))
+    (atomic/store (get stop) 1)
+    x))
+(defn naming [(n i64)] (-> i64)
+  (set rounds n)
+  (set stop (box! (malloc-allocator) i64 0))
+  (let [t (start! true 2) h (box! (malloc-allocator) Thread (zeroed Thread)) (mut asked) 0]
+    (Thread::spawn h (fnptr-of namer) (p/cast (ptr i8) 0))
+    (while (= (atomic/read (get stop)) 0)
+      (let [f (tier/function! t 1)] (tier/ready! t f) (tier/used! t f tier/START) (tier/settle! t) (tier/free-function! t f) (set! asked (+ asked 1))))
+    (Thread::join h)
+    (println "naming: {} asked for meanwhile" asked)
+    0))
+
+(defn number [(argc i32) (argv (ptr (ptr i8))) (k i64) (otherwise i64)] (-> i64)
+  (if (> (cast i64 argc) k) (match (parse-int (str/from-cstr (p/load (p/index argv k)))) (Some [n] n) (None [] otherwise)) otherwise))
+(defn run [(mode String) (x i64) (y i64) (z i64)] (-> i64)
+  (set rounds 400)
+  (cond (= mode "mix") (mix x y z true) (= mode "mix-here") (mix x y 1 false)
+        (= mode "forks") (forks x y false) (= mode "forks-nothing") (forks x y true)
+        (= mode "fork-drop") (fork-drop x true) (= mode "fork-no-drop") (fork-drop x false)
+        (= mode "fork-keep") (fork-keep true) (= mode "fork-keep-waiting") (fork-keep false)
+        (= mode "first-goes") (first-goes true) (= mode "first-goes-unkept") (first-goes false)
+        (= mode "late") (late) (= mode "refusals") (+ (refusals true) (refusals false))
+        (= mode "naming") (naming x) (= mode "mix-names") (do (set names 1) (mix x y z true)) :else (panic "which?")))
+
+;;; ---- each mode in a process of its own, which an alarm stops if it hangs
+(defn passes? [(mode String) (x i64) (y i64) (z i64) (errs bool)] (-> bool)
+  (let [child (c-fork) (mut status) (: 0 i32)]
+    (when (= child (: 0 i32)) (do (c-alarm 120) (c-exit (cast i32 (run mode x y z)))))
+    (c-waitpid child (mut status) 0)
+    ; What is an error ends in one (SIGABRT), and does not wait for ever.
+    (let [s (cast i64 (load status)) ok (if errs (= (& s 127) 6) (= s 0))]
+      (when (not ok) (println "FAILED: {} {} {} {} ended with {}{}" mode x y z s (if (= (& s 127) 14) ": it did not come to an end" "")))
+      ok)))
+(defstruct Mode [(name String) (x i64) (y i64) (z i64)])
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (> argc 1)
+      (run (str/from-cstr (p/load (p/index argv 1))) (number argc argv 2 1) (number argc argv 3 1) (number argc argv 4 1))
+      (let [(mut failed) 0]
+        (for [m [(Mode :name "refusals" :x 0 :y 0 :z 0) (Mode :name "first-goes-unkept" :x 0 :y 0 :z 0) (Mode :name "first-goes" :x 0 :y 0 :z 0)
+                 (Mode :name "late" :x 0 :y 0 :z 0) (Mode :name "forks-nothing" :x 20 :y 1 :z 0) (Mode :name "forks" :x 100 :y 1 :z 0)
+                 (Mode :name "forks" :x 100 :y 4 :z 0) (Mode :name "fork-no-drop" :x 20 :y 0 :z 0) (Mode :name "fork-drop" :x 100 :y 0 :z 0)
+                 (Mode :name "fork-keep-waiting" :x 0 :y 0 :z 0) (Mode :name "fork-keep" :x 0 :y 0 :z 0) (Mode :name "naming" :x 5000 :y 0 :z 0)
+                 (Mode :name "mix-here" :x 1 :y 1 :z 0)]]
+          (when (not (passes? (.name m) (.x m) (.y m) (.z m) false)) (set! failed (+ failed 1))))
+        (for [seed (range 1 11)]
+          (for [crew [1 2 4]] (when (not (passes? (if (= (% seed 3) 0) "mix-names" "mix") seed 4 crew false)) (set! failed (+ failed 1)))))
+        (println "tiers-crew: {} of 43 failed" failed)
+        (if (= failed 0) 0 1))))
