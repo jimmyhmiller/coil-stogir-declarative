@@ -157,6 +157,10 @@ pub struct FunctionOptions {
     pub no_rounding: bool,
     /// It takes its room for arguments with it as it returns, as LLVM's tailcc has it.
     pub pops: bool,
+    pub sse41: bool,
+    pub avx: bool,
+    pub avx2: bool,
+    pub bmi2: bool,
 }
 
 impl Builder {
@@ -219,6 +223,10 @@ impl Builder {
             no_popcnt: x.no_popcnt,
             no_rounding: x.no_rounding,
             pops: x.pops,
+            sse41: x.sse41,
+            avx: x.avx,
+            avx2: x.avx2,
+            bmi2: x.bmi2,
         };
         unsafe { ffi::cir_raw_configure(self.0.ptr(), options) };
         self.0.check()
