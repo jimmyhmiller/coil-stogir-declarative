@@ -27,6 +27,10 @@ COIL and run:
     the same asked another way;
   - fitting: what is said of a sum or product, that it fits so many bits, tried as the
     program runs, at each place in the plan where that can be asked;
+  - wraps: loops with a loop inside that reads at a place that comes round, by a mask, a
+    remainder or a narrower number, done several outer rounds at once and one at a time;
+  - places: such loops made at random of widenings, sums, products and shifts, with counters of
+    8 to 64 bits that begin and end where those come round;
   - toy: the languages' independent calculator and storage/analysis clients,
     under LLVM O1 and native O0;
   - link: an object written by the backend and linked in memory, then linked
@@ -127,7 +131,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
 
 
 def fail(message: str) -> None:
