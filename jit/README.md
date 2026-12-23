@@ -76,7 +76,8 @@ function can be left before a loop (`enter-or-leave!`), `native/cir-rounds.pass`
 loop's own tests there, once: that a reference is not null, that an index is in bounds from
 the first round to the last. If one fails, the function is left before the loop, which may be
 for a round that would never have come; the client notices when that happens and compiles
-without. The count of rounds goes too, into the loop's own limit, so that what is left is a
+without. A word that stays the same is read there too, but only if the first round comes to it
+or, where the client promises as much, if its address is not zero. The count of rounds goes too, into the loop's own limit, so that what is left is a
 loop with one test, of which several rounds can be done at once.
 
 The client compiles. It builds the CIR and says what is mapped and shown. Its language,

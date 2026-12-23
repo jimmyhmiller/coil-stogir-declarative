@@ -71,6 +71,8 @@ COIL and run:
     is found by its map, and what calls show is where the map says (jit/);
   - rounds: random loops with a budget of rounds between polls and their tests made once
     before them, left there or not, against the same loops with neither (jit/rounds.coil);
+  - early: what those tests' pass reads before a loop, where no round may come to it: words
+    that are not there then, and an object that a call moves;
   - whole-products: sums and stores of products twice as wide as what is multiplied, from
     vectors, at both levels;
   - tiers, tiers-crew: what the tiers (jit/tier.coil) promise a client: letting go, giving up,
@@ -114,7 +116,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings", "merged"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings", "merged", "early"]
 
 
 def fail(message: str) -> None:
