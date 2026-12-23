@@ -336,11 +336,17 @@ Different paths alone imply nothing. If two types overlap, assign them a
 common group or omit the certificate. Also omit it for uncertain casts,
 raw byte accesses and any language mode where the promise cannot be made.
 
-A call takes `bytes` 0 and grant bit 1 alone. It then makes the promise for
+A call takes `bytes` 0 and grant bit 1, and bit 4 if it can. It then makes the promise for
 everything the callee writes before it returns: none of that supplies a
 certified read of another group in this function. It says nothing of what
 the callee reads, so stores before the call are kept. The order in which other
 threads see an atomic store does not change either.
+
+Grant bit 4, only on a call and together with bit 1 (18), promises too that the
+call comes back, and that it neither moves nor frees anything this function has
+the address of. Omit it for a call that may collect, unwind or exit.
+`native/cir-rounds.pass` reads words before a loop that has such calls; it
+does not where a call only says what it writes.
 
 Grant bit 2, on a load only, promises that the bytes it read stay as they
 are while the function runs, whatever is written, called or acquired. Use it
