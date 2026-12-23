@@ -247,7 +247,7 @@ several results, an indirect call and a shim with inline code and a relocation.
 - Use `trace-pc=@callback` to name a block coverage callback. Other
   function attributes include `needs-low`, `needs-high`,
   `frame-escapes`, `returns-twice`, `unkept`, `keeps-none`, `elsewhere`,
-  `no-routines`,
+  `no-routines`, `memory-routine`,
   `no-contract`, `no-lzcnt`, `no-updates`, `sse41`, `avx` and `bmi2`. The native builder can also
   infer that a frame address escapes. The program printer preserves the
   original hint even when the builder infers additional escapes.

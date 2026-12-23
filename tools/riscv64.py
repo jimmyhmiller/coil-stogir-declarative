@@ -111,6 +111,7 @@ class Tests:
         (at / "want.h").write_text(want)
         self.c(at, HERE / "operations.c", "caller.o")
         self.c(at, HERE / "memory.c", "memory.o")
+        self.c(at, HERE / "divide.c", "divide.o")
 
         def here(level):
             got, count = host(level).split(), len(want.split()) // len(operations.functions())
@@ -120,7 +121,7 @@ class Tests:
 
         def there(level):
             self.cir(at, "operations.cir", f"rv{level}.o", TARGET, level)
-            self.emulate(at, f"rv{level}", "caller.o", "memory.o", f"rv{level}.o")
+            self.emulate(at, f"rv{level}", "caller.o", "memory.o", "divide.o", f"rv{level}.o")
         return ([(f"operations O{n}", lambda n=n: there(n)) for n in levels]
                 + [(f"operations here O{n}", lambda n=n: here(n)) for n in levels if n != "0"])
 
@@ -155,8 +156,9 @@ class Tests:
             (at / "seeds.h").write_text("".join(f"SEED({s})\n" for s in range(first, first + n)))
             run(self.built / "output-fuzz", TARGET, "native", level, "fuzz.o", first, n, size, cwd=at)
             self.c(at, TESTS / "output-fuzz-cross.c", "caller.o")
+            self.c(at, HERE / "divide.c", "divide.o")
             try:
-                self.emulate(at, "fuzz", "caller.o", "fuzz.o")
+                self.emulate(at, "fuzz", "caller.o", "divide.o", "fuzz.o")
             except Failed as failed:
                 raise Failed(f"{failed}\n(an exit code of K up to {n} is seed {first - 1} + K)") from None
             shutil.rmtree(at)

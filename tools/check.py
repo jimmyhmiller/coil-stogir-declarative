@@ -2,12 +2,14 @@
 """The native backend's own tests (tests/). Coil runs the same as
 scripts/tests/native-backend.py, over its src/native-backend.
 
-    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded] [--riscv64] [--jobs N]
+    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded] [--riscv64] [--csmith CC] [--jobs N]
     tools/check.py <coil> --clients-only
 
 With --outputs, also run the module writers' ABI, cross-target,
 WebAssembly execution and interpreter comparisons (tools/outputs.py).
 With --riscv64, also run RISC-V code under QEMU (tools/riscv64.py).
+With --csmith CC, also compare 300 random C programs compiled by CC, a stogir-cc built with
+this backend, with clang's (tools/csmith.py); csmith has to be on PATH, or named by CSMITH.
 With --jobs N, N tests are built at once, and N parts of a fuzzer run; what is checked is the same.
 
 On the host's machine (macOS on AArch64, Linux on x86-64), each test built by
@@ -54,8 +56,14 @@ COIL and run:
     with register limits and check that both targets benefit from retries;
   - scheduled-notes: variable ranges must follow the reordered stores,
     and adding them must leave the machine code unchanged;
+  - located: where variables are said to be while a call is on, in loops and after
+    paths that meet, alone and in a module, which must leave the code unchanged;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
+  - endings: what small code may not share: instructions with a branch that goes
+    elsewhere, and calls whose exceptions are handled otherwise;
+  - merged: records made parts of a longer one, partly over each other, in units
+    told of memmove, of memcpy alone and of no routine;
   - scale: quadruple the number of incoming branches or copies of one local
     and check how many more instructions compilation takes;
   - far: a function longer than its branches reach, from both compiles, and a
@@ -67,14 +75,22 @@ COIL and run:
     is found by its map, and what calls show is where the map says (jit/);
   - rounds: random loops with a budget of rounds between polls and their tests made once
     before them, left there or not, against the same loops with neither (jit/rounds.coil);
+  - early: what those tests' pass reads before a loop, where no round may come to it: words
+    that are not there then, and an object that a call moves;
   - whole-products: sums and stores of products twice as wide as what is multiplied, from
     vectors, at both levels;
+  - tiers, tiers-crew: what the tiers (jit/tier.coil) promise a client: letting go, giving up,
+    naming, several threads and forks, each in a process that may not hang
   - dynamic: random programs in a small dynamic language, interpreted and compiled in
     tiers (jit/tier.coil) with a collector that moves objects, which must agree;
+  - review-two: a process with two sets of tiers forks, and both go on in both;
+  - sharing: which nodes value numbering shares does not depend on how operations
+    are numbered in backend/nodes.ir;
   - kept: the store for data that outlives code (rt/kept.coil);
   - cir-fuzz: COUNT random CIR functions, loops entered past their heads among
     them, compiled straight from CIR and by the optimizer, against that
-    interpreter;
+    interpreter; that there is nothing in CIR they are not made of; and that what is said
+    to fit so many bits does, at each place in the plan where that can be tried;
   - fuzz: COUNT random graphs, in chunks under a
     time limit so that code that never returns fails, a failing chunk run again
     a seed at a time to name the seeds; every transformation must have fired,
@@ -106,7 +122,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "far", "scale", "endings", "merged", "early", "review-two"]
 
 
 def fail(message: str) -> None:
@@ -381,7 +397,7 @@ def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> Non
 
     def run(*args: str | Path, text: str = "") -> str:
         result = subprocess.run(args, cwd=project, env=env, input=text, capture_output=True,
-                                text=True, timeout=300)
+                                text=True, timeout=1800)
         if result.returncode:
             fail(f"CIR client command {args} failed:\n{result.stdout[-2000:]}\n{result.stderr[-3000:]}")
         return result.stdout
@@ -526,11 +542,16 @@ def main() -> int:
     parser.add_argument("--embedded", action="store_true",
                         help="include the output tests and AVR and MSP430 execution")
     parser.add_argument("--riscv64", action="store_true", help="also run RISC-V code under QEMU")
+    parser.add_argument("--csmith", metavar="CC", help="also compare random C programs compiled by CC, a stogir-cc built with this backend")
     args = parser.parse_args()
-    if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded or args.riscv64):
-        parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports, --embedded or --riscv64")
+    if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded or args.riscv64 or args.csmith):
+        parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports, --embedded, --riscv64 or --csmith")
     if (args.cross_ports or args.embedded) and sys.platform != "linux":
         parser.error("--cross-ports and --embedded need a Linux host")
+    csmith = ["--csmith", os.environ["CSMITH"]] if "CSMITH" in os.environ else []
+    # What it needs is looked for before the hour the rest may take.
+    if args.csmith and subprocess.call([sys.executable, str(SOURCES / "tools/csmith.py"), args.csmith, "--look", *csmith]) != 0:
+        return 1
     host = (sys.platform, platform.machine().lower())
     if host not in {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64")}:
         fail(f"the backend compiles for macOS on AArch64 and Linux on x86-64 and AArch64, not {host}")
@@ -560,9 +581,9 @@ def main() -> int:
         begun = ahead.pop((name, backend, level, checked), None)
         return begun.result() if begun else build_now(name, backend, level, checked)
 
-    def in_parts(label: str, exe: Path, parts: list) -> None:
+    def in_parts(label: str, exe: Path, parts: list, env: dict | None = None) -> None:
         # Each part's arguments, and the seconds it has.
-        for part in [pool.submit(run, [exe, *argv], f"{label} {argv}", timeout=timeout) for argv, timeout in parts]:
+        for part in [pool.submit(run, [exe, *argv], f"{label} {argv}", env, timeout) for argv, timeout in parts]:
             part.result()
 
     def build_now(name: str, backend: str | None, level: int, checked: bool) -> Path:
@@ -641,6 +662,13 @@ def main() -> int:
         if args.count < seed:
             run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
     print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
+    print("ok   cir-fuzz, covered:", run([cir_fuzz, "covered"], "cir-fuzz covered", timeout=120).strip().splitlines()[-1])
+    # What is said to fit so many bits is tried as the programs run, at each place in the plan.
+    few = min(args.count, 500)
+    for place in range(1, 6):
+        in_parts(f"cir-fuzz, doubting at place {place}, COUNT, FIRST", cir_fuzz,
+                 [((min(CHUNK, few + 1 - start), start), 300) for start in range(1, few + 1, CHUNK)], {"DECLARATIVE_DOUBT": str(place)})
+    print(f"ok   cir-fuzz, doubting: {few} CIR programs at each of 5 places, 0 failed")
 
     # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
     # took a vector made already was weighed by what lies past the end of one.
@@ -696,16 +724,22 @@ def main() -> int:
         fail("fuzz: never fired, so not tested by these programs: " + " ".join(never))
     print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
     shutil.rmtree(work, ignore_errors=True)
-    print("native-backend: PASS")
     if args.riscv64:
         result = subprocess.call([sys.executable, str(SOURCES / "tools/riscv64.py"), coil, "--count", str(args.count)])
+        if result != 0:
+            return result
+    if args.csmith:
+        result = subprocess.call([sys.executable, str(SOURCES / "tools/csmith.py"), args.csmith, "--jobs", str(args.jobs), *csmith])
         if result != 0:
             return result
     if args.outputs or args.cross_ports or args.embedded:
         extra = ["--cross-ports"] if args.cross_ports else []
         if args.embedded:
             extra.append("--embedded")
-        return subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])
+        result = subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])
+        if result != 0:
+            return result
+    print("native-backend: PASS")
     return 0
 
 

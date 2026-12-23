@@ -14,9 +14,13 @@
 ;;; One that does not end, or not soon, is run in a process of its own, which its polls end: it
 ;;; has to come to them.
 ;;;
+;;; Last, a loop that stores in an object and then calls a collector that moves it. The call has an access (cir/access!)
+;;; that says what it writes: it still moves objects, so no address in one is made before the loop.
+;;; And of two loops, one in the other, only the inner may be given: with both the pass says so and stops.
+;;;
 ;;;     rounds [COUNT [FIRST]]; with one seed, its program is shown.
 (module tests.rounds)
-(import "coil.alloc" :use [malloc-allocator])
+(import "coil.alloc" :use [malloc-allocator box!])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as p)
 (import "coil.string" :as str)
@@ -28,6 +32,7 @@
 (import "native.cir-ops" :as cop)
 (import "native-backend.cir.ops" :as ops)
 (import "native-backend.jit.code" :as code)
+(import "native-backend.jit.maps" :as maps)
 (import "native-backend.jit.rounds" :as rounds)
 (import "native-backend.dump" :as dump)
 
@@ -37,6 +42,10 @@
 (extern alarm :cc (cc/NativeCc::C) [u32] (-> u32))
 (extern leave :as "_exit" :cc (cc/NativeCc::C) [i32] (-> void))
 (extern waitpid :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(extern pipe :cc (cc/NativeCc::C) [(ptr i32)] (-> i32))
+(extern dup2 :cc (cc/NativeCc::C) [i32 i32] (-> i32))
+(extern close :cc (cc/NativeCc::C) [i32] (-> i32))
+(extern read-from :as "read" :cc (cc/NativeCc::C) [i32 (ptr u8) i64] (-> i64))
 
 (def ELEMENTS 48)                       ; the most an array has
 (def SIZE 208)                          ; of an array in bytes: a length, and elements from 8 on
@@ -49,6 +58,10 @@
 (def COUNTER 8)
 (def SUM 16)
 (def DONE 24)
+; And the 64-bit counter, and what is left, of a loop that counts that.
+(def WIDE 32)
+(def REST 40)
+(def NOTES 48)
 
 (def polls (var-static i64 0))
 (def notes (var-static u64 0))
@@ -64,6 +77,8 @@
    (tests (ptr cir-rounds/Rounds))
    (i u32) (s u32) (done u32) (arrays (ArrayList u32)) (n u32) (q u32)
    (budget i64)
+   (counts bool)                       ; what is left is counted, not by i: the 64-bit w goes by as much every round
+   (w u32) (left u32) (far u32)
    (still bool)])                      ; no array is read or written, so nothing stops a counter
 
 (defn below! [(g (mut Gen)) (n i64)] (-> i64)
@@ -117,7 +132,7 @@
   (sum-of g (get [cop/OP-SDIV cop/OP-SREM cop/OP-UDIV cop/OP-UREM] (below! (mut g) 4)) cop/T-I64 v (wide g (.q g))))
 
 ;;; Where element i * m + k of an array is, once it is known to be there; or element q.
-(defn element! [(g (mut Gen))] (-> u32) (element-of! (mut g) (below! (mut g) 9)))
+(defn element! [(g (mut Gen))] (-> u32) (if (and (.counts g) (!= (below! (mut g) 3) 0)) (wide-element! (mut g)) (element-of! (mut g) (below! (mut g) 9))))
 (defn element-of! [(g (mut Gen)) (shape i64)] (-> u32)
   (let [f (.f g)
         a (if (= (below! (mut g) 3) 0)
@@ -136,8 +151,60 @@
 
 (defn read! [(g (ptr Gen)) (p u32)] (-> u32) (of! g (cir/load-mem! (.f g) cop/T-I64 p 0 4 true) (: 2 u32) 4 false))
 
+;;; Where an element is whose index is of the 64-bit counter: from the end if it is negative, and then, as anywhere,
+;;; only if it is there. That a sum of it does not wrap is asked at times too.
+(defn wide-element! [(g (mut Gen))] (-> u32)
+  (let [f (.f g)
+        a (get (.arrays g) (below! (mut g) ARRAYS))
+        w (cir/use-var! f (.w g))
+        more (if (= (below! (mut g) 3) 0) (.far g) (if (= (below! (mut g) 2) 0) (wide g (.q g)) (cir/iconst! f (- (below! (mut g) 7) 3))))
+        shape (below! (mut g) 6)
+        asks (= (below! (mut g) 2) 0)
+        op (if (< shape 4) cop/OP-ADD cop/OP-SUB)
+        (mut at) w]
+    (when (>= shape 2)
+      (let [x (if (= shape 5) more w) y (if (= shape 5) w more)]
+        (when asks (need! g (is g cir/P-EQ (cir/op2! f (if (< shape 4) cop/OP-ADDO cop/OP-SUBO) cop/T-I64 x y 64 1) (cir/iconst! f 0)) 11))
+        (set! at (sum-of g op cop/T-I64 x y))))
+    (need! g (is g cir/P-NE a (cir/iconst! f 0)) 1)
+    (let [size (wide g (length! g a))
+          back (sum-of g cop/OP-AND cop/T-I64 (sum-of g cop/OP-ASHR cop/T-I64 at (cir/iconst! f 63)) size)
+          i (if (= (below! (mut g) 4) 0) at (if asks (sum-of g cop/OP-ADD cop/T-I64 at back) (sum-of g cop/OP-ADD cop/T-I64 back at)))]
+      (need! g (is g cir/P-ULT i size) 2)
+      (cir/op2! f cop/OP-PTRADD cop/T-I64 a i 4 8))))
+
+;;; Reads an array that nothing says is there but a test that is not the same every round: past it
+;;; (0), or the loop is left (1), or it is a switch (2). It may be that no round comes to the read.
+(defn guarded! [(g (mut Gen)) (how i64)] (-> void)
+  (let [f (.f g)
+        a (get (.arrays g) (below! (mut g) ARRAYS))
+        there (is g cir/P-NE a (cir/iconst! f 0))
+        k (word g (below! (mut g) 6))
+        reads (cir/new-block! f)
+        other (cir/new-block! f)]
+    (if (= how 2)
+        (let [(mut keys) (ArrayList::new [u64] (malloc-allocator)) (mut to) (ArrayList::new [u32] (malloc-allocator))]
+          (for [x (range 1 4)] (do (push! (mut keys) (cast u64 x)) (push! (mut to) reads)))
+          (cir/switch! f (sum-of g cop/OP-MUL cop/T-I64 there (wide g (counter g))) other (p/cast (ptr (ArrayList u64)) (mut keys)) (p/cast (ptr (ArrayList u32)) (mut to)))
+          (free! (mut keys))
+          (free! (mut to)))
+        (cir/condbr! f (sum-of g cop/OP-AND cop/T-I64 there (is g (get [cir/P-EQ cir/P-SLT cir/P-SGE] (below! (mut g) 3)) (counter g) k)) reads other))
+    (when (= how 1) (do (cir/set-block! f other) (give! g 5)))
+    (cir/set-block! f reads)
+    (let [x (cond (= (below! (mut g) 2) 0) (wide g (length! g a))
+                  ; By an array the table has, a word of it that is there if the array is, though not at its beginning.
+                  (= (below! (mut g) 3) 0)
+                    (let [t (of! g (cir/load-mem! f cop/T-I64 (cir/iconst! f (p/cast i64 (get table))) 0 8 false) (: 3 u32) 8 false)]
+                      (need! g (is g cir/P-NE t (cir/iconst! f 0)) 10)
+                      (let [v (cir/load-mem! f cop/T-I64 (cir/op2! f cop/OP-PTRADD cop/T-I64 t (wide g (word g (below! (mut g) 3))) 4 0) 0 4 true)]
+                        (cir/access! f v (: 1 u32) (: 1 u32) (: 0 u32) (: 4 u32) (: 13 u32))
+                        v))
+                  :else (read! g (cir/addi! f a 4)))]
+      (cir/def-var! f (.s g) (sum-of g cop/OP-ADD cop/T-I64 (total g) x)))
+    (when (!= how 1) (do (cir/br! f other) (cir/set-block! f other)))))
+
 (defn statement! [(g (mut Gen)) (within bool)] (-> void)
-  (let [f (.f g) what (if (.still g) (+ 8 (below! (mut g) 4)) (below! (mut g) 17))]
+  (let [f (.f g) what (if (.still g) (+ 8 (below! (mut g) 4)) (below! (mut g) 20))]
     (cond
       (< what 4)
         (let [x (read! (mut g) (element! (mut g)))]
@@ -163,6 +230,7 @@
         (let [v (cir/load-mem! f cop/T-I64 (cir/iconst! f (p/cast i64 (get table))) (* 8 (below! (mut g) ARRAYS)) 8 false)]
           (cir/access! f v (: 1 u32) (: 3 u32) (: 0 u32) (: 8 u32) (: 9 u32))
           (cir/def-var! f (.s g) (sum-of g cop/OP-ADD cop/T-I64 (total g) (is g cir/P-NE v (cir/iconst! f 0)))))
+      (>= what 17) (guarded! (mut g) (- what 17))
       (= what 15)
         ; Out if there is no array, and what comes after asks nothing before it reads one.
         (let [a (get (.arrays g) (below! (mut g) ARRAYS)) on (cir/new-block! f) out (cir/new-block! f)]
@@ -171,6 +239,10 @@
           (give! g 5)
           (cir/set-block! f on)
           (need! g (is g cir/P-NE (read! g (cir/addi! f a 12)) (cir/iconst! f 5)) 8))
+      ; An index below a limit that 32 bits do not hold, or below none. Nothing is read there.
+      (and (= what 8) (= (below! (mut g) 2) 0))
+        (let [at (sum-of g cop/OP-ADD cop/T-I32 (counter g) (word g (- (below! (mut g) 9) 4)))]
+          (need! g (is g cir/P-ULT (wide g at) (cir/iconst! f (get [2147483647 2147483648 2147483649 4294967296 1099511627776 -1 -5] (below! (mut g) 7)))) 11))
       (= what 8) (need! g (is g cir/P-NE (wide g (.q g)) (cir/iconst! f (below! (mut g) 4))) 3)
       (= what 9)
         (cir/def-var! f (.s g) (sum-of g cop/OP-XOR cop/T-I64 (if (= (below! (mut g) 2) 0) (divided! (mut g) (total g)) (sum-of g cop/OP-MUL cop/T-I64 (total g) (cir/iconst! f 31))) (wide g (counter g))))
@@ -200,6 +272,7 @@
   (for [_ (range 0 4)] (below! (mut g) 2))
   (set! (.budget g) (get [1 3 7 50] (below! (mut g) 4)))
   (set! (.still g) (= (below! (mut g) 5) 0))
+  (set! (.counts g) (= (below! (mut g) 2) 0))
   (cir/reset! f "loop")
   (cir/set-block! f (cir/new-block! f))
   (let [i0 (cir/op1! f cop/OP-TRUNC cop/T-I32 (cir/arg! f cop/T-I64 false) 0 0)
@@ -207,6 +280,11 @@
     (set! (.n g) (cir/op1! f cop/OP-TRUNC cop/T-I32 (cir/arg! f cop/T-I64 false) 0 0))
     (set! (.q g) (cir/op1! f cop/OP-TRUNC cop/T-I32 (cir/arg! f cop/T-I64 false) 0 0))
     (for [_ (range 0 ARRAYS)] (push! (mut (.arrays g)) (cir/arg! f cop/T-I64 false)))
+    (set! (.far g) (cir/arg! f cop/T-I64 false))
+    (set! (.w g) (cir/new-var! f cop/T-I64))
+    (set! (.left g) (cir/new-var! f cop/T-I64))
+    (cir/def-var! f (.w g) (cir/arg! f cop/T-I64 false))
+    (cir/def-var! f (.left g) (cir/arg! f cop/T-I64 false))
     (set! (.i g) (cir/new-var! f cop/T-I32))
     (set! (.s g) (cir/new-var! f cop/T-I64))
     (set! (.done g) (cir/new-var! f cop/T-I64))
@@ -222,7 +300,8 @@
         limit (below! (mut g) 4)
         over (= (below! (mut g) 3) 0)
         turned (= (below! (mut g) 2) 0)
-        last (= (below! (mut g) 6) 0)]
+        last (= (below! (mut g) 6) 0)
+        goes-by (below! (mut g) 14)]
     (if plain
         (cir/br! f head)
         (do (cir/br! f (rounds/entry r))
@@ -231,6 +310,8 @@
               (note! (mut g) LEFT (cir/iconst! f 1))
               (note! (mut g) COUNTER (wide (mut g) (counter (mut g))))
               (note! (mut g) SUM (total (mut g)))
+              (note! (mut g) WIDE (cir/use-var! f (.w g)))
+              (note! (mut g) REST (cir/use-var! f (.left g)))
               (cir/ret1! f (cir/iconst! f 0))
               (cir-rounds/loop! tests (.outer r) (.inner r) leave (.budget g)))))
     (cir/set-block! f head)
@@ -240,6 +321,12 @@
         (end-or! (mut g) how limit over turned body out))
     (for [_ (range 0 (+ 1 (below! (mut g) 4)))] (statement! (mut g) false))
     (cir/def-var! f (.i g) (sum-of (mut g) cop/OP-ADD cop/T-I32 (counter (mut g)) (if by-q (.q g) (word (mut g) by))))
+    (when (.counts g)
+      (let [w (cir/use-var! f (.w g)) left (cir/use-var! f (.left g))
+            by (cond (= goes-by 12) (wide (mut g) (.q g)) (= goes-by 13) (.far g)
+                     :else (cir/iconst! f (get [1 1 1 1 -1 -1 2 3 -7 48 536870912 2147483648] goes-by)))]
+        (cir/def-var! f (.w g) (sum-of (mut g) cop/OP-ADD cop/T-I64 w by))
+        (cir/def-var! f (.left g) (if over (sum-of (mut g) cop/OP-ADD cop/T-I64 left (cir/iconst! f -1)) (sum-of (mut g) cop/OP-SUB cop/T-I64 left (cir/iconst! f 1))))))
     (when last
       (let [round (cir/new-block! f)] (end-or! (mut g) how limit over turned round out)))
     (if plain
@@ -253,6 +340,12 @@
 
 ;;; The loop's own test: of its counter, against a number given, a length, or that and a bit.
 (defn end-or! [(g (ptr Gen)) (how i64) (limit i64) (over bool) (turned bool) (on u32) (out u32)] (-> void)
+ (if (.counts g)
+  (let [f (.f g) left (cir/use-var! f (.left g)) none (cir/iconst! f 0)]
+    (if turned
+        (cir/condbr! f (is g cir/P-SLE left none) out on)
+        (cir/condbr! f (is g cir/P-SGT left none) on out))
+    (cir/set-block! f on))
   (let [f (.f g)
         a (get (.arrays g) 0)]
     (when (>= limit 2) (need! g (is g cir/P-NE a (cir/iconst! f 0)) 4))
@@ -263,7 +356,7 @@
       (if turned
           (cir/condbr! f (is g other i end) out on)
           (cir/condbr! f (is g how i end) on out))
-      (cir/set-block! f on))))
+      (cir/set-block! f on)))))
 
 (defn poll! [(g (ptr Gen))] (-> void)
   (let [heap (malloc-allocator)
@@ -276,16 +369,22 @@
     (free! (mut types))))
 
 ;;; ---- what they are given ----------------------------------------------------------------
-(defstruct Given [(i i64) (s i64) (n i64) (q i64) (null i64) (same bool) (lengths i64)])
+(defstruct Given [(i i64) (s i64) (n i64) (q i64) (null i64) (same bool) (lengths i64) (far i64) (w i64) (left i64)])
 
 (defn given! [(g (mut Gen))] (-> Given)
   (let [ends [0 0 1 2 5 10 30 47 48 100 1000 -1 -3 0x7fffffff 0x7ffffffe 0x7ffffff0 -2147483648 -2147483647 -2147483640]
         near (= (below! (mut g) 5) 0)
-        side (if (= (below! (mut g) 2) 0) 13 16)]
+        side (if (= (below! (mut g) 2) 0) 13 16)
+        ; Of 64 bits: most in an array, some where it is told what is small enough, some at the ends.
+        far-ends [0 1 3 -1 -48 30 144115188075855872 144115188075855873 -144115188075855872 -144115188075855873 2305843009213693952 0x7fffffffffffffff 0x7ffffffffffffff0 (- 0 0x7fffffffffffffff)]
+        usual (!= (below! (mut g) 3) 0)]
     ; Now and then both the first and the last are at the same end of a word.
     (Given :i (get ends (if near (+ side (below! (mut g) 3)) (below! (mut g) 18))) :s (- (below! (mut g) 64) 20)
            :n (get ends (if near (+ side (below! (mut g) 3)) (below! (mut g) 18)))
-           :q (- (below! (mut g) 9) 3) :null (below! (mut g) 12) :same (= (below! (mut g) 6) 0) :lengths (below! (mut g) 1000000))))
+           :q (- (below! (mut g) 9) 3) :null (below! (mut g) 12) :same (= (below! (mut g) 6) 0) :lengths (below! (mut g) 1000000)
+           :far (if usual (- (below! (mut g) 9) 4) (get far-ends (below! (mut g) 14)))
+           :w (if usual (- (below! (mut g) 40) 8) (get far-ends (below! (mut g) 14)))
+           :left (get [0 1 2 3 5 10 20 30 47 48 100 -1 1073741824 1073741825 0x7fffffffffffffff (- 0 0x7fffffffffffffff)] (below! (mut g) (if usual 12 16))))))
 
 (defn at [(arrays (ptr u8)) (k i64) (offset i64)] (-> (ptr i32)) (p/cast (ptr i32) (p/index arrays (+ (* k SIZE) offset))))
 (defn fill! [(arrays (ptr u8)) (x Given)] (-> void)
@@ -301,10 +400,11 @@
   (for [k (range 0 ARRAYS)] (p/store! (p/cast (ptr u64) (p/iadd (get table) (cast u64 (* 8 k)))) (array-of arrays x k))))
 (defn noted [(k i64)] (-> i64) (p/load (p/cast (ptr i64) (p/iadd (get notes) (cast u64 k)))))
 (defn forget! [] (-> void)
-  (for [k (range 0 4)] (p/store! (p/cast (ptr i64) (p/iadd (get notes) (cast u64 (* 8 k)))) 0)))
+  (for [k (range 0 (/ NOTES 8))] (p/store! (p/cast (ptr i64) (p/iadd (get notes) (cast u64 (* 8 k)))) 0)))
 
-(defn interpret [(f (ptr cir/Func)) (arrays (ptr u8)) (x Given) (i i64) (s i64)] (-> (Option u64))
-  (ops/interpret f [(p/cast u64 i) (p/cast u64 s) (p/cast u64 (.n x)) (p/cast u64 (.q x)) (array-of arrays x 0) (array-of arrays x 1) (array-of arrays x 2)]
+(defn interpret [(f (ptr cir/Func)) (arrays (ptr u8)) (x Given) (i i64) (s i64) (w i64) (left i64)] (-> (Option u64))
+  (ops/interpret f [(p/cast u64 i) (p/cast u64 s) (p/cast u64 (.n x)) (p/cast u64 (.q x)) (array-of arrays x 0) (array-of arrays x 1) (array-of arrays x 2)
+                     (p/cast u64 (.far x)) (p/cast u64 w) (p/cast u64 left)]
                  [(: 0 u64)] STEPS))
 
 ;;; Whether a program that goes on for long gives its polls a chance to end it, or leaves.
@@ -320,8 +420,155 @@
     (do (waitpid child (mut status) 0) (do))
     (= (load status) 0)))
 (defn run-compiled [(c (ptr code/Made)) (arrays (ptr u8)) (x Given)] (-> u64)
-  (let [go (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64 i64 u64 u64 u64] u64) (p/cast (ptr u8) (.at c)))]
-    (go (.i x) (.s x) (.n x) (.q x) (array-of arrays x 0) (array-of arrays x 1) (array-of arrays x 2))))
+  (let [go (p/cast (fnptr (cc/NativeCc::C) [i64 i64 i64 i64 u64 u64 u64 i64 i64 i64] u64) (p/cast (ptr u8) (.at c)))]
+    (go (.i x) (.s x) (.n x) (.q x) (array-of arrays x 0) (array-of arrays x 1) (array-of arrays x 2) (.far x) (.w x) (.left x))))
+
+;;; ---- a call that moves what the loop stores in
+(def moving (var-static (ptr code/Made) (p/cast (ptr code/Made) 0)))
+(def object (var-static u64 0))         ; where it is, and where it goes
+(def object-to (var-static u64 0))
+(defn collect :cc (cc/NativeCc::C) [(record u64)] (-> u64)
+  (let [frame (code/caller record) c (get moving) site (code/site-of c frame) from (get object) to (get object-to)]
+    (when (!= from to)
+      (for [k [0 8]] (do (p/store! (code/word-at to k) (p/load (code/word-at from k))) (p/store! (code/word-at from k) 1000000)))
+      (for [i (range (cast i64 (.root site)) (cast i64 (+ (.root site) (.roots site))))]
+        (let [at (code/word-at (.base frame) (cast i64 (.offset (get (.roots (.table c)) i))))]
+          (when (= (p/load at) from) (p/store! at to))))
+      (set object to))
+    0))
+;;; Every round reads the object's word 0, stores the counter in its word 1, and calls the collector. Both words are
+;;; found from one address, the object's and y * y, which is made before the loop if the read is. If it is `carried` the
+;;; store is by the address the round before made, which goes round with the loop and is tested in it.
+(defn stores-where-it-is? [(level i64) (carried bool)] (-> bool)
+  (let [a (malloc-allocator) m (code/maker) (mut func) (cir/Func::new) f (p/cast (ptr cir/Func) (mut func)) tests (code/tests! m f)
+        (mut none) (ArrayList::new [u32] a) (mut types) (ArrayList::new [u8] a)
+        nobody (p/cast (ptr (ArrayList u32)) (mut none)) word (p/cast (ptr (ArrayList u8)) (mut types))
+        (mut tracked) (cir/none) (mut mapped) (cir/none)]
+    (code/name! m "poll" (p/cast u64 (p/cast (ptr i8) (fnptr-of poll))))
+    (code/name! m "collect" 0)
+    (code/address! m (: 2 u32) (.at (code/door! m (code/name! m "collect-from" (p/cast u64 (p/cast (ptr i8) (fnptr-of collect)))) 0)))
+    (push! (mut types) (cast u8 cop/T-I64))
+    (cir/reset! f "stores")
+    (cir/set-block! f (cir/new-block! f))
+    (let [x (cir/arg! f cop/T-I64 false) n (cir/op1! f cop/OP-TRUNC cop/T-I32 (cir/arg! f cop/T-I64 false) 0 0) y (cir/arg! f cop/T-I64 false)
+          i (cir/new-var! f cop/T-I32) s (cir/new-var! f cop/T-I64) q (cir/new-var! f cop/T-I64)
+          head (cir/new-block! f) body (cir/new-block! f) out (cir/new-block! f) r (rounds/rounds! f head 7)]
+      (set! tracked x)
+      (cir/def-var! f q (cir/op2! f cop/OP-PTRADD cop/T-I64 x (cir/op2! f cop/OP-MUL cop/T-I64 y y 0 0) 0 0))
+      (cir/def-var! f i (cir/const! f cop/T-I32 0 0))
+      (cir/def-var! f s (cir/iconst! f 0))
+      (cir/br! f (rounds/entry r))
+      (let [leave (rounds/enter-or-leave! f r)]
+        (cir/set-block! f leave)
+        (cir/ret1! f (cir/iconst! f -1))
+        (cir-rounds/loop! tests (.outer r) (.inner r) leave 7))
+      (cir/set-block! f head)
+      (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f i) n cir/P-SLT 0) body out)
+      (cir/set-block! f body)
+      (let [at (cir/op2! f cop/OP-PTRADD cop/T-I64 x (cir/op2! f cop/OP-MUL cop/T-I64 y y 0 0) 0 0) v (cir/load-mem! f cop/T-I64 at 0 8 false)]
+        (cir/access! f v (: 1 u32) (: 3 u32) (: 0 u32) (: 8 u32) (: 3 u32))
+        (cir/def-var! f s (cir/op2! f cop/OP-ADD cop/T-I64 (cir/use-var! f s) v 0 0))
+        (when carried
+          (let [on (cir/new-block! f) none (cir/new-block! f)]
+            (cir/mark-cold! f none)
+            (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f q) (cir/iconst! f 0) cir/P-NE 0) on none)
+            (cir/set-block! f none)
+            (cir/ret1! f (cir/iconst! f -2))
+            (cir/set-block! f on)))
+        (cir/access! f (cir/store-mem! f (if carried (cir/use-var! f q) at) (cir/op1! f cop/OP-SEXT cop/T-I64 (cir/use-var! f i) 32 0) 8 8) (: 1 u32) (: 7 u32) (: 0 u32) (: 8 u32) (: 2 u32))
+        (set! mapped (cir/call! f (: 2 u32) (cir/none) nobody nobody word false))
+        (cir/access! f mapped (: 1 u32) (: 5 u32) (: 0 u32) (: 0 u32) (: 2 u32))
+        (when carried (cir/def-var! f q (cir/op2! f cop/OP-PTRADD cop/T-I64 x (cir/op2! f cop/OP-MUL cop/T-I64 y y 0 0) 0 0))))
+      (cir/def-var! f i (cir/op2! f cop/OP-ADD cop/T-I32 (cir/use-var! f i) (cir/const! f cop/T-I32 1 0) 0 0))
+      (rounds/round! f r)
+      (cir/call! f (: 1 u32) (cir/none) nobody nobody word false)
+      (rounds/again! f r)
+      (cir/set-block! f out)
+      (cir/ret1! f (cir/use-var! f s))
+      (cir/finish! f))
+    (cir-rounds/lower! tests)
+    (let [maps (code/mapping! m f level)] (cir-maps/track! maps tracked (: 1 u32)) (cir-maps/site! maps mapped) (cir-maps/params! maps))
+    (let [(mut c) (code/make! m f level) go (p/cast (fnptr (cc/NativeCc::C) [u64 i64 i64] i64) (p/cast (ptr u8) (.at c)))
+          one (box! a (array u64 2) (: [5 7] (array u64 2))) two (box! a (array u64 2) (zeroed (array u64 2)))]
+      (set moving (p/cast (ptr code/Made) (mut c)))
+      (set object (p/cast u64 one))
+      (set object-to (p/cast u64 two))
+      (let [sum (go (p/cast u64 one) 5 0) last (p/load (code/word-at (p/cast u64 two) 8)) ok (and (= sum 25) (= (cast i64 last) 4))]
+        (when (not ok) (println "an object that a call in a loop moves, -O{}{}: read {} and not 25, and the last stored in it is {} and not 4" level (if carried ", its address carried round" "") sum last))
+        ok))))
+;;; f(n): a loop of n rounds with one of n rounds in it. The inner is given to `tests`, and if `both` the outer too.
+(defn nested! [(f (ptr cir/Func)) (tests (ptr cir-rounds/Rounds)) (both bool)] (-> void)
+  (cir/reset! f "nested")
+  (cir/set-block! f (cir/new-block! f))
+  (let [n (cir/arg! f cop/T-I64 false)
+        i (cir/new-var! f cop/T-I64) j (cir/new-var! f cop/T-I64)
+        zero (cir/iconst! f 0) one (cir/iconst! f 1)
+        head (cir/new-block! f) body (cir/new-block! f) out (cir/new-block! f)
+        head2 (cir/new-block! f) body2 (cir/new-block! f) out2 (cir/new-block! f)
+        r (rounds/rounds! f head 5)
+        r2 (rounds/rounds! f head2 5)]
+    (cir/def-var! f i zero)
+    (cir/def-var! f j zero)
+    (cir/br! f (rounds/entry r))
+    (let [leave (rounds/enter-or-leave! f r)]
+      (cir/set-block! f leave)
+      (cir/ret1! f zero)
+      (when both (cir-rounds/loop! tests (.outer r) (.inner r) leave 5)))
+    (cir/set-block! f head)
+    (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f i) n cir/P-SLT 0) body out)
+    (cir/set-block! f body)
+    (cir/def-var! f j zero)
+    (cir/br! f (rounds/entry r2))
+    (let [leave (rounds/enter-or-leave! f r2)]
+      (cir/set-block! f leave)
+      (cir/ret1! f zero)
+      (cir-rounds/loop! tests (.outer r2) (.inner r2) leave 5))
+    (cir/set-block! f head2)
+    (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f j) n cir/P-SLT 0) body2 out2)
+    (cir/set-block! f body2)
+    (cir/def-var! f j (cir/op2! f cop/OP-ADD cop/T-I64 (cir/use-var! f j) one 0 0))
+    (rounds/round! f r2)
+    (rounds/again! f r2)
+    (cir/set-block! f out2)
+    (cir/def-var! f i (cir/op2! f cop/OP-ADD cop/T-I64 (cir/use-var! f i) one 0 0))
+    (rounds/round! f r)
+    (rounds/again! f r)
+    (cir/set-block! f out)
+    (cir/ret1! f zero)
+    (cir/finish! f)))
+
+;;; Whether the pass goes through `nested!`, in a process of its own; or else whether it says why not.
+(defn lowered? [(m (ptr code/Maker)) (both bool) (said-why (mut bool))] (-> bool)
+  (let [(mut ends) (zeroed (array i32 2)) ends-at (p/cast (ptr i32) (mut ends)) (mut status) (: 0 i32)
+        (mut said) (ArrayList::new [u8] (malloc-allocator)) bytes (memory 4096)]
+    (when (!= (pipe ends-at) (: 0 i32)) (panic "no pipe to hear a process by"))
+    (let [child (fork)]
+      (when (< child 0) (panic "no process to run a pass in"))
+      (when (= child 0)
+        (dup2 (load (p/index ends-at 1)) 2)
+        (alarm 60)
+        (let [(mut func) (cir/Func::new) f (p/cast (ptr cir/Func) (mut func)) tests (code/tests! m f)]
+          (nested! f tests both)
+          (cir-rounds/lower! tests)
+          (leave 0)))
+      (close (load (p/index ends-at 1)))
+      (loop (let [n (read-from (load (p/index ends-at 0)) bytes 4096)]
+              (if (<= n 0) (break) (do (for [k (range 0 n)] (push! (mut said) (load (p/index bytes k)))) 0))))
+      (close (load (p/index ends-at 0)))
+      (waitpid child (mut status) 0)
+      (set! said-why (contains? (cast String (slice said)) "has another in it, or is in one"))
+      (free! (mut said))
+      (= (load status) (: 0 i32)))))
+;;; Failures: the inner loop alone is taken, and the two together are not.
+(defn nested-test [(m (ptr code/Maker))] (-> i64)
+  (let [(mut failed) 0 (mut why) false]
+    (when (not (lowered? m false (mut why)))
+      (println "nested: the inner loop alone is not taken")
+      (set! failed (+ failed 1)))
+    (when (or (lowered? m true (mut why)) (not why))
+      (println "nested: a loop given with one in it that is given too is not refused, or not for that")
+      (set! failed (+ failed 1)))
+    failed))
 
 (defn argument [(argc i32) (argv (ptr (ptr i8))) (k i64) (otherwise i64)] (-> i64)
   (if (> (cast i64 argc) k)
@@ -337,11 +584,11 @@
         (mut two) (cir/Func::new)
         pp (p/cast (ptr cir/Func) (mut plain))
         fp (p/cast (ptr cir/Func) (mut two))
-        (mut g) (Gen :f fp :state 1 :plain true :tests (code/tests! m fp) :i 0 :s 0 :done 0 :arrays (ArrayList::new [u32] a) :n 0 :q 0 :budget 1 :still false)
+        (mut g) (Gen :f fp :state 1 :plain true :tests (code/tests! m fp) :i 0 :s 0 :done 0 :arrays (ArrayList::new [u32] a) :n 0 :q 0 :budget 1 :counts false :w 0 :left 0 :far 0 :still false)
         want (memory (* ARRAYS SIZE))
         have (memory (* ARRAYS SIZE))
         (mut failed) 0 (mut runs) 0 (mut left) 0 (mut tests) 0 (mut endless) 0 (mut polled) 0]
-    (set notes (p/cast u64 (memory 32)))
+    (set notes (p/cast u64 (memory NOTES)))
     (set table (p/cast u64 (memory (* 8 ARRAYS))))
     (code/name! m "poll" (p/cast u64 (p/cast (ptr i8) (fnptr-of poll))))
     (for [seed (range first (+ first count))]
@@ -363,7 +610,7 @@
               (fill! have x)
               (forget!)
               (lay! want x)
-              (match (interpret pp want x (.i x) (.s x))
+              (match (interpret pp want x (.i x) (.s x) (.w x) (.left x))
                 (None []
                   (lay! have x)
                   (set! endless (+ endless 1))
@@ -378,7 +625,7 @@
                     (let [r (run-compiled (mut c) have x)
                           early (= (noted LEFT) 1)
                           got (if early
-                                  (match (interpret pp have x (noted COUNTER) (noted SUM)) (Some [v] v) (None [] (panic "seed {}: what is left before the loop is endless" seed)))
+                                  (match (interpret pp have x (noted COUNTER) (noted SUM) (noted WIDE) (noted REST)) (Some [v] v) (None [] (panic "seed {}: what is left before the loop is endless" seed)))
                                   r)
                           rest (if early (noted DONE) 0)
                           (mut same) (= got w)]
@@ -395,6 +642,8 @@
                         (println "seed {} -O{} given {}: {} polls in {} rounds, by {}" seed level k (get polls) (- rounds-done rest) (.budget (mut g)))
                         (set! failed (+ failed 1)))))))))
           (code/free-code! (mut c)))))
+    (for [level [0 2]] (for [carried [false true]] (when (not (stores-where-it-is? level carried)) (set! failed (+ failed 1)))))
     (println "{} tests made before loops; {} runs, {} of them left before the loop, {} polls; {} long ones stopped at a poll" tests runs left polled endless)
+    (set! failed (+ failed (nested-test m)))
     (println "{} loops, {} failures" count failed)
     (if (= failed 0) 0 1)))

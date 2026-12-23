@@ -1140,7 +1140,7 @@ def fuzz_object(exe, target, backend, level, first, n):
         run(sys.executable, TESTS / "output-fuzz.py", "fuzz.so", "fuzz.o.expected", first, n)
     else:
         validate("fuzz.o")
-        module = linked(target, "fuzz.o", "fuzz.wasm", "--export-all", "--export=__stack_pointer",
+        module = linked(target, "fuzz.o", "fuzz-llvm.wasm" if backend == "llvm" else "fuzz.wasm", "--export-all", "--export=__stack_pointer",
                         "--allow-undefined")
         node("fuzz", module, first, n, "fuzz.o.expected")
     return report
