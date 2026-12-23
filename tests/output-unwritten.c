@@ -1,4 +1,4 @@
-/* tests/cir-text/unwritten.cir against the same functions in C. */
+/* tests/output-unwritten.cir against the same functions in C. */
 #include <stdint.h>
 extern int64_t field(int64_t, const int64_t *), copied(int64_t, const int64_t *), tagged(int64_t, const int64_t *),
     parts(int64_t, const int64_t *), search(int64_t, const int64_t *), early(int64_t, const int64_t *),

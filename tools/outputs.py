@@ -203,7 +203,7 @@ def text_targets(exe):
             run("clang", *flags, TESTS / "output-packed.c", "packed.o", "-o", "packed-caller")
             run("./packed-caller")
             invoke("--backend", requested, "--target", HOST, f"-O{level}", "-o", "unwritten.o",
-                   TESTS / "cir-text/unwritten.cir", isolated=name == "native")
+                   TESTS / "output-unwritten.cir", isolated=name == "native")
             run("clang", *flags, TESTS / "output-unwritten.c", "unwritten.o", "-o", "unwritten-caller")
             run("./unwritten-caller")
     llvm = Path(shutil.which("opt")).parent
@@ -211,7 +211,7 @@ def text_targets(exe):
     verify_ir("text.ll", HOST)
     # A divisor that may be unwritten is compared and divided by as one number.
     invoke("--target", HOST, "--backend", "llvm", "--to", "llvm-ir", "--llvm-bin", llvm, "-O0", "-o", "unwritten.ll",
-           TESTS / "cir-text/unwritten.cir", isolated=False)
+           TESTS / "output-unwritten.cir", isolated=False)
     text = Path("unwritten.ll").read_text()
     divisors = re.findall(r"= select i1 \S+, i64 1, i64 (%\S+)\n\s+\S+ = [us](?:div|rem) ", text)
     require(len(divisors) == 6 and all(f"{d} = freeze i64 " in text for d in divisors),
