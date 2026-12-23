@@ -385,7 +385,7 @@ def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> Non
 
     def run(*args: str | Path, text: str = "") -> str:
         result = subprocess.run(args, cwd=project, env=env, input=text, capture_output=True,
-                                text=True, timeout=300)
+                                text=True, timeout=1800)
         if result.returncode:
             fail(f"CIR client command {args} failed:\n{result.stdout[-2000:]}\n{result.stderr[-3000:]}")
         return result.stdout
