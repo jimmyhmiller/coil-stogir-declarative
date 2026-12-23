@@ -2,12 +2,13 @@
 """The native backend's own tests (tests/). Coil runs the same as
 scripts/tests/native-backend.py, over its src/native-backend.
 
-    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded] [--riscv64]
+    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded] [--riscv64] [--jobs N]
     tools/check.py <coil> --clients-only
 
 With --outputs, also run the module writers' ABI, cross-target,
 WebAssembly execution and interpreter comparisons (tools/outputs.py).
 With --riscv64, also run RISC-V code under QEMU (tools/riscv64.py).
+With --jobs N, N tests are built at once, and N parts of a fuzzer run; what is checked is the same.
 
 On the host's machine (macOS on AArch64, Linux on x86-64), each test built by
 COIL and run:
@@ -79,6 +80,7 @@ COIL and run:
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import platform
@@ -87,6 +89,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 SOURCES = Path(__file__).resolve().parents[1]
@@ -510,6 +513,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler")
     parser.add_argument("--count", type=int, default=6000, help="programs each fuzzer runs (default 6000)")
+    parser.add_argument("--jobs", type=int, default=1, help="how many tests are built, and parts of a fuzzer run, at once (default 1)")
     parser.add_argument("--clients", action="store_true", help="also build and run the C and Rust clients")
     parser.add_argument("--clients-only", action="store_true", help="only test CIR clients and text fixtures")
     parser.add_argument("--outputs", action="store_true", help="also run the native, LLVM and direct Wasm module tests")
@@ -543,7 +547,21 @@ def main() -> int:
     check_machine_boundary(coil, work)
     check_simulator(coil)
 
+    pool = ThreadPoolExecutor(max(1, args.jobs))
+    # What was not begun when a check fails is not waited for.
+    atexit.register(pool.shutdown, wait=False, cancel_futures=True)
+    ahead: dict[tuple, Future] = {}
+
     def build(name: str, *, backend: str | None = None, level: int = 1, checked: bool = False) -> Path:
+        begun = ahead.pop((name, backend, level, checked), None)
+        return begun.result() if begun else build_now(name, backend, level, checked)
+
+    def in_parts(label: str, exe: Path, parts: list) -> None:
+        # Each part's arguments, and the seconds it has.
+        for part in [pool.submit(run, [exe, *argv], f"{label} {argv}", timeout=timeout) for argv, timeout in parts]:
+            part.result()
+
+    def build_now(name: str, backend: str | None, level: int, checked: bool) -> Path:
         exe = work / (f"{name}-checked" if checked else name if backend is None else f"{name}-{backend}-O{level}")
         flags = (["--debug-checks"] if checked else ["--release"]) + [f"-O{level}"] + (["--backend", backend] if backend else [])
         result = subprocess.run([coil, "build", str(SOURCES / "tests" / f"{name}.coil"), *flags,
@@ -563,6 +581,13 @@ def main() -> int:
         if result.returncode != 0:
             fail(f"{label} exited {result.returncode}:\n{result.stdout[-3000:]}")
         return result.stdout
+
+    if args.jobs > 1:
+        for name in ("cir-text", *SINGLES, "link", "cir-fuzz", "fuzz"):
+            ahead[name, None, 1, False] = pool.submit(build_now, name, None, 1, False)
+        for name in ("optimized", "cir-fuzz"):
+            ahead[name, None, 1, True] = pool.submit(build_now, name, None, 1, True)
+        ahead["toy", "native", 0, False] = pool.submit(build_now, "toy", "native", 0, False)
 
     text = build("cir-text")
     print(f"ok   cir-text: {run([text], 'cir-text').strip()}")
@@ -603,9 +628,7 @@ def main() -> int:
     # The generated executable images and their arenas live until exit.
     # Bound peak memory independently of the number of seeds requested.
     cir_fuzz = build("cir-fuzz")
-    for start in range(1, args.count + 1, CHUNK):
-        n = min(CHUNK, args.count + 1 - start)
-        run([cir_fuzz, n, start], f"cir-fuzz seeds {start}..{start + n - 1}", timeout=300)
+    in_parts("cir-fuzz COUNT, FIRST", cir_fuzz, [((min(CHUNK, args.count + 1 - start), start), 300) for start in range(1, args.count + 1, CHUNK)])
     # A value brought back before a loop kept its register past a call after the loop; a loop
     # whose body goes round within was gone through without end; a choice that depends on
     # itself was followed without end; what only a block argument reads was taken to be read
@@ -619,8 +642,7 @@ def main() -> int:
     # took a vector made already was weighed by what lies past the end of one.
     checked = build("cir-fuzz", checked=True)
     few = min(args.count, 1000)
-    for start in range(1, few + 1, 100):
-        run([checked, min(100, few + 1 - start), start], f"cir-fuzz seeds from {start}, checked", timeout=300)
+    in_parts("cir-fuzz, checked, COUNT, FIRST", checked, [((min(100, few + 1 - start), start), 300) for start in range(1, few + 1, 100)])
     run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
     print(f"ok   cir-fuzz, checked: {few} CIR programs, 0 failed")
 
@@ -637,14 +659,16 @@ def main() -> int:
     # Ways through a loop are parted in one program of some thousands: that one is in the short run too.
     if args.count < 1533:
         chunks.append((1533, 1))
-    for start, n in chunks:
+
+    def chunk(part: tuple[int, int]) -> tuple[bool, str]:
         try:
-            result = subprocess.run([str(fuzz), str(n), str(start)], cwd=work, stdout=subprocess.PIPE,
+            result = subprocess.run([str(fuzz), str(part[1]), str(part[0])], cwd=work, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, timeout=300)
-            ok = result.returncode == 0
-            out = result.stdout
+            return result.returncode == 0, result.stdout
         except subprocess.TimeoutExpired:
-            ok, out = False, ""
+            return False, ""
+
+    for (start, n), (ok, out) in zip(chunks, pool.map(chunk, chunks)):
         if not ok:
             bad = []
             for seed in range(start, start + n):
