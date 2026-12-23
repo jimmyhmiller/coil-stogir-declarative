@@ -2238,6 +2238,25 @@
         c (compiled (mut h))]
     (moving/check (.at a) (.at b) (.at c))))
 
+;;; The same by functions that have vectors of 32 bytes: the upper halves are cleared where each
+;;; leaves by a jump, and by a return that takes the arguments with it, before anything else there.
+(defn room-moved-wide [(copied bool) (pops bool)] (-> i64)
+  (if (or (aarch64?) (not (here/avx2?))) 0
+      (let [at (primitive/cast i64 (primitive/alloc-static (array u8 72)))
+            (mut bad) 0]
+        (store! (primitive/cast (ptr i64) (+ at 64)) at)
+        (for [k (range 0 64)] (store! (primitive/cast (ptr u8) (+ at k)) (cast u8 (if (< k 32) (* k 5) (+ (* k 3) 1)))))
+        (set moving/wide-at at)
+        (when (= (count-wide (let [(mut f) (moving/few pops)] (compiled (mut f)))) 0)
+          (println "optimized: a function that leaves with vectors has no instruction of 32 bytes") (set! bad 1))
+        (set! bad (+ bad (room-moved copied pops)))
+        (set moving/wide-at 0)
+        ; Each of the two is come to once a round, and the first once more for each of two calls.
+        (for [k (range 0 32)]
+          (set! bad (+ bad (failed "vectors of 32 bytes where a function leaves" (cast i64 (load (primitive/cast (ptr u8) (+ at k))))
+                                   (& (+ (* k 5) (* (+ (* 2 (+ moving/ROUNDS 1)) 2) (+ (* (+ k 32) 3) 1))) 255)))))
+        (load bad))))
+
 (defn least-and-largest [] (-> i64)
   (let [(mut bad) 0]
     (for [op least/OPS]
@@ -5778,19 +5797,70 @@
         (set! found true)))
     (load found)))
 
-;;; Whether this machine has AVX2: CPUID leaf 7, ebx bit 5.
-(defn has-avx2? [] (-> bool)
-  (let [(mut code) (ArrayList::new [u8] (malloc-allocator))]
-    (for [b [0x53 0xB8 0x07 0x00 0x00 0x00 0x31 0xC9 0x0F 0xA2 0x89 0xD8 0x5B 0xC3]] (push! (mut code) (cast u8 b)))
-    (let [said (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] u32) (.base (jit/map-bytes code))))]
-      (and (= (& (>> (cast i64 said) 5) 1) 1) (has-here? 28)))))
+;;; Counts of the true bytes of comparisons, which backend/counts.pass adds up as bytes where there is
+;;; SSE4.1 and no POPCNT. HOW 0: and a sum of 32 bits made wider, which comes round before that;
+;;; 1: and a word; 2: two counts and a word; 3: and a count of any bits; 4: and nothing, of 32 bits
+;;; whose upper signs are moved out at the top.
+(defn counted-bytes [(how i64) (by-bytes bool)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))]
+    (set! (.sse41 f) by-bytes)
+    (set! (.no-popcnt f) true)
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [p (cir/arg! fp cop/T-I64 false)
+          x (cir/arg! fp cop/T-I64 false)
+          low (cir/op1! fp cop/OP-VSIGNS8 cop/T-I64 (vector-op fp cop/OP-VCEQ8 (half-at! fp p 0) (half-at! fp p 1)) 0 0)
+          high (cir/op1! fp cop/OP-VSIGNS8 cop/T-I64 (vector-op fp cop/OP-VCEQ8 (half-at! fp p 2) (half-at! fp p 3)) 0 0)
+          all (cir/op2! fp cop/OP-OR cop/T-I64 low (cir/op2! fp cop/OP-SHL cop/T-I64 high (cir/iconst! fp 16) 0 0) 0 0)
+          word (moved-out! fp low high)
+          count (bits-in! fp (if (= how 4) word all))
+          other (cond (= how 0) (cir/op1! fp cop/OP-ZEXT cop/T-I64 (cir/op2! fp cop/OP-ADD cop/T-I32 (cir/op1! fp cop/OP-TRUNC cop/T-I32 x 64 0) (cir/const! fp cop/T-I32 (: 5 u64) 0) 0 0) 32 0)
+                      (= how 1) x
+                      (= how 2) (cir/op2! fp cop/OP-ADD cop/T-I64 x (bits-in! fp low) 0 0)
+                      (= how 3) (bits-in! fp x)
+                      :else (cir/iconst! fp 0))
+          sum (cir/op2! fp cop/OP-ADD cop/T-I64 count other 0 0)]
+      (cir/ret1! fp sum))
+    (compiled (mut f))))
+;;; The signs in 32 bits, moved up by 16.
+(defn moved-out! [(fp (ptr cir/Func)) (low u32) (high u32)] (-> u32)
+  (let [narrow cop/OP-TRUNC
+        up (cir/op2! fp cop/OP-SHL cop/T-I32 (cir/op1! fp narrow cop/T-I32 high 64 0) (cir/iconst! fp 16) 0 0)
+        both (cir/op2! fp cop/OP-OR cop/T-I32 (cir/op1! fp narrow cop/T-I32 low 64 0) up 0 0)]
+    (cir/op1! fp cop/OP-ZEXT cop/T-I64 (cir/op2! fp cop/OP-SHL cop/T-I32 both (cir/iconst! fp 16) 0 0) 32 0)))
+(defn bits-in! [(fp (ptr cir/Func)) (x u32)] (-> u32) (cir/op1! fp cop/OP-POPCNT cop/T-I64 x 64 0))
+
+(defn check-counted-bytes [] (-> i64)
+  (if (or (aarch64?) (not (here/sse41?))) 0
+      (let [at (primitive/cast i64 (primitive/alloc-static (array u8 64)))
+            (mut low) 0
+            (mut high) 0
+            (mut bad) 0]
+        (for [i (range 0 64)]
+          (let [same (or (< (& i 16) 16) (= (% i 3) 0))]
+            (store! (primitive/cast (ptr u8) (+ at i)) (cast u8 (if same (& i 15) 99)))
+            (when (and same (= (& i 16) 16)) (if (< i 32) (set! low (+ low 1)) (set! high (+ high 1))))))
+        (for [how (range 0 5)]
+          (let [c (counted-bytes how true)
+                o (counted-bytes how false)
+                (mut sums) 0]
+            (for [i (range 0 (- (* 4 (len (.words c))) 1))]
+              (when (and (= (byte-at c i) 0x0F) (= (byte-at c (+ i 1)) 0xF6)) (set! sums (+ sums 1))))
+            (when (and (< how 4) (= (load sums) 0)) (println "optimized: counts {}: no bytes are added up in one (psadbw)" how) (set! bad (+ bad 1)))
+            (for [x [0 5 0xFFFFFFFE 0xFFFFFFFF -1]]
+              (let [both (+ low high)
+                    bits (cond (= x 0) 0 (= x 5) 2 (= x 0xFFFFFFFE) 31 (= x 0xFFFFFFFF) 32 :else 64)
+                    want (cond (= how 0) (+ both (& (+ x 5) 0xFFFFFFFF)) (= how 1) (+ x both) (= how 2) (+ x (+ both low)) (= how 3) (+ both bits) :else low)]
+                (set! bad (+ bad (failed "true bytes counted as bytes" (call2 c at x) want)))
+                (set! bad (+ bad (failed "true bytes counted bit by bit" (call2 o at x) want)))))))
+        (load bad))))
 
 (defn check-wide-pairs [] (-> i64)
   (if (aarch64?) 0
       (let [size (+ 256 (* 32 WIDE-KEPT))
             wide (primitive/cast i64 (primitive/alloc-static (array u8 1024)))
             narrow (primitive/cast i64 (primitive/alloc-static (array u8 1024)))
-            here (has-avx2?)
+            here (here/avx2?)
             (mut clear) (ArrayList::new [u8] (malloc-allocator))
             (mut bad) 0]
         (for [b [0xC5 0xFC 0x77 0xC3]] (push! (mut clear) (cast u8 b)))
@@ -5826,6 +5896,90 @@
                           (println "optimized: pairs {} round {}: byte {} ({} half) is {}, not {}" how round i
                                    (if (>= (% (- i 128) 32) 16) "high" "low") got want)
                           (set! bad (+ bad 1)))))))))))
+        (load bad))))
+
+;;; More of vectors of 32 bytes. HOW 0 to 2: an instruction whose number says of each lane which of two
+;;; it is from, in bits of its own for each half (shufpd, blendps, blendpd). HOW 3: a loop that hands
+;;; WIDE-KEPT of them round, each to the next, more than there are registers, so that some copies
+;;; wait in the frame. HOW 4: one that lives over a call that follows no convention, and is said to
+;;; write no vector register.
+(const WIDE-MORE 5)
+(defn wide-more [(how i64) (avx2 bool) (callee i64)] (-> Loaded)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        v cop/T-V128]
+    (set! (.avx2 f) avx2)
+    (set! (.sse41 f) true)
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [p (cir/arg! fp cop/T-I64 false)
+          n (cir/arg! fp cop/T-I64 false)]
+      (cond
+        (< how 3)
+          (for [k (range 0 2)]
+            (let [a (vector-op fp cop/OP-VXOR (half-at! fp p k) (half-at! fp p (+ k 4)))
+                  b (vector-op fp cop/OP-VXOR (half-at! fp p (+ k 2)) (half-at! fp p (+ k 6)))]
+              (cir/store-mem! fp p (cir/op2! fp cop/OP-SIMD2 v a b (get [0x31C6 0xB90C 0x390D] how) 0) (+ 128 (* k 16)) 16)))
+        (= how 3)
+          (let [head (cir/new-block! fp)
+                out (cir/new-block! fp)
+                i (cir/new-var! fp cop/T-I64)
+                (mut halves) (ArrayList::new [u32] (malloc-allocator))]
+            (for [k (range 0 (* 2 WIDE-KEPT))]
+              (let [one (cir/new-var! fp v)]
+                (cir/def-var! fp one (half-at! fp p (+ 8 k)))
+                (push! (mut halves) one)))
+            (cir/def-var! fp i (cir/iconst! fp 0))
+            (cir/br! fp head)
+            (cir/set-block! fp head)
+            (let [(mut was) (ArrayList::new [u32] (malloc-allocator))]
+              (for [k (range 0 (* 2 WIDE-KEPT))] (push! (mut was) (cir/use-var! fp (get halves k))))
+              (for [k (range 0 2)]
+                (cir/def-var! fp (get halves k) (vector-op fp cop/OP-VADD8 (get was k) (get was (+ k 2)))))
+              (for [k (range 2 (* 2 WIDE-KEPT))]
+                (cir/def-var! fp (get halves k) (get was (% (+ k 2) (* 2 WIDE-KEPT))))))
+            (cir/def-var! fp i (cir/op2! fp cop/OP-ADD cop/T-I64 (cir/use-var! fp i) (cir/iconst! fp 1) 0 0))
+            (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 (cir/use-var! fp i) n cir/P-SLT 0) head out)
+            (cir/set-block! fp out)
+            (for [k (range 0 (* 2 WIDE-KEPT))]
+              (cir/store-mem! fp p (cir/use-var! fp (get halves k)) (+ 128 (* k 16)) 16)))
+        :else
+          (let [(mut none) (ArrayList::new [u32] (malloc-allocator))
+                (mut code) (ArrayList::new [u8] (malloc-allocator))
+                x0 (vector-op fp cop/OP-VADD8 (half-at! fp p 0) (half-at! fp p 2))
+                x1 (vector-op fp cop/OP-VADD8 (half-at! fp p 1) (half-at! fp p 3))]
+            (cir/shimcall! fp (cir/iconst! fp callee) (mut none) (mut none) (: 255 u32) (: 1 u64) (slice code) cop/T-VOID)
+            (cir/store-mem! fp p (vector-op fp cop/OP-VXOR x0 (half-at! fp p 4)) 128 16)
+            (cir/store-mem! fp p (vector-op fp cop/OP-VXOR x1 (half-at! fp p 5)) 144 16)))
+      (cir/ret1! fp p))
+    (compiled (mut f))))
+
+(defn check-wide-more [] (-> i64)
+  (if (aarch64?) 0
+      (let [size (+ 128 (* 32 WIDE-KEPT))
+            wide (primitive/cast i64 (primitive/alloc-static (array u8 1024)))
+            narrow (primitive/cast i64 (primitive/alloc-static (array u8 1024)))
+            (mut nothing) (ArrayList::new [u8] (malloc-allocator))
+            (mut bad) 0]
+        (push! (mut nothing) (cast u8 0xC3))
+        (let [callee (primitive/cast i64 (.base (jit/map-bytes nothing)))]
+          (for [how (range 0 WIDE-MORE)]
+            (let [w (wide-more how true callee)
+                  o (wide-more how false callee)]
+              (when (= (count-wide w) 0) (println "optimized: more pairs {}: no instruction of 32 bytes" how) (set! bad (+ bad 1)))
+              (when (here/avx2?)
+                (for [rounds (range 1 6)]
+                  (let [(mut seed) (+ 777 (* 31 (+ how (* 8 rounds)))) (mut wrong) 0]
+                    (for [i (range 0 size)]
+                      (let [b (cast u8 (& (>> (next-seed! (mut seed)) 16) 255))]
+                        (store! (primitive/cast (ptr u8) (+ wide i)) b)
+                        (store! (primitive/cast (ptr u8) (+ narrow i)) b)))
+                    (call2 w wide rounds)
+                    (call2 o narrow rounds)
+                    (for [i (range 0 size)]
+                      (when (!= (load (primitive/cast (ptr u8) (+ wide i))) (load (primitive/cast (ptr u8) (+ narrow i)))) (set! wrong (+ wrong 1))))
+                    (when (!= (load wrong) 0)
+                      (println "optimized: more pairs {}, {} rounds: {} bytes are wrong" how rounds (load wrong))
+                      (set! bad (+ bad 1)))))))))
         (load bad))))
 
 ;;; Answers of comparisons kept as a 0 or a 1 in each byte, put together, and the low bit of each
@@ -9998,7 +10152,7 @@
 
 (defn main [] (-> i64)
   (module-addresses)
-  (let [bad (+ (divided/check) (ends) (past-only-inside 0) (past-only-inside 1) (extended-to-128) (half-of-sum-ordered) (left-amid) (one-for-two) (idle-rounds false) (idle-rounds true) (zeros-again) (known-ways) (calls-last) (room-moved false false) (room-moved true false) (room-moved false true) (room-moved true true) (+ (+ (+ (packed-differences) (+ (guarded-load false) (guarded-load true))) (+ (small-wrapper) (+ (constants) (cold-code)))) (+ (iterations) (+ (rounds) (+ (+ (given-back) (+ (record-results) (+ (division-paths) (product-branches)))) (+ (extended-precision) (grouped-passing) (halves-passed)))))) (+ (+ (+ (divisions) (division-widths) (negated-compare)) (+ (unordered-compare) (checked-product))) (+ (+ (+ (entered-twice) (checked-indexes)) (+ (counted-twice) (+ (joined-within) (+ (entered-past-only) (moved-by-each))))) (+ (guarded-division) (+ (shifted-compares) (checked-sums))))))]
+  (let [bad (+ (divided/check) (ends) (past-only-inside 0) (past-only-inside 1) (extended-to-128) (half-of-sum-ordered) (left-amid) (one-for-two) (idle-rounds false) (idle-rounds true) (zeros-again) (known-ways) (calls-last) (room-moved false false) (room-moved true false) (room-moved false true) (room-moved true true) (room-moved-wide false false) (room-moved-wide false true) (+ (+ (+ (packed-differences) (+ (guarded-load false) (guarded-load true))) (+ (small-wrapper) (+ (constants) (cold-code)))) (+ (iterations) (+ (rounds) (+ (+ (given-back) (+ (record-results) (+ (division-paths) (product-branches)))) (+ (extended-precision) (grouped-passing) (halves-passed)))))) (+ (+ (+ (divisions) (division-widths) (negated-compare)) (+ (unordered-compare) (checked-product))) (+ (+ (+ (entered-twice) (checked-indexes)) (+ (counted-twice) (+ (joined-within) (+ (entered-past-only) (moved-by-each))))) (+ (guarded-division) (+ (shifted-compares) (checked-sums))))))]
     (let [(mut f) (packed/products)
           c (compiled (mut f))
           branches (+ (check-conditional-compare) (check-paired-bounds))
@@ -10025,7 +10179,7 @@
                    (steps-past-the-last)
                    (wrapping-loops)
                    (rounds-passed-on) (next-by-itself) (whole-numbers 1) (whole-numbers 2) (whole-numbers 4) (carried-as-bits) (objects-apart) (field-added false) (field-added true) (conditions-added false) (conditions-added true) (cases-together 0 true false) (cases-together 0 false false) (cases-together -20 true false) (cases-together 5000000000 false false) (cases-together 100 true true) (floats-over-calls) (halves-tested false) (halves-tested true) (bits-put-over) (falling-pairs) (stepped-records false true true) (stepped-records false true false) (stepped-records true true true) (stepped-records true true false) (stepped-records true false true) (stepped-records true false false) (exact-product) (packed-shifts)
-                   (check-shifted-products) (check-product-tree) (check-three-products) (check-newer) (check-wide-pairs) (check-kept-masks) (check-gathered-words) (check-wanted-on-two)
+                   (check-shifted-products) (check-product-tree) (check-three-products) (check-newer) (check-counted-bytes) (check-wide-pairs) (check-wide-more) (check-kept-masks) (check-gathered-words) (check-wanted-on-two)
                    (check-repeated-xor) (check-xor-masks) (check-splats)
                    (check-shifts-and-masks) (check-crowded-frame) (check-past-the-end) (check-constant-left))]
       (println "optimized: {} failures" total)
