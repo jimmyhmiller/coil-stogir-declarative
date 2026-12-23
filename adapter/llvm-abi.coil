@@ -126,6 +126,53 @@
   (if (and (= (.abi (.target p)) "aapcs64") (!= ty op/T-I64))
       (format (.a p) " alignstack({})" (<< 8 (& flags 7))) ""))
 
+;;; The argument registers of System V x86-64 that are left. LLVM gives each word
+;;; the next one, but a record goes in registers as a whole or in memory as a
+;;; whole, there at a multiple of 16 if it is aligned so. As clang does, count
+;;; the registers and pass a record that they cannot hold `byval`.
+(defstruct Room [(counted bool) (words i64) (floats i64)])
+
+(defn room [(p (ptr Printer)) (cc String)] (-> Room)
+  (let [t (.target p)]
+    (Room :counted (and (= (.arch t) "x86_64") (!= (.abi t) "win64") (not (shared? cc))) :words 6 :floats 8)))
+
+(defn float-register? [(ty i64)] (-> bool)
+  (or (= ty op/T-F32) (= ty op/T-F64) (= ty op/T-V128)))
+
+;;; Take the registers of the argument whose first part is `first`. The bytes it has
+;;; in memory if it is a record that must go there, or 0.
+(defn in-memory! [(p (ptr Printer)) (left (mut Room)) (call i64) (first i64) (flags i64)] (-> i64)
+  (block :answer
+    (when (or (not (.counted left)) (mod/byval? flags)) (return-from :answer 0))
+    (let [n (+ 1 (parts-after flags)) (mut words) 0 (mut floats) 0 (mut bytes) 0]
+      (for [k (range 0 n)]
+        (let [ty (part-ty p call (+ first k))]
+          (set! bytes (+ bytes (if (or (= ty op/T-V128) (= ty op/T-I128)) 16 8)))
+          (cond (float-register? ty) (set! floats (+ floats 1))
+                (= ty op/T-I128) (set! words (+ words 2))
+                :else (set! words (+ words 1)))))
+      (when (and (<= words (.words left)) (<= floats (.floats left)))
+        (set! (.words left) (- (.words left) words))
+        (set! (.floats left) (- (.floats left) floats))
+        (return-from :answer 0))
+      (cond (aligned16? flags) (& (+ bytes 15) -16)
+            (> n 1) bytes
+            :else 0))))
+
+(defn aligned16? [(flags i64)] (-> bool)
+  (and (not (mod/byval? flags)) (!= (& flags cir/AF-ALIGN16) 0)))
+
+(defn memory-type [(p (ptr Printer)) (bytes i64) (flags i64)] (-> String)
+  (format (.a p) "ptr byval([{} x i8]) align {}" bytes (if (aligned16? flags) 16 8)))
+
+;;; How far part `k` of an argument is from its start in memory.
+(defn part-offset [(p (ptr Printer)) (call i64) (first i64) (k i64)] (-> i64)
+  (let [(mut at) 0]
+    (for [j (range 0 k)]
+      (let [ty (part-ty p call (+ first j))]
+        (set! at (+ at (if (or (= ty op/T-V128) (= ty op/T-I128)) 16 8)))))
+    at))
+
 ;;; A single LLVM prototype makes musttail possible between preserve_none
 ;;; functions with different numbers of register arguments. A single float
 ;;; occupies the low half of a double register. Unused slots are poison.
@@ -147,6 +194,7 @@
 
 (defn parameters [(p (ptr Printer)) (named bool) (plain bool)] (-> String)
   (let [s (.s p) sig (.signature s) args (.params sig) (mut following) 0
+        (mut left) (room p (.convention sig))
         (mut b) (StringBuilder::new (.a p))]
     (if (shared? (.convention sig))
         (shared-params p (zeroed (slice String)) (zeroed (slice String)) (not named) named)
@@ -154,17 +202,20 @@
           (for [k (range 0 (len args))]
             (when (> following 0) (set! following (- following 1)) (continue))
             (let [arg (get args k) ty (.ty arg) flags (.flags arg)
-                  x (if named (view/arg (.f p) k) -1)]
+                  x (if named (view/arg (.f p) k) -1)
+                  bytes (in-memory! p (mut left) -1 k flags)]
               (when (> k 0) (push-str! (mut b) ", "))
               (set! following (parts-after flags))
-              (cond (> following 0)
+              (cond (> bytes 0)
+                      (do (push-str! (mut b) (if plain "ptr" (memory-type p bytes flags))) (do))
+                    (> following 0)
                       (do (push-str! (mut b) (group-type p -1 k (+ 1 following)))
                           (unless plain (push-str! (mut b) (group-align p ty flags))) (do))
                     plain (do (push-str! (mut b) (boundary-type p ty flags)) (do))
                     :else (do (push-str! (mut b) (param-type p ty flags (and named (nonnull? p x)))) (do)))
               (when named
                 (format! (mut b) " %{}{}"
-                         (if (.copy-loop p) "arg." (param-name ty flags)) x))))
+                         (cond (.copy-loop p) "arg." (> bytes 0) "g" :else (param-name ty flags)) x))))
           (when (.variadic sig) (push-str! (mut b) (if (= (len args) 0) "..." ", ...")))
           (finish! (mut b))))))
 
@@ -193,16 +244,25 @@
 
 (defn take-params! [(p (ptr Printer))] (-> void)
   (let [f (.f p) a (.a p) sig (.signature (.s p))
-        (mut group) 0 (mut remaining) 0 (mut ty) ""]
+        (mut group) 0 (mut remaining) 0 (mut ty) "" (mut bytes) 0
+        (mut left) (room p (.convention sig))]
     (when (shared? (.convention sig)) (take-shared! p))
     (for [k (range 0 (view/arg-count f))]
       (let [v (view/arg f k) flags (.flags (get (.params sig) k))]
-        (when (and (= remaining 0) (> (parts-after flags) 0))
-          (set! group k)
-          (set! remaining (+ 1 (parts-after flags)))
-          (set! ty (group-type p -1 k remaining)))
+        (when (= remaining 0)
+          (set! bytes (in-memory! p (mut left) -1 k flags))
+          (when (or (> bytes 0) (> (parts-after flags) 0))
+            (set! group k)
+            (set! remaining (+ 1 (parts-after flags)))
+            (when (= bytes 0) (set! ty (group-type p -1 k remaining)))))
         (when (> remaining 0)
-          (emit! p (format a "%p{} = extractvalue {} %g{}, {}" v ty (view/arg f group) (- k group)))
+          (if (> bytes 0)
+              (let [t (tmp p) alone (= (parts-after (.flags (get (.params sig) group))) 0)]
+                (emit! p (format a "{} = getelementptr i8, ptr %g{}, i64 {}" t (view/arg f group) (part-offset p -1 group (- k group))))
+                (emit! p (format a "%{}{} = load {}, ptr {}, align 8"
+                                 (if alone (param-name (view/ty f v) flags) "p") v
+                                 (if alone (boundary-type p (view/ty f v) flags) (llvm-type (.target p) (view/ty f v))) t)))
+              (emit! p (format a "%p{} = extractvalue {} %g{}, {}" v ty (view/arg f group) (- k group))))
           (set! remaining (- remaining 1)))
         (cond (mod/address? flags) (pointer-made! p v)
               (= (view/ty f v) op/T-REF) (do)
