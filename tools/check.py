@@ -18,6 +18,8 @@ COIL and run:
     and tests/, so that everything else is written in the languages;
   - rules: every rewrite rule and every fact, checked against the meanings of
     the nodes;
+  - overflows: whether sums, differences and products fit, at every width, against
+    the same asked another way;
   - toy: the languages' independent calculator and storage/analysis clients,
     under LLVM O1 and native O0;
   - link: an object written by the backend and linked in memory, then linked
@@ -102,7 +104,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
+SINGLES = ["rules", "overflows", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
