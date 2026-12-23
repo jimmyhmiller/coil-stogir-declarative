@@ -56,6 +56,8 @@ COIL and run:
     with register limits and check that both targets benefit from retries;
   - scheduled-notes: variable ranges must follow the reordered stores,
     and adding them must leave the machine code unchanged;
+  - located: where variables are said to be while a call is on, in loops and after
+    paths that meet, alone and in a module, which must leave the code unchanged;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
   - endings: what small code may not share: instructions with a branch that goes
@@ -119,7 +121,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings", "merged", "early"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "far", "scale", "endings", "merged", "early"]
 
 
 def fail(message: str) -> None:
