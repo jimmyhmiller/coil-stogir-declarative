@@ -149,19 +149,20 @@ class Tests:
                 for case in ("main", "abi", "control", "transfers", "thread")]
 
     def fuzz(self, levels: str, count: int):
-        def job(level, first):
+        def job(level, size, first):
             n = min(CHUNK, count + 1 - first)
-            at = self.place(f"fuzz{level}-{first}")
+            at = self.place(f"fuzz{level}{size}-{first}")
             (at / "seeds.h").write_text("".join(f"SEED({s})\n" for s in range(first, first + n)))
-            run(self.built / "output-fuzz", TARGET, "native", level, "fuzz.o", first, n, cwd=at)
+            run(self.built / "output-fuzz", TARGET, "native", level, "fuzz.o", first, n, size, cwd=at)
             self.c(at, TESTS / "output-fuzz-cross.c", "caller.o")
             try:
                 self.emulate(at, "fuzz", "caller.o", "fuzz.o")
             except Failed as failed:
                 raise Failed(f"{failed}\n(an exit code of K up to {n} is seed {first - 1} + K)") from None
             shutil.rmtree(at)
-        return [(f"fuzz O{level}, seeds {first} on", lambda level=level, first=first: job(level, first))
-                for first in range(1, count + 1, CHUNK) for level in levels]
+        kinds = [(level, "object") for level in levels] + [("2", size) for size in ("small", "smallest") if "2" in levels]
+        return [(f"fuzz O{level} {size}, seeds {first} on", lambda level=level, size=size, first=first: job(level, size, first))
+                for first in range(1, count + 1, CHUNK) for level, size in kinds]
 
 
 def check(coil: str, count: int, levels: str = "0123", built: Path | None = None) -> None:
@@ -188,7 +189,8 @@ def check(coil: str, count: int, levels: str = "0123", built: Path | None = None
     if bad:
         raise SystemExit("\n".join(f"riscv64 FAIL  {text}" for text in bad) + f"\n(in {work})")
     shutil.rmtree(work)
-    print(f"ok   riscv64: operations, calls, clients and {count} CIR programs at -O{', -O'.join(levels)}")
+    print(f"ok   riscv64: operations, calls, clients and {count} CIR programs at -O{', -O'.join(levels)}"
+          + (", and small and smallest" if "2" in levels else ""))
 
 
 def main() -> None:
