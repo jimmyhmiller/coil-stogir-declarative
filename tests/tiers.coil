@@ -1,0 +1,305 @@
+;;; What the tiers (jit/tier.coil) promise a client, one thing at a time: letting go, giving up, naming, and what
+;;; the client may do in what it is called for.
+;;;
+;;;     tiers [MODE [ROUNDS]]; without a mode all of them.
+(module tests.tiers)
+(import "coil.alloc" :use [malloc-allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str :use [format])
+(import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
+(import "coil.var" :use [var-static])
+(import "coil.cc" :as cc)
+(import "coil.thread" :use [Thread ThreadConfig])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.jit.tier" :as tier)
+
+;;; Which stack this runs on, in units of 16 MB: the compiler's thread has another than the program's.
+(defn t-self [] (-> i64) (/ (p/cast i64 (p/alloc-stack i64)) 16777216))
+(extern t-yield :as "sched_yield" :cc (cc/NativeCc::C) [] (-> i32))
+
+(def the-tiers (var-static (ptr tier/Tiers) (p/cast (ptr tier/Tiers) 0)))
+(def assumes-in-first (var-static i64 0))
+(def refuse-better (var-static i64 0))
+(def main-thread (var-static i64 0))
+
+;;; f(x) = x + 1000 * level + data. Better code assumes 7.
+(defn compile :cc (cc/NativeCc::C) [(_ u64) (me (ptr tier/Function)) (place i64) (level i64) (m (ptr code/Maker)) (v (ptr tier/Version))] (-> bool)
+  (if (and (= level tier/BETTER) (= (get refuse-better) 1))
+      false
+      (let [(mut func) (cir/Func::new) f (p/cast (ptr cir/Func) (mut func))]
+        (code/mapping! m f level)
+        (cir/reset! f "function")
+        (cir/set-block! f (cir/new-block! f))
+        (let [x (cir/arg! f cop/T-I64 false)]
+          (cir/ret1! f (cir/op2! f cop/OP-ADD cop/T-I64 x (cir/iconst! f (+ (* 1000 level) (cast i64 (& (.data me) 0xFF)))) 0 0)))
+        (cir/finish! f)
+        (when (or (= level tier/BETTER) (= (get assumes-in-first) 1)) (tier/assume! v 7))
+        (set! (.made v) (code/make! m f level))
+        (cir/func-free! f)
+        true)))
+
+(defn go [(at u64) (x i64)] (-> i64)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [i64] i64) (p/cast (ptr u8) at))] (f x)))
+(defn known? [(t (ptr tier/Tiers)) (at u64)] (-> bool)
+  (tier/lock! t)
+  (let [found (match (code/find (field t codes) at) (Some [_] true) (None [] false))] (tier/unlock! t) found))
+;;; Till the compiler's thread has put what it made where `used!` finds it.
+(defn wait-made! [(t (ptr tier/Tiers))] (-> void)
+  (let [(mut ready) false]
+    (while (not ready)
+      (tier/lock! t)
+      (set! ready (> (len (.done t)) 0))
+      (tier/unlock! t)
+      (t-yield))))
+
+;;; ---- kept: threads that run the program and use functions of their own, for a client that keeps
+(def kept-count (var-static i64 0))
+(def bad-data (var-static i64 0))
+(def rounds (var-static i64 200))
+(def LOW 0x5A000000)
+(defn keep :cc (cc/NativeCc::C) [(_ u64) (d u64)] (-> void) (atomic/add (p/cast (ptr i64) (get at-count)) 1) (do))
+(defn let-go :cc (cc/NativeCc::C) [(_ u64) (d u64)] (-> void)
+  (when (!= (& d 0xFFFFFF00) (cast u64 LOW)) (atomic/add (get at-bad) 1))
+  (atomic/add (get at-count) -1)
+  (do))
+(def at-count (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(def at-bad (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(defn user :cc (cc/NativeCc::C) [(x (ptr i8))] (-> (ptr i8))
+  (let [t (get the-tiers)]
+    (for [k (range 0 (get rounds))]
+      (let [f (tier/function! t (cast u64 (+ LOW (& k 0xFF))))]
+        (tier/ready! t f)
+        (let [(mut at) (: 0 u64)]
+          (while (= at 0) (do (set! at (tier/used! t f tier/START)) (t-yield)))
+          (when (!= (go at 5) (+ 2005 (& k 0xFF))) (panic "wrong answer {}" (go at 5))))))
+    x))
+(defn kept [(n i64) (many i64)] (-> i64)
+  (set rounds n)
+  (set at-count (box! (malloc-allocator) i64 0))
+  (set at-bad (box! (malloc-allocator) i64 0))
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 true)
+        (mut threads) (ArrayList::new [(ptr Thread)] (malloc-allocator))]
+    (set the-tiers t)
+    (tier/keeps! t (fnptr-of keep) (fnptr-of let-go))
+    (for [_ (range 0 many)]
+      (let [h (box! (malloc-allocator) Thread (zeroed Thread))]
+        (Thread::spawn h (fnptr-of user) (p/cast (ptr i8) 0))
+        (push! (mut threads) h)))
+    (for [h threads] (do (Thread::join h) (do)))
+    (tier/settle! t)
+    (println "kept: {} still kept, {} let go that were none" (load (get at-count)) (load (get at-bad)))
+    (if (and (= (load (get at-count)) 0) (= (load (get at-bad)) 0)) 0 1)))
+
+;;; ---- given: letting go ends in code that gives up and releases what `used!` is about to return
+(defn let-go-breaks :cc (cc/NativeCc::C) [(_ u64) (d u64)] (-> void)
+  (tier/broken! (get the-tiers) 7)
+  (tier/release! (get the-tiers)))
+(defn nothing :cc (cc/NativeCc::C) [(_ u64) (d u64)] (-> void) (do))
+(defn given [] (-> i64)
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 true) f (tier/function! t 1)]
+    (set the-tiers t)
+    (tier/keeps! t (fnptr-of nothing) (fnptr-of let-go-breaks))
+    (tier/ready! t f)
+    (tier/used! t f tier/START)
+    (wait-made! t)
+    (let [at (tier/used! t f tier/START)]
+      (println "given: used! gives {}, which is {}" (if (= at 0) "nothing" "code") (if (known? t at) "there" "not there any more"))
+      (if (and (!= at 0) (not (known? t at))) 1 (if (and (!= at 0) (!= (go at 5) 2006)) 1 0)))))
+
+;;; ---- first: first code that assumes something, which stops holding
+(defn first [] (-> i64)
+  (set assumes-in-first 1)
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 false) f (tier/function! t 1)]
+    (let [before (go (tier/ready! t f) 5) was (.first f) better (tier/used! t f tier/START)]
+      ; Better code and first both assumed it. A call has first code still, but it is made again.
+      (set assumes-in-first 0)
+      (tier/broken! t 7)
+      (let [after (go (.entry f) 5) again (!= (p/cast u64 (.first f)) (p/cast u64 was)) none (tier/none? (.better f))]
+        (tier/release! t)
+        (println "first: {}, then {}; made again: {}; no better code: {}" before after again none)
+        (let [last (go (tier/ready! t f) 5)]
+          (tier/free-function! t f)
+          (tier/free-tiers! t)
+          (if (and (and (= before 6) (= after 6)) (and (= last 6) (and (and again none) (!= better 0)))) 0 1))))))
+
+;;; ---- names: something new is named while better code is made
+(defn names [(n i64)] (-> i64)
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 true)]
+    (set the-tiers t)
+    (for [k (range 0 n)]
+      (let [f (tier/function! t (cast u64 (& k 0xFF)))]
+        (tier/ready! t f)
+        (tier/used! t f tier/START)
+        (for [j (range 0 20)] (do (tier/name! t (format (malloc-allocator) "n{}-{}" k j) (cast u64 (+ 4096 j))) (do)))))
+    (tier/settle! t)
+    (println "names: {} made" (.made t))
+    (if (= (.made t) n) 0 1)))
+
+;;; ---- makers: a client that builds nothing before has one for each thread, however much waits
+(defn makers [] (-> i64)
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 true)]
+    (for [k (range 0 30)] (let [f (tier/function! t (cast u64 k))] (tier/ready! t f) (tier/used! t f tier/START)))
+    (tier/settle! t)
+    (println "makers: {} for {} versions" (len (.idle t)) (.made t))
+    (if (and (= (len (.idle t)) 1) (= (.made t) 30)) 0 1)))
+
+;;; ---- where: which thread forgets, and what is left of the function then
+(defn forgets :cc (cc/NativeCc::C) [(_ u64) (v (ptr tier/Version))] (-> void)
+  (println "where: forget on {} thread" (if (< (- (get main-thread) (t-self)) 2) "the program's" "the compiler's")))
+(defn where [] (-> i64)
+  (set main-thread (t-self))
+  (set refuse-better 1)
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 true) f (tier/function! t 1)]
+    (set! (.forget t) (fnptr-of forgets))
+    (tier/ready! t f)
+    (tier/used! t f tier/START)
+    (tier/settle! t)
+    0))
+
+;;; ---- gone: a version given up, then its function let go, then the version
+(def right-data (var-static i64 0))
+(defn forgets-gone :cc (cc/NativeCc::C) [(_ u64) (v (ptr tier/Version))] (-> void)
+  (when (= (.data (.function v)) 0x1234) (set right-data (+ (get right-data) 1)))
+  (println "gone: forget of a version whose function's data is {:x}" (.data (.function v))))
+(defn gone [] (-> i64)
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 false) f (tier/function! t 0x1234)]
+    (set! (.forget t) (fnptr-of forgets-gone))
+    (tier/ready! t f)
+    (tier/used! t f tier/START)
+    (tier/broken! t 7)
+    (println "gone: free-function!")
+    (tier/free-function! t f)
+    (println "gone: release!")
+    (tier/release! t)
+    ; First code and better, both while the function is there.
+    (if (= (get right-data) 2) 0 1)))
+
+;;; ---- asks: `keep` looks something up in the tiers
+(defn keep-looks :cc (cc/NativeCc::C) [(_ u64) (d u64)] (-> void)
+  (tier/version-of! (get the-tiers) (code/Frame :base 0 :at 0))
+  (do))
+(defn asks [] (-> i64)
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 true) f (tier/function! t 1)]
+    (set the-tiers t)
+    (tier/keeps! t (fnptr-of keep-looks) (fnptr-of nothing))
+    (tier/ready! t f)
+    (println "asks: used!")
+    (tier/used! t f tier/START)
+    (println "asks: done")
+    0))
+;;; ---- forgetting: `forget` does the same
+(defn forget-looks :cc (cc/NativeCc::C) [(_ u64) (v (ptr tier/Version))] (-> void) (keep-looks 0 0))
+(defn forgetting [] (-> i64)
+  (let [t (tier/tiers 0 (fnptr-of compile) 1 false) f (tier/function! t 1)]
+    (set the-tiers t)
+    (set! (.forget t) (fnptr-of forget-looks))
+    (tier/ready! t f)
+    (tier/used! t f tier/START)
+    (tier/broken! t 7)
+    (println "forgetting: release!")
+    (tier/release! t)
+    (println "forgetting: done")
+    0))
+
+;;; ---- cell: another thread puts a newer address where the code's was, as it is given up
+(def the-cell (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(def expected (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(def won (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(def turn (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(def stop (var-static (ptr i64) (p/cast (ptr i64) 0)))
+(const NEWER 99)
+(defn writer :cc (cc/NativeCc::C) [(x (ptr i8))] (-> (ptr i8))
+  (let [(mut last) 0]
+    (while (= (atomic/read (get stop)) 0)
+      (let [now (atomic/read (get turn))]
+        (when (!= now last)
+          (set! last now)
+          (let [at (atomic/read (get expected))]
+            (for [_ (range 0 (% (* now 7) 400))] (atomic/read (get stop)))
+            (atomic/store (get won) (if (= (atomic/cas (get the-cell) at NEWER) at) (* now 2) (+ (* now 2) 1)))))))
+    x))
+(defn cell [(n i64)] (-> i64)
+  (let [a (malloc-allocator) t (tier/tiers 0 (fnptr-of compile) 1 false) h (box! a Thread (zeroed Thread)) (mut lost) 0 (mut both) 0]
+    (for [c [the-cell expected won turn stop]] (set c (box! a i64 0)))
+    (Thread::spawn h (fnptr-of writer) (p/cast (ptr i8) 0))
+    (for [k (range 1 (+ n 1))]
+      (let [f (tier/function! t 1)]
+        (tier/ready! t f)
+        (let [at (cast i64 (tier/used! t f tier/START)) v (tier/at-place (.better f) tier/START)]
+          (set! (.cell v) (get the-cell))
+          (set! (.without v) 11)
+          (atomic/store (get the-cell) at)
+          (atomic/store (get expected) at)
+          (atomic/store (get turn) k)
+          (for [_ (range 0 (% (* k 13) 300))] (atomic/read (get turn)))
+          (tier/broken! t 7)
+          (while (!= (/ (atomic/read (get won)) 2) k) (do))
+          (when (= (% (atomic/read (get won)) 2) 0)
+            (set! both (+ both 1))
+            (when (!= (atomic/read (get the-cell)) NEWER) (set! lost (+ lost 1))))
+          (tier/release! t)
+          (tier/free-function! t f))))
+    (atomic/store (get stop) 1)
+    (Thread::join h)
+    (println "cell: of {} times that the newer address was put there, {} were lost" both lost)
+    (if (= lost 0) 0 1)))
+
+;;; ---- finish: one thread finishes while others still use functions
+(defn late-user :cc (cc/NativeCc::C) [(x (ptr i8))] (-> (ptr i8))
+  (let [t (get the-tiers)]
+    (for [k (range 0 40)]
+      (let [f (tier/function! t (cast u64 (+ LOW (& k 0xFF))))]
+        (tier/ready! t f)
+        (tier/used! t f tier/START)
+        (do)))
+    x))
+(defn finish [(n i64)] (-> i64)
+  (set at-count (box! (malloc-allocator) i64 0))
+  (set at-bad (box! (malloc-allocator) i64 0))
+  (let [(mut stuck) 0]
+    (for [k (range 0 n)]
+      (let [t (tier/tiers 0 (fnptr-of compile) 1 true) h (box! (malloc-allocator) Thread (zeroed Thread))]
+        (set the-tiers t)
+        (store! (get at-count) 0)
+        (tier/keeps! t (fnptr-of keep) (fnptr-of let-go))
+        (Thread::spawn h (fnptr-of late-user) (p/cast (ptr i8) 0))
+        (for [_ (range 0 (* 20 (% k 50)))] (t-yield))
+        (tier/finish! t)
+        (Thread::join h)
+        (when (or (> (len (.waiting t)) 0) (!= (load (get at-count)) 0)) (set! stuck (+ stuck 1)))))
+    (println "finish: of {} times, {} left something waited for that nobody will make" n stuck)
+    (if (= stuck 0) 0 1)))
+
+(defn run [(mode String) (n i64) (_y i64) (_z i64)] (-> i64)
+  (cond (= mode "kept") (kept n 6) (= mode "alone") (kept n 1) (= mode "given") (given) (= mode "first") (first) (= mode "names") (names n) (= mode "makers") (makers)
+        (= mode "where") (where) (= mode "gone") (gone) (= mode "asks") (asks) (= mode "forgetting") (forgetting)
+        (= mode "cell") (cell n) (= mode "finish") (finish n) :else (panic "which?")))
+
+;;; ---- each mode in a process of its own, which an alarm stops if it hangs
+(extern c-fork :as "fork" :cc (cc/NativeCc::C) [] (-> i32))
+(extern c-waitpid :as "waitpid" :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(extern c-alarm :as "alarm" :cc (cc/NativeCc::C) [u32] (-> u32))
+(extern c-exit :as "_exit" :cc (cc/NativeCc::C) [i32] (-> void))
+(defn passes? [(mode String) (x i64) (y i64) (z i64) (errs bool)] (-> bool)
+  (let [child (c-fork) (mut status) (: 0 i32)]
+    (when (= child (: 0 i32)) (do (c-alarm 120) (c-exit (cast i32 (run mode x y z)))))
+    (c-waitpid child (mut status) 0)
+    ; What is an error ends in one (SIGABRT), and does not wait for ever.
+    (let [s (cast i64 (load status)) ok (if errs (= (& s 127) 6) (= s 0))]
+      (when (not ok) (println "FAILED: {} {} {} {} ended with {}{}" mode x y z s (if (= (& s 127) 14) ": it did not come to an end" "")))
+      ok)))
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (> argc 1)
+      (run (str/from-cstr (p/load (p/index argv 1))) (if (> argc 2) (match (parse-int (str/from-cstr (p/load (p/index argv 2)))) (Some [n] n) (None [] 1)) 200) 0 0)
+      (let [(mut failed) 0]
+        (for [mode ["first" "gone" "where" "given" "makers"]] (when (not (passes? mode 0 0 0 false)) (set! failed (+ failed 1))))
+        (for [mode ["asks" "forgetting"]] (when (not (passes? mode 0 0 0 true)) (set! failed (+ failed 1))))
+        (when (not (passes? "names" 500 0 0 false)) (set! failed (+ failed 1)))
+        (when (not (passes? "finish" 100 0 0 false)) (set! failed (+ failed 1)))
+        (when (not (passes? "cell" 5000 0 0 false)) (set! failed (+ failed 1)))
+        (when (not (passes? "kept" 300 0 0 false)) (set! failed (+ failed 1)))
+        (println "tiers: {} of 11 failed" failed)
+        (if (= failed 0) 0 1))))

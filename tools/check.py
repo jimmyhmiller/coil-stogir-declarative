@@ -73,6 +73,8 @@ COIL and run:
     before them, left there or not, against the same loops with neither (jit/rounds.coil);
   - whole-products: sums and stores of products twice as wide as what is multiplied, from
     vectors, at both levels;
+  - tiers, tiers-crew: what the tiers (jit/tier.coil) promise a client: letting go, giving up,
+    naming, several threads and forks, each in a process that may not hang
   - dynamic: random programs in a small dynamic language, interpreted and compiled in
     tiers (jit/tier.coil) with a collector that moves objects, which must agree;
   - sharing: which nodes value numbering shares does not depend on how operations
@@ -112,7 +114,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings", "merged"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale", "endings", "merged"]
 
 
 def fail(message: str) -> None:
