@@ -18,6 +18,9 @@ COIL and run:
   - the split: the backend holds no Coil outside lang/ (the languages), rt/
     (the runtime their output stands on), adapter/ (from the compiler's CIR)
     and tests/, so that everything else is written in the languages;
+  - machines: the backends of all the machines (targets/all.machines) compile, not only
+    the host's, which is all that the tests are built of: what the passes they share say
+    is there on each;
   - rules: every rewrite rule and every fact, checked against the meanings of
     the nodes;
   - overflows: whether sums, differences and products fit, at every width, against
@@ -233,6 +236,14 @@ def check_library_boundary(coil: str, work: Path) -> None:
         elif result.returncode == 0 or diagnostic not in result.stdout:
             fail(f"the declarative boundary did not produce the expected rejection:\n{result.stdout[-3000:]}")
     print("ok   declarative boundary: equations accepted; procedural forms, invalid storage and malformed schemas rejected")
+
+
+def check_machines(coil: str) -> str:
+    """What is wrong with the backends of all the machines together; or nothing."""
+    # A build leaves out what the program does not reach, errors and all; `check` does not.
+    result = subprocess.run([coil, "check", "adapter/cir-cli.coil"], cwd=SOURCES,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return result.stdout[-3000:] or "no word why" if result.returncode else ""
 
 
 def check_column_sets(coil: str, work: Path) -> None:
@@ -569,6 +580,7 @@ def main() -> int:
     # What was not begun when a check fails is not waited for.
     atexit.register(pool.shutdown, wait=False, cancel_futures=True)
     ahead: dict[tuple, Future] = {}
+    machines = pool.submit(check_machines, coil)
 
     def build(name: str, *, backend: str | None = None, level: int = 1, checked: bool = False) -> Path:
         begun = ahead.pop((name, backend, level, checked), None)
@@ -606,6 +618,10 @@ def main() -> int:
         for name in ("optimized", "cir-fuzz"):
             ahead[name, None, 1, True] = pool.submit(build_now, name, None, 1, True)
         ahead["toy", "native", 0, False] = pool.submit(build_now, "toy", "native", 0, False)
+
+    if machines.result():
+        fail(f"the backends of all the machines did not compile:\n{machines.result()}")
+    print("ok   the backends of all the machines compile")
 
     text = build("cir-text")
     print(f"ok   cir-text: {run([text], 'cir-text').strip()}")
