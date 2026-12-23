@@ -703,8 +703,10 @@
     r))
 
 ;;; Tiers for the program there is, each of whose functions can be called.
-(defn with-tiers! [(threshold i64) (threaded bool)] (-> void)
-  (let [t (tier/tiers 0 (fnptr-of compile) threshold threaded)]
+;;; `crew` threads make code at most; -1: whoever asks waits. With 0 it is as if the system gave no thread.
+(defn with-tiers! [(threshold i64) (crew i64)] (-> void)
+  (let [t (tier/tiers 0 (fnptr-of compile) threshold (>= crew 0))]
+    (set! (.crew t) crew)
     (set all-tiers t)
     (set symbols (Symbols
       :arithmetic (tier/door! t "arithmetic" (p/cast u64 (p/cast (ptr i8) (fnptr-of rt-arithmetic))) 4)
@@ -722,7 +724,9 @@
         (set! (.tiered f) (tier/function! t (cast u64 k)))
         (tier/ready! t (.tiered f))
         (do)))
-    (for [k (range 0 GLOBALS)] (p/store! (p/index (get entries) k) (p/cast u64 (.tiered (fun k)))))))
+    (enter-globals!)))
+;;; Each global is called as the function it is to begin with (`begin!`).
+(defn enter-globals! [] (-> void) (for [k (range 0 GLOBALS)] (p/store! (p/index (get entries) k) (p/cast u64 (.tiered (fun k))))))
 (defn without-tiers! [] (-> void)
   (let [t (get all-tiers)]
     (tier/settle! t)
@@ -740,7 +744,7 @@
 (def inside (var-static i64 0))
 
 ;;; One program each way. Whether they agree; None if it takes too long.
-(defn agree? [(seed i64) (threaded bool)] (-> (Option bool))
+(defn agree? [(seed i64) (crew i64)] (-> (Option bool))
   (program! (cast u64 seed))
   (when (get shown) (show-program))
   (let [(mut want) (zeroed (array u64 4)) (mut ok) true]
@@ -752,11 +756,11 @@
         (do
     (begin!)
     (set every (+ 1 (% seed 7)))
-    (with-tiers! (+ 1 (% seed 5)) threaded)
+    (with-tiers! (+ 1 (% seed 5)) crew)
     (for [i (range 0 ROUNDS)]
       (let [x (argument i) got (digest (enter! GLOBALS x (int 7)) 5)]
         (when (!= got (get want i))
-          (println "seed {}{} round {}: compiled gave {:x}, the interpreter {:x}" seed (if threaded " threaded" "") i got (get want i))
+          (println "seed {} crew {} round {}: compiled gave {:x}, the interpreter {:x}" seed crew i got (get want i))
           (set! ok false))))
     (without-tiers!)
     (Some ok)))))
@@ -772,12 +776,83 @@
                (Instr :op ADD :a 2 :b 2 :c 4) (Instr :op JUMP :a 0 :b 3 :c 0) (Instr :op RETURN :a 2 :b 0 :c 0)]]
         (push! code i))))
   (begin!)
-  (with-tiers! 100 false)
+  (with-tiers! 100 -1)
   (let [(mut ok) true]
     (for [_ (range 0 200)] (when (!= (enter! 0 (int 1) (int 7)) (int 40)) (set! ok false)))
     (let [entered (.entered (get all-tiers))]
       (when (> entered 4) (do (println "a function called 200 times went on in better code from its loop {} times" entered) (set! ok false))))
     (without-tiers!)
+    ok))
+
+;;; An entry of the client's is built before it is compiled, as all code is.
+(def built (var-static u64 0))
+(defn build-entry :cc (cc/NativeCc::C) [(_ u64) (f (ptr tier/Function)) (place i64) (level i64) (m (ptr code/Maker)) (v (ptr tier/Version))] (-> bool) (do (set built (p/cast u64 v)) true))
+(defn compile-entry :cc (cc/NativeCc::C) [(_ u64) (me (ptr tier/Function)) (place i64) (level i64) (m (ptr code/Maker)) (v (ptr tier/Version))] (-> bool)
+  (let [(mut func) (cir/Func::new) f (p/cast (ptr cir/Func) (mut func))]
+    (cir/reset! f "entry")
+    (cir/set-block! f (cir/new-block! f))
+    (cir/ret1! f (cir/iconst! f (if (= (get built) (p/cast u64 v)) 5 0)))
+    ; And a loop that nothing enters: what it counts is only made of itself.
+    (let [round (cir/new-block! f) n (cir/new-var! f cop/T-I64)]
+      (cir/set-block! f round)
+      (cir/def-var! f n (cir/op2! f cop/OP-ADD cop/T-I64 (cir/use-var! f n) (cir/iconst! f 1) 0 0))
+      (cir/br! f round))
+    (cir/finish! f)
+    (set! (.made v) (code/make! m f level))
+    (cir/func-free! f)
+    true))
+(defn entries-are-built? [] (-> bool)
+  (let [t (tier/tiers 0 (fnptr-of compile-entry) 1 false)]
+    (set! (.build t) (fnptr-of build-entry))
+    (let [f (tier/function! t 0) go (p/cast (fnptr (cc/NativeCc::C) [] u64) (p/cast (ptr u8) (tier/entry-of! t f tier/ENTRIES))) ok (= (go) 5)]
+      (when (not ok) (println "an entry was compiled that was not built"))
+      (tier/free-function! t f)
+      (tier/free-tiers! t)
+      ok)))
+
+;;; A process forked while code is being made goes on with the same program, makes code of its own, and lets go of
+;;; all that was kept for what is lost; even if somebody waited for what was being made.
+(extern c-fork :as "fork" :cc (cc/NativeCc::C) [] (-> i32))
+(extern c-waitpid :as "waitpid" :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(extern c-exit :as "_exit" :cc (cc/NativeCc::C) [i32] (-> void))
+(def held (var-static i64 0))
+(defn keep-one :cc (cc/NativeCc::C) [(_ u64) (data u64)] (-> void) (set held (+ (get held) 1)))
+(defn let-one-go :cc (cc/NativeCc::C) [(_ u64) (data u64)] (-> void) (set held (- (get held) 1)))
+(defn forks-go-on? [(first i64)] (-> bool)
+  (let [(mut ok) true (mut caught) 0]
+    (for [seed (range first (+ first 60))]
+      (program! (cast u64 seed))
+      (begin!)
+      (set moving false)
+      (let [want (digest (interpret GLOBALS (argument 0) (int 7)) 5)]
+        (when (<= (get steps) TOO-LONG)
+          (begin!)
+          (set every (+ 1 (% seed 7)))
+          (with-tiers! 1 2)
+          (let [t (get all-tiers) x (argument 0)]
+            (set held 0)
+            (tier/keeps! t (fnptr-of keep-one) (fnptr-of let-one-go))
+            (when (!= (digest (enter! GLOBALS x (int 7)) 5) want) (do (println "seed {}: wrong before the fork" seed) (set! ok false)))
+            (tier/before-fork! t)
+            (when (> (len (.busy t)) 0) (set! caught (+ caught 1)))
+            (let [child (c-fork) (mut status) (: 0 i32)]
+              (if (= child (: 0 i32))
+                  (do
+                    ; As if another thread of the program had been in drop!.
+                    (set! (.paused t) 1)
+                    (tier/after-fork-in-child! t)
+                    (begin!)
+                    (enter-globals!)
+                    (let [same (= (digest (enter! GLOBALS (argument 0) (int 7)) 5) want)]
+                      (tier/settle! t)
+                      (c-exit (cond (not same) (: 1 i32) (!= (get held) 0) (: 2 i32) :else (: 0 i32)))))
+                  (do
+                    (tier/after-fork! t)
+                    (c-waitpid child (mut status) (: 0 i32))
+                    (when (!= status (: 0 i32)) (do (println "seed {}: a forked process ended with {} (256: a wrong answer, 512: something is still kept)" seed status) (set! ok false)))))))
+          (without-tiers!)
+          (when (!= (get held) 0) (do (println "seed {}: {} still kept" seed (get held)) (set! ok false))))))
+    (println "60 programs forked, {} of them while code was being made" caught)
     ok))
 
 (defn number-in [(argc i32) (argv (ptr (ptr i8))) (k i64) (otherwise i64)] (-> i64)
@@ -804,11 +879,13 @@
     (set heap (& (p/iadd (p/cast u64 (memory (+ (* 2 (get space)) 64))) 63) (: 0xffffffffffffffc0 u64)))
     (set shown (= count 1))
     (for [seed (range first (+ first count))]
-      (for [threaded [false true]]
-        (match (agree? seed threaded)
+      (for [crew [-1 (% seed 4)]]
+        (match (agree? seed crew)
           (Some [ok] (when (not ok) (set! failed (+ failed 1))))
           (None [] (set! long (+ long 1))))))
     (when (not (loops-begin-better?)) (set! failed (+ failed 1)))
+    (when (not (entries-are-built?)) (set! failed (+ failed 1)))
+    (when (not (forks-go-on? first)) (set! failed (+ failed 1)))
     (println "{} collections, up to {} frames deep; {} better versions made, entered from loops or calls {} times, left {} times, up to {} functions at once, {} given up"
              (get moves) (get deepest) (get made) (get entered) (get exits) (get inside) (get abandoned))
     (println "{} programs in a dynamic language ({} runs too long), {} failures" count long failed)
