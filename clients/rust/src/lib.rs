@@ -152,6 +152,8 @@ pub struct FunctionOptions {
     pub no_contract: bool,
     pub no_lzcnt: bool,
     pub no_updates: bool,
+    pub sse41: bool,
+    pub avx: bool,
 }
 
 impl Builder {
@@ -210,6 +212,8 @@ impl Builder {
             no_contract: x.no_contract,
             no_lzcnt: x.no_lzcnt,
             no_updates: x.no_updates,
+            sse41: x.sse41,
+            avx: x.avx,
         };
         unsafe { ffi::cir_raw_configure(self.0.ptr(), options) };
         self.0.check()
