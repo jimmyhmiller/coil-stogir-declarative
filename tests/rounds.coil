@@ -16,6 +16,7 @@
 ;;;
 ;;; Last, a loop that stores in an object and then calls a collector that moves it. The call has an access (cir/access!)
 ;;; that says what it writes: it still moves objects, so no address in one is made before the loop.
+;;; And of two loops, one in the other, only the inner may be given: with both the pass says so and stops.
 ;;;
 ;;;     rounds [COUNT [FIRST]]; with one seed, its program is shown.
 (module tests.rounds)
@@ -41,6 +42,10 @@
 (extern alarm :cc (cc/NativeCc::C) [u32] (-> u32))
 (extern leave :as "_exit" :cc (cc/NativeCc::C) [i32] (-> void))
 (extern waitpid :cc (cc/NativeCc::C) [i32 (ptr i32) i32] (-> i32))
+(extern pipe :cc (cc/NativeCc::C) [(ptr i32)] (-> i32))
+(extern dup2 :cc (cc/NativeCc::C) [i32 i32] (-> i32))
+(extern close :cc (cc/NativeCc::C) [i32] (-> i32))
+(extern read-from :as "read" :cc (cc/NativeCc::C) [i32 (ptr u8) i64] (-> i64))
 
 (def ELEMENTS 48)                       ; the most an array has
 (def SIZE 208)                          ; of an array in bytes: a length, and elements from 8 on
@@ -431,6 +436,79 @@
       (let [sum (go (p/cast u64 one) 5 0) last (p/load (code/word-at (p/cast u64 two) 8)) ok (and (= sum 25) (= (cast i64 last) 4))]
         (when (not ok) (println "an object that a call in a loop moves, -O{}{}: read {} and not 25, and the last stored in it is {} and not 4" level (if carried ", its address carried round" "") sum last))
         ok))))
+;;; f(n): a loop of n rounds with one of n rounds in it. The inner is given to `tests`, and if `both` the outer too.
+(defn nested! [(f (ptr cir/Func)) (tests (ptr cir-rounds/Rounds)) (both bool)] (-> void)
+  (cir/reset! f "nested")
+  (cir/set-block! f (cir/new-block! f))
+  (let [n (cir/arg! f cop/T-I64 false)
+        i (cir/new-var! f cop/T-I64) j (cir/new-var! f cop/T-I64)
+        zero (cir/iconst! f 0) one (cir/iconst! f 1)
+        head (cir/new-block! f) body (cir/new-block! f) out (cir/new-block! f)
+        head2 (cir/new-block! f) body2 (cir/new-block! f) out2 (cir/new-block! f)
+        r (rounds/rounds! f head 5)
+        r2 (rounds/rounds! f head2 5)]
+    (cir/def-var! f i zero)
+    (cir/def-var! f j zero)
+    (cir/br! f (rounds/entry r))
+    (let [leave (rounds/enter-or-leave! f r)]
+      (cir/set-block! f leave)
+      (cir/ret1! f zero)
+      (when both (cir-rounds/loop! tests (.outer r) (.inner r) leave 5)))
+    (cir/set-block! f head)
+    (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f i) n cir/P-SLT 0) body out)
+    (cir/set-block! f body)
+    (cir/def-var! f j zero)
+    (cir/br! f (rounds/entry r2))
+    (let [leave (rounds/enter-or-leave! f r2)]
+      (cir/set-block! f leave)
+      (cir/ret1! f zero)
+      (cir-rounds/loop! tests (.outer r2) (.inner r2) leave 5))
+    (cir/set-block! f head2)
+    (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f j) n cir/P-SLT 0) body2 out2)
+    (cir/set-block! f body2)
+    (cir/def-var! f j (cir/op2! f cop/OP-ADD cop/T-I64 (cir/use-var! f j) one 0 0))
+    (rounds/round! f r2)
+    (rounds/again! f r2)
+    (cir/set-block! f out2)
+    (cir/def-var! f i (cir/op2! f cop/OP-ADD cop/T-I64 (cir/use-var! f i) one 0 0))
+    (rounds/round! f r)
+    (rounds/again! f r)
+    (cir/set-block! f out)
+    (cir/ret1! f zero)
+    (cir/finish! f)))
+
+;;; Whether the pass goes through `nested!`, in a process of its own; or else whether it says why not.
+(defn lowered? [(m (ptr code/Maker)) (both bool) (said-why (mut bool))] (-> bool)
+  (let [(mut ends) (zeroed (array i32 2)) ends-at (p/cast (ptr i32) (mut ends)) (mut status) (: 0 i32)
+        (mut said) (ArrayList::new [u8] (malloc-allocator)) bytes (memory 4096)]
+    (when (!= (pipe ends-at) (: 0 i32)) (panic "no pipe to hear a process by"))
+    (let [child (fork)]
+      (when (< child 0) (panic "no process to run a pass in"))
+      (when (= child 0)
+        (dup2 (load (p/index ends-at 1)) 2)
+        (alarm 60)
+        (let [(mut func) (cir/Func::new) f (p/cast (ptr cir/Func) (mut func)) tests (code/tests! m f)]
+          (nested! f tests both)
+          (cir-rounds/lower! tests)
+          (leave 0)))
+      (close (load (p/index ends-at 1)))
+      (loop (let [n (read-from (load (p/index ends-at 0)) bytes 4096)]
+              (if (<= n 0) (break) (do (for [k (range 0 n)] (push! (mut said) (load (p/index bytes k)))) 0))))
+      (close (load (p/index ends-at 0)))
+      (waitpid child (mut status) 0)
+      (set! said-why (contains? (cast String (slice said)) "has another in it, or is in one"))
+      (free! (mut said))
+      (= (load status) (: 0 i32)))))
+;;; Failures: the inner loop alone is taken, and the two together are not.
+(defn nested-test [(m (ptr code/Maker))] (-> i64)
+  (let [(mut failed) 0 (mut why) false]
+    (when (not (lowered? m false (mut why)))
+      (println "nested: the inner loop alone is not taken")
+      (set! failed (+ failed 1)))
+    (when (or (lowered? m true (mut why)) (not why))
+      (println "nested: a loop given with one in it that is given too is not refused, or not for that")
+      (set! failed (+ failed 1)))
+    failed))
 
 (defn argument [(argc i32) (argv (ptr (ptr i8))) (k i64) (otherwise i64)] (-> i64)
   (if (> (cast i64 argc) k)
@@ -506,5 +584,6 @@
           (code/free-code! (mut c)))))
     (for [level [0 2]] (for [carried [false true]] (when (not (stores-where-it-is? level carried)) (set! failed (+ failed 1)))))
     (println "{} tests made before loops; {} runs, {} of them left before the loop, {} polls; {} long ones stopped at a poll" tests runs left polled endless)
+    (set! failed (+ failed (nested-test m)))
     (println "{} loops, {} failures" count failed)
     (if (= failed 0) 0 1)))
