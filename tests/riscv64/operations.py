@@ -63,6 +63,11 @@ def functions():
             f(f"{o}_k{k}", [f"%r = {o} %a, {k}"])
             f(f"{o}_l{k}", [f"%r = {o} {k}, %a"])
         f(f"{o}128", WIDE + ["%b1 = or %b, 1", "%x = pair %b1, %c", f"%z = {o} %w, {'%b' if shift else '%x'}"] + BOTH)
+        if o in ("sdiv", "udiv", "srem", "urem"):
+            # By every value and by zero, which no routine is asked for.
+            f(f"{o}128_any", WIDE + ["%n: i128 = sext %c [bits=64]", f"%z = {o} %w, %n"] + BOTH)
+            for k in (0, 7, -1):
+                f(f"{o}128_k{k}", WIDE + [f"%n: i128 = sext {k} [bits=64]", f"%z = {o} %w, %n"] + BOTH)
         for w in (8, 16, 32):
             f(f"{o}{w}", [f"%x: i{w} = trunc %a"] + ([] if shift else [f"%y: i{w} = trunc %b"])
               + [f"%z = {o} %x, {'%b' if shift else '%y'}", f"%r = zext %z [bits={w}]"])
