@@ -63,6 +63,8 @@ COIL and run:
     paths that meet, alone and in a module, which must leave the code unchanged;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
+  - baseline: bits counted and numbers rounded on an x86-64 without LZCNT,
+    TZCNT, POPCNT and SSE4.1;
   - endings: what small code may not share: instructions with a branch that goes
     elsewhere, and calls whose exceptions are handled otherwise;
   - merged: records made parts of a longer one, partly over each other, in units
@@ -125,7 +127,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
 
 
 def fail(message: str) -> None:
