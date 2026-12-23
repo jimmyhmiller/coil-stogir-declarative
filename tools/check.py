@@ -2,11 +2,12 @@
 """The native backend's own tests (tests/). Coil runs the same as
 scripts/tests/native-backend.py, over its src/native-backend.
 
-    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded]
+    tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded] [--riscv64]
     tools/check.py <coil> --clients-only
 
 With --outputs, also run the module writers' ABI, cross-target,
 WebAssembly execution and interpreter comparisons (tools/outputs.py).
+With --riscv64, also run RISC-V code under QEMU (tools/riscv64.py).
 
 On the host's machine (macOS on AArch64, Linux on x86-64), each test built by
 COIL and run:
@@ -247,7 +248,7 @@ def check_translate_boundary(coil: str, work: Path) -> None:
         '[modules]\n"translate.build" = "build.pass"\n"translate.rules" = "rules.translate"\n')
     driver = boundary / "check.coil"
     driver.write_text('(module boundary.check)\n(import "translate.rules" :as rules)\n')
-    header = ("translate native-backend.cir.ops into native-backend.backend.nodes\n"
+    header = ("translate native-backend.cir.ops into native-backend.backend.nodes.ir\n"
               "through translate.build\noperands read where used\n")
     cases = [
         ("rule ADD(x, y) => RETURN(x)", "a rule cannot make a node with a varying number of inputs: RETURN"),
@@ -302,17 +303,26 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     (boundary / "Coil.toml").write_text(
         '[package]\nname = "machine-boundary"\nsource-roots = ["."]\n'
         f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, boundary.resolve()))} }}\n'
-        '[modules]\n"boundary.abi" = "rules.abi"\n"boundary.isa" = "rules.isa"\n"boundary.layout" = "rules.layout"\n')
+        '[modules]\n"boundary.abi" = "rules.abi"\n"boundary.isa" = "rules.isa"\n"boundary.layout" = "rules.layout"\n'
+        '"boundary.machine" = "a64/a64.machine"\n')
+    (boundary / "a64").mkdir()
     driver = boundary / "check.coil"
     cases = [
         ("x64/x64.abi", "", "", None),
         ("x64/x64.abi", "indirect-result argument returned\n", "", "say how a function is told where to write its result"),
         ("x64/x64.abi", "argument returned", "nowhere", "the target has no register nowhere"),
         ("x64/x64.abi", "unkept r12 r13 r14 r15 rdi rsi\n", "", "say where a function that keeps no registers has its integer arguments"),
+        ("x64/x64.abi", "target isa\n", "target machine\n", "no module in this directory named machine"),
         ("a64/macho.layout", "", "", None),
         ("a64/macho.layout", "exports final\n", "", "say what becomes of exported definitions"),
         ("a64/macho.layout", "exports final", "exports sometimes", "exports are final or interposable"),
         ("a64/macho.layout", 'prefix "_"\n', "", "say what a symbol's name has before it"),
+        ("a64/macho.layout", "addends stored\n", "", "say where what is added to an address is"),
+        ("a64/macho.layout", "addends stored", "addends lost", "addends are listed or stored"),
+        ("a64/a64.isa", "island bl b-symbol", "island bl nowhere", "no instruction named nowhere"),
+        ("a64/a64.machine", "", "", None),
+        ("a64/a64.machine", "triple aarch64\n", "", "say what a target triple calls the machine"),
+        ("a64/a64.machine", "object macho on darwin", "object macho on plan9", "a system is linux or darwin"),
         ("a64/a64.isa", "", "", None),
         ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
         ("a64/a64.isa", "fill 0\n", "fill 256\n", "what is between functions is one byte"),
@@ -321,8 +331,13 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         source = (SOURCES / "targets" / description).read_text()
         if said and source.count(said) != 1:
             fail(f"targets/{description} does not say {said!r} once")
-        kind = description.rsplit(".", 1)[1]
-        (boundary / f"rules.{kind}").write_text(source.replace(said, instead) if said else source)
+        machine, file = description.split("/")
+        kind = file.rsplit(".", 1)[1]
+        # What the description is of is the `.isa` beside it.
+        shutil.copy(SOURCES / "targets" / machine / f"{machine}.isa", boundary / "rules.isa")
+        # A machine is said in a directory of its name.
+        rules = boundary / (description if kind == "machine" else f"rules.{kind}")
+        rules.write_text(source.replace(said, instead) if said else source)
         driver.write_text(f'(module boundary.check)\n(import "boundary.{kind}" :as facts)\n')
         result = subprocess.run([coil, "check", str(driver)], cwd=boundary,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -486,9 +501,10 @@ def main() -> int:
                         help="include the output tests and additional Linux ABI checks under QEMU")
     parser.add_argument("--embedded", action="store_true",
                         help="include the output tests and AVR and MSP430 execution")
+    parser.add_argument("--riscv64", action="store_true", help="also run RISC-V code under QEMU")
     args = parser.parse_args()
-    if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded):
-        parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports or --embedded")
+    if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded or args.riscv64):
+        parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports, --embedded or --riscv64")
     if (args.cross_ports or args.embedded) and sys.platform != "linux":
         parser.error("--cross-ports and --embedded need a Linux host")
     host = (sys.platform, platform.machine().lower())
@@ -636,6 +652,10 @@ def main() -> int:
     print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
     shutil.rmtree(work, ignore_errors=True)
     print("native-backend: PASS")
+    if args.riscv64:
+        result = subprocess.call([sys.executable, str(SOURCES / "tools/riscv64.py"), coil, "--count", str(args.count)])
+        if result != 0:
+            return result
     if args.outputs or args.cross_ports or args.embedded:
         extra = ["--cross-ports"] if args.cross_ports else []
         if args.embedded:
