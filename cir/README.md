@@ -271,8 +271,8 @@ several results, an indirect call and a shim with inline code and a relocation.
   function attributes include `needs-low`, `needs-high`,
   `frame-escapes`, `returns-twice`, `unkept`, `pops`, `keeps-none`, `elsewhere`,
   `no-routines`, `memory-routine`,
-  `no-contract`, `no-lzcnt`, `no-tzcnt`, `no-popcnt`, `no-rounding` and
-  `no-updates`. The native builder can also
+  `no-contract`, `no-lzcnt`, `no-tzcnt`, `no-popcnt`, `no-rounding`,
+  `no-updates`, `sse41`, `avx`, `avx2` and `bmi2`. The native builder can also
   infer that a frame address escapes. The program printer preserves the
   original hint even when the builder infers additional escapes.
 - Function parameters support `flags` and `sret`. Mark an infrequent block
