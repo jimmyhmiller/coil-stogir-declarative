@@ -47,6 +47,7 @@ ap.add_argument("--more", type=int, default=20)
 ap.add_argument("--slower", type=float, default=5.0)
 ap.add_argument("--longer", type=float, default=2.0)
 ap.add_argument("--rounds", type=int, default=3)
+ap.add_argument("--again", type=int, default=7)
 ap.add_argument("--minutes", type=float, default=8.0, help="for the timing")
 ap.add_argument("--cpu", type=int, default=14)
 ap.add_argument("--lock", type=pathlib.Path)
@@ -175,14 +176,9 @@ for n in sorted(moved, key=lambda n: -ratio[n]):
 rest = sorted((n for n in ratio if n not in moved), key=lambda n: -abs(runs[n][2].cycles / runs[n][1].cycles - 1))
 sys.stdout.flush()
 
-times, untimed, until = {}, [], time.time() + 60 * args.minutes
-for n in moved + rest[:args.more]:
-    if time.time() > until:
-        untimed.append(n)
-        continue
-    program = runs[n][0]
-    got = {"old": [], "new": [], "again": []}
-    for i in range(args.rounds):
+def timed(program, got, rounds):
+    """Adds the cycles of so many more rounds of both to `got`; whether all of them ended."""
+    for i in range(rounds):
         lock = open(args.lock, "a") if args.lock else None
         try:
             if lock:
@@ -190,24 +186,49 @@ for n in moved + rest[:args.more]:
             os.sched_setaffinity(0, {args.cpu})
             for k in list(got)[i % 3:] + list(got)[:i % 3]:
                 r = ran(program, "new" if k == "new" else "old", "timed-" + k)
-                if r is not None:
-                    got[k].append(r.cycles)
+                if r is None:
+                    return False
+                got[k].append(r.cycles)
         finally:
             os.sched_setaffinity(0, CPUS)
             if lock:
                 lock.close()
-    if any(len(v) != args.rounds for v in got.values()):
+    return True
+
+
+def slower(t):
+    """By how much NEW is slower than the better of OLD's two, and how far those are apart."""
+    base = min(t["old"], t["again"])
+    return t["new"] / base - 1, abs(t["old"] - t["again"]) / base
+
+
+def too_slow(t):
+    worse, noise = slower(t)
+    return worse > noise + args.slower / 100
+
+
+times, untimed, until = {}, [], time.time() + 60 * args.minutes
+for n in moved + rest[:args.more]:
+    if time.time() > until:
+        untimed.append(n)
+        continue
+    program = runs[n][0]
+    got = {"old": [], "new": [], "again": []}
+    ended = timed(program, got, args.rounds)
+    # A machine that is busy for a while can do this to a few rounds: what looks slower gets
+    # --again more, once, and is judged by the least of all of them.
+    if ended and too_slow({k: min(v) for k, v in got.items()}):
+        ended = timed(program, got, args.again)
+    if not ended:
         faults.append(f"{n}: did not end while it was timed")
         continue
     times[n] = {k: min(v) for k, v in got.items()}
 print(f"cycles, the least of {args.rounds} [{time.time() - began:.0f}s]; OLD beside itself in brackets")
 for n, t in sorted(times.items(), key=lambda x: -x[1]["new"] / x[1]["old"]):
-    base = min(t["old"], t["again"])
-    noise = abs(t["old"] - t["again"]) / base
-    worse = t["new"] / base - 1
-    if worse > noise + args.slower / 100:
+    worse, noise = slower(t)
+    if too_slow(t):
         faults.append(f"{n}: {100 * worse:.1f}% more cycles, where OLD differs from itself by {100 * noise:.1f}%")
-    if abs(t["new"] / base - 1) > noise:
+    if abs(worse) > noise:
         print(f"  {n}: {t['old'] / 1e6:.1f}M -> {t['new'] / 1e6:.1f}M, {per_cent(t['new'] / t['old'])} ({per_cent(t['again'] / t['old'])})")
 for n in ratio:
     if ratio[n] > 1 + args.longer / 100:
