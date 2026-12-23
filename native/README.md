@@ -68,6 +68,8 @@ each case value with its destination.
   incoming edge. A caller supplies only the explicit arguments. Seal a
   block once all incoming edges and their explicit arguments are known,
   or let `finish!` seal it.
+  `tell-var!` says which of the program's variables one holds, for a debugger: the
+  parameters made for it say so too, and none is made for that.
 - `finish!` runs `verify!` before simplification and dead code removal.
   It checks argument counts, types and SSA dominance. Each definition
   must be available at its use. An edge uses its arguments at the source

@@ -54,7 +54,7 @@ function away(x) {
     return Math.abs(x-t) >= 0.5 ? t+Math.sign(x) : t;
 }
 
-const libm = {
+export const libm = {
     fma: (a,b,c) => fused(a,b,c,53,-1074),
     fmaf: (a,b,c) => Math.fround(fused(a,b,c,24,-149)),
     round: away, roundf: away,
