@@ -20,6 +20,8 @@ COIL and run:
     the nodes;
   - overflows: whether sums, differences and products fit, at every width, against
     the same asked another way;
+  - fitting: what is said of a sum or product, that it fits so many bits, tried as the
+    program runs, at each place in the plan where that can be asked;
   - toy: the languages' independent calculator and storage/analysis clients,
     under LLVM O1 and native O0;
   - link: an object written by the backend and linked in memory, then linked
@@ -104,7 +106,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
+SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "optimized", "kept", "loaded", "maps", "rounds", "dynamic", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "narrow", "far", "scale"]
 
 
 def fail(message: str) -> None:
