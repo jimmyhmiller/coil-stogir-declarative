@@ -25,6 +25,9 @@
 
 ;;; Set where a machine has no vectors.
 (def no-vectors (var-static bool false))
+;;; Whose operations the programs have that only one machine has: 1 for AArch64's, 2 for x86-64's
+;;; and 0 for nobody's.
+(def own (var-static i64 0))
 
 ;;; Two words, the lower first.
 (defstruct Two [(low u64) (high u64)])
@@ -129,6 +132,80 @@
         (set! sum (+ sum (if (< a b) (- b a) (- a b))))))
     sum))
 
+;; What only one machine has.
+
+;;; AArch64's CRC32: eight bits at a time from the lowest, of 1, 2, 4 or 8 bytes by the low two bits of MODE.
+(defn crc [(sum u64) (data u64) (mode i64)] (-> u64)
+  (let [by (if (= (& mode 4) 0) (: 0xEDB88320 u64) (: 0x82F63B78 u64))
+        (mut c) (bv/cut sum 32)]
+    (for [i (range 0 (<< 1 (& mode 3)))]
+      (set! c (^ c (& (>> data (cast u64 (* 8 i))) 255)))
+      (for [_ (range 0 8)] (set! c (if (= (& c 1) 0) (>> c 1) (^ (>> c 1) by)))))
+    c))
+
+;;; To the nearest word with a sign, or the even one of two; the last there is for what is beyond, 0 for no number.
+(defn nearest-word [(bits u64)] (-> u64)
+  (let [x (cast f64 (bv/f32-of (bv/cut bits 32)))]
+    (cond (not (= x x)) 0
+          (>= x 2147483647.0) 2147483647
+          (<= x -2147483648.0) (cast u64 -2147483648)
+          :else
+            (let [low (let [n (primitive/cast i64 x)] (if (> (cast f64 n) x) (- n 1) n))
+                  past (- x (cast f64 low))]
+              (cast u64 (if (or (> past 0.5) (and (= past 0.5) (= (& low 1) 1))) (+ low 1) low))))))
+
+;;; Two to the power N, for a small one.
+(defn power-of-two [(n i64)] (-> f64)
+  (let [(mut x) 1.0]
+    (for [_ (range 0 (if (< n 0) (- 0 n) n))] (set! x (if (< n 0) (* x 0.5) (* x 2.0))))
+    x))
+;;; What a number of 16 bits is, which is finite: a sign, 5 bits of exponent and 10 more.
+(defn half-value [(h u64)] (-> f64)
+  (let [e (cast i64 (& (>> h 10) 31)) m (cast i64 (& h 1023))
+        size (if (= e 0) (* (cast f64 m) (power-of-two -24)) (* (cast f64 (+ m 1024)) (power-of-two (- e 25))))]
+    (if (= (& (>> h 15) 1) 0) size (- 0.0 size))))
+;;; And of a number, 0 or of 2^-14 to 65504, the nearest that is one, or the even one of two.
+(defn half-bits [(x f64)] (-> u64)
+  (let [negative (!= (>> (bv/of-f64 x) 63) 0) v (if negative (- 0.0 x) x) (mut e) -14]
+    (if (= v 0.0) (if negative (: 0x8000 u64) (: 0 u64))
+        (do
+          (while (>= v (power-of-two (+ e 1))) (set! e (+ e 1)))
+          (let [scaled (* v (power-of-two (- 10 e))) whole (primitive/cast i64 scaled) past (- scaled (cast f64 whole))
+                m (if (or (> past 0.5) (and (= past 0.5) (= (& whole 1) 1))) (+ whole 1) whole)]
+            ; (a carry out of the ten bits goes into the exponent)
+            (| (cast u64 (+ (<< (+ e 14) 10) m)) (if negative (: 0x8000 u64) (: 0 u64))))))))
+
+(defn word-at [(x Two) (i i64)] (-> u64)
+  (bv/cut (>> (if (< i 2) (.low x) (.high x)) (cast u64 (* 32 (& i 1)))) 32))
+(defn shuffled [(x Two) (lanes i64)] (-> Two)
+  (let [one (word-at x (& lanes 3)) two (word-at x (& (>> lanes 2) 3)) three (word-at x (& (>> lanes 4) 3)) four (word-at x (& (>> lanes 6) 3))]
+    (Two :low (| one (<< two 32)) :high (| three (<< four 32)))))
+(defn signs [(x u64)] (-> u64)
+  (let [(mut all) (: 0 u64)]
+    (for [i (range 0 8)] (set! all (| all (<< (& (>> x (cast u64 (+ (* 8 i) 7))) 1) (cast u64 i)))))
+    all))
+
+(defn own-op? [(op i64)] (-> bool)
+  (let [(mut found) false]
+    (for [x [cop/OP-CRC32 cop/OP-FCVTNS32 cop/OP-HFEXT cop/OP-HFTRUNC cop/OP-VSIGNS8 cop/OP-XPSHUFD cop/OP-XPSHIFTQ]]
+      (when (= x op) (set! found true)))
+    found))
+(defn own-meaning [(op i64) (x Two) (y Two) (extra i64)] (-> Two)
+  (let [n (.low y)
+        one (cond (= op cop/OP-CRC32) (crc (.low x) n extra)
+                  (= op cop/OP-FCVTNS32) (nearest-word (.low x))
+                  (= op cop/OP-HFEXT) (let [v (half-value (.low x))] (if (= extra 32) (bv/ftrunc (bv/of-f64 v)) (bv/of-f64 v)))
+                  (= op cop/OP-HFTRUNC) (half-bits (bv/f64-of (.low x)))
+                  (= op cop/OP-VSIGNS8) (| (signs (.low x)) (<< (signs (.high x)) 8))
+                  :else 0)]
+    (cond (= op cop/OP-XPSHUFD) (shuffled x extra)
+          (= op cop/OP-XPSHIFTQ) ; its count is of 32 bits
+            (let [n (bv/cut n 32)]
+              (cond (> n 63) (Two :low 0 :high 0)
+                    (= extra 0) (Two :low (<< (.low x) n) :high (<< (.high x) n))
+                    :else (Two :low (>> (.low x) n) :high (>> (.high x) n))))
+          :else (Two :low one :high 0))))
+
 ;;; One word (the higher, if bit 8 of WHAT is set) of what the operation in its low byte makes
 ;;; of a and b, or of a alone. From bit 16 on: an immediate, or how many bits a lane has.
 (defn wide :cc (cc/NativeCc::C) [(what u64) (al u64) (ah u64) (bl u64) (bh u64)] (-> u64)
@@ -148,6 +225,7 @@
             (= op cop/OP-SREM)
               (let [q (two-divide (two-size x) (two-size y) true)] (if (two-negative? x) (two-neg q) q))
             (= op cop/OP-ICMP) (Two :low (yes (ordered? extra x y)) :high 0)
+            (own-op? op) (own-meaning op x y extra)
             (= op cop/OP-VSAD8) (Two :low (differences al bl) :high (differences ah bh))
             :else (let [bits (& extra 255) n (cast u64 (>> extra 8))] (Two :low (lanes op bits al bl n) :high (lanes op bits ah bh n))))]
     (if (= (& what 256) 0) (.low r) (.high r))))
@@ -475,6 +553,178 @@
       (if (.twin s) (if high (.high x) (.low x))
           (op1 (mut s) (if high cop/OP-VHIGH64 cop/OP-VLOW64) cop/T-I64 (.low x) 0 0)))))
 
+;; ---- what only one machine has
+
+;;; The word the model above has of `op`, which gives one.
+(defn modelled! [(s (mut Forms)) (op i64) (extra i64) (x Wide) (n u32)] (-> u32)
+  (ask! (mut s) WIDE [(word (mut s) (| op (<< extra 16))) (.low x) (.high x) n (word (mut s) 0)]))
+(defn just [(s (mut Forms)) (x u32)] (-> Wide) (Wide :low x :high (if (.twin s) (word (mut s) 0) 0)))
+
+;;; An instruction for vectors as the machine has it: of one operand, two, or three.
+(defn simd! [(s (mut Forms)) (op i64) (code i64) (operands (slice u32))] (-> Wide)
+  (let [n (len operands) f (.f s)]
+    (Wide :low (cond (= n 0) (cir/op0! f op cop/T-V128 code 0)
+                     (= n 1) (op1 (mut s) op cop/T-V128 (get operands 0) code 0)
+                     (= n 2) (op2 (mut s) op cop/T-V128 (get operands 0) (get operands 1) code 0)
+                     :else (cir/op3! f op cop/T-V128 (get operands 0) (get operands 1) (get operands 2) code 0))
+          :high 0)))
+(defn lanes! [(s (mut Forms)) (op i64) (bits i64) (x Wide) (y Wide)] (-> Wide) (wide-op! (mut s) op cop/T-V128 x y 0 bits 2))
+(defn join! [(s (mut Forms)) (low u32) (high u32)] (-> u32)
+  (op2 (mut s) cop/OP-OR cop/T-I64 (op2 (mut s) cop/OP-AND cop/T-I64 low (word (mut s) 0xFFFFFFFF) 0 0)
+       (op2 (mut s) cop/OP-SHL cop/T-I64 high (word (mut s) 32) 0 0) 0 0))
+
+(defn a64-vector! [(s (mut Forms)) (x Wide) (y Wide) (z Wide) (a u32) (b u32) (c u32)] (-> Wide)
+  (let [k (below! (mut s) 10) none (word (mut s) 0) zero (Wide :low none :high none) ones (Wide :low (word (mut s) -1) :high (word (mut s) -1))
+        simd1 cop/OP-SIMD1 simd2 cop/OP-SIMD2]
+    (if (.twin s)
+        (cond
+          (= k 0) (Wide :low (word (mut s) 0x100000001) :high (word (mut s) 0x100000001))
+          (= k 1) (lanes! (mut s) cop/OP-VSUB32 32 zero x)
+          (= k 2) (lanes! (mut s) cop/OP-VXOR 32 x ones)
+          (= k 3) (Wide :low (op2 (mut s) cop/OP-ROTR cop/T-I64 (.low x) (word (mut s) 32) 64 0) :high (op2 (mut s) cop/OP-ROTR cop/T-I64 (.high x) (word (mut s) 32) 64 0))
+          (= k 4) (let [m (lanes! (mut s) cop/OP-VCGT32 32 x y)]
+                    (lanes! (mut s) cop/OP-VOR 32 (lanes! (mut s) cop/OP-VAND 32 m x) (lanes! (mut s) cop/OP-VANDNOT 32 m y)))
+          (= k 5) (Wide :low (.high x) :high (.low y))
+          (= k 6) (Wide :low (.low x) :high (join! (mut s) (.low y) (.high y)))
+          (= k 7) (lanes! (mut s) cop/OP-VADD32 32 x (lanes! (mut s) cop/OP-VMUL32 32 y z))
+          (= k 8) (lanes! (mut s) cop/OP-VOR 32 (lanes! (mut s) cop/OP-VAND 32 x y) (lanes! (mut s) cop/OP-VANDNOT 32 x z))
+          :else (let [u (splat! (mut s) 1 a -500) v (splat! (mut s) 1 b 1) w (splat! (mut s) 1 c -500)]
+                  (Wide :low (fn-bits (mut s) (op2 (mut s) cop/OP-FADD cop/T-F64
+                                                   (op2 (mut s) cop/OP-FMUL cop/T-F64 (op1 (mut s) cop/OP-BITCAST cop/T-F64 (.low u) 0 0)
+                                                        (op1 (mut s) cop/OP-BITCAST cop/T-F64 (.low v) 0 0) 0 0)
+                                                   (op1 (mut s) cop/OP-BITCAST cop/T-F64 (.low w) 0 0) 0 0))
+                        :high none)))
+        (cond
+          (= k 0) (simd! (mut s) cop/OP-SIMD0 0x4F000420 [])                                  ; movi .4s, 1
+          (= k 1) (simd! (mut s) simd1 0x6EA0B800 [(.low x)])                                 ; neg .4s
+          (= k 2) (simd! (mut s) simd1 0x6E205800 [(.low x)])                                 ; not
+          (= k 3) (simd! (mut s) simd1 0x4EA00800 [(.low x)])                                 ; rev64 .4s
+          (= k 4) (simd! (mut s) simd2 0x4EA06400 [(.low x) (.low y)])                        ; smax .4s
+          (= k 5) (simd! (mut s) simd2 0x6E004000 [(.low x) (.low y)])                        ; ext 8
+          (= k 6) (simd! (mut s) cop/OP-SIMD-ON1 0x4EA12800 [(.low x) (.low y)])              ; xtn2 .4s
+          (= k 7) (simd! (mut s) cop/OP-SIMD-ON2 0x4EA09400 [(.low x) (.low y) (.low z)])     ; mla .4s
+          (= k 8) (simd! (mut s) cop/OP-SIMD-ON2 0x6E601C00 [(.low x) (.low y) (.low z)])     ; bsl
+          :else (let [u (splat! (mut s) 1 a -500) v (splat! (mut s) 1 b 1) w (splat! (mut s) 1 c -500)]
+                  (simd! (mut s) cop/OP-SIMD3 0x1F400000 [(.low u) (.low v) (.low w)]))))))   ; fmadd d
+
+(defn x64-vector! [(s (mut Forms)) (x Wide) (y Wide) (n u32)] (-> Wide)
+  (let [k (below! (mut s) 8) order (below! (mut s) 256) by (below! (mut s) 64) way (below! (mut s) 2)
+        prefix (<< 1 8) digit (<< (if (= way 0) 6 2) 22) low (word (mut s) 0xFFFFFFFF)]
+    (cond
+      (= k 0) (wide-op! (mut s) cop/OP-XPSHUFD cop/T-V128 x x order order 1)
+      (< k 3) ; the count is a word, and any
+        (if (.twin s) (wide-op! (mut s) cop/OP-XPSHIFTQ cop/T-V128 x (Wide :low n :high n) way way 2)
+            (Wide :low (op2 (mut s) cop/OP-XPSHIFTQ cop/T-V128 (.low x) n way 0) :high 0))
+      (not (.twin s))
+        (cond (= k 3) (Wide :low (op2 (mut s) cop/OP-XPMULUDQ cop/T-V128 (.low x) (.low y) 0 0) :high 0)
+              (= k 4) (simd! (mut s) cop/OP-SIMD1 (| 0x70 (| prefix (| (<< 1 12) (<< order 13)))) [(.low x)])                   ; pshufd
+              (= k 5) (simd! (mut s) cop/OP-SIMD1 (| 0x73 (| prefix (| (<< 1 12) (| (<< by 13) (| digit (<< 1 25)))))) [(.low x)]) ; psllq, psrlq
+              (= k 6) (simd! (mut s) cop/OP-SIMD2 (| 0x6C prefix) [(.low x) (.low y)])                                          ; punpcklqdq
+              :else (simd! (mut s) cop/OP-SIMD-ON1 (| 0x6D prefix) [(.low x) (.low y)]))                                        ; punpckhqdq
+      (= k 3)
+        (let [(mut parts) [(: 0 u32) (: 0 u32)]]
+          (for [i (range 0 2)]
+            (set! (mut parts) i (op2 (mut s) cop/OP-MUL cop/T-I64 (op2 (mut s) cop/OP-AND cop/T-I64 (if (= i 0) (.low x) (.high x)) low 0 0)
+                                     (op2 (mut s) cop/OP-AND cop/T-I64 (if (= i 0) (.low y) (.high y)) low 0 0) 0 0)))
+          (Wide :low (get parts 0) :high (get parts 1)))
+      (= k 4) (wide-op! (mut s) cop/OP-XPSHUFD cop/T-V128 x x order order 1)
+      (= k 5) (let [count (word (mut s) by)] (wide-op! (mut s) cop/OP-XPSHIFTQ cop/T-V128 x (Wide :low count :high count) way way 2))
+      (= k 6) (Wide :low (.low x) :high (.low y))
+      :else (Wide :low (.high x) :high (.high y)))))
+
+;;; A word of a vector that was made, which may be kept.
+(defn vector-word! [(s (mut Forms)) (x Wide)] (-> u32)
+  (when (once-in! (mut s) 2) (wide-keep! (mut s) (.vectors s) (below! (mut s) 2) x))
+  (let [high (once-in! (mut s) 2)]
+    (if (.twin s) (if high (.high x) (.low x))
+        (op1 (mut s) (if high cop/OP-VHIGH64 cop/OP-VLOW64) cop/T-I64 (.low x) 0 0))))
+
+(defn a64-form! [(s (mut Forms)) (p u32) (a u32) (b u32) (c u32)] (-> u32)
+  (let [k (below! (mut s) 12) mode (below! (mut s) 8) t (below! (mut s) 2)]
+    (cond
+      (< k 2) (if (.twin s) (modelled! (mut s) cop/OP-CRC32 mode (just (mut s) a) b) (op2 (mut s) cop/OP-CRC32 cop/T-I64 a b mode 0))
+      (< k 4) (let [x (float! (mut s) 0 a)]
+                (if (.twin s) (modelled! (mut s) cop/OP-FCVTNS32 0 (just (mut s) (fn-bits (mut s) x)) a) (op1 (mut s) cop/OP-FCVTNS32 cop/T-I64 x 0 0)))
+      (= k 4) ; neither infinite nor no number
+        (let [bits (op2 (mut s) cop/OP-AND cop/T-I64 a (word (mut s) 0xFBFF) 0 0)
+              finite (choose (mut s) cop/T-I64 (op2 (mut s) cop/OP-ICMP cop/T-I64 (op2 (mut s) cop/OP-AND cop/T-I64 bits (word (mut s) 0x7C00) 0 0)
+                                                    (word (mut s) 0x7C00) cir/P-EQ 0) (word (mut s) 0x3C01) bits)]
+          (if (.twin s) (modelled! (mut s) cop/OP-HFEXT (if (= t 0) 32 64) (just (mut s) finite) a)
+              (fn-bits (mut s) (op1 (mut s) cop/OP-HFEXT (get FLOATS t) (op1 (mut s) cop/OP-BITCAST cop/T-F32 finite 0 0) 0 0))))
+      (= k 5)
+        (let [type (get FLOATS t) small (once-in! (mut s) 2)
+              n (op2 (mut s) cop/OP-SUB cop/T-I64 (op2 (mut s) cop/OP-AND cop/T-I64 a (word (mut s) 0x7FFF) 0 0) (word (mut s) 16384) 0 0)
+              by (cir/const! (.f s) type (if small (if (= t 0) (: 0x3A800000 u64) (: 0x3F50000000000000 u64))   ; 1/1024, or 1
+                                             (if (= t 0) (: 0x3F800000 u64) (: 0x3FF0000000000000 u64))) 0)
+              x (op2 (mut s) cop/OP-FMUL type (op1 (mut s) cop/OP-SITOFP type n 0 0) by 0 0)]
+          (if (.twin s)
+              (modelled! (mut s) cop/OP-HFTRUNC 0 (just (mut s) (fn-bits (mut s) (if (= t 0) (op1 (mut s) cop/OP-FPEXT cop/T-F64 x 0 0) x))) a)
+              (op2 (mut s) cop/OP-AND cop/T-I64 (fn-bits (mut s) (op1 (mut s) cop/OP-HFTRUNC cop/T-F32 x 0 0)) (word (mut s) 0xFFFF) 0 0)))
+      (= k 6) (do (unless (.twin s) (cir/op0! (.f s) cop/OP-ISB cop/T-VOID 0 0)) a)
+      :else (let [x (vector! (mut s) p a b) y (vector! (mut s) p b c) z (vector! (mut s) p c a)]
+              (vector-word! (mut s) (a64-vector! (mut s) x y z a b c))))))
+
+;;; An extended number at A made from small ones, and what is asked of it. The twin has
+;;; doubles, which every number here is one of.
+(defn x87-form! [(s (mut Forms)) (a u32) (b u32)] (-> u32)
+  (let [f (.f s) twin (.twin s) k (below! (mut s) 7) from (below! (mut s) 3) to (below! (mut s) 5) double cop/T-F64
+        n (op2 (mut s) cop/OP-SUB cop/T-I64 (op2 (mut s) cop/OP-AND cop/T-I64 a (word (mut s) 0xFFFFF) 0 0) (word (mut s) 0x80000) 0 0)
+        m (op2 (mut s) cop/OP-ADD cop/T-I64 (op2 (mut s) cop/OP-AND cop/T-I64 b (word (mut s) 1023) 0 0) (word (mut s) 1) 0 0)]
+    (if twin
+        (let [x (op1 (mut s) cop/OP-SITOFP double n 0 0) y (op1 (mut s) cop/OP-SITOFP double m 0 0)
+              r (cond (= k 0) (op2 (mut s) cop/OP-FADD double x y 0 0) (= k 1) (op2 (mut s) cop/OP-FSUB double x y 0 0)
+                      (= k 2) (op2 (mut s) cop/OP-FMUL double x y 0 0) (= k 3) x
+                      (= k 4) (op1 (mut s) cop/OP-FNEG double x 0 0) (= k 5) y
+                      :else (op1 (mut s) cop/OP-FABS double x 0 0))
+              h (op2 (mut s) cop/OP-FMUL double r (cir/const! f double (: 0x3FE0000000000000 u64) 0) 0 0)]
+          (cond (= to 0) (fn-bits (mut s) (op1 (mut s) cop/OP-FPTRUNC cop/T-F32 h 0 0))
+                (= to 1) (fn-bits (mut s) h)
+                (= to 2) (op1 (mut s) cop/OP-FPTOSI cop/T-I64 h 64 0)
+                :else (choose (mut s) cop/T-I64 (op2 (mut s) cop/OP-FCMP cop/T-I64 h y cir/F-OLT 0) (word (mut s) 0x100)
+                              (choose (mut s) cop/T-I64 (op2 (mut s) cop/OP-FCMP cop/T-I64 h y cir/F-OEQ 0) (word (mut s) 0x4000) (word (mut s) 0)))))
+        (let [at (cir/alloca! f 8 8) x (cir/alloca! f 16 16) y (cir/alloca! f 16 16) r (cir/alloca! f 16 16) control (cir/alloca! f 8 8)]
+          (for [i (range 0 2)]
+            (let [w (if (= i 0) n m) type (if (= from 1) cop/T-F32 cop/T-F64)]
+              (op2 (mut s) cop/OP-STORE cop/T-VOID at (if (= from 0) w (op1 (mut s) cop/OP-SITOFP type w 0 0)) 0 (if (= from 1) 4 8))
+              (x87! (mut s) (get [7 5 6] from) (if (= i 0) x y) at at)))
+          (cond (< k 3) (x87! (mut s) k r x y)
+                (= k 3) (do (x87! (mut s) 2 r x y) (x87! (mut s) 3 r r y))
+                (= k 4) (x87! (mut s) 4 r x x)
+                (= k 5) (do (x87! (mut s) 2 r y y) (x87! (mut s) 14 r r r))
+                :else (x87! (mut s) 15 r x x))
+          ; half of it
+          (op2 (mut s) cop/OP-STORE cop/T-VOID at (word (mut s) 2) 0 8)
+          (x87! (mut s) 7 x at at)
+          (x87! (mut s) 3 r r x)
+          (cond (= to 0) (do (x87! (mut s) 8 at r r) (fn-bits (mut s) (op1 (mut s) cop/OP-LOAD cop/T-F32 at 0 4)))
+                (= to 1) (do (x87! (mut s) 9 at r r) (fn-bits (mut s) (op1 (mut s) cop/OP-LOAD cop/T-F64 at 0 8)))
+                (= to 2) (do (x87! (mut s) 10 at r control) (op1 (mut s) cop/OP-LOAD cop/T-I64 at 0 8))
+                :else (do (x87! (mut s) (if (= to 3) 11 16) at r y)
+                          (op2 (mut s) cop/OP-AND cop/T-I64 (op1 (mut s) cop/OP-LOAD cop/T-I64 at 0 2) (word (mut s) 0x4500) 0 0)))))))
+(defn x87! [(s (mut Forms)) (what i64) (d u32) (a u32) (b u32)] (-> void) (do (cir/op3! (.f s) cop/OP-X87 cop/T-VOID d a b what 0) (do)))
+
+(defn x64-form! [(s (mut Forms)) (p u32) (a u32) (b u32) (c u32)] (-> u32)
+  (let [k (below! (mut s) 12) mode (below! (mut s) 8) narrow (!= (& mode 4) 0) whole (= (& mode 1) 1) rest (!= (& mode 2) 0)]
+    (cond
+      (< k 3) ; by a number that no division traps for
+        (let [by (op2 (mut s) cop/OP-OR cop/T-I64 (op2 (mut s) cop/OP-AND cop/T-I64 b (word (mut s) 1023) 0 0) (word (mut s) 1) 0 0)]
+          (if (.twin s)
+              (let [x (if narrow (op1 (mut s) (fn-extend whole) cop/T-I64 a 32 0) a)
+                    r (op2 (mut s) (if whole (if rest cop/OP-UREM cop/OP-UDIV) (if rest cop/OP-SREM cop/OP-SDIV)) cop/T-I64 x by 0 0)]
+                (if narrow (op1 (mut s) cop/OP-ZEXT cop/T-I64 r 32 0) r))
+              (op2 (mut s) cop/OP-XDIV cop/T-I64 a by mode 0)))
+      (= k 3)
+        (let [x (vector! (mut s) p a b)]
+          (if (.twin s) (modelled! (mut s) cop/OP-VSIGNS8 0 x a) (op1 (mut s) cop/OP-VSIGNS8 cop/T-I64 (.low x) 0 0)))
+      (= k 4)
+        (let [x (splat! (mut s) 0 a -500) cut (& mode 1)]
+          (cond (not (.twin s)) (op1 (mut s) cop/OP-XCVTSS32 cop/T-I64 (.low x) cut 0)
+                (= cut 0) (modelled! (mut s) cop/OP-FCVTNS32 0 x a)
+                :else (op1 (mut s) cop/OP-FPTOSI cop/T-I64 (op1 (mut s) cop/OP-BITCAST cop/T-F32 (.low x) 0 0) 32 0)))
+      (< k 8) (x87-form! (mut s) a b)
+      :else (let [x (vector! (mut s) p a b) y (vector! (mut s) p b c)]
+              (vector-word! (mut s) (x64-vector! (mut s) x y c))))))
+
 ;; ---- words
 
 ;;; A sum, difference or product, said to be of so many bits, which it is. What it is made of
@@ -692,7 +942,7 @@
 (defn form! [(s (mut Forms)) (p u32) (a u32) (b u32) (c u32)] (-> u32)
   (set! (.made s) (+ (.made s) 1))
   (set! (.state s) (| (primitive/imul (^ (.seed s) (primitive/imul (cast u64 (.made s)) (: 0x9E3779B97F4A7C15 u64))) (: 0xD6E8FEB86659FD93 u64)) 1))
-  (let [k (below! (mut s) 32)]
+  (let [k (below! (mut s) 34)]
     (cond (not (wanted? (.made s))) a
           (< k 7) (narrow-form! (mut s) a b)
           (< k 12) (float-form! (mut s) a b)
@@ -706,6 +956,9 @@
           (= k 28) (room-form! (mut s) a b)
           (< k 30) (ways-form! (mut s) a b)
           (= k 30) (if (or (.leaf s) (not (get calls))) (ways-form! (mut s) a b) (call-form! (mut s) p a b c))
+          (= k 31) (same-form! (mut s) a b)
+          (= (get own) 1) (a64-form! (mut s) p a b c)
+          (= (get own) 2) (x64-form! (mut s) p a b c)
           :else (same-form! (mut s) a b))))
 
 ;;; A word of all the variables, at the end.
