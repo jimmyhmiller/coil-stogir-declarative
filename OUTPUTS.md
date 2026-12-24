@@ -619,7 +619,7 @@ python3 tools/outputs.py "$(command -v coil)" --count 6000 --cross-ports --embed
 
 The gate is made of pieces, each in a process and a directory of its own, and
 `--jobs N` runs N of them at once (2 unless given; `tools/check.py` passes its
-own on). A piece that compiles takes up to 2.5 GiB. When one fails, that is said
+own on). A piece that compiles takes up to 3.5 GiB. When one fails, that is said
 at once, the ones that run are finished, no other begins, and every failure is
 said again at the end. The longest piece compiles the library of the C and Rust
 clients, once for both: no number of jobs makes the gate shorter than that.
