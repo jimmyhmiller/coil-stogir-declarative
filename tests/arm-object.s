@@ -20,15 +20,15 @@ _start:
   mov r2, #2
   mov r3, #0
   bl sum                      @ by its name
-  is r0, 42, 1
+  is r0, 126, 1            @ (a + b) * 3
   is r1, 0, 2
   mov r0, #0xF0000000         @ its carry
   mov r1, #1
   mov r2, #0x20000000
   mov r3, #1
   bl sum_alias                @ by an alias
-  is r0, 0x10000000, 3
-  is r1, 3, 4
+  is r0, 0x30000000, 3
+  is r1, 9, 4
   mov r0, #10
   mov r1, #0
   bl triangle
@@ -44,7 +44,7 @@ _start:
   ldr r12, [r5, #4]
   mov lr, pc
   bx r12
-  is r0, 11, 7
+  is r0, 33, 7
   ldr r5, =fixed_refs         @ and in data that may not
   tst r5, #63
   movne r0, #8
@@ -62,10 +62,10 @@ _start:
   mov r2, #9
   mov r3, #0
   bl update
-  is r0, 6, 11
+  is r0, 18, 11
   ldr r4, =cell
   ldr r4, [r4]
-  is r4, 6, 12
+  is r4, 18, 12
   mov r0, #0
 out:
   mov r7, #1
