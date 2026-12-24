@@ -336,9 +336,9 @@ launcher. [tests/wasm-only.coil](tests/wasm-only.coil) is a runnable client.
 Its instructions are declared in [targets/wasm/wasm.isa](targets/wasm/wasm.isa): the number of
 each, its operands, and what it takes from the stack and leaves there. Which of them compute an
 operation is in [targets/wasm/wasm.lower](targets/wasm/wasm.lower): integers, 128 bits, floating
-point and vectors. Its [reader](lang/stack_rules.coil) follows what is on the stack through every
+point, vectors, loads, stores and atomics. Its [reader](lang/stack_rules.coil) follows what is on the stack through every
 rule, so one that takes what is not there, or leaves something else than the result, does not build.
-Memory, calls and control flow are the writer's own. What takes long is written as text, in
+Copies and fills, calls and control flow are the writer's own. What takes long is written as text, in
 [targets/wasm/math.wat](targets/wasm/math.wat).
 
 `.output = "wasm"` writes an instantiable binary in one pass through the
