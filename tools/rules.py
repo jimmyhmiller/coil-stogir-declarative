@@ -3,6 +3,7 @@
 
     tools/rules.py build --client STOGIR_C          a compiler in which each rule can be left out
     tools/rules.py needed FILE… [--machine x64]     what is made without each rule of FILE, against what is made with it
+    tools/rules.py missing --cc CC [--machine x64]  small expressions of every shape for which clang needs less
     tools/rules.py twice FILE…                      rules that differ in one thing, and the operation a family lacks
 
 A rule is one at the margin of a file: a list (`rule [Op in …]`) is one, as it is written once.
@@ -193,9 +194,112 @@ def needed(paths: list[Path], machine: str, level: str, catalogue: Path, each: i
     shutil.rmtree(make.at)
 
 
+# ---- what is missing: every small expression, against clang
+
+BINARY = {"add": "+", "sub": "-", "mul": "*", "and": "&", "or": "|", "xor": "^", "shl": "<<", "shr": ">>",
+          "eq": "==", "ne": "!=", "lt": "<", "le": "<="}
+COMPARES = ("eq", "ne", "lt", "le")
+WIDTHS = {"i32": ("int", 32), "u32": ("unsigned", 32), "i64": ("long", 64), "u64": ("unsigned long", 64),
+          "u8": ("unsigned char", 8), "i16": ("short", 16)}
+
+
+def expressions(ty: str) -> dict[str, tuple[str, str]]:
+    """By name, the shape and the C of a function: of one operation, and of two, one in the other, with a parameter, a
+    number or what is in memory for each operand; its answer returned, branched on, chosen by or stored."""
+    c, bits = WIDTHS[ty]
+    un = "unsigned long" if bits == 64 else "unsigned"
+    leaves = {"a": "a", "b": "b", "1": f"({c})1", "7": f"({c})7", "mask": f"({c})0x{'f' * (bits // 8)}", "mem": "*p", "elem": "q[i]"}
+    def apply(op: str, x: str, y: str) -> str:
+        if op in ("shl", "shr"):
+            return f"({c})(({x}) {BINARY[op]} (({y}) & {bits - 1}))" if op == "shr" else f"({c})(({un})({x}) << (({y}) & {bits - 1}))"
+        if op in COMPARES:
+            return f"({x}) {BINARY[op]} ({y})"
+        return f"({c})(({un})({x}) {BINARY[op]} ({un})({y}))"
+    values: dict[str, tuple[str, bool]] = {}
+    ones = {}
+    for op in BINARY:
+        for x, y in [("a", "b"), ("a", "1"), ("a", "7"), ("a", "mask"), ("a", "mem"), ("a", "elem"), ("mem", "a"), ("1", "a")]:
+            ones[f"{op}({x},{y})"] = (apply(op, leaves[x], leaves[y]), op in COMPARES)
+    values.update(ones)
+    for op in BINARY:
+        for name, (inner, _) in ones.items():
+            for z in ("d", "1", "0", "7", "mem2"):
+                leaf = {"d": "d", "mem2": "*r", "0": f"({c})0"}.get(z) or leaves[z]
+                values[f"{op}({name},{z})"] = (apply(op, inner, leaf), op in COMPARES)
+            if op in ("sub", "shl", "shr", "lt", "le"):
+                values[f"{op}(d,{name})"] = (apply(op, "d", inner), op in COMPARES)
+    for one in ("~", "-"):
+        for name, (inner, _) in ones.items():
+            values[f"{'not' if one == '~' else 'neg'}({name})"] = (f"({c})({one}({un})({inner}))", False)
+    sign = f"{c} a, {c} b, {c} d, {c} *p, {c} *q, long i, {c} *r"
+    out = {}
+    for name, (text, truth) in values.items():
+        out[f"{ty} {name}"] = f"{'int' if truth else c} @({sign}) {{ return {text}; }}"
+        if truth or name.count("(") == 1:
+            out[f"{ty} if {name}"] = f"void @({sign}) {{ if ({text}) yes(); else no(); }}"
+            out[f"{ty} choose {name}"] = f"{c} @({sign}) {{ return ({text}) ? b : d; }}"
+        if not truth:
+            out[f"{ty} store {name}"] = f"void @({sign}) {{ *r = {text}; }}"
+    return out
+
+
+def disassembled(command: list[str], source: Path, to: Path) -> dict[str, list[str]]:
+    ran = subprocess.run([*command, "-c", source, "-o", to], capture_output=True, text=True)
+    if ran.returncode:
+        sys.exit(f"rules: {command[0]} does not compile what was made:\n{ran.stderr[-2000:]}")
+    tool = shutil.which("llvm-objdump") or next(map(str, Path("/opt/homebrew/opt").glob("llvm*/bin/llvm-objdump")), "")
+    if not tool:
+        sys.exit("rules: there is no llvm-objdump")
+    text = subprocess.run([tool, "-d", "--no-show-raw-insn", "--no-leading-addr", "-M", "intel", to] if "x86" in " ".join(command) else
+                          [tool, "-d", "--no-show-raw-insn", "--no-leading-addr", to], capture_output=True, text=True, check=True).stdout
+    out: dict[str, list[str]] = {}
+    for line in text.split("\n"):
+        if m := re.match(r"<_?(\w+)>:", line):
+            now = out.setdefault(m[1], [])
+        elif line[:1] in " \t" and line.strip() and not re.match(r"\s*(nop|int3|udf|brk)", line):
+            now.append(re.sub(r"\s+", " ", line.strip()))
+    return out
+
+
+def missing(cc: Path, machine: str, level: str, flags: list[str], show: int, types: list[str], match: str) -> None:
+    at = Path(tempfile.mkdtemp(prefix="rules-"))
+    def one(ty: str) -> list[tuple]:
+        some = expressions(ty)
+        names = {f"f{n}": name for n, name in enumerate(some)}
+        source = at / f"{ty}.c"
+        source.write_text("void yes(void); void no(void);\n" + "\n".join(some[name].replace("@", f, 1) for f, name in names.items()) + "\n")
+        ours = disassembled([str(cc), *TARGETS[machine], level, "-w", *flags], source, at / f"{ty}-ours.o")
+        theirs = disassembled(["clang", *TARGETS[machine], level, "-w", "-fomit-frame-pointer", *flags], source, at / f"{ty}-theirs.o")
+        return [(name, some[name], ours[f], theirs[f]) for f, name in names.items()]
+    with ThreadPoolExecutor(6) as pool:
+        rows = [r for some in pool.map(one, types) for r in some]
+    # A copy of a register costs nothing where the machine renames it, or runs it as one with what works on the copy.
+    count = lambda code: sum(not re.match(r"(ret|jmp)|mov [a-z]\w*, [a-z]\w*$", i) for i in code)
+    less = [r for r in rows if count(r[2]) < count(r[3])]
+    more = [r for r in rows if count(r[2]) > count(r[3])]
+    total = lambda k: sum(count(r[k]) for r in rows)
+    print(f"{len(rows)} expressions for {machine} at {level}: {total(2)} instructions, clang {total(3)} ({100 * (total(2) / total(3) - 1):+.1f}%). "
+          f"Fewer than clang in {len(less)}, more in {len(more)}")
+    # What is alike is put together: by what is there too much, and what clang has for it.
+    groups = defaultdict(list)
+    word = lambda i: "copy" if re.match(r"mov [a-z]\w*, [a-z]\w*$", i) else i.split()[0] + ("[]" if "[" in i else "")
+    for r in more:
+        a, b = Counter(map(word, r[2])), Counter(map(word, r[3]))
+        groups[" ".join(sorted((a - b).elements())) + "  for  " + " ".join(sorted((b - a).elements()))].append(r)
+    for what, some in sorted(groups.items(), key=lambda g: -sum(count(r[2]) - count(r[3]) for r in g[1])):
+        if match and not any(match in r[0] for r in some):
+            continue
+        if show <= 0:
+            break
+        show -= 1
+        name, text, ours, theirs = min(some, key=lambda r: len(r[2]))
+        print(f"\n{len(some)} times {what}\n  {', '.join(r[0] for r in some[:4])}\n    {text}\n    ours:  {' ; '.join(ours)}\n    clang: {' ; '.join(theirs)}")
+    shutil.rmtree(at)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["build", "needed"])
+    parser.add_argument("what", choices=["build", "needed", "missing"])
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--client", type=Path, help="stogir-c's sources")
     parser.add_argument("--catalogue", type=Path, help="where the programs are", default=ROOT / "out")
@@ -203,11 +307,19 @@ def main() -> int:
     parser.add_argument("--level", default="-O2")
     parser.add_argument("--each", type=int, default=4, help="programs to compile without each rule")
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 4))
+    parser.add_argument("--cc", type=Path, help="the compiler to ask")
+    parser.add_argument("--types", default="i32,u32,i64,u64,u8,i16")
+    parser.add_argument("--show", type=int, default=25, help="how many kinds of difference to show")
+    parser.add_argument("--match", default="", help="only those with this in an expression's name")
     a = parser.parse_args()
     if a.what == "build":
         if not a.client:
             parser.error("build needs --client")
         build(a.client)
+    elif a.what == "missing":
+        if not a.cc:
+            parser.error("missing needs --cc")
+        missing(a.cc.resolve(), a.machine, a.level, [], a.show, a.types.split(","), a.match)
     else:
         needed([f.resolve() for f in a.files], a.machine, a.level, a.catalogue.resolve(), a.each, a.jobs)
     return 0
