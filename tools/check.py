@@ -541,6 +541,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         # Every machine there is read, so that the next must not find this one.
         if kind == "machine":
             rules.unlink()
+            rules.parent.rmdir()
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
