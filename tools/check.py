@@ -76,6 +76,8 @@ COIL and run:
     and adding them must leave the machine code unchanged;
   - located: where variables are said to be while a call is on, in loops and after
     paths that meet, alone and in a module, which must leave the code unchanged;
+  - retold: a value that is gone, told by the one it was made of: the steps of every
+    operation against what it gives;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
   - baseline: bits counted and numbers rounded on an x86-64 without LZCNT,
@@ -143,7 +145,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
@@ -155,7 +157,7 @@ PARTS = {
         "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "link"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
         "tiers-crew", "early", "review-two"],
-    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "narrow", "baseline",
+    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "baseline",
         "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
     "outputs": ["outputs"],
 }
