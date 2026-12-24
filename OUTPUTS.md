@@ -343,6 +343,12 @@ that a function does not name, is in [targets/wasm/wasm.abi](targets/wasm/wasm.a
 and loops begin and end is found by [cir/output-structure.pass](cir/output-structure.pass), which
 names no instruction. [targets/wasm/locals.pass](targets/wasm/locals.pass) finds what is known, what is
 needed, what is computed where it is read, and which local each other value has.
+Beside it, each in a file of its own, is what the writer decides before it writes:
+[which functions are written where they are called](targets/wasm/expand.pass) and which are [only a
+test for some constants](targets/wasm/membership.pass), [which records are kept in locals](targets/wasm/records.pass),
+[which loops are done several rounds at a time](targets/wasm/loops.pass), what [calls](targets/wasm/calls.pass)
+need in memory, what a [tail call](targets/wasm/tail.pass) may keep of its caller, and [which functions
+a final module needs](targets/wasm/reach.pass).
 [targets/wasm/module.layout](targets/wasm/module.layout) is the file, for a module that runs and for an
 object. Copies and fills are the writer's own. What takes long is written as text, in
 [targets/wasm/math.wat](targets/wasm/math.wat).
@@ -452,7 +458,7 @@ A discarded physical result consumes all its Wasm values, including both
 halves of an i128. Expansion can omit the return conversion altogether.
 
 Short equality and inequality chains over one integer can become an
-unsigned range check or a [guarded bit test](adapter/wasm-membership.coil).
+unsigned range check or a [guarded bit test](targets/wasm/membership.pass).
 For a pure predicate, each constant and the class of all other inputs
 determine every comparison. The emitter follows the branch arguments
 for each class and requires a boolean result. A separate range check

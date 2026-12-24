@@ -7,7 +7,6 @@
 (import "native-backend.cir.ops" :as op)
 (import "native-backend.module" :as mod)
 (import "native-backend.view" :as view)
-(import "native-backend.cir.output-flow.pass" :as flow)
 (import "native-backend.targets.wasm.wasm.isa" :as isa)
 (import "native-backend.targets.wasm.wasm.abi" :as abi)
 (import "native-backend.targets.wasm.wasm.lower" :as rules)
@@ -15,75 +14,21 @@
 (import "native-backend.wasm-plan" :as plan)
 (import "native-backend.wasm-body" :as body :use [Body])
 (import "native-backend.wasm-values" :as val)
-(import "native-backend.wasm-tail" :as tail)
+(import "native-backend.targets.wasm.calls.pass" :as calls)
 (import "native-backend.wasm-memory" :as mem)
 (import "native-backend.wasm-stack" :as stack)
 
+;;; What a call needs in memory (calls.pass), and the locals that say where that is and where
+;;; the stack was.
 (defstruct Area [(size i64) (vars i64) (align i64) (base i64) (old i64)])
 
-(defn var-size [(c (ptr Body)) (ty i64) (flags i64)] (-> i64)
-  (abi/variadic-size (.pointer-bytes (.target (.m (.p c)))) ty flags))
-
-;;; A fresh record constructed solely for an ordinary byval call is
-;;; already a private copy. Account for every use of the slot. Require
-;;; complete initialization in this block, including on each trip around
-;;; a loop, before a callee is allowed to mutate it. A bounded backwards
-;;; scan keeps large generated basic blocks linear.
-(defn outgoing? [(c (ptr Body)) (b i64) (k i64) (x i64) (flags i64)] (-> bool)
-  (block :check
-    (let [f (.f c) bytes (>> flags 12) (mut high) bytes
-          (mut uses) (- (.uses (body/slot c x)) 1) first (view/block-first f b)]
-      (when (or (!= (view/op f x) op/ALLOCA) (!= (view/imm f x) bytes)
-                (< (view/imm2 f x) (cir/af-byval-align (cast u32 flags)))
-                (!= (& flags cir/AF-VARIADIC) 0) (< uses 1) (> uses 64))
-        (return-from :check false))
-      (for [i (range 0 64)]
-        (let [at (- (- k 1) i)]
-          (when (< at first) (break))
-          (let [v (view/inst f at) o (view/op f v)]
-            (when (and (or (= o op/STORE) (= o op/MEMZERO) (= o op/MEMCPY))
-                       (= (view/operand f v 0) x))
-              (when (cir/volatile? f (cast u32 v)) (return-from :check false))
-              (let [start (if (= o op/STORE) (view/imm f v) 0)
-                    size (if (= o op/STORE) (& (view/imm2 f v) 255) (view/imm f v))]
-                (unless (and (>= start 0) (or (= start (- high size)) (and (= start 0) (= size bytes))))
-                  (return-from :check false))
-                (set! high start)
-                (set! uses (- uses 1))
-                (when (= uses 0) (return-from :check (= high 0))))))))
-      false)))
-
-(defn needs-copy? [(c (ptr Body)) (v i64) (i i64) (flags i64)] (-> bool)
-  (and (mod/byval? flags) (not (.outgoing (body/slot c (view/operand (.f c) v i))))))
-
 (defn layout! [(c (ptr Body)) (v i64) (first i64) (block-id i64) (k i64)] (-> Area)
-  (let [f (.f c) (mut vars) 0 (mut alignment) abi/AREA (mut copies) false]
-    (for [i (range first (view/nops f v))]
-      (let [flags (view/operand-flags f v i)]
-        (when (mod/byval? flags)
-          (let [x (view/operand f v i)]
-            (if (and (>= (.level (.p c)) 2) (= (view/op f v) op/CALL)
-                     ; STACKSAVE may expose a second address for the first slot.
-                     (not (.shared (.p c))) (not (.dynamic c)) (not (.stack-observed c))
-                     (not (.returns-twice f))
-                     (outgoing? c block-id k x flags))
-                (set! (.outgoing (body/slot c x)) true)
-                (set! copies true))))
-        (when (!= (& flags cir/AF-VARIADIC) 0)
-          (let [ty (view/ty f (view/operand f v i)) size (var-size c ty flags)]
-            (unless (abi/variadic? ty) (body/fail! c "cannot pass externref through linear-memory varargs"))
-            (set! vars (+ (w/align vars size) size))))))
-    (let [(mut size) vars]
-      (when copies
-        (for [i (range first (view/nops f v))]
-          (let [flags (view/operand-flags f v i)]
-            (when (needs-copy? c v i flags)
-              (let [align (cir/af-byval-align (cast u32 flags))]
-                (when (> align alignment) (set! alignment align))
-                (set! size (+ (w/align size align) (>> flags 12))))))))
-      (Area :size (w/align size abi/AREA) :align alignment :vars vars
-            :base (if (> size 0) (body/temporary! c (.pointer (.p c)) 25) -1)
-            :old (if (> size 0) (body/temporary! c (.pointer (.p c)) 26) -1)))))
+  (let [a (calls/area! (.p c) (.f c) (body/slots c) v first block-id k (or (.dynamic c) (.stack-observed c)))
+        size (.size a)]
+    (when (.bad a) (body/fail! c "cannot pass externref through linear-memory varargs"))
+    (Area :size size :align (.align a) :vars (.vars a)
+          :base (if (> size 0) (body/temporary! c (.pointer (.p c)) 25) -1)
+          :old (if (> size 0) (body/temporary! c (.pointer (.p c)) 26) -1))))
 
 (defn area-address! [(c (ptr Body)) (base i64) (offset i64)] (-> void)
   (let [b (.b c)]
@@ -120,12 +65,12 @@
       (stack/fixed! c (.old area) base (.size area) (.align area)))
     (for [k (range first (view/nops f v))]
       (let [x (view/operand f v k) flags (view/operand-flags f v k) (mut copy) -1]
-        (when (needs-copy? c v k flags)
+        (when (calls/copy? f (body/slots c) v k)
           (set! copy (w/align next (cir/af-byval-align (cast u32 flags))))
           (copy-argument! c base copy x (>> flags 12))
           (set! next (+ copy (>> flags 12))))
         (cond (!= (& flags cir/AF-VARIADIC) 0)
-                (let [size (var-size c (view/ty f x) flags)]
+                (let [size (calls/variadic-bytes (.p c) (view/ty f x) flags)]
                   (set! offset (w/align offset size))
                   (assign-var! c base offset size x copy)
                   (set! offset (+ offset size)))
@@ -172,10 +117,8 @@
         abi (mod/call-abi (.m p) (.s c) v) own (.result-flags (.signature (.s c)))
         first (if (< id 0) 1 0) area (layout! c v first block-id k)
         tail (= (view/op f v) op/TAILCALL)
-        convert (and tail (or (!= (.result-flags abi) own) (tail/convert? (.m p) id abi)))
-        ; Whoever requires a transfer answers for the frame (`tail-error`).
-        transfer (and tail (not convert) (.tail p) (= (.size area) 0)
-                      (or (not (.frame-escapes f)) (not (.tail-hint abi))) (not (.returns-twice f)))]
+        convert (and tail (calls/converts? p (.s c) id abi))
+        transfer (and tail (not convert) (calls/transfers? p (.s c) (.size area) abi))]
     (when (and tail (not transfer) (not (.tail-hint abi)))
       (body/fail! c "required tail transfer needs the tail-call feature and cannot leave a byval copy, vararg area or a frame that is returned to twice"))
     (arguments! c v first area (.variadic abi))
@@ -190,27 +133,6 @@
           (if (body/discarded? c v)
               (for [_ (range 0 (abi/parts (view/ty f v)))] (isa/drop! b))
               (results! c v (.result-flags abi) false))))))
-
-;;; A tail transfer to the same definition can branch to the entry
-;;; loop. Keep the regular path for weak object definitions, which can
-;;; resolve elsewhere at link time. At O0 prefer a direct return_call
-;;; unless a copy would otherwise prevent a constant-stack transfer.
-(defn loop-id [(c (ptr Body)) (g (ptr flow/Analysis))] (-> i64)
-  (block :check
-    (let [p (.p c) s (.s c) sig (.signature s) f (.f c) (mut copies) false]
-      (when (or (.variadic sig) (.dynamic c) (.frame-escapes f) (.returns-twice f)
-                (and (.object p) (= (.binding s) mod/WEAK)))
-        (return-from :check -1))
-      (for [param (.params sig)]
-        (when (mod/byval? (.flags param)) (set! copies true)))
-      (when (and (not copies) (.tail p) (= (.level p) 0)) (return-from :check -1))
-      (for [i (range 0 (flow/count-blocks g))]
-        (let [v (view/term f (flow/block-at g i))]
-          (when (= (view/op f v) op/TAILCALL)
-            (let [id (view/imm f v)]
-              (when (and (>= id 0) (= (.name (mod/symbol (.m p) id)) (.name s)))
-                (return-from :check (if (or (not copies) (tail/reusable? (.target (.m p)) s g id)) id -1)))))))
-      -1)))
 
 ;;; Materialize all changing arguments at their ABI types before any
 ;;; parameter local is overwritten. The entry code repeats the usual

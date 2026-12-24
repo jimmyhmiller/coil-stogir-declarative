@@ -1,0 +1,169 @@
+# Records in a function's frame that are kept in locals, a word in each: small ones whose bytes
+# are all written before they are read, in one block, by accesses that keep to a word, and whose
+# address nobody sees. In one block, because each round of a loop then writes them again.
+library declarative
+use "native.cir" as cir;
+use "native-backend.cir.ops" as op;
+use "native-backend.view" as v;
+use "native-backend.module" as mod;
+use "native-backend.wasm-plan" as plan;
+use "native-backend.cir.output-choice.pass" as choice;
+use "native-backend.cir.output-flow.pass" as flow;
+use "native-backend.targets.wasm.wasm.isa" as isa;
+use "native-backend.targets.wasm.locals.pass" as locals;
+use "native-backend.targets.wasm.expand.pass" as expand;
+use "native-backend.targets.wasm.tail.pass" as tail;
+
+# Of a record.  block: one more than the block its uses are in; 0 before the first, and -1 if it
+# stays in memory.  uses: how many are seen.  written: words that are, a bit for each.
+record Record { block: i64; uses: i64; written: i64; }
+record Records {
+  p: ref[plan::Plan] = p;
+  s: ref[mod::Symbol] = s;
+  f: ref[cir::Func] = s.body;
+  g: ref[flow::Analysis] = g;
+  slots: ref[locals::Slot] = slots;
+  pool: ref[locals::Pool] = pool;
+  records: list[Record] = repeat[Record](len(s.body.allocas), zero[Record]);
+}
+construct Records as create(p: ref[plan::Plan], s: ref[mod::Symbol], g: ref[flow::Analysis], slots: ref[locals::Slot], pool: ref[locals::Pool]);
+release Records as release!(st);
+fn at(st: ref[Records], x: i64) -> ref[locals::Slot] = locals::slot(st.slots, x);
+fn alloca(st: ref[Records], i: i64) -> i64 = cir::i64-of(st.f.allocas[i]);
+fn small?(bytes: i64) -> bool = bytes <= 64 and (bytes & 7) == 0;
+
+# ---------------------------------------------------------------- reads
+
+# A use that reads within a word that is written; or the address goes to a function that is
+# written here and only does so. What those call is found before them, so this comes to an end.
+fn reads?(p: ref[plan::Plan], s: ref[mod::Symbol], x: i64, i: i64, bytes: i64, written: i64) -> bool =
+  let f = s.body, o = v::op(f, x), flags = if(tail::calls?(o), v::operand-flags(f, x, i), 0) in choose {
+    o == op::LOAD => expand::private-use?(p, f, x, i, bytes, written);
+    not(tail::calls?(o) and expand::expand?(p, s, x)) => false;
+    mod::byval?(flags) => expand::private-use?(p, f, x, i, bytes, written);
+    flags != 0 and flags != cir::AF-ADDRESS => false;
+    else => all-read?(p, mod::symbol(p.m, v::imm(f, x)), expand::called(p, f, x), i, bytes, written);
+  };
+fn all-read?(p: ref[plan::Plan], s: ref[mod::Symbol], e: ref[plan::Entry], i: i64, bytes: i64, written: i64) -> bool =
+  let g = s.body, a = v::arg(g, i) in
+    e.members.mask == 0 and
+    not(e.choice and (choice::value(g, 0) == a or choice::value(g, 1) == a)) and
+    (all b in range(0, e.blocks): all k in range(v::block-first(g, b), v::block-end(g, b)):
+       let y = v::inst(g, k) in
+         all j in range(0, v::nops(g, y)): v::operand(g, y, j) != a or reads?(p, s, y, j, bytes, written));
+
+# ---------------------------------------------------------------- a clear that is for nothing
+
+# After a record is cleared at a function's start, its bytes are all written, from the first
+# up, before anyone could tell: 64 instructions are looked at.
+#   filled: how many are by now.  bad: something else happens first.
+record Filling { at: i64; left: i64; filled: i64; bad: bool; }
+fn harmless?(st: ref[Records], y: i64, x: i64) -> bool =
+  let f = st.f, o = v::op(f, y) in
+    (all i in range(0, v::nops(f, y)): v::operand(f, y, i) != x) and
+    (locals::simple?(f, y) or (o == op::LOAD and not(expand::volatile?(f, y))) or
+     (o == op::CALL and expand::expand?(st.p, st.s, y) and
+      (let e = expand::called(st.p, f, y) in not(e.writes or e.ordered))));
+fn joins?(f: ref[cir::Func], y: i64, x: i64, bytes: i64, filled: i64) -> bool =
+  let from = v::imm(f, y), size = v::imm2(f, y) & 255 in
+    v::operand(f, y, 0) == x and v::operand(f, y, 1) != x and not(expand::volatile?(f, y)) and
+    from >= 0 and from <= filled and from <= bytes - size;
+fn filling(st: ref[Records], n: Filling, x: i64, bytes: i64) -> Filling =
+  let f = st.f, y = v::inst(f, n.at), store = v::op(f, y) == op::STORE,
+      to = if(store, v::imm(f, y) + (v::imm2(f, y) & 255), 0) in
+    make Filling { at = n.at + 1; left = n.left - 1; filled = if(to > n.filled, to, n.filled);
+                   bad = not(if(store, joins?(f, y, x, bytes, n.filled), harmless?(st, y, x))); };
+follow overwritten?(st: ref[Records], k: i64, x: i64, bytes: i64) -> bool {
+  start = make Filling { at = k + 1; left = 64; filled = 0; bad = false; };
+  view = node.filled == bytes;
+  stop = item or node.bad or node.left == 0 or node.at >= v::block-end(st.f, 0);
+  next = filling(st, node, x, bytes);
+  result = item and not(node.bad);
+}
+fn once?(f: ref[cir::Func]) -> bool = (cir::blk(f, typed[u32](0))).pred-first == cir::none();
+fn clears?(f: ref[cir::Func], y: i64, bytes: i64) -> bool = v::op(f, y) == op::MEMZERO and v::imm(f, y) == bytes;
+fn needless?(st: ref[Records], r: Record, b: i64, k: i64, x: i64, bytes: i64) -> bool =
+  b == 0 and r.uses == 0 and clears?(st.f, v::inst(st.f, k), bytes) and once?(st.f) and overwritten?(st, k, x, bytes);
+
+# ---------------------------------------------------------------- each use
+
+fn stays(r: Record) -> Record = make Record { block = -1; uses = r.uses + 1; written = r.written; };
+fn goes(r: Record, b: i64, written: i64) -> Record = make Record { block = b + 1; uses = r.uses + 1; written = r.written | written; };
+fn used(st: ref[Records], r: Record, b: i64, y: i64, i: i64, bytes: i64) -> Record = choose {
+  r.block != 0 and r.block != b + 1 => stays(r);
+  not(small?(bytes)) => stays(r);
+  clears?(st.f, y, bytes) => goes(r, b, -1);
+  v::op(st.f, y) == op::STORE =>
+    if(expand::private-use?(st.p, st.f, y, i, bytes, r.written), goes(r, b, expand::word-of(st.f, y)), stays(r));
+  else => if(reads?(st.p, st.s, y, i, bytes, r.written), goes(r, b, 0), stays(r));
+};
+scatter put!(st: ref[Records], i: i64, r: Record) inline { write st.records at i = r; }
+scatter drop!(s: ref[locals::Slot]) inline { field s.dead = true; }
+record Use { block: i64; at: i64; operand: i64; }
+rewrite use!(st: ref[Records], u: Use) -> void {
+  let y = v::inst(st.f, u.at);
+  let x = v::operand(st.f, y, u.operand);
+  let i = at(st, x).number;
+  let r = st.records[i];
+  let bytes = v::imm(st.f, x);
+  let needless = needless?(st, r, u.block, u.at, x, bytes);
+  apply put!(st, i, if(needless, goes(r, u.block, 0), used(st, r, u.block, y, u.operand, bytes)));
+  apply drop!(at(st, y)) when needless;
+}
+sweep uses!(st: ref[Records]) {
+  rows {
+    from i in range(0, flow::count-blocks(st.g));
+    let b = flow::block-at(st.g, i);
+    from k in range(v::block-first(st.f, b), v::block-end(st.f, b));
+    let y = v::inst(st.f, k);
+    where not(at(st, y).dead or at(st, y).literal);
+    from j in range(0, v::nops(st.f, y));
+    where v::op(st.f, v::operand(st.f, y, j)) == op::ALLOCA;
+    yield = make Use { block = b; at = k; operand = j; };
+  }
+  apply = use!(st, row);
+}
+
+# ---------------------------------------------------------------- those that are in locals
+
+# A slot's number is where its record is here, until the frame has its places.
+scatter number!(s: ref[locals::Slot], i: i64) inline { field s.number = i; }
+sweep numbers!(st: ref[Records]) {
+  rows { from i in range(0, len(st.records)); yield = i; }
+  apply = number!(at(st, alloca(st, row)), row);
+}
+sweep more!(pool: ref[locals::Pool], n: i64) {
+  rows { from i in range(0, n); yield = i; }
+  apply = locals::local!(pool, isa::I64);
+}
+# `n` locals after each other.
+rewrite words!(pool: ref[locals::Pool], n: i64) -> i64 {
+  create first = locals::local!(pool, isa::I64);
+  apply more!(pool, n - 1);
+  result = first;
+}
+scatter kept!(s: ref[locals::Slot], first: i64) inline { field s.words = true; field s.low = first; }
+rewrite keep!(st: ref[Records], x: i64) -> void {
+  create first = words!(st.pool, v::imm(st.f, x) >> 3);
+  apply kept!(at(st, x), first);
+}
+# A use that was not come to, as on the way into a block, leaves it in memory.
+sweep keeps!(st: ref[Records]) {
+  rows {
+    from i in range(0, len(st.records));
+    let x = alloca(st, i);
+    where st.records[i].block > 0 and st.records[i].uses == at(st, x).uses and small?(v::imm(st.f, x));
+    yield = x;
+  }
+  apply = keep!(st, row);
+}
+
+# `seen`: something here moves the stack's pointer or asks where it is.
+fn possible?(p: ref[plan::Plan], s: ref[mod::Symbol], seen: bool) -> bool =
+  len(s.body.allocas) > 0 and p.level >= 2 and not(p.shared) and not(seen) and
+  not(s.body.returns-twice) and not(s.signature.returns-twice);
+pipeline promote!(st: ref[Records]) {
+  run numbers!(st);
+  run uses!(st);
+  run keeps!(st);
+}

@@ -14,193 +14,11 @@
 (import "native-backend.targets.wasm.wasm.abi" :as abi)
 (import "native-backend.targets.wasm.locals.pass" :as locals :use [Slot])
 (import "native-backend.wasm-binary" :as w)
-(import "native-backend.wasm-plan" :as plan :use [Plan])
+(import "native-backend.wasm-plan" :as plan)
 (import "native-backend.wasm-body" :as body :use [Body Layer])
 (import "native-backend.wasm-values" :as val)
-(import "native-backend.wasm-membership" :as membership)
-
-(defn scalar? [(ty i64)] (-> bool)
-  (or (= ty op/T-I64) (= ty op/T-F32) (= ty op/T-F64)))
-
-;;; Eligible return-position hints can disappear entirely. An explicit
-;;; transfer or a result conversion stays at its original call boundary.
-(defn tail? [(p (ptr Plan)) (s (ptr Symbol)) (v i64)] (-> bool)
-  (let [abi (mod/call-abi (.m p) s v)]
-    (and (.tail-hint abi) (= (.result-flags abi) (.result-flags (.signature s))))))
-
-;;; In a straight-line expansion a small private record may be built
-;;; from several call results. Keep its initialized words in locals when
-;;; every consumer reads a field within one word, directly or through a
-;;; byval argument of another proven expansion. Never expose its address.
-(defn word-read? [(p (ptr Plan)) (f (ptr cir/Func)) (v i64)] (-> bool)
-  (let [o (view/op f v)]
-    (if (= o op/LOAD)
-        (and (= (view/ty f v) op/T-I64) (not (cir/volatile? f (cast u32 v)))
-             (<= (+ (& (view/imm f v) 7) (& (view/imm2 f v) 255)) 8))
-        (and (or (= o op/CALL) (= o op/TAILCALL))
-             (.word-reads (plan/entry p (view/imm f v)))))))
-
-(defn private-use? [(p (ptr Plan)) (f (ptr cir/Func)) (v i64) (i i64)
-                    (bytes i64) (written i64)] (-> bool)
-  (let [o (view/op f v) off (view/imm f v) size (view/imm2 f v)]
-    (cond (= o op/STORE)
-            (and (= i 0) (= size 8) (= (view/ty f (view/operand f v 1)) op/T-I64)
-                 (>= off 0) (<= off (- bytes 8)) (= (& off 7) 0) (not (cir/volatile? f (cast u32 v))))
-          (= o op/LOAD)
-            (and (>= off 0) (<= off (- bytes (& size 255))) (word-read? p f v)
-                 (!= (& written (<< 1 (>> off 3))) 0))
-          (or (= o op/CALL) (= o op/TAILCALL))
-            (let [flags (view/operand-flags f v i) used (>> flags 12)]
-              (and (mod/byval? flags) (<= used bytes) (word-read? p f v)
-                   (let [mask (- (<< 1 (>> (+ used 7) 3)) 1)] (= (& written mask) mask))))
-          :else false)))
-
-;;; The last byte must be reached by a nonwrapping operation, possibly
-;;; in a nested straight-line call. A smaller subobject is insufficient.
-(defn covers? [(p (ptr Plan)) (f (ptr cir/Func)) (v i64) (i i64) (size i64)] (-> bool)
-  (let [o (view/op f v)]
-    (if (= o op/LOAD)
-        (= (view/imm f v) (- size (& (view/imm2 f v) 255)))
-        (and (or (= o op/CALL) (= o op/TAILCALL))
-             (= (>> (view/operand-flags f v i) 12) size)
-             (!= (& (.checked (plan/entry p (view/imm f v))) (<< 1 i)) 0)))))
-
-;;; Track the definitions available to the expanded body. A trivial
-;;; continuation block is fine if its live inputs are already definitions
-;;; in the caller. A join that needs an edge move stays a separate call.
-;;;
-;;; A positive cost includes every nested expansion. Only callees from
-;;; earlier rounds are eligible, so cycles cannot enter the expansion
-;;; plan and the depth bound is independent of definition order.
-(defn cost [(p (ptr Plan)) (s (ptr Symbol)) (round i64) (e (ptr plan/Entry))] (-> i64)
-  (block :check
-    (let [f (.body s) sig (.signature s) (mut budget) (if (= (.level p) 2) 6 14)
-          storage (if (= (len (.allocas f)) 1) (cast i64 (get (.allocas f) 0)) -1)
-          bytes (if (>= storage 0) (view/imm f storage) 0) (mut written) 0
-          (mut available) 0 (mut byval) 0 (mut total) 1 (mut addresses) 0]
-      (set! (.word-reads e) true)
-      (set! (.checked e) 0)
-      (set! (.writes e) false)
-      (set! (.ordered e) false)
-      (when (or (.variadic sig) (.returns-twice sig) (.returns-twice f)
-                ; Only a final module can assume that a visible symbol
-                ; will not be replaced by the linker.
-                (and (.object p) (!= (.binding s) mod/LOCAL))
-                (> (view/block-count f) 4) (> (len (.allocas f)) 1)
-                (> bytes 64) (!= (& bytes 7) 0) (and (.shared p) (> bytes 0))
-                (> (view/value-count f) 48) (> (view/arg-count f) 8))
-        (return-from :check 0))
-      (set! (.choice e) (choice/eligible? f))
-      (when (>= storage 0)
-        (set! available (| available (<< 1 storage)))
-        ; Eliminate stack reservation and restoration as well as copies.
-        (set! budget (+ budget 2)))
-      (for [i (range 0 (view/arg-count f))]
-        (let [param (get (.params sig) i) bit (<< 1 (view/arg f i))]
-          (unless (scalar? (.ty param)) (return-from :check 0))
-          (set! available (| available bit))
-          (when (mod/byval? (.flags param))
-            (when (.shared p) (return-from :check 0))
-            (set! byval (| byval bit))
-            (set! budget (+ budget 4)))
-          (when (and (mod/address? (.flags param)) (not (mod/byval? (.flags param))))
-            (set! addresses (+ addresses 1)))))
-      ; Passing the same address twice can make several loads redundant.
-      (when (and (>= addresses 2) (not (.shared p))) (set! budget (+ budget 6)))
-      (when (.choice e)
-        (when (or (>= storage 0) (!= byval 0)) (return-from :check 0))
-        (set! budget (if (= (.level p) 2) 12 24)))
-      (for [x (range 0 (view/value-count f))]
-        (when (or (= (view/op f x) op/CONST) (= (view/op f x) op/SYM))
-          (set! available (| available (<< 1 x)))))
-      (for [b (range 0 (if (.choice e) (choice/join f) (view/block-count f)))]
-        (let [term (view/term f b)]
-          (when (< term 0) (return-from :check 0))
-          (unless (or (.choice e) (= (view/op f term) op/RET)
-                      (and (= (view/op f term) op/TAILCALL) (tail? p s term))
-                      (and (= (view/op f term) op/BR) (= (view/target f term 0) (+ b 1))))
-            (return-from :check 0))
-          (for [k (range (view/block-first f b) (view/block-end f b))]
-            (let [v (view/inst f k) o (view/op f v)]
-              (when (or (!= v term) (= o op/TAILCALL))
-                (cond (= o op/STORE)
-                        (do (unless (= (view/operand f v 0) storage)
-                              (when (cir/volatile? f (cast u32 v)) (return-from :check 0))
-                              (set! (.writes e) true))
-                            (set! total (+ total 1)))
-                      (or (= o op/CALL) (= o op/TAILCALL))
-                        (let [id (view/imm f v)]
-                          (when (< id 0) (return-from :check 0))
-                          (let [callee (plan/entry p id)]
-                            (when (or (= (.cost callee) 0) (>= (.depth callee) round))
-                              (return-from :check 0))
-                            (when (.writes callee) (set! (.writes e) true))
-                            (when (.ordered callee) (set! (.ordered e) true))
-                            (set! total (+ total (.cost callee)))))
-                      (or (= o op/LOAD) (locals/simple? f v) (and (>= o op/FADD) (<= o op/FSQRT)))
-                        (set! total (+ total 1))
-                      :else (return-from :check 0))
-                (when (and (= o op/LOAD) (cir/volatile? f (cast u32 v))) (set! (.ordered e) true))
-                ; A store in any descendant can alias the source of
-                ; a copy that would otherwise remain in memory.
-                (when (or (> total (+ budget 1)) (and (.writes e) (!= byval 0)))
-                  (return-from :check 0)))
-              (for [i (range 0 (view/nops f v))]
-                (let [x (view/operand f v i) bit (<< 1 x)]
-                  (when (or (= (& available bit) 0) (not (scalar? (view/ty f x))))
-                    (return-from :check 0))
-                  (when (= x storage)
-                    (unless (private-use? p f v i bytes written) (return-from :check 0))
-                    (when (= o op/STORE)
-                      (set! written (| written (<< 1 (>> (view/imm f v) 3))))))
-                  (when (!= (& byval bit) 0)
-                    (unless (word-read? p f v) (set! (.word-reads e) false))
-                    (let [size (>> (view/arg-flags f (view/imm f x)) 12)]
-                      (when (covers? p f v i size)
-                        (set! (.checked e) (| (.checked e) (<< 1 (view/imm f x)))))
-                      (unless (or (and (= o op/LOAD) (not (cir/volatile? f (cast u32 v)))
-                                       (>= (view/imm f v) 0) (<= (view/imm f v) (- size (& (view/imm2 f v) 255))))
-                                  (and (or (= o op/CALL) (= o op/TAILCALL))
-                                       (mod/byval? (view/operand-flags f v i))
-                                       (<= (>> (view/operand-flags f v i) 12) size)))
-                        (return-from :check 0))))))
-              (for [j (range 0 (locals/results f v))]
-                (unless (scalar? (view/ty f (+ v j))) (return-from :check 0))
-                (set! available (| available (<< 1 (+ v j)))))))
-          ; Unreachable continuations after a return do not belong to
-          ; the expansion, even if the producer has retained them in CIR.
-          (unless (or (.choice e) (= (view/op f term) op/BR))
-            (set! (.blocks e) (+ b 1))
-            (return-from :check total))))
-      (unless (.choice e) (return-from :check 0))
-      (for [k (range 0 2)]
-        (let [v (choice/value f k)]
-          (unless (and (scalar? (view/ty f v)) (!= (& available (<< 1 v)) 0))
-            (return-from :check 0))))
-      (set! (.blocks e) (choice/join f))
-      total)))
-
-(defn plan! [(p (ptr Plan))] (-> void)
-  (when (>= (.level p) 2)
-    (for [round (range 1 (if (= (.level p) 2) 4 5))]
-      (let [(mut changed) false]
-        (for [id (range 0 (len (.symbols (.m p))))]
-          (let [s (mod/symbol (.m p) id) e (plan/entry p id)]
-            (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)) (= (.cost e) 0))
-              (let [test (if (= round 1) (membership/cost! p s e) 0)
-                    n (if (> test 0) test (cost p s round e))]
-                (when (> n 0)
-                  (set! (.cost e) n)
-                  (set! (.depth e) round)
-                  (set! changed true))))))
-        (unless changed (break))))))
-
-;;; Shared by code selection and reachability. Required transfers always
-;;; need a function index, even when ordinary calls expand at every site.
-(defn expand? [(p (ptr Plan)) (s (ptr Symbol)) (v i64)] (-> bool)
-  (let [f (.body s) id (view/imm f v)]
-    (and (>= id 0) (> (.cost (plan/entry p id)) 0)
-         (or (!= (view/op f v) op/TAILCALL) (tail? p s v)))))
+(import "native-backend.targets.wasm.expand.pass" :as expand)
+(import "native-backend.targets.wasm.records.pass" :as records)
 
 ;;; A nested expansion may refer to its caller's locals. Give each
 ;;; active level separate scratch, reused across sibling calls.
@@ -219,10 +37,15 @@
   (let [n (>> (view/imm (.f c) id) 3) slot (body/slot c id)]
     (when (> n (.count frame))
       (set! (.count frame) n)
-      (set! (.base frame) (body/local! c isa/I64))
-      (for [_ (range 1 n)] (body/local! c isa/I64)))
+      (set! (.base frame) (records/words! (.pool c) n)))
     (set! (.words slot) true)
     (set! (.low slot) (.base frame))))
+
+(defn zero! [(c (ptr Body)) (x i64)] (-> void)
+  (let [base (.low (body/slot c x))]
+    (for [i (range 0 (>> (view/imm (.f c) x) 3))]
+      (w/i64! (.b c) 0)
+      (body/result! c (+ base i) true))))
 
 (defn access! [(c (ptr Body)) (v i64) (o i64)] (-> void)
   (let [f (.f c) b (.b c) off (view/imm f v) flags (view/imm2 f v)
@@ -291,7 +114,7 @@
       (when (and (>= prev 0) (= (view/op f prev) op/STORE) (not (cir/volatile? f (cast u32 prev))))
         (let [a (view/operand f prev 0) x (view/operand f prev 1)
               base (body/slot c a) src (body/slot c x) ty (view/ty f x)]
-          (when (and (view/argument? f a) (view/argument? f x) (scalar? ty)
+          (when (and (view/argument? f a) (view/argument? f x) (expand/scalar? ty)
                      (= (view/imm2 f prev) (if (= ty op/T-F32) 4 8)) (= (.from-i32 src) 0)
                      (not (.words src)) (not (.words base)))
             (return-from :check

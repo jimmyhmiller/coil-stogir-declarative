@@ -11,28 +11,27 @@
 (import "native-backend.view" :as view)
 (import "native-backend.cir.output-flow.pass" :as flow)
 (import "native-backend.output-target" :as target :use [Options Target])
-(import "native-backend.cir.cir.output" :as table)
 (import "native-backend.module" :as mod :use [Module])
 (import "native-backend.verify" :as verify)
 (import "native-backend.targets.wasm.wasm.isa" :as isa)
 (import "native-backend.targets.wasm.locals.pass" :as locals)
 (import "native-backend.wasm-binary" :as w)
-(import "native-backend.wasm-plan" :as plan :use [Plan])
+(import "native-backend.wasm-plan" :as plan :use [Plan Entry])
 (import "native-backend.targets.wasm.module.layout" :as layout)
 (import "native-backend.wasm-body" :as body :use [Body])
 (import "native-backend.wasm-values" :as val)
 (import "native-backend.wasm-flow" :as cfg :use [Structure])
 (import "native-backend.wasm-switch" :as switch)
 (import "native-backend.wasm-calls" :as calls)
+(import "native-backend.targets.wasm.calls.pass" :as passing)
 (import "native-backend.wasm-indexed" :as indexed)
 (import "native-backend.wasm-loop" :as loops)
-(import "native-backend.cir.output-recurrence.pass" :as rec)
-(import "native-backend.cir.output-reduction.pass" :as reduce)
+(import "native-backend.targets.wasm.loops.pass" :as batch :use [Batch])
 (import "native-backend.cir.output-choice.pass" :as choice)
-(import "native-backend.wasm-records" :as records)
+(import "native-backend.targets.wasm.records.pass" :as records)
+(import "native-backend.targets.wasm.expand.pass" :as expand)
 (import "native-backend.wasm-leaf" :as leaf)
-(import "native-backend.wasm-membership" :as membership)
-(import "native-backend.wasm-reach" :as reach)
+(import "native-backend.targets.wasm.reach.pass" :as reach)
 (import "native-backend.wasm-stack" :as stack)
 (import "native-backend.targets.wasm.math.wat" :as math)
 (import "native-backend.targets.wasm.wasm.lower" :as rules)
@@ -96,16 +95,25 @@
     (set! (.arm-depth c) (- (.arm-depth c) 1))
     (w/end! b)))
 
+;;; Whether the word on the operand stack is one of those the function tells.
+(defn member! [(c (ptr Body)) (e (ptr Entry)) (flags i64)] (-> void)
+  (let [m (.members e) b (.b c)]
+    (if (> (.limit m) 0)
+        (rules/within! c (.away m) (.limit m))
+        (rules/among! c (body/temp! c 0) (.away m) (.mask m)))
+    (when (.invert m) (isa/i32-eqz! b))
+    (when (= (plan/abi-type (.p c) op/T-I64 flags) isa/I64) (isa/i64-extend-i32-u! b))))
+
 ;;; Expand a costed call tree onto the operand stack. Each nested
 ;;; live result crosses the same ABI conversion as a physical call.
 ;;; The block walks retain every store and potentially trapping operation.
 (defn expand! [(c (ptr Body)) (v i64) (id i64) (keep bool) (prev i64)] (-> void)
   (let [p (.p c) caller (.s c) callee (mod/symbol (.m p) id) f (.body callee)
         entry (plan/entry p id) flags (.result-flags (.signature callee))]
-    (if (!= (.set-mask entry) 0)
+    (if (!= (.mask (.members entry)) 0)
         (when keep
           (val/low! c (view/operand (.f c) v 0))
-          (membership/emit! c entry flags))
+          (member! c entry flags))
         (do
           (leaf/enter! c v callee entry prev)
           (if (.choice entry) (inline-choice! c flags keep)
@@ -119,7 +127,7 @@
 
 (defn call! [(c (ptr Body)) (v i64) (b i64) (k i64)] (-> void)
   (let [p (.p c) f (.f c) id (view/imm f v) tail (= (view/op f v) op/TAILCALL)]
-    (if (leaf/expand? p (.s c) v)
+    (if (expand/expand? p (.s c) v)
         (if tail (do (expand! c v id true (prior f b k)) (stack/leave! c) (isa/return! (.b c)))
             (inline-call! c v id (prior f b k)))
         (do (body/forget! c) (calls/call! c v b k)))))
@@ -131,7 +139,7 @@
           (and (or (= o op/STORE) (= o op/LOAD)) (.words (body/slot c (view/operand f v 0))))
             (leaf/access! c v o)
           (and (= o op/MEMZERO) (.words (body/slot c (view/operand f v 0))))
-            (records/zero! c (view/operand f v 0))
+            (leaf/zero! c (view/operand f v 0))
           (= o op/LOAD) (mem/load! c v)
           :else (do (operation! c v o)
                     (when (!= (view/ty f v) op/T-VOID) (body/save! c v))))))
@@ -144,32 +152,27 @@
         (instruction! c b k)))
     (calls/update! c (view/term f b) repeat)))
 
-(defn unroll! [(c (ptr Body)) (plan rec/Loop) (n i64)] (-> void)
-  (let [b (.body plan) effects (loops/memory c b)
-        peel (and (= (.level (.p c)) 3) (!= (.stable effects) 0))
-        count (if peel 8 n)]
-    (loops/enter! c plan peel)
-    (when peel (iteration! c b false false))
+(defn unroll! [(c (ptr Body)) (a Batch)] (-> void)
+  (let [plan (.round a) b (.body plan) effects (.effects a) count (.count a)]
+    (loops/enter! c plan (.peel a))
+    (when (.peel a) (iteration! c b false false))
     (loops/start! c plan count)
     (for [step (range 0 count)]
-      (let [repeat (or peel (> step 0))]
+      (let [repeat (or (.peel a) (> step 0))]
         (when repeat
           (set! (.checked-args c) (.checked effects))
           (set! (.repeated c) (.stable effects)))
-        (iteration! c b repeat (and repeat (< step (- count 1)) (loops/combine? effects c)))))
+        (iteration! c b repeat (and repeat (< step (- count 1)) (batch/stores-once? effects (.forwarded c))))))
     (set! (.repeated c) 0)
     (set! (.checked-args c) 0)
     (loops/finish! c)))
 
 (defn batches! [(c (ptr Body)) (id i64)] (-> void)
-  (let [f (.f c) level (.level (.p c))]
-    (when (and (>= id 0) (>= level 2))
-      (let [plan (rec/find f id) b (.body plan)]
-        (when (> (.stride plan) 0)
-          (cond (rec/affine? f b) (loops/affine! c plan (if (= level 2) 16 64))
-                (indexed/emit! c plan) (do)
-                :else (let [n (loops/repetitions c b)]
-                        (when (> n 0) (unroll! c plan n)))))))))
+  (let [a (batch/batches (.p c) (.s c) id) n (.count a)]
+    (cond (= n 0) (do)
+          (.linear a) (loops/affine! c (.round a) n)
+          (.indexed a) (indexed/batch! c (.group a) (.round a) (if (.down a) -1 1) n)
+          :else (unroll! c a))))
 
 (defn terminate! [(s (ptr Structure)) (b i64) (term i64) (self i64)] (-> void)
   (let [c (.c s) f (.f c) o (view/op f term)]
@@ -194,52 +197,38 @@
 
 ;;; A wrapping integer reduction can be applied in either order. Reuse
 ;;; the ordinary self-call argument transfer and evaluate the base path
-;;; only on exit. A live frame, ABI narrowing or an implicit argument
-;;; copy would make changing the call depth observable.
+;;; only on exit.
 (defn reduction! [(c (ptr Body)) (id i64)] (-> bool)
   (block :check
-    (let [p (.p c) s (.s c) sig (.signature s) f (.f c) b (.b c)]
-      (when (or (< (.level p) 2) (not (view/calls? f)) (>= (.saved c) 0) (.frame-escapes f)
-                (.returns-twice f) (.returns-twice sig) (.variadic sig)
-                (and (.object p) (= (.binding s) mod/WEAK))
-                (!= (len (.results sig)) 1) (!= (get (.results sig) 0) op/T-I64)
-                (and (!= (.result-flags sig) 0) (!= (.result-flags sig) cir/AF-SIGNED)))
-        (return-from :check false))
-      (let [r (reduce/find f id)]
-        (when (= (.body r) 0) (return-from :check false))
-        (for [arg (.params sig)]
-          (when (!= (& (.flags arg) (| cir/AF-SRET cir/AF-BYVAL)) 0)
-            (return-from :check false)))
-        (let [op (.operation r) acc (body/local! c isa/I64) head (view/term f 0)
-              combine (if (= op op/ADDI) op/ADD op)
-              result (if (= combine op/SUB) op/ADD combine)]
-          ; Other identities are the Wasm local's initial zero.
-          (when (or (= op op/AND) (= op op/MUL))
-            (w/i64! b (if (= op op/AND) -1 1)) (w/put! b acc))
-          (w/loop! b)
-          (val/inputs! c)
-          (prefix! c 0 1)
-          (val/condition! c (view/operand f head 0) (= (.arm r) 0))
-          (w/if! b)
-          ; The return block itself is folded away. Its answer already
-          ; names the incoming value on this path. An intermediate block
-          ; still needs all its parameters, including parallel transfers.
-          (when (> (.base r) 0)
-            (cfg/moves! c head (- 1 (.arm r)))
-            (prefix! c (.base r) 1))
-          (val/low! c (.answer r)) (w/get! b acc) (isa/op! b (rules/instruction-of result))
-          (isa/return! b)
-          (w/end! b)
-          (cfg/moves! c head (.arm r))
-          (prefix! c (.body r) 3)
-          (w/get! b acc)
-          (if (= op op/ADDI) (w/i64! b (.addend r)) (val/low! c (.factor r)))
-          (isa/op! b (rules/instruction-of combine))
-          (w/put! b acc)
-          (calls/back! c (.call r) 0)
-          (w/end! b)
-          (isa/unreachable! b)
-          true)))))
+    (let [f (.f c) b (.b c) r (batch/gathers (.p c) (.s c) id (>= (.saved c) 0))]
+      (when (= (.body r) 0) (return-from :check false))
+      (let [op (.operation r) acc (body/local! c isa/I64) head (view/term f 0)
+            combine (batch/gather op) from (batch/start op)]
+        (unless (= from 0) (w/i64! b from) (w/put! b acc))
+        (w/loop! b)
+        (val/inputs! c)
+        (prefix! c 0 1)
+        (val/condition! c (view/operand f head 0) (= (.arm r) 0))
+        (w/if! b)
+        ; The return block itself is folded away. Its answer already
+        ; names the incoming value on this path. An intermediate block
+        ; still needs all its parameters, including parallel transfers.
+        (when (> (.base r) 0)
+          (cfg/moves! c head (- 1 (.arm r)))
+          (prefix! c (.base r) 1))
+        (val/low! c (.answer r)) (w/get! b acc) (isa/op! b (rules/instruction-of (batch/join op)))
+        (isa/return! b)
+        (w/end! b)
+        (cfg/moves! c head (.arm r))
+        (prefix! c (.body r) 3)
+        (w/get! b acc)
+        (if (= op op/ADDI) (w/i64! b (.addend r)) (val/low! c (.factor r)))
+        (isa/op! b (rules/instruction-of combine))
+        (w/put! b acc)
+        (calls/back! c (.call r) 0)
+        (w/end! b)
+        (isa/unreachable! b)
+        true))))
 
 ;;; Across basic blocks, only a single incoming edge from the code
 ;;; just emitted proves that every saved value is available. The
@@ -266,14 +255,17 @@
       (set! (.dynamic c) (.moves-stack l))
       (set! (.stack-observed c) (.sees-stack l))
       (body/parameters! c)
-      (records/promote! c g)
-      (if (= (.set-mask e) 0)
+      (when (records/possible? p prepared (or (.dynamic c) (.stack-observed c)))
+        (let [(mut mine) (records/create p prepared g (body/slots c) (.pool c)) r (cast (ptr records/Records) (mut mine))]
+          (defer (records/release! r))
+          (records/promote! r)))
+      (if (= (.mask (.members e)) 0)
           (do (body/stack! c) (locals/allocate! l))
           (do (val/low! c (view/arg f 0))
-              (membership/emit! c e (.result-flags (.signature sym))))))
+              (member! c e (.result-flags (.signature sym))))))
     (when (= (.error p) "")
-      (unless (or (!= (.set-mask (plan/entry p id)) 0) (reduction! c id))
-        (let [s (cfg/structure c g) self (calls/loop-id c g) buf (.b c)]
+      (unless (or (!= (.mask (.members (plan/entry p id))) 0) (reduction! c id))
+        (let [s (cfg/structure c g) self (passing/itself p (.s c) g (.dynamic c)) buf (.b c)]
           (defer (cfg/release! s))
           (stack/enter! c)
           (batches! c self)
@@ -308,8 +300,10 @@
       (defer (scratch/close! storage))
       (defer (scratch/close! work))
       (defer (plan/free! p))
-      (leaf/plan! p)
-      (reach/mark! p)
+      (let [(mut found) (expand/growing p)] (expand/expansions! (cast (ptr expand/Growing) (mut found))))
+      (let [(mut found) (reach/reaching p) r (cast (ptr reach/Reaching) (mut found))]
+        (defer (reach/release! r))
+        (reach/mark! r))
       (plan/layout! p)
       (for [i (range (.imports p) (len (.function-ids p)))]
         (when (!= (.error p) "") (break))

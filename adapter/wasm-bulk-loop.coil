@@ -3,58 +3,15 @@
 ;;; including wraparound, forward-propagating copies and partial traps.
 (module native-backend.wasm-bulk-loop)
 (import "coil.primitive" :as prim)
-(import "native.cir" :as cir)
-(import "native-backend.cir.ops" :as op)
 (import "native-backend.view" :as view)
 (import "native-backend.cir.output-bytes.pass" :as bytes)
-(import "native-backend.module" :as mod)
-(import "native-backend.wasm-plan" :as plan)
 (import "native-backend.wasm-body" :as body :use [Body])
 (import "native-backend.targets.wasm.wasm.isa" :as isa)
-(import "native-backend.targets.wasm.locals.pass" :as locals)
+(import "native-backend.targets.wasm.loops.pass" :as bulk)
 (import "native-backend.targets.wasm.wasm.lower" :as rules)
 (import "native-backend.wasm-binary" :as w)
 (import "native-backend.wasm-values" :as val)
 (import "native-backend.wasm-memory" :as mem)
-
-;;; A wrapper must be eligible for inlining and pass both inputs as
-;;; unmodified words. The result of a comparison can also be a C bool.
-(defn operation [(p (ptr plan/Plan)) (f (ptr cir/Func)) (v i64) (expected i64)] (-> i64)
-  (block :check
-    (when (= (view/op f v) expected) (return-from :check (if (= expected op/ICMP) (view/imm f v) 0)))
-    (let [id (view/imm f v)]
-      (when (or (!= (view/op f v) op/CALL) (< id 0) (= (.cost (plan/entry p id)) 0))
-        (return-from :check -1))
-      (let [s (mod/symbol (.m p) id) g (.body s) flags (.result-flags (.signature s))]
-        (unless (and (bytes/primitive? g expected)
-                     (or (= flags 0) (= flags cir/AF-SIGNED)
-                         (and (= expected op/ICMP) (= flags mod/RESULT-BIT))))
-          (return-from :check -1))
-        (for [param (.params (.signature s))]
-          (unless (and (= (.ty param) op/T-I64) (or (= (.flags param) 0) (= (.flags param) cir/AF-SIGNED)))
-            (return-from :check -1)))
-        (if (= expected op/ICMP) (view/imm g (view/inst g (view/block-first g 0))) 0)))))
-
-(defn fixed? [(c (ptr Body)) (v i64)] (-> bool)
-  (let [f (.f c) o (view/op f v)]
-    (or (.literal (body/slot c v)) (view/argument? f v) (= o op/SYM) (= o op/ALLOCA))))
-
-(defn one? [(c (ptr Body)) (v i64)] (-> bool)
-  (let [s (body/slot c v)] (and (.literal s) (= (.number s) 1))))
-
-(defn increment? [(c (ptr Body)) (v i64) (index i64)] (-> bool)
-  (let [f (.f c)]
-    (cond (= (view/op f v) op/ADDI)
-            (and (= (view/imm f v) 1) (= (view/operand f v 0) index))
-          (>= (operation (.p c) f v op/ADD) 0)
-            (let [x (view/operand f v 0) y (view/operand f v 1)]
-              (or (and (= x index) (one? c y)) (and (= y index) (one? c x))))
-          :else false)))
-
-(defn base [(c (ptr Body)) (access i64) (index i64)] (-> i64)
-  (let [f (.f c) x (view/operand f access 0)
-        root (bytes/address-base f x index)]
-    (if (and (>= root 0) (fixed? c root)) root -1)))
 
 (defn start! [(c (ptr Body)) (access i64) (root i64) (index i64) (local i64)] (-> void)
   (let [f (.f c) b (.b c)]
@@ -93,41 +50,6 @@
     (w/end! b)))
 
 (defn emit! [(c (ptr Body)) (header i64)] (-> void)
-  (block :check
-    (let [p (.p c) f (.f c)]
-      (when (or (< (.level p) 2) (.shared p) (not (.bulk p))) (return-from :check (do)))
-      (let [test (bytes/comparison f header)]
-        (when (< test 0) (return-from :check (do)))
-        (let [index (view/block-param f header 0) pred (operation p f test op/ICMP)]
-          (when (or (< pred 0) (!= (view/ty f index) op/T-I64) (.dead (body/slot c index)))
-            (return-from :check (do)))
-          (let [swap (= (view/operand f test 1) index) arm (bytes/arm pred swap)
-                end (view/operand f test (if swap 0 1))]
-            (when (or (< arm 0) (!= (view/operand f test (if swap 1 0)) index) (not (fixed? c end)))
-              (return-from :check (do)))
-            (let [(mut b) (view/target f (view/term f header) arm)
-                  (mut store) -1 (mut read) -1 (mut step) -1]
-              ; Follow a short single path to the unique backedge.
-              (for [_ (range 0 4)]
-                (let [t (view/term f b)]
-                  (when (or (< t 0) (!= (view/op f t) op/BR) (!= (view/param-count f b) 0))
-                    (return-from :check (do)))
-                  (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
-                    (let [v (view/inst f k) o (view/op f v)]
-                      (cond (or (= o op/STORE) (= o op/LOAD))
-                              (do (when (or (cir/volatile? f (cast u32 v)) (!= (& (view/imm2 f v) 255) 1)
-                                            (>= store 0) (and (= o op/LOAD) (>= read 0)))
-                                    (return-from :check (do)))
-                                  (if (= o op/STORE) (set! store v) (set! read v)))
-                            (and (= o op/CALL) (increment? c v index)) (do)
-                            (not (locals/simple? f v)) (return-from :check (do)))))
-                  (when (= (view/target f t 0) header)
-                    (set! step (view/edge-source f b 0 index))
-                    (break))
-                  (set! b (view/target f t 0))))
-              (when (or (< store 0) (< step 0) (not (increment? c step index))) (return-from :check (do)))
-              (let [dst (base c store index) value (bytes/byte-source f (view/operand f store 1))
-                    src (if (>= read 0) (base c read index) -1)]
-                (when (and (>= dst 0)
-                           (if (< read 0) (fixed? c value) (and (= value read) (>= src 0))))
-                  (accelerate! c index end (< pred 6) store dst value src))))))))))
+  (let [m (bulk/moves-bytes (.p c) (.f c) (body/slots c) header)]
+    (when (>= (.store m) 0)
+      (accelerate! c (.index m) (.end m) (.signed m) (.store m) (.dst m) (.value m) (.src m)))))
