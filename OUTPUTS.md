@@ -452,7 +452,7 @@ A discarded physical result consumes all its Wasm values, including both
 halves of an i128. Expansion can omit the return conversion altogether.
 
 Short equality and inequality chains over one integer can become an
-unsigned range check or a [guarded bit test](adapter/wasm-membership.coil).
+unsigned range check or a [guarded bit test](targets/wasm/membership.pass).
 For a pure predicate, each constant and the class of all other inputs
 determine every comparison. The emitter follows the branch arguments
 for each class and requires a boolean result. A separate range check
