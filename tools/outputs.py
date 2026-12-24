@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1284,9 +1285,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="stogir-outputs-") as work:
         os.chdir(work)
         try:
-            # One at a time: a large native compile may take eight GiB, and GitHub's machines have 16.
-            for name in CLIENTS:
-                build(compiler, name)
+            # Two large native compiles use roughly five GiB together.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(lambda name: build(compiler, name), CLIENTS))
             ok(f"{len(CLIENTS)} clients compiled without linking LLVM")
             run("./output-errors", env=ISOLATED)
             run("./llvm-tools")
