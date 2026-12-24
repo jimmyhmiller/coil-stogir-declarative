@@ -507,6 +507,18 @@ def check_stack_rules(coil: str, work: Path) -> None:
         (vector + "i32(1) if(i64) i64(3) end", "", "an if that leaves a value has an else"),
         (vector + "i32(1) if(i64) i64(3) else i32(3) end", "", "the if leaves i64, and this leaves i32"),
         (vector + "i32(1) if i32(1) br-if(0) end i64(1)", "", "br-if goes on with a loop"),
+        (vector + "block i32(1) if br(1) end i64(3) set $a end i64(1)", "", None),
+        (vector + "block i32(1) if br(1) end i64(3) set $a end $a", "", "nothing is sure to have written $a yet"),
+        (vector + "block(i64) i64(3) i32(1) br-if(0) end", "", None),
+        (vector + "block(i64) i32(1) br-if(0) i64(3) end", "", "br-if takes i64, and"),
+        (vector + "block br(0) i64(3) drop end i64(1)", "", "nothing comes after br but the end of its block"),
+        (vector + "block i64(1) else i64(2) end", "", "a block has no else"),
+        ("word there : -> i64\n" + vector + "there drop i64(1)", "", "wasm-values"),
+        ("template t(x: I64) : -> i64 => x\n" + vector + "t(x)", "", "x is V128, and the template is given I64"),
+        ("template t(x: I64) : -> i64 => x\n" + vector + "t(3)", "", "the template is given an operand"),
+        ("template t(may set $a: i64) : -> => i32(1) if i64(1) set $a end\n" + vector + "t($q) i64(1)", "", None),
+        ("template t(may set $a: i64) : -> => i32(1) if i64(1) set $a end\n" + vector + "t($q) $q", "",
+         "nothing is sure to have written $q yet"),
         (vector + "loop i64(1) end i64(1)", "", "the loop leaves"),
         (vector + "i32(1) if unreachable drop end i64(1)", "", "nothing comes after unreachable"),
         (vector + "truth(x) i64-extend-i32-u", "", "x is not one word"),
@@ -545,7 +557,7 @@ def check_stack_rules(coil: str, work: Path) -> None:
         wrong = [text for text in pool.map(one, range(len(cases))) if text]
     if wrong:
         fail("\n".join(wrong))
-    print(f"ok   stack rules: {len(cases) - 2} rules that are wrong for an operand stack are refused where they are written")
+    print(f"ok   stack rules: {sum(said is not None for _, _, said in cases)} rules that are wrong for an operand stack are refused where they are written")
 
 
 def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> None:
