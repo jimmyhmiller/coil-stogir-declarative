@@ -129,11 +129,12 @@ def played(core, cartridge, folder=None):
     title, *others = cellars()
     glim = Glim(core, cartridge)
     glim.until("the title", lambda: glim.shows(title))
+    glim.play(60)       # a button that is held before the title is there counts for nothing
     glim.until("the first cellar", lambda: glim.shows(others[0]), held="start")
     for left in (2, 1, 0):
         glim.play(24, "down")       # to where a drop comes by
         glim.until(f"the flame with {left} lives", (lambda: glim.lives() == left) if left else (lambda: glim.shows(title)), 400)
-    glim.play(10)
+    glim.play(60)
     if glim.square(7, 8) != ".":
         raise SystemExit("FAIL glim: the title's lamp is not cold for who has lost")
     if folder:
@@ -143,7 +144,7 @@ def played(core, cartridge, folder=None):
         glim.until(f"cellar {number}", lambda: glim.shows(cellar), held="start" if number == 1 else None)
         took.append(lit(glim, cellar, number, folder))
     glim.until("the title", lambda: glim.shows(title))
-    glim.play(10)
+    glim.play(60)
     if glim.square(7, 8) != "*":
         raise SystemExit("FAIL glim: the title's lamp is not lit for who has lit them all")
     return took
