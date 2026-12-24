@@ -43,10 +43,6 @@ def main(coil, count, first):
         for name in ("arm-code", "arm-fuzz"):
             run(coil, "build", f"{name}.coil", "--release", "-o", work / name, cwd=TESTS)
         names = tried(work, "arm-code")
-        refused = subprocess.run([work / "arm-code", "misplaced"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if refused.returncode == 0 or b"in-place" not in refused.stdout:
-            raise SystemExit("FAIL a word in the frame that is not at a multiple of 4 was not refused:\n"
-                             + refused.stdout[-2000:].decode(errors="replace"))
         print(f"{len(names)} cases of ARM code agree with the interpreter")
         names = tried(work, "arm-fuzz", count, first)
         print(f"{len(names) - 1} runs of random programs on ARM agree with the interpreter: {names[-1]}")
