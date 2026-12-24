@@ -237,8 +237,8 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
 
 
 def check_split() -> None:
-    # explorer/ is an application beside the backend, not a part of it.
-    allowed = {"lang", "rt", "adapter", "jit", "tests", "explorer"}
+    # explorer/ is an application beside the backend, not a part of it, and examples/ are programs it compiles.
+    allowed = {"lang", "rt", "adapter", "jit", "tests", "explorer", "examples"}
     # Worktrees, dependency checkouts and generated projects can each
     # contain their own complete source tree. Check this package only.
     skip = {".git", ".coil", ".worktrees", "out"}
