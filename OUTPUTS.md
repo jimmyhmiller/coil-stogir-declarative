@@ -112,7 +112,7 @@ means the producer must supply the platform's C argument classification.
 | Requested backend | Targets and selection | Output |
 | --- | --- | --- |
 | `auto` | Native for x86-64 Linux GNU/musl and arm64 macOS/Darwin. Direct for wasm32 and wasm64. LLVM for other triples or an explicit IR request. | By selected backend |
-| `native` | x86-64 Linux System V LP64, Apple arm64, and RV64GC Linux when asked for by name (no vectors or halves). A versioned Apple triple sets the Mach-O deployment minimum, with a floor of macOS 11. | `object` |
+| `native` | x86-64 Linux System V LP64, Apple arm64, and by name RV64GC Linux (no vectors or halves) and `armv4t-none-eabi` (levels 0 and 1, whole numbers of up to 64 bits only). A versioned Apple triple sets the Mach-O deployment minimum, with a floor of macOS 11. | `object` |
 | `llvm` | Targets registered with the selected LLVM, including native targets and both Wasm widths. Requires 16-, 32- or 64-bit data pointers. | `object` or `llvm-ir` |
 | `wasm` | wasm32 or wasm64, including triples with a host suffix | `object` or `wasm` |
 

@@ -41,6 +41,10 @@
         (= code #\b) (= ty first)
         :else false))
 
+;;; A native machine with registers of 32 bits, two of which hold a word of CIR.
+(defn short-registers? [(t Target)] (-> bool)
+  (and (= (.pointer-bytes t) 4) (= (.backend t) "native")))
+
 (defn type-error [(t Target) (ty i64)] (-> String)
   (let [features (.features (.options t))]
     (cond (and (!= ty op/T-VOID) (not (value? ty))) "unknown CIR type"
@@ -50,7 +54,14 @@
           (and (= ty op/T-V128) (target/wasm? (.arch t))
                (not (target/enabled? features "simd128" (= (.backend t) "wasm"))))
             "v128 requires +simd128"
+          (and (short-registers? t) (or (= ty op/T-F32) (= ty op/T-F64) (= ty op/T-I128) (= ty op/T-V128)))
+            "the native backend has only whole numbers of at most 64 bits for ARM yet"
           :else "")))
+
+;;; How many words of four bytes ARM's arguments have come to (targets/arm/arm.abi), of which four are
+;;; in registers, with one of FLAGS after the N there are: two begin at an even one.
+(defn short-words [(n i64) (flags i64)] (-> i64)
+  (if (or (mod/address? flags) (< (mod/width flags) 8)) (+ n 1) (+ (* (/ (+ n 1) 2) 2) 2)))
 
 ;;; A target-specific instruction may have a perfectly good encoding on
 ;;; one route only. This check never changes the selected route.
@@ -59,6 +70,9 @@
       (let [requires (policy/requires opcode) b (.backend t) arch (.arch t)
             opts (.options t) features (.features opts) native (= b "native")]
         (cond
+          (and (short-registers? t) (or (= opcode op/DYNALLOCA) (= opcode op/STACKSAVE) (= opcode op/STACKRESTORE)
+                                        (= opcode op/CMPXCHG) (= opcode op/GUARDADDR)))
+            "not written yet for ARM"
           (= requires "reserved") "reserved CIR opcode without a lane width or lane number in cir.ops"
           (= requires "machine") "machine bytes require a producer-specific ISA and relocation contract"
           (= requires "invoke") "requires a native exception personality and landing-pad table"
@@ -88,6 +102,8 @@
           (and (mod/byval? flags) (or result (!= ty op/T-I64) (= (>> flags 12) 0)))
             "byval requires a word address and a nonzero copy size"
           (and (mod/byval? flags) (!= (& flags 0x5f8) 0)) "byval conflicts with other parameter flags"
+          (and (short-registers? t) (or (mod/byval? flags) (!= (& flags cir/AF-STACKED) 0)))
+            "a record passed by its bytes, or an argument that is to be on the stack, is not written yet for ARM"
           (mod/byval? flags) ""
           (!= (& flags 0xc0001000) 0) "unknown ABI flag"
           (> (& (>> flags 24) 7) 3) "invalid narrow integer width"
@@ -115,7 +131,7 @@
 (defn result-limit [(t Target) (words i64) (floats i64) (count i64)] (-> String)
   (cond (> count 255) "CIR calls allow at most 255 results"
         (and (= (.backend t) "native")
-             (or (> words (if (= (.arch t) "x86_64") 3 2)) (> floats (if (= (.arch t) "riscv64") 2 4))))
+             (or (> words (cond (= (.arch t) "x86_64") 3 (short-registers? t) 1 :else 2)) (> floats (if (= (.arch t) "riscv64") 2 4))))
           "more results than the native calling convention has registers"
         (and (= (.backend t) "wasm") (> (+ words floats) 1)
              (not (target/enabled? (.features (.options t)) "multivalue" true)))
@@ -262,6 +278,8 @@
               (unless (valid-symbol? m (.target r)) (return-from :check "undefined data reference"))
               (let [id (mod/target-id m (.target r))]
                 (unless (valid-symbol? m id) (return-from :check "data references an invalid alias"))
+                (when (and (short-registers? t) (or (< (.addend r) -2147483648) (> (.addend r) 4294967295)))
+                  (return-from :check "what is added to an address of four bytes does not fit in it"))
                 (when (.tls (mod/symbol m id)) (return-from :check "a static initializer cannot take a thread-local address"))
                 (when (and wasm (!= (.addend r) 0) (= (.kind (mod/symbol m id)) mod/FUNCTION))
                   (return-from :check "a Wasm function table index has no byte addend")))
@@ -292,7 +310,7 @@
     (let [sig (.signature s) f (.body s) cc (convention (.convention abi))
           native (= (.backend t) "native") llvm (= (.backend t) "llvm")
           params (.params sig) count (- (view/nops f v) first)
-          (mut same) (= count (len params)) (mut words) 0 (mut floats) 0 (mut stack) false]
+          (mut same) (= count (len params)) (mut given) 0 (mut wanted) 0 (mut words) 0 (mut floats) 0 (mut stack) false]
       (when (or (.variadic abi) (.returns-twice f) (.returns-twice sig) (.returns-twice abi))
         (return-from :check "cannot transfer the frame in a variadic or returns-twice tail call"))
       (when (!= (.result-flags abi) (.result-flags sig))
@@ -305,8 +323,10 @@
       (when (and (target/wasm? (.arch t))
                  (not (target/enabled? (.features (.options t)) "tail-call" (= (.backend t) "wasm"))))
         (return-from :check "an explicit WebAssembly tail call requires +tail-call"))
+      (for [p params] (set! given (short-words given (.flags p))))
       (for [k (range 0 count)]
         (let [i (+ first k) ty (view/ty f (view/operand f v i)) flags (view/operand-flags f v i)]
+          (set! wanted (short-words wanted flags))
           (when (and native (mod/byval? flags))
             (return-from :check "required tail transfer cannot retain a byval copy"))
           (when (and native (!= (& flags (| cir/AF-SHOWN cir/AF-STACKED)) 0))
@@ -320,6 +340,7 @@
               (set! floats (+ floats 1)) (set! words (+ words (if (= ty op/T-I128) 2 1))))))
       (cond (and (not same) llvm (not (or (= cc "SwiftTail") (= cc "Tail") (= cc "PreserveNone"))))
               "musttail requires a matching parameter ABI or a tail calling convention"
+            (short-registers? t) (if (> wanted (if (> given 4) given 4)) "native tail transfer needs more of the stack than the function was given" "")
             (and (not same) native (= cc mod/TAIL)) (if stack "native tail transfer needs matching stack parameters" "")
             (and (not same) native (or stack (> floats 8) (> words (if (= (.arch t) "x86_64") 6 8))))
               "native tail transfer needs matching stack parameters"
@@ -412,10 +433,24 @@
           (let [problem (tail-error t s v first abi)] (when (!= problem "") (return-from :check problem))))
         (result-limit t words floats results)))))
 
+;;; What ARM's rules (targets/arm/direct/arm.select) have no instructions for yet, of operation OP
+;;; with immediates X and Y.
+(defn short-error [(op i64) (x i64) (y i64)] (-> String)
+  (cond (or (and (or (= op op/ATOMIC-LOAD) (= op op/ATOMIC-STORE)) (= y 8))
+            (and (= op op/ATOMIC-RMW) (or (!= y 4) (!= (& x 15) 5))))
+          "the only atomic accesses of ARM are of 4 bytes or less, and the only update an exchange of 4"
+        (and (or (= op op/ROTL) (= op op/ROTR)) (!= x 8) (!= x 16) (!= x 32) (!= x 64))
+          "a rotation of this width is not written yet for ARM"
+        (and (= op op/SYM) (or (< y -2147483648) (> y 4294967295)))
+          "what is added to an address of four bytes does not fit in it"
+        :else ""))
+
 (defn immediate-error [(a (dyn Allocator)) (m (ptr Module)) (s (ptr Symbol)) (v i64)] (-> String)
   (block :check
     (let [f (.body s) op (view/op f v) ty (view/ty f v) x (view/imm f v) y (view/imm2 f v)
           n (view/nops f v) first (if (> n 0) (view/ty f (view/operand f v 0)) op/T-VOID)]
+      (when (short-registers? (.target m))
+        (let [bad (short-error op x y)] (when (!= bad "") (return-from :check bad))))
       (cond
         (and (= op op/CONST) (= ty op/T-REF) (or (!= x 0) (!= y 0))) "only null is a reference constant"
         (or (= op op/SYM) (= op op/TLSADDR))

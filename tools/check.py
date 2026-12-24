@@ -469,8 +469,9 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         '[package]\nname = "machine-boundary"\nsource-roots = ["."]\n'
         f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, boundary.resolve()))} }}\n'
         '[modules]\n"boundary.abi" = "rules.abi"\n"boundary.isa" = "rules.isa"\n"boundary.layout" = "rules.layout"\n'
-        '"boundary.machine" = "a64/a64.machine"\n')
+        '"boundary.machine.a64" = "a64/a64.machine"\n"boundary.machine.arm" = "arm/arm.machine"\n')
     (boundary / "a64").mkdir()
+    (boundary / "arm").mkdir()
     driver = boundary / "check.coil"
     cases = [
         ("x64/x64.abi", "", "", None),
@@ -514,6 +515,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
          "the fields of to have different numbers added"),
         ("arm/arm.isa", "base rd at\ninst ldrb(", "base rd (at + 8)[11:0]\ninst ldrb(", "a number is added only to a label's distance"),
         ("arm/arm.abi", "", "", None),
+        ("arm/arm.abi", "\npairs even\n", "\npairs odd\n", "expected `even`"),
         ("arm/arm.abi", "\nfloats none\n", "\nfloats\n", "name the registers, or say `none`"),
         ("arm/arm.abi", "float-results none\n", "float-results r16\n", "the target has no register r16"),
     ]
@@ -528,7 +530,8 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         # A machine is said in a directory of its name.
         rules = boundary / (description if kind == "machine" else f"rules.{kind}")
         rules.write_text(source.replace(said, instead) if said else source)
-        driver.write_text(f'(module boundary.check)\n(import "boundary.{kind}" :as facts)\n')
+        module = f"machine.{machine}" if kind == "machine" else kind
+        driver.write_text(f'(module boundary.check)\n(import "boundary.{module}" :as facts)\n')
         result = subprocess.run([coil, "check", str(driver)], cwd=boundary,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if diagnostic is None:
