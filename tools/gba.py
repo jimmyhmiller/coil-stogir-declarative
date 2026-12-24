@@ -30,7 +30,7 @@ def run(*command, **more):
     return done.stdout
 
 
-def cartridge(coil, cir, program, made, level=1):
+def cartridge(coil, cir, program, made, level=1, target=TARGET):
     """CARTRIDGE of PROGRAM, by CIR, the command built from adapter/cir-cli.coil."""
     program = Path(program).resolve()
     with tempfile.TemporaryDirectory(prefix="gba.") as work:
@@ -40,8 +40,8 @@ def cartridge(coil, cir, program, made, level=1):
         if "(fn @" not in said:
             raise SystemExit(f"FAIL {program.name}: no CIR of it\n{said[-1000:]}")
         (work / "program.scir").write_text(said)
-        run(cir, "--target", TARGET, "--backend", "native", f"-O{level}", "-o", work / "program.o", work / "program.scir")
-        soft.library(coil, cir, TARGET, work / "soft.o", level)
+        run(cir, "--target", target, "--backend", "native", f"-O{level}", "-o", work / "program.o", work / "program.scir")
+        soft.library(coil, cir, target, work / "soft.o", level)
         run("clang", "-target", TARGET, "-mcpu=arm7tdmi", "-c", HERE / "start.s", "-o", work / "start.o")
         run("ld.lld", "-T", HERE / "cartridge.ld", f'--defsym=main="{program.stem}.main!"', "-o", work / "program.elf",
             work / "start.o", work / "program.o", "--start-lib", work / "soft.o", "--end-lib")
