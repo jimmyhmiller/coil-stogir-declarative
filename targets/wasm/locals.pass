@@ -14,6 +14,9 @@ use "native-backend.cir.output-flow.pass" as flow;
 use "native-backend.targets.wasm.wasm.isa" as isa;
 use "native-backend.targets.wasm.wasm.abi" as abi;
 use "native-backend.wasm-plan" as plan;
+use "native-backend.wasm-binary" as binary;
+use "native-backend.targets.wasm.numbers.pass" as numbers;
+use "native.buf" as buf;
 
 # Of a value.
 #   low, high: its local, and for 128 bits that of the upper half.
@@ -43,6 +46,13 @@ record Locals {
   # Whether anything here moves the stack's pointer, and whether anything asks where it is.
   moves-stack: bool = false;
   sees-stack: bool = false;
+  # The parameters given a place so far. What the records in the frame take, and at a multiple of
+  # what; and the locals for where the stack was and where the frame is, -1 if there is no need.
+  parameter: i64 = 0;
+  frame: i64 = 0;
+  alignment: i64 = 16;
+  saved: i64 = -1;
+  base: i64 = -1;
   live: Live = Live-new() drop Live-free!;
 }
 construct Locals as create(p: ref[plan::Plan], s: ref[mod::Symbol], g: ref[flow::Analysis], slots: ref[Slot], pool: ref[Pool]);
@@ -309,6 +319,98 @@ rewrite free-value!(st: ref[Locals], x: i64) -> void {
 sweep expire!(st: ref[Locals], place: i64) {
   rows { chain link from st.ends[place] until 0 next at(st, link - 1).next; yield = link - 1; }
   apply = free-value!(st, row);
+}
+
+# ---------------------------------------------------------------- what the function is given
+
+# The parameters are the first locals. An i32 stays one until a word is asked for, if it is an
+# address or all of its 32 bits count; else a word is made of it at the start, in a local more.
+reduce parameter-locals(s: ref[mod::Symbol]) -> i64 {
+  initial = 0;
+  rows { from param in s.signature.params; yield = abi::parts(param.ty); }
+  step = acc + row;
+}
+scatter after!(pool: ref[Pool], n: i64) inline { field pool.first = pool.first + n; }
+scatter past!(st: ref[Locals], n: i64) inline { field st.parameter = st.parameter + n; }
+fn as-it-is?(st: ref[Locals], flags: i64) -> bool =
+  st.p.level > 0 and (mod::address?(flags) or mod::width(flags) == 4) and (flags & mod::RESULT-BIT) == 0;
+rewrite parameter!(st: ref[Locals], k: i64) -> void {
+  let s = at(st, v::arg(st.f, k));
+  let ty = v::ty(st.f, v::arg(st.f, k));
+  let flags = st.s.signature.params[k].flags;
+  let short = plan::abi-type(st.p, ty, flags) == isa::I32;
+  apply low!(s, st.parameter);
+  apply narrow!(s, flags) when short and as-it-is?(st, flags);
+  apply low!(s, local!(st.pool, isa::I64)) when short and not(as-it-is?(st, flags)) and (st.p.level == 0 or s.uses > 0);
+  apply high!(s, st.parameter + 1) when ty == op::T-I128;
+  apply past!(st, abi::parts(ty));
+}
+sweep each-parameter!(st: ref[Locals]) {
+  rows { from k in range(0, v::arg-count(st.f)); yield = k; }
+  apply = parameter!(st, row);
+}
+pipeline parameters!(st: ref[Locals]) {
+  run after!(st.pool, parameter-locals(st.s));
+  run each-parameter!(st);
+}
+
+# ---------------------------------------------------------------- the frame
+
+scatter number!(s: ref[Slot], n: i64) inline { field s.number = n; }
+scatter grow!(st: ref[Locals], size: i64, align: i64) inline {
+  field st.frame = size;
+  field st.alignment = if(align > st.alignment, align, st.alignment);
+}
+rewrite room!(st: ref[Locals], x: i64) -> void {
+  let place = binary::align(st.frame, v::imm2(st.f, x));
+  let bad = v::imm(st.f, x) >= numbers::limit(st.p) - place;
+  apply number!(at(st, x), place);
+  apply plan::refuse!(st.p, st.s, "fixed frame exceeds the WebAssembly address space") when bad;
+  apply grow!(st, if(bad, place, place + v::imm(st.f, x)), v::imm2(st.f, x));
+}
+sweep rooms!(st: ref[Locals]) {
+  rows { from id in st.f.allocas; where not(at(st, cir::i64-of(id)).words); yield = cir::i64-of(id); }
+  apply = room!(st, row);
+}
+scatter saved!(st: ref[Locals], id: i64) inline { field st.saved = id; }
+scatter base!(st: ref[Locals], id: i64) inline { field st.base = id; }
+rewrite frame!(st: ref[Locals]) -> void {
+  apply rooms!(st);
+  apply grow!(st, binary::align(st.frame, 16), 16);
+  apply plan::refuse!(st.p, st.s, "fixed frame exceeds the WebAssembly address space") when st.frame >= numbers::limit(st.p);
+  apply plan::refuse!(st.p, st.s, "fixed frame exceeds the requested Wasm stack size")
+    when not(st.p.object) and st.frame > st.p.opts.stack-size;
+  apply saved!(st, local!(st.pool, st.p.pointer)) when st.frame > 0 or st.moves-stack;
+  apply base!(st, local!(st.pool, st.p.pointer)) when st.frame > 0;
+}
+
+# ---------------------------------------------------------------- how a function says what it has
+
+# Those of one type after each other are said once.
+fn starts?(pool: ref[Pool], i: i64) -> bool = i == 0 or pool.types[i] != pool.types[i - 1];
+reduce groups(pool: ref[Pool]) -> i64 {
+  initial = 0;
+  rows { from i in range(0, len(pool.types)); where starts?(pool, i); yield = 1; }
+  step = acc + row;
+}
+follow group-end(pool: ref[Pool], i: i64) -> i64 {
+  start = i + 1;
+  view = node;
+  stop = item == len(pool.types) or starts?(pool, item);
+  next = item + 1;
+  result = item;
+}
+pipeline declare!(b: ref[buf::Buf], n: i64, type: i64) {
+  run binary::u!(b, n);
+  run binary::byte!(b, type);
+}
+sweep declare-groups!(pool: ref[Pool], b: ref[buf::Buf]) {
+  rows { from i in range(0, len(pool.types)); where starts?(pool, i); yield = i; }
+  apply = declare!(b, group-end(pool, row) - row, pool.types[row]);
+}
+pipeline declarations!(pool: ref[Pool], b: ref[buf::Buf]) {
+  run binary::u!(b, groups(pool));
+  run declare-groups!(pool, b);
 }
 
 sweep assign-parameters!(st: ref[Locals], b: i64) {
