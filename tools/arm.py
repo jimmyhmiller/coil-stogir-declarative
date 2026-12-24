@@ -252,6 +252,17 @@ def variables(work):
     if of_console(rows)[0][0] != (0, 31, 0):
         raise SystemExit(f"FAIL gba-variables: the screen is {rows[0][0]}, not green")
     print("a cartridge's variables are set when it starts")
+    (work / "absent.s").write_text(".globl main\nmain: bl malloc\n bl pthread_create\n bl fprintf\n bl lantern\n")
+    run("clang", "-target", "armv4t-none-eabi", "-mcpu=arm7tdmi", "-c", work / "absent.s", "-o", work / "absent.o")
+    try:
+        gba.linked(work, work / "absent.gba", work / "absent.o")
+        said = "a cartridge"
+    except SystemExit as refused:
+        said = str(refused)
+    for name, why in {"malloc": "heap", "pthread_create": "threads", "fprintf": "files", "lantern": "nothing on the cartridge"}.items():
+        if not any(line.startswith(f"  {name}: ") and why in line for line in said.splitlines()):
+            raise SystemExit(f"FAIL gba: want a refusal of {name} that says {why!r}, got:\n{said}")
+    print("what a console has not got is said by name")
 
 
 def played(coil, work, code):
