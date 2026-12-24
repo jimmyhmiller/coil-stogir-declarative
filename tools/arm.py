@@ -44,7 +44,9 @@ def tried(work, name, *arguments):
     os.environ.pop("ARM_SHORT", None)
     names = tried_as_is(work, name, *arguments)
     os.environ["ARM_SHORT"] = "1"
-    tried_as_is(work, name, *arguments)
+    if tried_as_is(work, name, *arguments) != names:
+        raise SystemExit(f"{name}: what is compiled at -O1 is not all that is at -O0")
+    del os.environ["ARM_SHORT"]
     return names
 
 
