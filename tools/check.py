@@ -143,14 +143,14 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["soft", "rules", "arm-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
 PARTS = {
     "clients": ["split", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
-    "code": ["soft", "rules", "arm-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
+    "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
         "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "link"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
@@ -543,6 +543,19 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
+def check_refused_operands(exe: Path) -> None:
+    """Each operand that Thumb's fields cannot hold stops the encoder, by the instruction's name."""
+    reasons = ["add: operand rd is a register that its field cannot name", "ldr: operand base is a register that its field cannot name",
+               "ldr: operand at is not at a multiple", "strh: operand at is not at a multiple", "str: operand at does not fit",
+               "lower-stack: operand n is not at a multiple", "mov-imm: operand imm does not fit",
+               "branch: what it names is 256 bytes away", "b: its label is between instructions"]
+    for i, reason in enumerate(reasons):
+        result = subprocess.run([exe, *["x"] * (i + 1)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        if result.returncode == 0 or reason not in result.stdout:
+            fail(f"an operand was not refused with {reason!r}:\n{result.stdout[-1000:]}")
+    print(f"ok   {len(reasons)} operands that Thumb's fields cannot hold are refused")
+
+
 def check_stack_rules(coil: str, work: Path) -> None:
     """WebAssembly's rules with one more, or one changed, that is wrong: each is refused where it is written."""
     source = (SOURCES / "targets" / "wasm" / "wasm.lower").read_text()
@@ -897,6 +910,8 @@ def main() -> int:
         print(f"ok   {name}: {out.strip().splitlines()[-1] if out.strip() else ''}")
         if name == "block-args":
             check_block_arguments(exe, out, work)
+        if name == "thumb-words":
+            check_refused_operands(exe)
         if name == "optimized":
             run([build(name, checked=True)], "optimized, checked", {"DECLARATIVE_CHECK": "1"})
             print("ok   optimized with bounds and graph checks")
