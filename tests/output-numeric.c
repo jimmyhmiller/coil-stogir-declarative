@@ -21,7 +21,7 @@ int main(int argc, char **argv) {
     Word v[4];
     for (int row=0; row<rows; ++row) {
         if (fread(v,sizeof v,1,stdin)!=1) return 3;
-        _Alignas(16) unsigned char buf[624];
+        _Alignas(16) unsigned char buf[640];
         wide(buf,v[0],v[1],v[2],v[3]);
         fwrite(buf,408,1,stdout);
         float32(buf,v[0],v[1],v[2]);
@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
         fwrite(buf,312,1,stdout);
         memcpy(buf,v,sizeof v);
         vectors(buf);
-        fwrite(buf,624,1,stdout);
+        fwrite(buf,640,1,stdout);
         Word results[] = {fused32(v[0],v[1],v[2]),fused64(v[0],v[1],v[2])};
         fwrite(results,sizeof results,1,stdout);
     }

@@ -10,7 +10,7 @@ const low = n => BigInt.asUintN(64,n);
 let state = 0x118844n;
 const random = () => state = BigInt.asUintN(128,state*0x2360ed051fc65da44385df649fccf645n+0x14057b7ef767814fn);
 function check(e,x,y) {
-    const mem = new DataView(e.memory.buffer,128,624);
+    const mem = new DataView(e.memory.buffer,128,640);
     let offset = 0;
     const put = n => {mem.setBigUint64(offset,n,true); offset+=8;};
     put(low(x)); put(x>>64n); put(low(y)); put(y>>64n);
@@ -49,7 +49,8 @@ function check(e,x,y) {
     vec(pack([x,x,x,x],32)); vec(pack([x,x],64)); vec(pack([x,y],64)); vec(y);
     exact(x); exact(x>>64n); exact(x);
     exact(pack(lanes(x,8).map(v=>v>>7n),1));
-    assert.equal(offset,624);
+    vec(pack(Array.from({length:16},(_,i)=>(x>>BigInt(i))&1n ? 255n : 0n),8));
+    assert.equal(offset,640);
 }
 for (const path of process.argv.slice(2)) {
     const instance = await instanceOf(path,readFileSync(path));
