@@ -155,6 +155,7 @@ def wasm_instructions():
     found = [re.sub("[._]", "-", next(op for op in ops if op != "local.get")) for ops in found]
     require(len(names) > 200 and found == names,
             f"instructions by another name: {[pair for pair in zip(names, found) if pair[0] != pair[1]]}")
+    ok(f"{len(names)} WebAssembly instructions, each with the name and the types it has elsewhere")
 
 
 def node(name, *args):
@@ -1300,6 +1301,7 @@ def main():
                 embedded()
             if args.wine:
                 windows()
+            wasm_instructions()
             for arch in ("wasm32", "wasm64"):
                 for level in LEVELS:
                     wasm_system(arch, level)
