@@ -65,6 +65,9 @@ if (mode === 'linked') {
     for (let i = x & 15n; i > 0n; i--) last = last * 3n + i;
     assert.equal(e.lends_on(x & 15n, p), last);
     assert.equal(e.lends_onward(x & 15n, p), last);
+    assert.equal(e.keeps_on(x & 15n, p), last);
+    assert.equal(e.keeps_onward(x & 15n, p), last);
+    assert.equal(e.keeps_inside(x & 15n, p), last);
     assert.equal(e.lends_often(100n, x), x + 5050n);
     assert.equal(e.__stack_pointer.value, before);
   }
