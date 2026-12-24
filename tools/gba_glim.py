@@ -50,9 +50,9 @@ class Glim:
     def shows(self, cellar):
         return all((self.square(x, y) == "#") == (cellar[y][x] == "#") for y in range(HIGH) for x in range(WIDE))
 
-    def until(self, what, seen, pictures=200):
+    def until(self, what, seen, pictures=200, held=None):
         for _ in range(pictures):
-            self.play(1)
+            self.play(1, held)
             if seen():
                 return
         raise SystemExit(f"FAIL glim: {what} was not seen in {pictures} pictures")
@@ -129,8 +129,7 @@ def played(core, cartridge, folder=None):
     title, *others = cellars()
     glim = Glim(core, cartridge)
     glim.until("the title", lambda: glim.shows(title))
-    glim.play(5, "start")
-    glim.until("the first cellar", lambda: glim.shows(others[0]))
+    glim.until("the first cellar", lambda: glim.shows(others[0]), held="start")
     for left in (2, 1, 0):
         glim.play(24, "down")       # to where a drop comes by
         glim.until(f"the flame with {left} lives", (lambda: glim.lives() == left) if left else (lambda: glim.shows(title)), 400)
@@ -139,10 +138,9 @@ def played(core, cartridge, folder=None):
         raise SystemExit("FAIL glim: the title's lamp is not cold for who has lost")
     if folder:
         (folder / "title.png").write_bytes(gba_play.png(glim.rows))
-    glim.play(5, "start")
     took = []
     for number, cellar in enumerate(others, 1):
-        glim.until(f"cellar {number}", lambda: glim.shows(cellar))
+        glim.until(f"cellar {number}", lambda: glim.shows(cellar), held="start" if number == 1 else None)
         took.append(lit(glim, cellar, number, folder))
     glim.until("the title", lambda: glim.shows(title))
     glim.play(10)
