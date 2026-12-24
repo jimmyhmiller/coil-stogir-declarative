@@ -90,7 +90,7 @@ def built(name):
     return WORK / "built" / name
 
 
-def tools():
+def tools(own):
     have = (sys.platform, platform.machine().lower())
     require(have in {("linux", "x86_64"), ("darwin", "arm64")}, f"no host C caller setup for {have}")
     cmds = ["cc", "cargo", "opt", "llc", "clang", "llvm-readobj", "llvm-dwarfdump", "node", "wasm-tools", "wasm-ld"]
@@ -98,11 +98,13 @@ def tools():
         cmds.append("otool")
     else:
         cmds += ["ldd", "ld.lld", "ld64.lld", "lld-link", "qemu-arm", *[f"qemu-{arch}" for arch in ARCHES]]
+    wasm = ("node", "wasm-tools", "wasm-ld")
+    cmds = [name for name in cmds if not (own and name in wasm)]
     missing = [name for name in cmds if not shutil.which(name)]
     require(not missing, f"need {', '.join(missing)} on PATH")
-    require(int(run("node", "-p", "process.versions.node.split('.')[0]")) >= 24,
+    require(own or int(run("node", "-p", "process.versions.node.split('.')[0]")) >= 24,
             "use Node 24 or later for memory64 and table64")
-    for tool in ("opt", "llc", "clang", "wasm-ld", "wasm-tools", "node"):
+    for tool in ("opt", "llc", "clang", *(() if own else wasm)):
         print(run(tool, "--version").strip().splitlines()[0], flush=True)
 
 
@@ -1231,13 +1233,13 @@ def fuzz_object(exe, target, backend, level, first, n):
     return report
 
 
-def fuzz(count):
+def fuzz(count, own):
     exe = built("output-fuzz")
     reference = {}
     for level in LEVELS:
         # Limit each optimizer invocation to 250 definitions. Every
         # format and backend must agree on the full interpreter oracle.
-        for target in (HOST, "wasm32", "wasm64"):
+        for target in ((HOST,) if own else (HOST, "wasm32", "wasm64")):
             for backend in ("native" if target == HOST else "wasm", "llvm"):
                 start = time.monotonic()
                 for first in range(1, count + 1, 250):
@@ -1248,7 +1250,7 @@ def fuzz(count):
                             f"{target} {backend} O{level} changed the oracle at seed {first}")
                 ok(f"{target} {backend} linked O{level} {count * 3} returns and memory images "
                    f"({time.monotonic() - start:.2f}s)")
-        for arch in ("wasm32", "wasm64"):
+        for arch in () if own else ("wasm32", "wasm64"):
             start = time.monotonic()
             path = Path("random.wasm")
             run(exe, arch, "wasm", level, path, 1, count, env=ISOLATED, timeout=600)
@@ -1317,15 +1319,21 @@ def arm_code(compiler):
 def pieces(compiler, args):
     """All that is checked. Of those that can begin, the first here does: the long ones, and what others wait for."""
     main, system, fuzzer = ("output",), ("output", "output-system"), ("output-fuzz",)
-    yield Piece("client-targets", (), client_targets, (compiler,))
+    if not args.own:
+        yield Piece("client-targets", (), client_targets, (compiler,))
     for name in ("output-system", "output", "output-fuzz"):
         yield Piece(name, (), build, (compiler, name), "built")
+    if args.own:
+        yield Piece("fuzz", fuzzer, fuzz, (args.count, True))
+        yield Piece("host", system, host)
+        yield Piece("deployment-targets", main, deployment_targets)
+        return
     for name in ("cir", *(() if DARWIN else ("arm-calls", "arm-fuzz", "arm-soft", "arm-code"))):
         yield Piece(name, (), arm.build, (compiler, WORK / "built", name), "built")
     for name in CLIENTS:
         if name not in ("output-system", "output", "output-fuzz"):
             yield Piece(name, (), build, (compiler, name), "built")
-    yield Piece("fuzz", fuzzer, fuzz, (args.count,))
+    yield Piece("fuzz", fuzzer, fuzz, (args.count, False))
     if args.cross_fuzz:
         for target in (APPLE, "aarch64-unknown-linux-gnu", "riscv32-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
                        *([WIN64] if args.wine else [])):
@@ -1418,13 +1426,16 @@ def main():
                         help="run AVR and MSP430 C peers in QEMU and MSPDebug")
     parser.add_argument("--cross-fuzz", action="store_true",
                         help="also run the interpreter corpus via QEMU and optionally --wine (requires Zig or builtins)")
+    parser.add_argument("--own", action="store_true",
+                        help="only what is for the machine this runs on: its linker, its code, its versions; none of it WebAssembly")
     parser.add_argument("--jobs", type=int, default=2,
                         help="how many pieces run at once (default 2); one that compiles takes up to 3.5 GiB")
     args = parser.parse_args()
     require(args.jobs > 0, "--jobs must be positive")
     require(not (args.cross_fuzz or args.cross_ports or args.embedded) or not DARWIN, "cross tests need Linux")
     require(args.count > 0, "--count must be positive")
-    tools()
+    require(not args.own or not (args.wine or args.cross_fuzz or args.cross_ports or args.embedded), "--own leaves out all that is for other machines")
+    tools(args.own)
     compiler = args.compiler.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="stogir-outputs-") as work:
         set_work(Path(work).resolve())
