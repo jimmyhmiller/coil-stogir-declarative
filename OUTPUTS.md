@@ -375,7 +375,7 @@ before constructing the signature.
 | `.strip` | False. Omit the `name` section and remove functions without a remaining reference in the module. |
 
 At O2 and O3, standalone modules omit private functions unreachable
-from exports and static data. The [reachability pass](adapter/wasm-reach.coil)
+from exports and static data. The [reachability pass](targets/wasm/reach.pass)
 follows aliases, direct calls and symbolic addresses. It keeps all
 declared imports, including unused imports, and all data definitions.
 By default, reachable source functions retain their names and bodies,
@@ -494,7 +494,7 @@ expansion, checks the full source range via a nonwrapping
 Wasm memory offset. Other copies retain a separate range check. Ordinary
 pointer arithmetic still wraps at the address width.
 
-O2 and O3 can keep a [private record](adapter/wasm-records.coil) of
+O2 and O3 can keep a [private record](targets/wasm/records.pass) of
 up to eight words in locals. Each read must see a fully initialized
 field within one word. For a function with a frame, every use of
 that slot must occur in one basic block. The check follows ordinary
