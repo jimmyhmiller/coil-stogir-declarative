@@ -71,7 +71,7 @@ def missing(said):
 def linked(work, made, *objects):
     """CARTRIDGE of OBJECTS, one of which has `main`."""
     run("clang", "-target", TARGET, "-mcpu=arm7tdmi", "-c", HERE / "start.s", "-o", work / "start.o")
-    command = [str(c) for c in ("ld.lld", "--error-limit=0", "-T", HERE / "cartridge.ld", "-o", work / "program.elf", work / "start.o", *objects)]
+    command = [str(c) for c in ("ld.lld", "--error-limit=0", "--orphan-handling=error", "-T", HERE / "cartridge.ld", "-o", work / "program.elf", work / "start.o", *objects)]
     done = subprocess.run(command, capture_output=True, text=True)
     if done.returncode:
         absent = missing(done.stderr)

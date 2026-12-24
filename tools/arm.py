@@ -263,6 +263,15 @@ def variables(work):
         if not any(line.startswith(f"  {name}: ") and why in line for line in said.splitlines()):
             raise SystemExit(f"FAIL gba: want a refusal of {name} that says {why!r}, got:\n{said}")
     print("what a console has not got is said by name")
+    # A section that cartridge.ld gives no place is refused: it would be neither on the cartridge nor set.
+    (work / "odd.s").write_text('.globl main\nmain: bx lr\n.section .odd,"aw"\n .word 1\n')
+    run("clang", "-target", "armv4t-none-eabi", "-mcpu=arm7tdmi", "-g", "-c", work / "odd.s", "-o", work / "odd.o")
+    try:
+        gba.linked(work, work / "odd.gba", work / "odd.o")
+        raise SystemExit("FAIL gba: a section that has no place made a cartridge")
+    except SystemExit as refused:
+        if "(.odd)" not in str(refused) or ".debug" in str(refused):
+            raise SystemExit(f"FAIL gba: want a refusal of the section .odd alone, got:\n{refused}")
 
 
 def played(coil, work, code):
