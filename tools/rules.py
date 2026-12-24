@@ -5,6 +5,7 @@
     tools/rules.py needed FILE… [--machine x64]     what is made without each rule of FILE, against what is made with it
     tools/rules.py missing --cc CC [--machine x64]  small expressions of every shape for which clang needs less
     tools/rules.py twice FILE…                      rules that are another over again, and those that could be one with a list
+    tools/rules.py hidden FILE…                     rules nothing gets to, for one before them takes all they are for
     tools/rules.py shared [FILE…]                   what the machines' files say that is true of any machine
 
 A rule is one at the margin of a file: a list (`rule [Op in …]`) is one, as it is written once.
@@ -350,6 +351,155 @@ def twice(paths: list[Path], show: int, write: bool) -> int:
         print(f"  {len(big)} families of rules could each be one with a list; they are {sum(len(b[2]) for b in big)} rules")
         for saved, kinds, lines in big[:show]:
             print(f"    {len(lines)} rules that differ in {kinds}: {', '.join(str(r.line) for r in lines[:12])}: {lines[0].text[:130]}")
+    return found
+
+
+# ---- what can never be reached
+
+NAME = r"[a-z][\w-]*"
+
+
+class Shape:
+    """A pattern in full: `op` is a node, a part with what it is asked, or "" for anything; `name` is what it is called."""
+    def __init__(self, op: str, kids: list["Shape"], name: str, payload: str, once: bool, type: str = ""):
+        self.op, self.kids, self.name, self.payload, self.once, self.type = op, kids, name, payload, once, type
+
+
+def shape_of(words: list[str]) -> Shape:
+    at = 0
+    def one() -> Shape:
+        nonlocal at
+        once = words[at] == "once"
+        at += once
+        word, op, name, payload, kids = words[at], "", "", "", []
+        at += 1
+        named = lambda: at < len(words) and re.fullmatch(NAME, words[at]) and words[at] not in ("as", "when")
+        if re.fullmatch(r"[A-Z][A-Z0-9-]*", word):
+            op = word
+            if named() or (op == "CONST" and at < len(words) and re.fullmatch(r"-|\d+|0x[0-9A-Fa-f]+", words[at])):
+                while at < len(words) and words[at] not in (",", ")", "as", "when", ":"):
+                    payload, at = payload + words[at], at + 1
+            if at < len(words) and words[at] == "(":
+                at += 1
+                while words[at] != ")":
+                    kids.append(one())
+                    at += words[at] == ","
+                at += 1
+        elif at < len(words) and words[at] == "[":
+            end = words.index("]", at)
+            op, name, at = " ".join(words[at - 1:end + 1]), words[end + 1], end + 2
+        elif named():
+            op, name, at = word, words[at], at + 1
+        elif word != "_":
+            name = word
+        type = ""
+        while at < len(words) and words[at] in ("as", ":", "first", "fits"):
+            if words[at] in ("first", "fits"):   # what a rewrite asks of a node besides
+                type, at = type + words[at], at + 1
+                continue
+            if words[at] == "as":
+                name = words[at + 1]
+            else:
+                type = words[at + 1]
+            at += 2
+        return Shape(op, kids, name, payload, once, type)
+    found = one()
+    if at != len(words):
+        raise ValueError(f"a pattern that is not understood: {' '.join(words)}")
+    return found
+
+
+def asked(words: list[str]) -> list[tuple[str, ...]]:
+    """What has to hold, each part of it; all of it as one where `or` is not within brackets."""
+    out, deep = [[]], 0
+    for w in words:
+        deep += (w == "(") - (w == ")")
+        if w == "or" and deep == 0:
+            return [tuple(words)]
+        if w == "and" and deep == 0:
+            out.append([])
+        else:
+            out[-1].append(w)
+    return [tuple(o) for o in out if o]
+
+
+def within(a: Shape, b: Shape, names: dict[str, str], both: set[str]) -> list[dict[str, str]]:
+    """The ways in which whatever is `b` is `a` too: what the names of `a` are called in `b`."""
+    if a.once and not b.once:
+        return []
+    if (a.op and a.op != b.op) or (a.type and a.type != b.type):
+        return []
+    if a.payload and not re.fullmatch(NAME, a.payload) and a.payload != b.payload:
+        return []   # one number, and the other another or any
+    names = dict(names)
+    for x, y in ((a.name, b.name or f"(unnamed {id(b)})"), (a.payload, b.payload or f"(unnamed {id(b)} payload)")):
+        if x and names.setdefault(x, y) != y:
+            return []
+    if not a.kids:
+        return [names]
+    if len(a.kids) != len(b.kids):
+        return []
+    ways = []
+    for order in ([b.kids, b.kids[::-1]] if a.op in both and len(b.kids) == 2 else [b.kids]):
+        some = [names]
+        for x, y in zip(a.kids, order):
+            some = [n for s in some for n in within(x, y, s, both)]
+        ways += some
+    return ways
+
+
+class Case:
+    """One rule, case or template with its list written out: what it is one of, its pattern, and what has to hold."""
+    def __init__(self, rule: Rule, words: tuple[str, ...]):
+        self.rule, words = rule, list(words)
+        arrow = next((n for n, w in enumerate(words) if w == "=>" or (w == "=" and rule.kind == "template")), len(words))
+        head = words[1:arrow]
+        if rule.kind == "rule" and head[1:2] == [":"]:
+            head = head[2:]   # a rewrite rule's name
+        cut = head.index("when") if "when" in head else len(head)
+        self.of, self.holds, head = "rule", asked(head[cut + 1:]), head[:cut]
+        if rule.kind == "template":
+            self.of, self.shape = "template " + head[0], Shape("", [Shape("", [], w, "", False) for w in head[1:] if re.fullmatch(NAME, w)], "", "", False)
+            return
+        if rule.kind == "part":
+            self.of, at = "part " + head[0], 1
+            for opened, closed in ("[]", "()"):
+                if at < len(head) and head[at] == opened:
+                    at = head.index(closed, at) + 1
+            head = head[at:]
+        self.shape = shape_of(head)
+        if rule.path.name == "wasm.lower" and head[-2:] == ["as", "i32"]:
+            self.of = "rule as i32"   # what a node is made by where a half of it is wanted
+
+    def hides(self, other: "Case", both: set[str]) -> bool:
+        """Whether whatever `other` is for is taken by this one, before it."""
+        if self.of != other.of:
+            return False
+        theirs = set(other.holds)
+        return any(all(tuple(n.get(w, w) for w in one) in theirs for one in self.holds)
+                   for n in within(self.shape, other.shape, {}, both))
+
+
+def hidden(paths: list[Path], show: int) -> int:
+    """Rules that nothing gets to, for one before them takes all they are for: that they are there says they were to be first."""
+    found, both = 0, commutative()
+    for path in paths:
+        before, out = defaultdict(list), []
+        for r in read(path):
+            if r.kind not in ("rule", "part", "template"):
+                continue
+            mine = [Case(r, w) for w in written_out(r)]
+            for case in mine:
+                key = (case.of, case.shape.op)
+                by = next((b for k in {key, (case.of, "")} for b in before[k] if b.hides(case, both)), None)
+                if by and by.rule is not r:
+                    out.append((r, by.rule))
+                before[key].append(case)
+        out = list(dict.fromkeys(out))
+        found += len(out)
+        print(f"{path.relative_to(ROOT)}: {len(out)} rules have cases nothing gets to")
+        for r, by in out[:show]:
+            print(f"  {r.line}, for {by.line} is before it: {r.text[:150]}")
     return found
 
 
@@ -727,7 +877,7 @@ def missing(cc: Path, machine: str, level: str, flags: list[str], show: int, typ
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["build", "needed", "missing", "twice", "shared"])
+    parser.add_argument("what", choices=["build", "needed", "missing", "twice", "hidden", "shared"])
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--client", type=Path, help="stogir-c's sources")
     parser.add_argument("--catalogue", type=Path, help="where the programs are", default=ROOT / "out")
@@ -747,6 +897,8 @@ def main() -> int:
         build(a.client)
     elif a.what == "twice":
         return bool(twice([f.resolve() for f in a.files], a.show, a.write))
+    elif a.what == "hidden":
+        return bool(hidden([f.resolve() for f in a.files], a.show))
     elif a.what == "shared":
         shared([f.resolve() for f in a.files], a.show)
     elif a.what == "missing":
