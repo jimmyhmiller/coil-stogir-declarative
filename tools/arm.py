@@ -154,6 +154,44 @@ def convention(work, code):
     print(f"160 functions for {code} and clang's call each other as C has it, clang's in ARM's instructions and in Thumb's")
 
 
+def frames(work, code):
+    """Functions with frames of many sizes. One of more than 8 KB is never Thumb (`largest-frame` in thumb.isa)."""
+    cc = ("clang", "-target", "armv4t-none-eabi", "-ffreestanding", "-w", "-O1")
+    (work / "enter.s").write_text(".globl _start\n_start: bl check\n mov r7, #1\n svc #0\n")
+    run(*cc, "-c", work / "enter.s", "-o", work / "enter.o")
+    for size in (904, 4000, 7992, 8096, 70000, 20000000):
+        (work / "frame.cir").write_text(f"""fn @framed(%p: i64, %n: i64) -> i64 {{
+b0:
+    %a = alloca [size={size}, align=8]
+    %b = alloca [size=64, align=8]
+    store %a, %p [bytes=8]
+    store %b, %n [offset=8, bytes=4]
+    %e = addi %a [offset={size - 8}]
+    store %e, %n [bytes=4]
+    %r = call @use(%a, %b, %e) -> i64
+    %x: i64 = load %e [bytes=4]
+    %y: i64 = load %b [offset=8, bytes=4]
+    %s = add %x, %y
+    %t = add %s, %r
+    ret %t
+}}
+""")
+        (work / "frame.c").write_text(f"""long long framed(long long, long long);
+long long use(char *a, long ah, char *b, long bh, char *e, long eh) {{ return (e - a) + ((unsigned)b & 7); }}
+int check(void) {{ return framed(5, 7) != {size - 8} + 14; }}
+""")
+        run(*cc, "-c", work / "frame.c", "-o", work / "frame.o")
+        for level in "01":
+            made = work / "framed.o"
+            run(work / "cir", "--target", TARGETS[code], "--backend", "native", f"-O{level}", "-o", made, work / "frame.cir")
+            run("ld.lld", "-static", "-o", work / "framed", work / "enter.o", work / "frame.o", made)
+            wrong = subprocess.run(["qemu-arm", "-s", "64000000", "-cpu", "ti925t", work / "framed"], timeout=60).returncode
+            is_thumb = int(re.search(r"(\w+)\s+\d+ FUNC .* framed$", run("llvm-readelf", "-s", made).decode(), re.M)[1], 16) & 1
+            if wrong or is_thumb != (code == "Thumb" and size < 8000):
+                raise SystemExit(f"FAIL a frame of {size} bytes for {code} at -O{level}: exit {wrong}, {'Thumb' if is_thumb else 'ARM'}")
+    print(f"frames for {code} of 904 bytes to 20 MB are opened, reached and closed")
+
+
 HELD = [()] * 150 + [("right", "up")] * 20 + [("left",)] * 60 + [("down",)] * 30 + [()] * 140
 
 
@@ -234,6 +272,7 @@ def main():
             linked(work, code)
             floating(work, code)
             convention(work, code)
+            frames(work, code)
             played(coil, work, code)
         names, thumb = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter, and with {thumb} functions in Thumb")

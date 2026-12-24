@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make a Game Boy Advance cartridge of a Coil program: tools/gba.py COIL PROGRAM.coil CARTRIDGE [LEVEL]
 
-The program is compiled to CIR by COIL for the machine here, and that CIR for ARM by adapter/cir-cli.coil
+The program is compiled to CIR by COIL for the machine here, and that CIR for Thumb by adapter/cir-cli.coil
 and our own floating point (tools/soft.py). examples/gba/start.s runs its `main!`. Needs clang with ARM
 for that file, ld.lld and llvm-objcopy. tools/gba_play.py plays a cartridge.
 
@@ -20,7 +20,8 @@ import soft
 
 SOURCES = Path(__file__).resolve().parents[1]
 HERE = SOURCES / "examples/gba"
-TARGET = "armv4t-none-eabi"
+# A cartridge gives 16 bits at a time: Thumb's instructions come in one go, ARM's in two.
+TARGET = "thumbv4t-none-eabi"
 
 
 def run(*command, **more):
