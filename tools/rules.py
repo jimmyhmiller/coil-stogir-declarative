@@ -536,9 +536,13 @@ def shared(paths: list[Path], show: int) -> int:
     print(f"\n{sum(len(w) for w in why.values())} rules are made by the very calls a smaller pattern is made by. They say that two patterns are the same "
           "number,\nwhich a shared rule can say once if it is so for every machine:")
     for name, text in CAUSES.items():
+        if not why[name]:
+            continue
         of_each = Counter(r.path.stem for r in why[name])
         print(f"  {len(why[name]):4}  {text}   ({', '.join(f'{k} {n}' for k, n in sorted(of_each.items()))})")
     for name, text in CAUSES.items():
+        if not why[name]:
+            continue
         # First what most machines have.
         some = sorted(why[name].items(), key=lambda x: (-len(facts[x[1][3]]), x[1][3], x[0].path.stem, x[0].line))
         print(f"\n{text}")
