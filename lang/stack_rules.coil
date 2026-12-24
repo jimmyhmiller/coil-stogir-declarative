@@ -8,6 +8,7 @@
 ;;;   values native-backend.wasm-values              # puts a value on the stack
 ;;;   locals native-backend.wasm-body                # gives a rule its own locals
 ;;;   given simd128                                  # a feature that whoever asks has made sure of
+;;;   given atomics when shared                      # one that is there just when `shared` holds
 ;;;   type I128 = i64 i64                            # what a value of the IR's type is on the stack
 ;;;
 ;;;   rule ADD(x: I64, y)                       => x y i64-add
@@ -19,15 +20,21 @@
 ;;; What comes after `=>` is written in order, for the stack: the name of an operand is its
 ;;; value, both words of a wide one, `lo(x)` and `hi(x)` one of them; `i32(x)` its low 32 bits
 ;;; and `truth(x)` whether it is anything but 0; `i64(3)` and `i32(3)` numbers; `$t` a local of
-;;; the rule's own, which `set $t` and `tee $t` write; `call f` a function of the library;
+;;; the rule's own, which `set $t` and `tee $t` write; `address(x)` a word as a place in memory,
+;;; `place(n)` the place of n bytes that the operation reaches, from which it is `at` bytes on
+;;; (a number that is known from there on); `address-add` what i32-add or i64-add is, by how wide
+;;; addresses are, and `address-word`, `word-address` and `address-i32` go from one to another; `if`, `else` and
+;;; `end`; `loop`, `end`, and in it `br-if(n)`, on with the n-th loop around it; `unreachable`, the
+;;; last before an `end`; `call f` a function of the library;
 ;;; `pick(k, a, b)` instruction `k` of those named; and otherwise a template or an instruction,
 ;;; with what it is told in parentheses. `nothing` is nothing.
 ;;;
 ;;; An operand has the type the `.ops` file gives it, and where that leaves several the rule
 ;;; says which it is for; so too the result, after the pattern. `x: even I128` is a type that
 ;;; the `.ops` file does not list, and that this machine takes all the same. `CONST k` is an operand that is
-;;; known, with its value. A condition has the operation's immediates by their names, and
-;;; `has(f)`, whether the machine compiled for has feature f. Rules for one operation are tried
+;;; known, with its value. A condition has the operation's immediates and their fields by their
+;;; names, `has(f)`, whether the machine compiled for has feature f, `wide`, whether addresses
+;;; have 64 bits, and `shared`, whether threads share the memory. `log2(n)` is a number. Rules for one operation are tried
 ;;; in the order written. One with `as i32` is for a value of which the low 32 bits are wanted;
 ;;; `narrowed` is what that rule writes.
 ;;;
@@ -58,7 +65,7 @@
 (defstruct Type [(name String) (words (ArrayList String))])
 
 ;;; An instruction that starts a block, and how much was on the stack before it.
-(defstruct Block [(height i64) (leaves (ArrayList String)) (turned bool) (tok t/Tok)
+(defstruct Block [(height i64) (leaves (ArrayList String)) (turned bool) (loop bool) (tok t/Tok)
                   (before (ArrayList String)) (first (ArrayList String))]) ; the locals written before it, and by the end of its first part
 
 (defstruct Param [(name String) (type String) (set bool)])   ; type: of a local, or "" for a number. set: the template writes it
@@ -72,6 +79,7 @@
    (library (ArrayList wat/Signature))
    (types (ArrayList Type))
    (given (ArrayList String))
+   (tied (ArrayList String)) (ties (ArrayList String)) ; features that are there just when a word holds
    (templates (ArrayList Template))
    (root (Option ops/Op))
    (vars (ArrayList Var))
@@ -80,9 +88,11 @@
    (written (ArrayList String))       ; the locals that are sure to have been written by here
    (mine i64)                         ; how many of those a template was given
    (has (ArrayList String))           ; the features the condition asks for
-   (unsure i64)                       ; inside a `not`
+   (unsure i64)                       ; inside a `not`, an `or` or a comparison
    (on (ArrayList String))            ; the stack, the last on top
    (blocks (ArrayList Block))
+   (place (Option t/Tok))             ; a `place` of which `at` has not been used
+   (open i64)                         ; what is written so far has so many `let`s to be ended
    (asks String) (narrowed (ArrayList Asked))      ; the operations whose rules say `narrowed`
    (narrow bool)])
 
@@ -190,27 +200,50 @@
         (do (t/advance! (mut (.c s)))
             (let [feature (t/name! (mut (.c s)) "a feature")]
               (t/expect! (mut (.c s)) ")")
+              (let [k (t/index-of (.tied s) feature)]
+                (when (>= k 0) (t/die (mut (.c s)) tok (t/cat4 "ask for " (get (.ties s) k) ": that is when there is " feature))))
               (when (= (.unsure s) 0) (push! (mut (.has s)) feature))
               (t/cat3 "(." feature " (.p c))")))
+      (and call (= name "log2"))
+        (do (t/advance! (mut (.c s)))
+            (let [n (expr (mut s) 0)] (t/expect! (mut (.c s)) ")") (t/cat3 "(primitive/ctz " n ")")))
       (= name "optimized") "(> (.level (.p c)) 0)"
-      (>= (var-of (.numbers s) name) 0) (.code (get (.numbers s) (var-of (.numbers s) name)))
+      (or (= name "wide") (= name "shared"))
+        (do (for [k (range 0 (len (.ties s)))]
+              (when (and (= (get (.ties s) k) name) (= (.unsure s) 0)) (push! (mut (.has s)) (get (.tied s) k))))
+            (t/cat3 "(." name " (.p c))"))
+      (>= (var-of (.numbers s) name) 0)
+        (do (when (= name "at") (set! (.place s) (None))) (.code (get (.numbers s) (var-of (.numbers s) name))))
       :else
         (let [which (match (.root s)
                       (Some [op] (cond (= name (.imm op)) "imm" (= name (.imm2 op)) "imm2" (= name (.aux op)) "aux" :else ""))
                       (None [] ""))]
-          (when (= which "") (t/die (mut (.c s)) tok (t/cat2 "no number has this name here: " name)))
-          (t/cat3 "(view/" which " f v)")))))
+          (if (!= which "") (t/cat3 "(view/" which " f v)") (field-code (mut s) tok))))))
+
+;;; One field of an immediate that several share.
+(defn field-code [(s (mut S)) (tok t/Tok)] (-> String)
+  (let [(mut code) ""]
+    (match (.root s)
+      (Some [op]
+        (for [field (.fields op)]
+          (when (= (.name field) (.text tok))
+            (set! code (ops/unpack-expr field (t/cat3 "(view/" (get ["imm" "imm2" "aux"] (.slot field)) " f v)"))))))
+      (None [] (do)))
+    (when (= code "") (t/die (mut (.c s)) tok (t/cat2 "no number has this name here: " (.text tok))))
+    code))
 
 (defn expr [(s (mut S)) (min i64)] (-> String)
-  (let [(mut left) (primary (mut s)) (mut going) true]
+  (let [before (len (.has s)) (mut left) (primary (mut s)) (mut going) true]
     (while going
       (let [tok (t/peek (mut (.c s))) level (select/value-level (.text tok))]
         (if (and (> level 0) (> level min) (!= (.kind tok) t/T-NUM))
             (do (t/advance! (mut (.c s)))
-                ; Either side of an `or` can be false, so neither makes sure of a feature.
-                (when (= (.text tok) "or") (clear! (mut (.has s))) (set! (.unsure s) (+ (.unsure s) 1)))
+                ; Either side of an `or` can be false, and of a comparison both, so they make sure of no feature.
+                (unless (= (.text tok) "and")
+                  (while (> (len (.has s)) before) (pop! (mut (.has s))))
+                  (set! (.unsure s) (+ (.unsure s) 1)))
                 (let [right (expr (mut s) level) op (if (= (.text tok) "==") "=" (.text tok))]
-                  (when (= (.text tok) "or") (set! (.unsure s) (- (.unsure s) 1)))
+                  (unless (= (.text tok) "and") (set! (.unsure s) (- (.unsure s) 1)))
                   (set! left (t/cat4 (t/cat3 "(" op " ") left " " (t/cat2 right ")")))))
             (set! going false))))
     left))
@@ -262,6 +295,10 @@
 (defn needs-text! [(s (mut S)) (at t/Tok) (inst stack/Inst)] (-> String)
   (let [need (.needs inst)]
     (cond (or (= need "") (>= (t/index-of (.given s) need) 0)) ""
+          (>= (t/index-of (.tied s) need) 0)
+            (do (when (< (t/index-of (.has s) need) 0)
+                  (t/die (mut (.c s)) at (t/cat4 (.name inst) " is not on every machine: ask for " (get (.ties s) (t/index-of (.tied s) need)) "")))
+                "")
           (>= (t/index-of (.has s) need) 0) (t/cat3 " (set! (.uses-" need " (.p c)) true)")
           :else (t/die (mut (.c s)) at (t/cat4 (.name inst) " is not on every machine: ask for has(" need ")")))))
 
@@ -272,7 +309,7 @@
           (mut told) (strings)]
       (t/emit! (mut o) (needs-text! (mut s) at inst))
       (t/emit! (mut o) (t/cat3 " (isa/" name "! b"))
-      (if (and (= name "if") (not (t/at? (mut (.c s)) "("))) (t/emit! (mut o) " isa/EMPTY")
+      (if (and (or (= name "if") (= name "loop")) (not (t/at? (mut (.c s)) "("))) (t/emit! (mut o) " isa/EMPTY")
           (when (> (len (.operands inst)) 0)
             (t/expect! (mut (.c s)) "(")
             (for [i (range 0 (len (.operands inst)))]
@@ -286,26 +323,34 @@
       (t/emit! (mut o) ")")
       (cond
         (!= (.types inst) "") (does! (mut s) at (.types inst))
+        (= name "loop")
+          (push! (mut (.blocks s)) (Block :height (len (.on s)) :leaves told :turned true :loop true :tok at
+                                           :before (strings) :first (strings)))
+        ; Whoever gets here goes no further, and nothing may come after it in its block.
+        (= name "unreachable")
+          (unless (t/at? (mut (.c s)) "end") (t/die (mut (.c s)) at "nothing comes after unreachable but the end of its block"))
         (= name "if")
           (do (take! (mut s) at "i32")
-              (push! (mut (.blocks s)) (Block :height (len (.on s)) :leaves told :turned false :tok at
+              (push! (mut (.blocks s)) (Block :height (len (.on s)) :leaves told :turned false :loop false :tok at
                                                :before (copied (.written s)) :first (strings))))
         (or (= name "else") (= name "end"))
           (let [n (len (.blocks s))]
             (when (= n 0) (t/die (mut (.c s)) at (t/cat2 name " without an if")))
             (let [block (get (.blocks s) (- n 1))]
-              (left! (mut s) at (.height block) (.leaves block) "the if leaves ")
+              (left! (mut s) at (.height block) (.leaves block) (if (.loop block) "the loop leaves " "the if leaves "))
               (if (= name "else")
-                  (do (when (.turned block) (t/die (mut (.c s)) at "this if has an else already"))
+                  (do (when (.turned block) (t/die (mut (.c s)) at (if (.loop block) "a loop has no else" "this if has an else already")))
                       (while (> (len (.on s)) (.height block)) (pop! (mut (.on s))))
                       (set! (mut (.blocks s)) (- n 1)
-                            (Block :height (.height block) :leaves (.leaves block) :turned true :tok (.tok block)
+                            (Block :height (.height block) :leaves (.leaves block) :turned true :loop false :tok (.tok block)
                                    :before (.before block) :first (.written s)))
                       (set! (.written s) (copied (.before block))))
                   (do (when (and (not (.turned block)) (> (len (.leaves block)) 0))
                         (t/die (mut (.c s)) at "an if that leaves a value has an else"))
                       ; What only one of the two ways here writes is not sure to have been written.
-                      (set! (.written s) (in-both (.written s) (if (.turned block) (.first block) (.before block))))
+                      ; A loop has only one way through it.
+                      (unless (.loop block)
+                        (set! (.written s) (in-both (.written s) (if (.turned block) (.first block) (.before block)))))
                       (pop! (mut (.blocks s)))
                       (do)))))
         (or (= name "select") (= name "select-typed"))
@@ -344,6 +389,45 @@
   (t/emit! (mut o) ")")
   (take-all! (mut s) at (.takes given))
   (push-all! (mut s) (.leaves given)))
+
+;;; `br-if(n)`: on with the n-th block around it, a loop. That takes nothing.
+(defn branch! [(s (mut S)) (o (mut t/Out)) (at t/Tok)] (-> void)
+  (t/expect! (mut (.c s)) "(")
+  (let [depth (cast i64 (t/num! (mut (.c s)) "which block")) n (len (.blocks s))]
+    (t/expect! (mut (.c s)) ")")
+    (when (>= depth n) (t/die (mut (.c s)) at "there are not so many blocks around it"))
+    (let [block (get (.blocks s) (- (- n 1) depth))]
+      (unless (.loop block) (t/die (mut (.c s)) at "br-if goes on with a loop, and that block is an if")))
+    (take! (mut s) at "i32")
+    (t/emit! (mut o) (t/cat3 " (isa/br-if! b " (t/int-text depth) ")"))))
+
+;;; `address-add`: the instruction of i32 or of i64, by how wide addresses are, whose words
+;;; of that width are addresses.
+(defn by-address! [(s (mut S)) (o (mut t/Out)) (at t/Tok) (what String)] (-> void)
+  (let [wide (stack/inst-index (.isa s) (t/cat2 "i64-" what)) narrow (stack/inst-index (.isa s) (t/cat2 "i32-" what))]
+    (when (or (< wide 0) (< narrow 0)) (t/die (mut (.c s)) at (t/cat2 "i32 and i64 do not both have an instruction " what)))
+    (let [inst (get (.insts (.isa s)) wide) types (with-word (.types inst) "address")]
+      ; What the wide one leaves that is no i64, as whether two are equal, is no address either.
+      (when (or (= (.types inst) "")
+                (!= (with-word (.types inst) "i32") (with-word (.types (get (.insts (.isa s)) narrow)) "i32")))
+        (t/die (mut (.c s)) at (t/cat2 "the two do not take and leave the same: " what)))
+      (when (or (> (len (.operands inst)) 1) (!= (.needs inst) ""))
+        (t/die (mut (.c s)) at (t/cat2 "not to be had by the width of an address: " what)))
+      (t/emit! (mut o) (t/cat3 " (isa/i-" what "! b (.wide (.p c))"))
+      (when (= (len (.operands inst)) 1)
+        (t/expect! (mut (.c s)) "(")
+        (t/emit! (mut o) (t/cat2 " " (expr (mut s) 0)))
+        (t/expect! (mut (.c s)) ")"))
+      (t/emit! (mut o) ")")
+      (does! (mut s) at types))))
+
+;;; TYPES with WORD for each i64.
+(defn with-word [(types String) (word String)] (-> String)
+  (let [(mut c) (t/cursor types "types") (mut o) (t/out-new)]
+    (while (not (t/eof? (mut c)))
+      (let [name (.text (t/advance! (mut c)))]
+        (t/emit! (mut o) (t/cat2 (if (= name "i64") word name) " "))))
+    (t/text-of (mut o))))
 
 ;;; `pick(k, a, b)`: instructions of which any may be the one, so they are alike.
 (defn pick! [(s (mut S)) (o (mut t/Out)) (at t/Tok)] (-> void)
@@ -408,6 +492,32 @@
             (let [ty (top! (mut s) at) k (local! (mut s) ty)]
               (t/emit! (mut o) (t/cat4 " (isa/local-" name "! b " (t/cat2 (local-code (mut s) k) ")")))
               (when (= name "set") (pop! (mut (.on s)))))
+          (= name "address")
+            (let [k (operand! (mut s))]
+              (when (< k 0) (t/die (mut (.c s)) at "address is of an operand"))
+              (let [x (get (.vars s) k)]
+                (when (!= (listed (words-of (mut s) at (typed (mut s) at x))) "i64")
+                  (t/die (mut (.c s)) at (t/cat2 (.name x) " is not one word")))
+                (t/emit! (mut o) (t/cat3 " (val/address! c " (.code x) ")"))
+                (push! (mut (.on s)) "address")))
+          (= name "place")
+            (do (when (match (.root s) (Some [op] (or (= (len (.operands op)) 0) (!= (.imm op) "offset"))) (None [] true))
+                  (t/die (mut (.c s)) at "only a rule for what reaches memory at an offset has a place"))
+                (one-word! (mut s) at (get (.vars s) 0) (typed (mut s) at (get (.vars s) 0)))
+                (set! (.place s) (Some at))
+                (when (or (>= (var-of (.numbers s) "at") 0) (> (len (.blocks s)) 0))
+                  (t/die (mut (.c s)) at "a rule has one place, and not inside a block"))
+                (t/expect! (mut (.c s)) "(")
+                (t/emit! (mut o) (t/cat3 " (let [n*at (val/place! c v " (expr (mut s) 0) ")]"))
+                (t/expect! (mut (.c s)) ")")
+                (set! (.open s) (+ (.open s) 1))
+                (push! (mut (.numbers s)) (Var :name "at" :code "n*at" :type "" :mask 0))
+                (push! (mut (.on s)) "address"))
+          (= name "address-word") (do (does! (mut s) at "address -> i64") (t/emit! (mut o) " (body/word! c)"))
+          (= name "word-address") (do (does! (mut s) at "i64 -> address") (t/emit! (mut o) " (body/wrap! c)"))
+          (= name "address-i32")
+            (do (does! (mut s) at "address -> i32") (t/emit! (mut o) " (when (.wide (.p c)) (isa/i32-wrap-i64! b))"))
+          (= name "br-if") (branch! (mut s) (mut o) at)
           (= name "narrowed")
             (match (.root s)
               (Some [op]
@@ -426,6 +536,7 @@
               (unless found (t/die (mut (.c s)) one (t/cat2 "the library has no function " name)))
               (t/emit! (mut o) (t/cat3 " (library/call-" name "! c)")))
           (= name "pick") (pick! (mut s) (mut o) at)
+          (and (> (len name) 8) (= (t/slice-of name 0 8) "address-")) (by-address! (mut s) (mut o) at (t/slice-of name 8 (len name)))
           (>= (template-of (mut s) name) 0) (template! (mut s) (mut o) at (get (.templates s) (template-of (mut s) name)))
           :else (instruction! (mut s) (mut o) at)))))
 
@@ -437,8 +548,12 @@
                         (t/at? (mut (.c s)) "when") (t/at? (mut (.c s)) "otherwise")))
           (word! (mut s) (mut o))))
     (when (> (len (.blocks s)) 0)
-      (t/die (mut (.c s)) (.tok (get (.blocks s) (- (len (.blocks s)) 1))) "this if has no end"))
+      (t/die (mut (.c s)) (.tok (get (.blocks s) (- (len (.blocks s)) 1))) (if (.loop (get (.blocks s) (- (len (.blocks s)) 1))) "this loop has no end" "this if has no end")))
     (left! (mut s) begin 0 leaves what)
+    ; Without it the instruction would be somewhere else in the same object.
+    (match (.place s) (Some [at] (t/die (mut (.c s)) at "the place is `at` bytes on, and nothing here uses `at`")) (None [] (do)))
+    (for [_ (range 0 (.open s))] (t/emit! (mut o) ")"))
+    (set! (.open s) 0)
     (t/text-of (mut o))))
 
 ;; ---------------------------------------------------------------- templates
@@ -634,10 +749,12 @@
       (let [body (sequence! (mut s) (if narrow low (.leaves head)) "the result is ") (mut o) (t/out-new)]
         (t/emit! (mut o) (t/cat2 (t/mark at) " (let ["))
         (for [i (range 0 (len (.locals s)))]
-          (let [local (get (.locals s) i) (mut k) 0]
-            (for [j (range 0 i)] (when (= (.type (get (.locals s) j)) (.type local)) (set! k (+ k 1))))
-            (t/emit! (mut o) (t/cat4 " l*" (.name local) " (body/temporary! c isa/"
-                                     (t/cat4 (t/upper (.type local)) " " (t/int-text k) ")")))))
+          ; An address is an i32 or an i64, so where there is one no two have the same number.
+          (let [local (get (.locals s) i) type (.type local) address (= type "address") (mut k) 0 (mut addresses) false]
+            (for [one (.locals s)] (when (= (.type one) "address") (set! addresses true)))
+            (for [j (range 0 i)] (when (or addresses (= (.type (get (.locals s) j)) type)) (set! k (+ k 1))))
+            (t/emit! (mut o) (t/cat4 " l*" (.name local) (if address " (body/temporary! c (.pointer (.p c)) " (t/cat3 " (body/temporary! c isa/" (t/upper type) " "))
+                                     (t/cat2 (t/int-text k) ")")))))
         (t/emit! (mut o) (t/cat3 "]" body " true)"))
         ; It is written in the middle of others, which have the same places for theirs.
         (when (and narrow (> (len (.locals s)) 0)) (t/die (mut (.c s)) at "a rule `as i32` has no locals"))
@@ -688,7 +805,7 @@
                      :isa (stack/parse (project/read-file (get files 1) path) (get files 1))
                      :library (wat/signatures (project/read-file (get files 2) path) (get files 2))
                      :types (ArrayList::new [Type] (expansion-allocator))
-                     :given (strings)
+                     :given (strings) :tied (strings) :ties (strings)
                      :templates (ArrayList::new [Template] (expansion-allocator))
                      :root (None)
                      :vars (ArrayList::new [Var] (expansion-allocator))
@@ -696,11 +813,19 @@
                      :locals (ArrayList::new [Param] (expansion-allocator))
                      :mine 0 :has (strings) :unsure 0 :on (strings)
                      :blocks (ArrayList::new [Block] (expansion-allocator))
+                     :open 0 :place (None)
                      :asks "" :written (strings) :narrowed (ArrayList::new [Asked] (expansion-allocator)) :narrow false)
           (mut o) (t/out-new) (mut singles) (t/out-new)
           (mut rules) (ArrayList::new [Rule] (expansion-allocator))]
       (while header
-        (cond (t/accept! (mut (.c s)) "given") (push! (mut (.given s)) (t/name! (mut (.c s)) "a feature"))
+        (cond (t/accept! (mut (.c s)) "given")
+                (let [feature (t/name! (mut (.c s)) "a feature")]
+                  (if (t/accept! (mut (.c s)) "when")
+                      (let [at (t/peek (mut (.c s))) word (t/name! (mut (.c s)) "shared or wide")]
+                        (unless (or (= word "shared") (= word "wide")) (t/die (mut (.c s)) at "a feature is given when shared, or when wide"))
+                        (push! (mut (.tied s)) feature)
+                        (push! (mut (.ties s)) word))
+                      (push! (mut (.given s)) feature)))
               (t/accept! (mut (.c s)) "type")
                 (let [at (t/peek (mut (.c s))) name (t/name! (mut (.c s)) "a type") (mut words) (strings)]
                   (when (< (ops/type-number (.ops s) name) 0) (t/die (mut (.c s)) at (t/cat2 "no type " name)))
