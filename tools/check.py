@@ -137,7 +137,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["rules", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["rules", "arm-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
 
 
 def fail(message: str) -> None:
