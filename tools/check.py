@@ -449,6 +449,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
          "what is taken from one a number"),
         ("arm/arm.isa", "inst b(to: label)                    = 1110 1010 (to - 8)[25:2]", "inst b(to: label) = 1110 1010 (to - 8)[25:3] to[2:2]",
          "the fields of to have different numbers added"),
+        ("arm/arm.isa", "base rd at\ninst ldrb(", "base rd (at + 8)[11:0]\ninst ldrb(", "a number is added only to a label's distance"),
         ("arm/arm.abi", "", "", None),
         ("arm/arm.abi", "\nfloats none\n", "\nfloats\n", "name the registers, or say `none`"),
         ("arm/arm.abi", "float-results none\n", "float-results r16\n", "the target has no register r16"),
