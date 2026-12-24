@@ -4,7 +4,7 @@
 tests/arm-code.coil and tests/arm-fuzz.coil write the programs and what each of their cases is;
 COUNT and FIRST are which random programs, 300 from 1 on if not given. Needs clang and
 ld.lld with ARM, and qemu-arm (Linux). tests/output.coil writes an object file, which
-tests/arm-object.s calls.
+tests/arm-object.s calls, and tests/arm-calls.coil one of functions that C calls and that call C.
 """
 import subprocess
 import sys
@@ -54,12 +54,31 @@ def linked(work):
     print("an object file for ARM links, and its functions, alias and pointers are right")
 
 
+def convention(work):
+    """Functions of our own and of clang's that call each other, with C's parameters of all sizes."""
+    start = ".globl _start\n_start:\n bl check\n mov r7, #1\n svc #0\n"
+    (work / "start.s").write_text(start)
+    cc = ("clang", "-target", "armv4t-none-eabi", "-marm", "-ffreestanding", "-w")
+    run(*cc, "-c", work / "start.s", "-o", work / "start.o")
+    for level in "01":
+        made = work / f"calls{level}.o"
+        (work / "calls.c").write_bytes(run(work / "arm-calls", level, made))
+        for theirs in ("-O0", "-O2"):
+            run(*cc, theirs, "-fno-inline", "-c", work / "calls.c", "-o", work / "calls.o")
+            run("ld.lld", "-static", "-o", work / "calls", work / "start.o", work / "calls.o", made)
+            wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "calls"], timeout=60).returncode
+            if wrong:
+                raise SystemExit(f"FAIL arm-calls (200: an address) at -O{level} with clang's {theirs}: {f'function {wrong - 1}' if wrong > 0 else f'signal {-wrong}'}")
+    print("160 functions for ARM and clang's call each other as C has it")
+
+
 def main(coil, count, first=1):
     with tempfile.TemporaryDirectory(prefix="arm-code.") as work:
         work = Path(work)
-        for name in ("arm-code", "arm-fuzz", "output"):
+        for name in ("arm-code", "arm-fuzz", "arm-calls", "output"):
             run(coil, "build", f"{name}.coil", "--release", "-o", work / name, cwd=TESTS)
         linked(work)
+        convention(work)
         names = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter")
         names = tried(work, "arm-fuzz", count, first)
