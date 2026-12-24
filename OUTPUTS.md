@@ -333,6 +333,11 @@ For a Wasm-only binary import [native-backend.wasm](adapter/wasm.coil).
 `output` counterparts. They require neither the LLVM adapter nor a process
 launcher. [tests/wasm-only.coil](tests/wasm-only.coil) is a runnable client.
 
+Its instructions are declared in [targets/wasm/wasm.isa](targets/wasm/wasm.isa): the number of
+each, its operands, and what it takes from the stack and leaves there. The writer, the table of
+operations ([cir/cir.output](cir/cir.output)) and the arithmetic written as text
+([targets/wasm/math.wat](targets/wasm/math.wat)) all go by that file.
+
 `.output = "wasm"` writes an instantiable binary in one pass through the
 module API. It has no implicit start function. Supply a host object for
 each declared import. Calls through function pointers use the function
