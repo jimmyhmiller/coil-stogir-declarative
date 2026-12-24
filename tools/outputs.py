@@ -862,11 +862,11 @@ def recursion():
                         wat = run("wasm-tools", "print", path)
                         require("br_table" in wat and "call $rotate" not in wat and "call $restart" not in wat,
                                 "self tail call missed loop or dispatcher lowering")
-                flags = ["--deep"] if level >= 2 else []
+                flags = ["--deep"] * (level >= 2) + ["--tails"] * feature.startswith("+")
                 node("recursion", *flags, "recur.wasm", "recur-linked.wasm")
             client("recur", arch, "llvm", level, "object", "recur-llvm.o", "+tail-call")
             linked(arch, "recur-llvm.o", "recur-llvm.wasm", "--export-all", "--export=__stack_pointer")
-            node("recursion", "recur-llvm.wasm")
+            node("recursion", "--tails", "recur-llvm.wasm")
         ok(f"{arch} tail recursion and reductions with parallel edge arguments and narrow assignments")
 
 
