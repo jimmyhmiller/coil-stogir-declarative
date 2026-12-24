@@ -358,6 +358,13 @@ impl Builder {
         self.0.check()
     }
 
+    /// Promise that the address the preceding load or store touches is at a multiple of as many bytes as it touches,
+    /// or of a register's if that is less.
+    pub fn aligned(&mut self) -> Result<()> {
+        unsafe { ffi::cir_raw_aligned(self.0.ptr()) };
+        self.0.check()
+    }
+
     /// Certify the preceding ordinary load or store. Bit 0 covers reads,
     /// bit 1 writes. See clients/README.md for the producer's obligations.
     pub fn access(

@@ -3,7 +3,7 @@
 
 tests/arm-code.coil, tests/arm-soft.coil and tests/arm-fuzz.coil write the programs and what each of their cases is;
 COUNT and FIRST are which random programs, 300 from 1 on if not given. Needs clang and
-ld.lld with ARM, and qemu-arm (Linux). tests/output.coil writes an object file, which
+ld.lld with ARM, and qemu-arm (Linux) and qemu-system-arm. tests/output.coil writes an object file, which
 tests/arm-object.s calls, and tests/arm-calls.coil one of functions that C calls and that call C.
 What does floating point is our own library (tools/soft.py), for clang's code too.
 """
@@ -31,13 +31,22 @@ def tried(work, name, *arguments):
     # The stack pointer is written into the code's own section.
     run("clang", "-target", "armv4t-unknown-linux-gnueabi", "-mcpu=arm7tdmi", "-c", work / f"{name}.s", "-o", work / f"{name}.o")
     run("ld.lld", "-static", "-N", "-o", work / f"{name}.elf", work / f"{name}.o", work / "soft.o")
-    wrong = run("qemu-arm", "-cpu", "ti925t", work / f"{name}.elf", timeout=300)
     names = run(work / name, *arguments, "names").decode().splitlines()
-    if wrong:
-        numbers = [int.from_bytes(wrong[i:i + 4], "little") for i in range(0, len(wrong), 4)]
-        for number in numbers[:40]:
-            print("wrong:", names[number])
-        raise SystemExit(f"{name}: {len(numbers)} of {len(names)} cases are wrong")
+
+    def right(wrong, where):
+        if wrong:
+            numbers = [int.from_bytes(wrong[i:i + 4], "little") for i in range(0, len(wrong), 4)]
+            for number in numbers[:40]:
+                print("wrong:", names[number])
+            raise SystemExit(f"{name}: {len(numbers)} of {len(names)} cases are wrong {where}")
+    right(run("qemu-arm", "-cpu", "ti925t", work / f"{name}.elf", timeout=300), "as a program for Linux")
+    # And where a word at no multiple of its size stops the program (tests/arm-strict.s).
+    run("clang", "-target", "armv5te-none-eabi", "-c", TESTS / "arm-strict.s", "-o", work / "strict.o")
+    run("ld.lld", "-static", "-N", "-Ttext=0x10000", "-e", "strict", "-o", work / f"{name}.board",
+        work / "strict.o", work / f"{name}.o", work / "soft.o")
+    run("qemu-system-arm", "-M", "versatilepb,audiodev=none0", "-audiodev", "none,id=none0", "-m", "128", "-nodefaults", "-display", "none",
+        "-monitor", "none", "-serial", f"file:{work / name}.said", "-semihosting", "-kernel", work / f"{name}.board", timeout=300)
+    right((work / f"{name}.said").read_bytes(), "where words have to be at a multiple of their size")
     return names
 
 

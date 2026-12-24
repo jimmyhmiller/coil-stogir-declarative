@@ -278,6 +278,8 @@ several results, an indirect call and a shim with inline code and a relocation.
 - Function parameters support `flags` and `sret`. Mark an infrequent block
   with `cold=true` or `:cold true`.
 - Loads and stores support `volatile`. A `shown` store is also volatile.
+- `aligned=true` on a load or store promises that its address is at a multiple of as many bytes as
+  it touches, or of a register's if that is less. Without it the address may be any.
   `loc` is an opaque native source location token. `marks` is the number
   of debugger marks on an instruction. A producer may use a process-local
   address for `loc`. The token survives a round trip, but can differ

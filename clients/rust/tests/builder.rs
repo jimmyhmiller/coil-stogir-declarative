@@ -36,6 +36,25 @@ fn loop_with_back_edge() -> cir::Result<()> {
 }
 
 #[test]
+fn aligned_accesses() -> cir::Result<()> {
+    let (mut f, [p, value]) = Builder::new("aligned", [I64, I64], I64)?;
+    f.store(p, value, 4)?;
+    f.aligned()?;
+    let v = f.load(I64, p, 4)?;
+    f.aligned()?;
+    let w = f.load(I64, p, 4)?;
+    let sum = f.add(v, w)?;
+    f.ret(sum)?;
+    let body = f.finish()?;
+    assert_eq!(body.to_cir().matches("aligned=true").count(), 2);
+    assert!(!body.compile()?.is_empty());
+
+    let (mut bad, [_p]) = Builder::new("wrong", [I64], I64)?;
+    error(bad.aligned(), "only a load or store");
+    Ok(())
+}
+
+#[test]
 fn exact_accesses() -> cir::Result<()> {
     let (mut f, [p, value]) = Builder::new("field", [I64, I64], I64)?;
     f.store(p, value, 4)?;
