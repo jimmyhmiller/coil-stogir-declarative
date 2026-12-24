@@ -53,10 +53,9 @@ unless the native backend is asked for by name.
 
 [ARM](targets/arm/) (ARMv4T, the processor of a Game Boy Advance) is being written: whole
 numbers, memory and calls by the compile straight from CIR, at `-O0` and `-O1`, into an
-object file for `armv4t-none-eabi`. It has no floating point and no optimizer, both of which are
-refused with an error, and a function's arguments are not all where C has them yet
-([`arm.abi`](targets/arm/arm.abi) says which), so for now only our own code can call it with
-less than 64 bits. LLVM is the default for it.
+object file for `armv4t-none-eabi`. Whole numbers and addresses are passed as C has them; a
+record passed by its bytes, floating point, and the optimizer are refused with an error.
+LLVM is the default for it.
 
 ### Adding a machine
 

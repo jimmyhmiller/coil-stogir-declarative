@@ -68,7 +68,7 @@ def convention(work):
             run("ld.lld", "-static", "-o", work / "calls", work / "start.o", work / "calls.o", made)
             wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "calls"], timeout=60).returncode
             if wrong:
-                raise SystemExit(f"FAIL arm-calls at -O{level} with clang's {theirs}: {f'function {wrong - 1}' if wrong > 0 else f'signal {-wrong}'}")
+                raise SystemExit(f"FAIL arm-calls (200: an address) at -O{level} with clang's {theirs}: {f'function {wrong - 1}' if wrong > 0 else f'signal {-wrong}'}")
     print("160 functions for ARM and clang's call each other as C has it")
 
 
