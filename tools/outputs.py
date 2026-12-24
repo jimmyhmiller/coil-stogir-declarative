@@ -30,7 +30,7 @@ HOST = "arm64-apple-macosx11.0.0" if DARWIN else "x86_64-unknown-linux-gnu"
 APPLE = "arm64-apple-macosx11.0.0"
 WIN64 = "x86_64-pc-windows-msvc"
 ARCHES = ("aarch64", "aarch64_be", "riscv32", "riscv64")
-CLIENTS = ("output", "output-fuzz", "output-system", "output-errors", "llvm-tools", "wasm-only", "output-numeric")
+CLIENTS = ("output", "output-fuzz", "output-system", "output-errors", "llvm-tools", "wasm-only", "wasm-instructions", "output-numeric")
 # Forbid both discovery and direct lookup of LLVM executables while emitting.
 ISOLATED = {"PATH": "/nonexistent", "LLVM_CONFIG": "/nonexistent/llvm-config"}
 
@@ -143,6 +143,18 @@ def narrow_abi(target, cpu=""):
 
 def validate(path, *flags):
     run("wasm-tools", "validate", *flags, path)
+
+
+def wasm_instructions():
+    """Each instruction in wasm.isa, by its name, has the number and the types that wasm-tools knows it by."""
+    names = run(Path.cwd() / "wasm-instructions", "instructions.wasm", env=ISOLATED).split()
+    validate("instructions.wasm")
+    text = run("wasm-tools", "print", "instructions.wasm")
+    found = [[line.split()[0] for line in body.splitlines()[1:] if line.strip() not in ("", ")")]
+             for body in re.split(r"(?m)^  \(func ", text)[1:]]
+    found = [re.sub("[._]", "-", next(op for op in ops if op != "local.get")) for ops in found]
+    require(len(names) > 200 and found == names,
+            f"instructions by another name: {[pair for pair in zip(names, found) if pair[0] != pair[1]]}")
 
 
 def node(name, *args):
