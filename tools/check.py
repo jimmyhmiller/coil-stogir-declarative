@@ -548,7 +548,8 @@ def check_refused_operands(exe: Path) -> None:
     reasons = ["add: operand rd is a register that its field cannot name", "ldr: operand base is a register that its field cannot name",
                "ldr: operand at is not at a multiple", "strh: operand at is not at a multiple", "str: operand at does not fit",
                "lower-stack: operand n is not at a multiple", "mov-imm: operand imm does not fit",
-               "branch: what it names is 256 bytes away", "b: its label is between instructions"]
+               "branch: what it names is 256 bytes away", "b: its label is between instructions",
+               "add-any: none of its registers has the number 8 or a higher one"]
     for i, reason in enumerate(reasons):
         result = subprocess.run([exe, *["x"] * (i + 1)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         if result.returncode == 0 or reason not in result.stdout:

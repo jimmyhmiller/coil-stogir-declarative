@@ -192,6 +192,18 @@ int check(void) {{ return framed(5, 7) != {size - 8} + 14; }}
     print(f"frames for {code} of 904 bytes to 20 MB are opened, reached and closed")
 
 
+def reached(work, code):
+    """What takes more than one instruction to reach: tests/arm-reach.cir, called by tests/arm-reach.c."""
+    run("clang", "-target", "armv4t-none-eabi", "-ffreestanding", "-O1", "-c", TESTS / "arm-reach.c", "-o", work / "reach.o")
+    for level in "01":
+        run(work / "cir", "--target", TARGETS[code], "--backend", "native", f"-O{level}", "-o", work / "reached.o", TESTS / "arm-reach.cir")
+        run("ld.lld", "-static", "-o", work / "reached", work / "enter.o", work / "reach.o", work / "reached.o")
+        wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "reached"], timeout=60).returncode
+        if wrong:
+            raise SystemExit(f"FAIL arm-reach for {code} at -O{level}: {f'number {wrong}' if wrong > 0 else f'signal {-wrong}'}")
+    print(f"functions for {code} reach far memory, and what they call last by its address")
+
+
 HELD = [()] * 150 + [("right", "up")] * 20 + [("left",)] * 60 + [("down",)] * 30 + [()] * 140
 
 
@@ -273,6 +285,7 @@ def main():
             floating(work, code)
             convention(work, code)
             frames(work, code)
+            reached(work, code)
             played(coil, work, code)
         names, thumb = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter, and with {thumb} functions in Thumb")
