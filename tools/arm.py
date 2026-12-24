@@ -28,7 +28,7 @@ PROGRAMS = {"arm-code": ("arm-code.coil", "--release"), "arm-soft": ("arm-soft.c
             "arm-fuzz": ("arm-fuzz.coil", "--release"),
             "arm-calls": ("arm-calls.coil", "--backend", "native", "-O0"),
             "output": ("output.coil", "--backend", "native", "-O0"),
-            "cir": ("../adapter/cir-cli.coil", "--debug-checks")}
+            "cir": ("adapter/cir-cli.coil", "--debug-checks")}
 
 
 def run(*command, **options):
@@ -185,9 +185,8 @@ def played(coil, work):
 
 
 def build(coil, where, name):
-    source, *options = PROGRAMS[name]
-    source = (TESTS / source).resolve()
-    run(coil, "build", source.name, *options, "-o", where / name, cwd=source.parent)
+    # tests/ is a project of its own.
+    run(coil, "build", *PROGRAMS[name], "-o", where / name, cwd=TESTS.parent if name == "cir" else TESTS)
 
 
 def main():
