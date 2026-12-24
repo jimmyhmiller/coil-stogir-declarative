@@ -209,7 +209,7 @@ target-dependent CIR when switching targets. The `.abi` field distinguishes
 | Pointer | `T-I64` with `cir/AF-ADDRESS`. The ABI and memory fields use the target width. |
 | C integer | `mod/narrow bytes signed` for 1, 2, 4 or 8 bytes. Keep the word extended in the body. `mod/RESULT-BIT` describes an i1 result. |
 | Result returned in caller storage | First pointer parameter with `cir/AF-SRET`, no register results. |
-| Aggregate passed by value | Use `cir/af-byval` for an ABI-managed copy. For caller-managed copies pass the copy with `AF-ADDRESS \| AF-INDIRECT`. For a register aggregate, put the remaining piece count in bits 16–23 of each piece. |
+| Aggregate passed by value | Use `cir/af-byval` for an ABI-managed copy. For caller-managed copies pass the copy with `AF-ADDRESS \| AF-INDIRECT`. Add `AF-LENT` where nothing uses the copy's address once the call has returned (without `AF-INDIRECT`, nor writes there): the frame is then free for the function's other tail calls, and copies are forwarded. A call that lends its own frame must be `CALL`, not `TAILCALL`. For a register aggregate, put the remaining piece count in bits 16–23 of each piece. |
 | Multiple register results | Supply ordered types. A call's following `CALLRES` values carry subsequent pieces. The native return-register budget and Wasm multivalue requirement are checked. |
 
 The direct emitter checks the portable Wasm limit of 1,000 parameters.
