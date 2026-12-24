@@ -10,7 +10,7 @@ SECTIONS {
     .data : ALIGN(4) { data_start = .; *(.data*) . = ALIGN(4); data_end = .; } > fast AT > cartridge
     data_kept = LOADADDR(.data);
     .bss (NOLOAD) : ALIGN(4) { *(.bss*) *(COMMON) . = ALIGN(4); bss_end = .; } > fast
-    /DISCARD/ : { *(.ARM.attributes) *(.comment) }
+    /DISCARD/ : { *(.ARM.attributes) *(.ARM.exidx*) *(.comment) }
 }
 /* The stack comes down from 0x03007f00 to meet them. */
 ASSERT(bss_end <= 0x03006000, "the variables take more than 24 KB, which leaves less than 8 KB for the stack")
