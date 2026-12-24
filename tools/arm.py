@@ -237,11 +237,26 @@ def of_console(rows):
     return [[(round(r * 31 / 255), round(g * 63 / 255) >> 1, round(b * 31 / 255)) for r, g, b in row] for row in rows]
 
 
-def played(coil, work, code):
-    """A program for the Game Boy Advance, in an emulator with no window: each picture is as it should be."""
+def emulator():
     core = os.environ.get("MGBA_CORE") or next(iter(sorted(glob.glob("/usr/lib/*/libretro/mgba_libretro.so"))), None)
     if core is None or not Path(core).is_file():
         raise SystemExit(f"FAIL no emulator at {core}: mgba_libretro.so is in the package libretro-mgba, and MGBA_CORE may say where")
+    return core
+
+
+def variables(work):
+    """A cartridge's variables are what they are to be when it starts, also when memory was not zeros."""
+    run("clang", "-target", "armv4t-none-eabi", "-mcpu=arm7tdmi", "-c", TESTS / "gba-variables.s", "-o", work / "variables.o")
+    gba.linked(work, work / "variables.gba", work / "variables.o")
+    rows = gba_play.Player(emulator(), work / "variables.gba").play(10, ())
+    if of_console(rows)[0][0] != (0, 31, 0):
+        raise SystemExit(f"FAIL gba-variables: the screen is {rows[0][0]}, not green")
+    print("a cartridge's variables are set when it starts")
+
+
+def played(coil, work, code):
+    """A program for the Game Boy Advance, in an emulator with no window: each picture is as it should be."""
+    core = emulator()
     for level in (0, 1):
         size = gba.cartridge(coil, work / "cir", gba.HERE / "ball.coil", work / "ball.gba", level, TARGETS[code])
         player, seen, known = gba_play.Player(core, work / "ball.gba"), [], {}
@@ -279,6 +294,7 @@ def main():
                 (work / name).symlink_to((args.built / name).resolve(strict=True))
             else:
                 build(coil, work, name)
+        variables(work)
         for code, target in TARGETS.items():
             soft.library(coil, work / "cir", target, work / "soft.o")
             linked(work, code)

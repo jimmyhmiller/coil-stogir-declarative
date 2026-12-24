@@ -43,11 +43,15 @@ def cartridge(coil, cir, program, made, level=1, target=TARGET):
         (work / "program.scir").write_text(said)
         run(cir, "--target", target, "--backend", "native", f"-O{level}", "-o", work / "program.o", work / "program.scir")
         soft.library(coil, cir, target, work / "soft.o", level)
-        run("clang", "-target", TARGET, "-mcpu=arm7tdmi", "-c", HERE / "start.s", "-o", work / "start.o")
-        run("ld.lld", "-T", HERE / "cartridge.ld", f'--defsym=main="{program.stem}.main!"', "-o", work / "program.elf",
-            work / "start.o", work / "program.o", "--start-lib", work / "soft.o", "--end-lib")
-        run("llvm-objcopy", "-O", "binary", work / "program.elf", work / "program.gba")
-        data = bytearray((work / "program.gba").read_bytes())
+        return linked(work, made, f'--defsym=main="{program.stem}.main!"', work / "program.o", "--start-lib", work / "soft.o", "--end-lib")
+
+
+def linked(work, made, *objects):
+    """CARTRIDGE of OBJECTS, one of which has `main`."""
+    run("clang", "-target", TARGET, "-mcpu=arm7tdmi", "-c", HERE / "start.s", "-o", work / "start.o")
+    run("ld.lld", "-T", HERE / "cartridge.ld", "-o", work / "program.elf", work / "start.o", *objects)
+    run("llvm-objcopy", "-O", "binary", work / "program.elf", work / "program.gba")
+    data = bytearray((work / "program.gba").read_bytes())
     data[0xBD] = -(sum(data[0xA0:0xBD]) + 0x19) & 0xFF
     data += bytes(-len(data) % 512)
     Path(made).write_bytes(data)
