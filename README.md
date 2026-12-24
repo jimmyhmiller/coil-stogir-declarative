@@ -53,8 +53,9 @@ unless the native backend is asked for by name.
 
 [ARM](targets/arm/) (ARMv4T, the processor of a Game Boy Advance) is being written: whole
 numbers, memory and calls by the compile straight from CIR, at `-O0` and `-O1`, into an
-object file for `armv4t-none-eabi`. Whole numbers and addresses are passed as C has them; a
-record passed by its bytes, floating point, and the optimizer are refused with an error.
+object file for `armv4t-none-eabi`. Floating point is done in whole numbers, by [a step](native/cir-soft.pass)
+before that compile and [a library](OUTPUTS.md#floating-point-on-arm). Numbers and addresses are
+passed as C has them; a record passed by its bytes, and the optimizer, are refused with an error.
 LLVM is the default for it.
 
 ### Adding a machine
