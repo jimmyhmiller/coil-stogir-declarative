@@ -279,7 +279,8 @@ several results, an indirect call and a shim with inline code and a relocation.
   with `cold=true` or `:cold true`.
 - Loads and stores support `volatile`. A `shown` store is also volatile.
 - `aligned=true` on a load or store promises that its address is at a multiple of as many bytes as
-  it touches, or of a register's if that is less. Without it the address may be any.
+  it touches, or of a register's if that is less. Without it the address may be any, but for a
+  volatile access of 1, 2, 4 or 8 bytes that a register can hold: that is done at once, and has to be aligned.
   `loc` is an opaque native source location token. `marks` is the number
   of debugger marks on an instruction. A producer may use a process-local
   address for `loc`. The token survives a round trip, but can differ

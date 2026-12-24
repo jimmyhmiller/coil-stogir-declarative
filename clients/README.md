@@ -162,7 +162,8 @@ for the other types and restrictions on atomic operations.
 An address may be any number unless you say otherwise. After a load or store,
 `cir_aligned(f)` in C or `f.aligned()?` in Rust promises that what it touches
 is at a multiple of as many bytes, or of a register's if that is less. Some
-machines (ARMv4T) otherwise have to go a byte at a time. A wrong promise reads
+machines (ARMv4T) otherwise have to go a byte at a time. A volatile access that
+a register can hold is done at once, so its address has to be aligned. A wrong promise reads
 or writes something else, or stops the program.
 
 ## Memory certificates

@@ -35,6 +35,8 @@ extern word lends_onward(word, const word *);
 extern word keeps_on(word, const word *);
 extern word keeps_onward(word, const word *);
 extern word keeps_inside(word, const word *);
+extern word lends_hinted(word, const word *);
+extern word keeps_hinted(word, const word *);
 extern word lends_often(word, word);
 #if defined(__x86_64__) || defined(__aarch64__)
 #define DEEP 1000000
@@ -134,6 +136,8 @@ int check_abi(void) {
         if (keeps_on(n & 15, &given) != last || given != n * 7 + 1) return 43;
         if (keeps_onward(n & 15, &given) != last || given != n * 7 + 1) return 44;
         if (keeps_inside(n & 15, &given) != last || given != n * 7 + 1) return 45;
+        if (lends_hinted(n & 15, &given) != last || given != n * 7 + 1) return 46;
+        if (keeps_hinted(n & 15, &given) != last || given != n * 7 + 1) return 47;
         if (lends_often(DEEP, n) != n + (word)DEEP * (DEEP + 1) / 2) return 42;
     }
     for (word x = -2048; x <= 2048; x++) {

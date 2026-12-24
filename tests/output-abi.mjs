@@ -68,6 +68,8 @@ if (mode === 'linked') {
     assert.equal(e.keeps_on(x & 15n, p), last);
     assert.equal(e.keeps_onward(x & 15n, p), last);
     assert.equal(e.keeps_inside(x & 15n, p), last);
+    assert.equal(e.lends_hinted(x & 15n, p), last);
+    assert.equal(e.keeps_hinted(x & 15n, p), last);
     assert.equal(e.lends_often(100n, x), x + 5050n);
     assert.equal(e.__stack_pointer.value, before);
   }
