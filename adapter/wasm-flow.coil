@@ -1,8 +1,5 @@
-;;; A reducible CFG has a single entry for each natural loop. Collapse
-;;; inner loops first, then place each loop's members consecutively in
-;;; reverse postorder. A forward label spans its earliest branch and any
-;;; intervening scopes. Backedges enter the loop itself. Only irreducible
-;;; graphs need a program counter.
+;;; Writes the blocks and loops that cir/output-structure.pass finds, and the jumps to them. A
+;;; graph with a loop that is entered elsewhere than at its head needs a program counter.
 (module native-backend.wasm-flow)
 (import "coil.alloc" :use [box!])
 (import "coil.arraylist" :use [ArrayList])
@@ -10,6 +7,7 @@
 (import "native.cir" :as cir)
 (import "native-backend.cir.ops" :as op)
 (import "native-backend.cir.output-flow.pass" :as flow)
+(import "native-backend.cir.output-structure.pass" :as structure)
 (import "native-backend.view" :as view)
 (import "native-backend.targets.wasm.wasm.isa" :as isa)
 (import "native-backend.wasm-binary" :as w)
@@ -17,136 +15,29 @@
 (import "native-backend.wasm-values" :as val)
 (import "native-backend.wasm-bulk-loop" :as bulk)
 
-(defstruct Node
-  [(root i64) (outer i64) (work i64) (header bool)
-   (first i64) (last i64) (next i64)
-   (rank i64) (limit i64) (earliest i64) (open i64) (following i64)
-   (forward i64) (backward i64)])
-
-(defstruct End [(close i64) (header i64)])
-(defstruct Region [(start i64) (limit i64)])
-
+;;; Heights are how many scopes are open: of a place, for a way ahead to it and for one back.
 (defstruct Structure
-  [(c (ptr Body)) (nodes (ArrayList Node)) (ends (ArrayList End))
-   (order (ArrayList i64)) (dispatch bool) (height i64)])
+  [(c (ptr Body)) (tree structure/Structure) (order (ArrayList i64))
+   (ahead (ArrayList i64)) (back (ArrayList i64)) (dispatch bool) (height i64)])
 
-(defn node :inline (Always) [(s (ptr Structure)) (b i64)] (-> (ptr Node))
-  (prim/index (data (slice (.nodes s))) b))
-(defn ending :inline (Always) [(s (ptr Structure)) (i i64)] (-> (ptr End))
-  (prim/index (data (slice (.ends s))) i))
-
-(defn representative! [(s (ptr Structure)) (b i64)] (-> i64)
-  (let [(mut k) b]
-    (while (!= k (.root (node s k)))
-      (let [parent (.root (node s k))]
-        (set! (.root (node s k)) (.root (node s parent)))
-        (set! k (.root (node s k)))))
-    k))
-
-(defn loops! [(s (ptr Structure)) (g (ptr flow/Analysis))] (-> void)
-  (let [f (.f (.c s)) n (flow/count-blocks g)]
-    (for [i (range 0 n)]
-      (let [rank (- (- n i) 1) header (flow/block-at g rank) h (node s header)
-            (mut work) header]
-        ; At the header follow only backedges. Thereafter every reachable
-        ; predecessor is in the loop. Members collapse as they are queued,
-        ; so even a large nest visits each edge at most twice.
-        (while (>= work 0)
-          (let [b work (mut e) (.pred-first (cir/blk f (cast u32 b)))]
-            (set! work (.work (node s b)))
-            (while (!= e (cir/none))
-              (let [edge (get (.edges f) (cast i64 e)) from (cast i64 (.from edge))]
-                (set! e (.next edge))
-                (when (and (flow/reachable? g from) (or (!= b header) (>= (flow/rank g from) rank)))
-                  (set! (.header h) true)
-                  (let [r (representative! s from) rep (node s r)]
-                    (unless (= r header)
-                      (set! (.root rep) header)
-                      (set! (.outer rep) header)
-                      (set! (.work rep) work)
-                      (set! work r))))))))))))
-
-(defn order! [(s (ptr Structure)) (g (ptr flow/Analysis)) (root i64)] (-> void)
-  (let [n (flow/count-blocks g)]
-    (for [i (range 0 n)]
-      (let [b (flow/block-at g i) parent (node s (.outer (node s b)))]
-        (if (< (.first parent) 0) (set! (.first parent) b)
-            (set! (.next (node s (.last parent))) b))
-        (set! (.last parent) b)))
-    (let [(mut b) (.first (node s root))]
-      (while (>= b 0)
-        (let [item (node s b)]
-          (set! (.rank item) (len (.order s)))
-          (push! (mut (.order s)) b)
-          (set! (.limit item) (len (.order s)))
-          (when (>= (.first item) 0)
-            (set! (.next (node s (.last item))) (.next item))
-            (set! (.next item) (.first item)))
-          (set! b (.next item)))))
-    (for [i (range 0 n)]
-      (let [k (- (- n i) 1) b (get (.order s) k)
-            item (node s b) parent (node s (.outer item))]
-        (when (> (.limit item) (.limit parent)) (set! (.limit parent) (.limit item)))
-        (when (.header item)
-          (let [end (ending s (.limit item))]
-            (set! (.header end) (+ k 1))
-            (set! (.close end) (+ (.close end) 1))))))))
-
-(defn labels! [(s (ptr Structure))] (-> void)
-  (let [f (.f (.c s)) n (len (.order s))
-        (mut scopes) (ArrayList::new [Region] (.a (.c s)))]
-    (for [b (.order s)]
-      (let [term (view/term f b) rank (.rank (node s b)) switch (= (view/op f term) op/SWITCH)]
-        (for [i (range 0 (view/targets f term))]
-          (let [d (node s (view/target f term i))]
-            (when (and (> (.rank d) rank) (or switch (!= (.rank d) (+ rank 1)))
-                       (< rank (.earliest d)))
-              (set! (.earliest d) rank))))))
-    ; Merge crossing intervals. SCOPES contains the maximal disjoint
-    ; regions already finished. The start of a new block may move left
-    ; across any whole region, never into the middle of one.
-    (for [i (range 0 n)]
-      (let [b (get (.order s) i) d (node s b) e (ending s i)
-            loop-start (- (.header e) 1) (mut start) (.earliest d)]
-        (when (or (>= loop-start 0) (< start i))
-          (when (and (>= loop-start 0) (< loop-start start)) (set! start loop-start))
-          (while (> (len scopes) 0)
-            (let [last (get scopes (- (len scopes) 1))]
-              (when (<= (.limit last) start) (break))
-              (when (< (.start last) start) (set! start (.start last)))
-              (pop! (mut scopes))))
-          (push! (mut scopes) (Region :start start :limit i))
-          (when (< (.earliest d) i)
-            (let [at (node s (get (.order s) start))]
-              (set! (.following d) (.open at))
-              (set! (.open at) b)
-              (set! (.close e) (+ (.close e) 1)))))))))
+(defn tree :inline (Always) [(s (ptr Structure))] (-> (ptr structure/Structure)) (field s tree))
+(defn place [(s (ptr Structure)) (b i64)] (-> i64) (structure/place (tree s) b))
 
 (defn structure [(c (ptr Body)) (g (ptr flow/Analysis))] (-> (ptr Structure))
-  (let [a (.a c) root (view/block-count (.f c)) n (flow/count-blocks g)
-        s (box! a Structure (zeroed Structure))]
-    (set! (.c s) c)
-    (set! (.nodes s) (ArrayList::new [Node] a))
-    (extend-zeroed! (mut (.nodes s)) (+ 1 root))
-    (set! (.ends s) (ArrayList::new [End] a))
-    (extend-zeroed! (mut (.ends s)) (+ 1 n))
-    (set! (.order s) (ArrayList::new [i64] a))
-    (for [b (range 0 (+ root 1))]
-      (let [item (node s b)]
-        (set! (.root item) b) (set! (.outer item) root) (set! (.work item) -1)
-        (set! (.first item) -1) (set! (.last item) -1) (set! (.next item) -1)
-        (set! (.earliest item) n) (set! (.open item) -1) (set! (.following item) -1)))
-    (set! (.dispatch s) (not (flow/reducible? g)))
-    (if (.dispatch s)
+  (let [a (.a c) n (flow/count-blocks g) dispatch (not (flow/reducible? g))
+        s (box! a Structure (Structure :c c :tree (structure/create g) :order (ArrayList::new [i64] a)
+                                       :ahead (ArrayList::new [i64] a) :back (ArrayList::new [i64] a)
+                                       :dispatch dispatch :height 0))]
+    (if dispatch
         (do (set! (.pc c) (body/local! c isa/I32))
-            (for [i (range 0 n)]
-              (let [b (flow/block-at g i)]
-                (set! (.rank (node s b)) i)
-                (push! (mut (.order s)) b))))
-        (do (loops! s g)
-            (order! s g root)
-            (labels! s)))
+            (structure/ranks! (tree s)))
+        (structure/structure! (tree s)))
+    (set! (.order s) (.order (tree s)))
+    (extend-zeroed! (mut (.ahead s)) n)
+    (extend-zeroed! (mut (.back s)) n)
     s))
+
+(defn release! [(s (ptr Structure))] (-> void) (structure/release! (tree s)))
 
 (defn begin! [(s (ptr Structure))] (-> void)
   (when (.dispatch s)
@@ -159,41 +50,41 @@
       (w/u! b 0)
       (set! (.height s) n))))
 
-(defn open-loop! [(s (ptr Structure)) (item (ptr Node))] (-> void)
-  (bulk/emit! (.c s) (get (.order s) (.rank item)))
+(defn open-loop! [(s (ptr Structure)) (i i64)] (-> void)
+  (bulk/emit! (.c s) (get (.order s) i))
   (w/loop! (.b (.c s)))
   (set! (.height s) (+ (.height s) 1))
-  (set! (.backward item) (.height s)))
+  (set! (mut (.back s)) i (.height s)))
 
 (defn enter! [(s (ptr Structure)) (id i64)] (-> void)
-  (let [b (.b (.c s)) item (node s id)]
+  (let [b (.b (.c s))]
     (if (.dispatch s)
         (do (w/end! b) (set! (.height s) (- (.height s) 1)))
-        (let [close (.close (ending s (.rank item))) (mut label) (.open item)
-              (mut loop) (.header item)]
+        (let [i (place s id) here (structure/at (tree s) i) close (.closes here)
+              (mut label) (.opens here) (mut loop) (.head (structure/of (tree s) id))]
           (for [_ (range 0 close)] (w/end! b))
           (set! (.height s) (- (.height s) close))
           (while (>= label 0)
-            (let [d (node s label)]
-              (when (and loop (< (.rank d) (.limit item)))
-                (open-loop! s item)
-                (set! loop false))
-              (w/block! b)
-              (set! (.height s) (+ (.height s) 1))
-              (set! (.forward d) (.height s))
-              (set! label (.following d))))
-          (when loop (open-loop! s item))))))
+            ; What ends within the loop is opened in it.
+            (when (and loop (< label (structure/limit (tree s) id)))
+              (open-loop! s i)
+              (set! loop false))
+            (w/block! b)
+            (set! (.height s) (+ (.height s) 1))
+            (set! (mut (.ahead s)) label (.height s))
+            (set! label (.following (structure/at (tree s) label))))
+          (when loop (open-loop! s i))))))
 
 (defn finish! [(s (ptr Structure))] (-> void)
-  (let [b (.b (.c s)) count (if (.dispatch s) 1 (.close (ending s (len (.order s)))))]
+  (let [b (.b (.c s)) count (if (.dispatch s) 1 (.closes (structure/at (tree s) (len (.order s)))))]
     (for [_ (range 0 count)] (w/end! b))
     ; Only terminal loop scopes can reach the end. The Wasm validator
     ; treats their ends as reachable even if all arms branched or returned.
     (when (> count 0) (isa/unreachable! b))))
 
 (defn depth [(s (ptr Structure)) (from i64) (to i64) (extra i64)] (-> i64)
-  (let [d (node s to) back (<= (.rank d) (.rank (node s from)))
-        opened (if (.dispatch s) 0 (if back (.backward d) (.forward d)))]
+  (let [i (place s to) back (<= i (place s from))
+        opened (cond (.dispatch s) 0 back (get (.back s) i) :else (get (.ahead s) i))]
     (when (or (and (not (.dispatch s)) (= opened 0)) (> opened (.height s)))
       (body/fail! (.c s) "branch target outside the enclosing Wasm scopes"))
     (+ (- (.height s) opened) extra)))
@@ -210,13 +101,13 @@
         (unless (or (.dead (body/slot c v)) (= v (view/target-arg f term arm k))) (body/save! c v))))))
 
 (defn adjacent? [(s (ptr Structure)) (from i64) (to i64)] (-> bool)
-  (= (.rank (node s to)) (+ (.rank (node s from)) 1)))
+  (= (place s to) (+ (place s from) 1)))
 
 (defn jump! [(s (ptr Structure)) (from i64) (to i64) (extra i64) (fall bool)] (-> void)
   (let [c (.c s) b (.b c)]
     (unless (and fall (adjacent? s from to))
       (when (.dispatch s)
-        (w/i32! b (.rank (node s to)))
+        (w/i32! b (place s to))
         (w/put! b (.pc c)))
       (w/br! b (depth s from to extra)))))
 
