@@ -40,8 +40,14 @@ def require(test, reason):
         raise SystemExit(f"outputs FAIL  {reason}")
 
 
+said = time.monotonic()
+
+
 def ok(message):
-    print(f"ok   {message}", flush=True)
+    """Say what was checked, and the seconds since the last thing said."""
+    global said
+    before, said = said, time.monotonic()
+    print(f"ok   {message} [{said - before:.1f} s]", flush=True)
 
 
 def run(*args, cwd=None, env=None, timeout=180, out=None):

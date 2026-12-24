@@ -4,6 +4,8 @@ scripts/tests/native-backend.py, over its src/native-backend.
 
     tools/check.py <coil> [--count N] [--clients] [--outputs] [--cross-ports] [--embedded] [--riscv64] [--csmith CC] [--jobs N]
     tools/check.py <coil> --clients-only
+    tools/check.py <coil> ... --part NAME
+    tools/check.py --parts
 
 With --outputs, also run the module writers' ABI, cross-target,
 WebAssembly execution and interpreter comparisons (tools/outputs.py).
@@ -11,6 +13,8 @@ With --riscv64, also run RISC-V code under QEMU (tools/riscv64.py).
 With --csmith CC, also compare 300 random C programs compiled by CC, a stogir-cc built with
 this backend, with clang's (tools/csmith.py); csmith has to be on PATH, or named by CSMITH.
 With --jobs N, N tests are built at once, and N parts of a fuzzer run; what is checked is the same.
+With --part NAME, run only the checks of one part, of those that the other options ask for; --parts
+lists the parts as JSON. CI gives each a machine of its own. Every check is in one part (PARTS).
 
 On the host's machine (macOS on AArch64, Linux on x86-64), each test built by
 COIL and run:
@@ -124,6 +128,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
@@ -139,9 +144,65 @@ PROJECT_VARIABLES = (
 CHUNK = 250
 SINGLES = ["rules", "arm-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
 
+# The parts of the checks that can run on machines of their own (--part), of about the same length.
+# Each check is in one of them, by the name it is begun with in main; one in none stops every run.
+PARTS = {
+    "clients": ["split", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
+        "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
+    "code": ["rules", "arm-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
+        "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
+        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "link"],
+    "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
+        "tiers-crew", "early", "review-two"],
+    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "narrow", "baseline",
+        "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
+    "outputs": ["outputs"],
+}
+
 
 def fail(message: str) -> None:
     raise SystemExit(f"native-backend: FAIL — {message}")
+
+
+class Checks:
+    """The checks of this run: all, or those of one part. Says when each begins and what it took."""
+
+    def __init__(self, part: str | None) -> None:
+        self.known = [name for names in PARTS.values() for name in names]
+        self.part, self.asked, self.ran, self.running, self.since = part, set(), 0, "", 0.0
+        if twice := {name for name in self.known if self.known.count(name) > 1}:
+            fail(f"in more than one of the PARTS: {' '.join(sorted(twice))}")
+        for name in SINGLES:
+            self.wants(name)
+
+    def wants(self, name: str) -> bool:
+        if name not in self.known:
+            fail(f"the check {name} is in none of the PARTS, so no machine would run it")
+        return self.part is None or name in PARTS[self.part]
+
+    def begin(self, name: str, given: bool = True) -> bool:
+        """Whether to run this check now; GIVEN says whether the options ask for it."""
+        self.end()
+        if name in self.asked:
+            fail(f"two checks are named {name}")
+        self.asked.add(name)
+        if not self.wants(name) or not given:
+            return False
+        self.ran, self.running, self.since = self.ran + 1, name, time.monotonic()
+        print(f"     {name}: begun")
+        return True
+
+    def end(self) -> None:
+        if self.running:
+            print(f"     {self.running}: {time.monotonic() - self.since:.1f} s")
+        self.running = ""
+
+    def finish(self) -> None:
+        self.end()
+        if gone := [name for name in self.known if name not in self.asked]:
+            fail(f"in PARTS, and there is no such check: {' '.join(gone)}")
+        if not self.ran:
+            fail(f"the options given ask for none of the checks in the part {self.part}")
 
 
 def check_block_arguments(exe: Path, output: str, work: Path) -> None:
@@ -718,7 +779,13 @@ def main() -> int:
                         help="include the output tests and AVR and MSP430 execution")
     parser.add_argument("--riscv64", action="store_true", help="also run RISC-V code under QEMU")
     parser.add_argument("--csmith", metavar="CC", help="also compare random C programs compiled by CC, a stogir-cc built with this backend")
+    parser.add_argument("--part", choices=PARTS, help="run only the checks of this part")
+    parser.add_argument("--parts", action="version", version=json.dumps(list(PARTS)), help="list the parts and stop")
     args = parser.parse_args()
+    # What was found is said at once, also where the output is a file: a run may be cut off.
+    sys.stdout.reconfigure(line_buffering=True)
+    if args.clients_only and args.part:
+        parser.error("--clients-only cannot be combined with --part")
     if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded or args.riscv64 or args.csmith):
         parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports, --embedded, --riscv64 or --csmith")
     if (args.cross_ports or args.embedded) and sys.platform != "linux":
@@ -733,26 +800,36 @@ def main() -> int:
     coil = str(Path(args.compiler).resolve())
     for variable in PROJECT_VARIABLES:
         os.environ.pop(variable, None)
-    check_split()
+    checks = Checks(args.part)
+    if checks.begin("split"):
+        check_split()
     work = Path(tempfile.mkdtemp(prefix="native-backend-tests."))
     (work / "out").mkdir()
     if args.clients_only:
+        checks.end()
         check_cir_text(coil, work, None, None, True)
         shutil.rmtree(work)
         return 0
-    check_library_boundary(coil, work)
-    check_column_sets(coil, work)
-    check_translate_boundary(coil, work)
-    check_nodes_boundary(coil, work)
-    check_machine_boundary(coil, work)
-    check_stack_rules(coil, work)
-    check_simulator(coil)
+    if checks.begin("library-boundary"):
+        check_library_boundary(coil, work)
+    if checks.begin("column-sets"):
+        check_column_sets(coil, work)
+    if checks.begin("translate-boundary"):
+        check_translate_boundary(coil, work)
+    if checks.begin("nodes-boundary"):
+        check_nodes_boundary(coil, work)
+    if checks.begin("machine-boundary"):
+        check_machine_boundary(coil, work)
+    if checks.begin("stack-rules"):
+        check_stack_rules(coil, work)
+    if checks.begin("simulator"):
+        check_simulator(coil)
 
     pool = ThreadPoolExecutor(max(1, args.jobs))
     # What was not begun when a check fails is not waited for.
     atexit.register(pool.shutdown, wait=False, cancel_futures=True)
     ahead: dict[tuple, Future] = {}
-    machines = pool.submit(check_machines, coil)
+    machines = pool.submit(check_machines, coil) if checks.wants("machines") else None
 
     def build(name: str, *, backend: str | None = None, level: int = 1, checked: bool = False) -> Path:
         begun = ahead.pop((name, backend, level, checked), None)
@@ -786,22 +863,29 @@ def main() -> int:
 
     if args.jobs > 1:
         for name in ("cir-text", *SINGLES, "link", "cir-fuzz", "fuzz"):
-            ahead[name, None, 1, False] = pool.submit(build_now, name, None, 1, False)
+            if checks.wants(name):
+                ahead[name, None, 1, False] = pool.submit(build_now, name, None, 1, False)
         for name in ("optimized", "cir-fuzz"):
-            ahead[name, None, 1, True] = pool.submit(build_now, name, None, 1, True)
-        ahead["toy", "native", 0, False] = pool.submit(build_now, "toy", "native", 0, False)
+            if checks.wants(name):
+                ahead[name, None, 1, True] = pool.submit(build_now, name, None, 1, True)
+        if checks.wants("toy"):
+            ahead["toy", "native", 0, False] = pool.submit(build_now, "toy", "native", 0, False)
 
-    if machines.result():
-        fail(f"the backends of all the machines did not compile:\n{machines.result()}")
-    print("ok   the backends of all the machines compile")
+    if checks.begin("machines"):
+        if machines.result():
+            fail(f"the backends of all the machines did not compile:\n{machines.result()}")
+        print("ok   the backends of all the machines compile")
 
-    text = build("cir-text")
-    print(f"ok   cir-text: {run([text], 'cir-text').strip()}")
-    direct = run([text, "--dump-direct"], "direct CIR dump", {"DECLARATIVE_SHOW": "cir:triangle"})
-    optimized = run([text, "--dump-optimized"], "optimized CIR dump", {"DECLARATIVE_SHOW": "scir:triangle"})
-    check_cir_text(coil, work, direct, optimized, args.clients)
+    if checks.begin("cir-text"):
+        text = build("cir-text")
+        print(f"ok   cir-text: {run([text], 'cir-text').strip()}")
+        direct = run([text, "--dump-direct"], "direct CIR dump", {"DECLARATIVE_SHOW": "cir:triangle"})
+        optimized = run([text, "--dump-optimized"], "optimized CIR dump", {"DECLARATIVE_SHOW": "scir:triangle"})
+        check_cir_text(coil, work, direct, optimized, args.clients)
 
     for name in SINGLES:
+        if not checks.begin(name):
+            continue
         exe = build(name)
         out = run([exe], name)
         print(f"ok   {name}: {out.strip().splitlines()[-1] if out.strip() else ''}")
@@ -818,108 +902,112 @@ def main() -> int:
             out = run([build(name, backend="native", level=0)], "toy, native O0")
             print(f"ok   toy/native-O0: {out.strip().splitlines()[-1] if out.strip() else ''}")
 
-    link = build("link")
-    cc = os.environ.get("CC", "cc")
-    for base in (None, "1"):
-        env = {"LINK_BASE": base} if base else None
-        run([link], "link", env)
-        aot = work / "link-aot"
-        built = subprocess.run([cc, str(SOURCES / "tests" / "link-main.c"), str(work / "out" / "link.o"),
-                                "-o", str(aot)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if built.returncode != 0:
-            fail(f"the system linker rejected the backend's object:\n{built.stdout}")
-        run([aot], "link, linked by the system linker")
-    print("ok   link: in memory and by the system linker, twice")
+    if checks.begin("link"):
+        link = build("link")
+        cc = os.environ.get("CC", "cc")
+        for base in (None, "1"):
+            env = {"LINK_BASE": base} if base else None
+            run([link], "link", env)
+            aot = work / "link-aot"
+            built = subprocess.run([cc, str(SOURCES / "tests" / "link-main.c"), str(work / "out" / "link.o"),
+                                    "-o", str(aot)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if built.returncode != 0:
+                fail(f"the system linker rejected the backend's object:\n{built.stdout}")
+            run([aot], "link, linked by the system linker")
+        print("ok   link: in memory and by the system linker, twice")
 
-    # The generated executable images and their arenas live until exit.
-    # Bound peak memory independently of the number of seeds requested.
-    cir_fuzz = build("cir-fuzz")
-    in_parts("cir-fuzz COUNT, FIRST", cir_fuzz, [((min(CHUNK, args.count + 1 - start), start), 300) for start in range(1, args.count + 1, CHUNK)])
-    # A value brought back before a loop kept its register past a call after the loop; a loop
-    # whose body goes round within was gone through without end; a choice that depends on
-    # itself was followed without end; what only a block argument reads was taken to be read
-    # past a test it comes before.
-    for seed in (5255, 5605, 6551, 37970):
-        if args.count < seed:
-            run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
-    print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
-    print("ok   cir-fuzz, covered:", run([cir_fuzz, "covered"], "cir-fuzz covered", timeout=120).strip().splitlines()[-1])
-    # What is said to fit so many bits is tried as the programs run, at each place in the plan.
-    few = min(args.count, 500)
-    for place in range(1, 6):
-        in_parts(f"cir-fuzz, doubting at place {place}, COUNT, FIRST", cir_fuzz,
-                 [((min(CHUNK, few + 1 - start), start), 300) for start in range(1, few + 1, CHUNK)], {"DECLARATIVE_DOUBT": str(place)})
-    print(f"ok   cir-fuzz, doubting: {few} CIR programs at each of 5 places, 0 failed")
+    if checks.begin("cir-fuzz"):
+        # The generated executable images and their arenas live until exit.
+        # Bound peak memory independently of the number of seeds requested.
+        cir_fuzz = build("cir-fuzz")
+        in_parts("cir-fuzz COUNT, FIRST", cir_fuzz, [((min(CHUNK, args.count + 1 - start), start), 300) for start in range(1, args.count + 1, CHUNK)])
+        # A value brought back before a loop kept its register past a call after the loop; a loop
+        # whose body goes round within was gone through without end; a choice that depends on
+        # itself was followed without end; what only a block argument reads was taken to be read
+        # past a test it comes before.
+        for seed in (5255, 5605, 6551, 37970):
+            if args.count < seed:
+                run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
+        print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
+        print("ok   cir-fuzz, covered:", run([cir_fuzz, "covered"], "cir-fuzz covered", timeout=120).strip().splitlines()[-1])
+        # What is said to fit so many bits is tried as the programs run, at each place in the plan.
+        few = min(args.count, 500)
+        for place in range(1, 6):
+            in_parts(f"cir-fuzz, doubting at place {place}, COUNT, FIRST", cir_fuzz,
+                     [((min(CHUNK, few + 1 - start), start), 300) for start in range(1, few + 1, CHUNK)], {"DECLARATIVE_DOUBT": str(place)})
+        print(f"ok   cir-fuzz, doubting: {few} CIR programs at each of 5 places, 0 failed")
 
-    # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
-    # took a vector made already was weighed by what lies past the end of one.
-    checked = build("cir-fuzz", checked=True)
-    few = min(args.count, 1000)
-    in_parts("cir-fuzz, checked, COUNT, FIRST", checked, [((min(100, few + 1 - start), start), 300) for start in range(1, few + 1, 100)])
-    run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
-    print(f"ok   cir-fuzz, checked: {few} CIR programs, 0 failed")
+        # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
+        # took a vector made already was weighed by what lies past the end of one.
+        checked = build("cir-fuzz", checked=True)
+        few = min(args.count, 1000)
+        in_parts("cir-fuzz, checked, COUNT, FIRST", checked, [((min(100, few + 1 - start), start), 300) for start in range(1, few + 1, 100)])
+        run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
+        print(f"ok   cir-fuzz, checked: {few} CIR programs, 0 failed")
 
-    fuzz = build("fuzz")
-    # Separate multiply and add rounding changed an integer conversion.
-    # Keep that seed in the short run even when the full range is smaller.
-    if args.count < 17398:
-        run([fuzz, 1, 17398], "fuzz rounding regression", timeout=60)
-    # 16 bits of memory put over a word on x86-64 left what was above the word there.
-    if args.count < 715:
-        run([fuzz, 1, 715], "fuzz memory operand regression", timeout=60)
-    fired: dict[str, int] = {}
-    chunks = [(start, min(CHUNK, args.count + 1 - start)) for start in range(1, args.count + 1, CHUNK)]
-    # Ways through a loop are parted in one program of some thousands: that one is in the short run too.
-    if args.count < 1533:
-        chunks.append((1533, 1))
+    if checks.begin("fuzz"):
+        fuzz = build("fuzz")
+        # Separate multiply and add rounding changed an integer conversion.
+        # Keep that seed in the short run even when the full range is smaller.
+        if args.count < 17398:
+            run([fuzz, 1, 17398], "fuzz rounding regression", timeout=60)
+        # 16 bits of memory put over a word on x86-64 left what was above the word there.
+        if args.count < 715:
+            run([fuzz, 1, 715], "fuzz memory operand regression", timeout=60)
+        fired: dict[str, int] = {}
+        chunks = [(start, min(CHUNK, args.count + 1 - start)) for start in range(1, args.count + 1, CHUNK)]
+        # Ways through a loop are parted in one program of some thousands: that one is in the short run too.
+        if args.count < 1533:
+            chunks.append((1533, 1))
 
-    def chunk(part: tuple[int, int]) -> tuple[bool, str]:
-        try:
-            result = subprocess.run([str(fuzz), str(part[1]), str(part[0])], cwd=work, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, timeout=300)
-            return result.returncode == 0, result.stdout
-        except subprocess.TimeoutExpired:
-            return False, ""
+        def chunk(part: tuple[int, int]) -> tuple[bool, str]:
+            try:
+                result = subprocess.run([str(fuzz), str(part[1]), str(part[0])], cwd=work, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, timeout=300)
+                return result.returncode == 0, result.stdout
+            except subprocess.TimeoutExpired:
+                return False, ""
 
-    for (start, n), (ok, out) in zip(chunks, pool.map(chunk, chunks)):
-        if not ok:
-            bad = []
-            for seed in range(start, start + n):
-                try:
-                    one = subprocess.run([str(fuzz), "1", str(seed)], cwd=work, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, timeout=60)
-                    if one.returncode != 0:
+        for (start, n), (ok, out) in zip(chunks, pool.map(chunk, chunks)):
+            if not ok:
+                bad = []
+                for seed in range(start, start + n):
+                    try:
+                        one = subprocess.run([str(fuzz), "1", str(seed)], cwd=work, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, timeout=60)
+                        if one.returncode != 0:
+                            bad.append(seed)
+                    except subprocess.TimeoutExpired:
                         bad.append(seed)
-                except subprocess.TimeoutExpired:
-                    bad.append(seed)
-            fail(f"fuzz: seeds {bad} fail ({fuzz} 1 SEED shows one); the chunk said:\n{out[-2000:]}")
-        for line in out.splitlines():
-            if line.startswith("fired:"):
-                for item in line.split()[1:]:
-                    name, count = item.split("=")
-                    fired[name] = fired.get(name, 0) + int(count)
-    never = [name for name, count in fired.items() if count == 0]
-    if not fired:
-        fail("fuzz: the fuzzer reported no transformations")
-    if never:
-        fail("fuzz: never fired, so not tested by these programs: " + " ".join(never))
-    print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
+                fail(f"fuzz: seeds {bad} fail ({fuzz} 1 SEED shows one); the chunk said:\n{out[-2000:]}")
+            for line in out.splitlines():
+                if line.startswith("fired:"):
+                    for item in line.split()[1:]:
+                        name, count = item.split("=")
+                        fired[name] = fired.get(name, 0) + int(count)
+        never = [name for name, count in fired.items() if count == 0]
+        if not fired:
+            fail("fuzz: the fuzzer reported no transformations")
+        if never:
+            fail("fuzz: never fired, so not tested by these programs: " + " ".join(never))
+        print(f"ok   fuzz: {args.count} programs, every transformation fired ({len(fired)})")
     shutil.rmtree(work, ignore_errors=True)
-    if args.riscv64:
+    if checks.begin("riscv64", args.riscv64):
         result = subprocess.call([sys.executable, str(SOURCES / "tools/riscv64.py"), coil, "--count", str(args.count)])
         if result != 0:
             return result
-    if args.csmith:
+    if checks.begin("csmith", bool(args.csmith)):
         result = subprocess.call([sys.executable, str(SOURCES / "tools/csmith.py"), args.csmith, "--jobs", str(args.jobs), *csmith])
         if result != 0:
             return result
-    if args.outputs or args.cross_ports or args.embedded:
+    if checks.begin("outputs", args.outputs or args.cross_ports or args.embedded):
         extra = ["--cross-ports"] if args.cross_ports else []
         if args.embedded:
             extra.append("--embedded")
         result = subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])
         if result != 0:
             return result
+    checks.finish()
     print("native-backend: PASS")
     return 0
 
