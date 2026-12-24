@@ -51,6 +51,10 @@ RISC-V is made for and never run on: Coil has no compiler that runs there. It ha
 or half-precision floats, which are refused with an error, so a module for it goes to LLVM
 unless the native backend is asked for by name.
 
+[ARM](targets/arm/) (ARMv4T, the processor of a Game Boy Advance) is being written: whole
+numbers, memory and calls by the compile straight from CIR. It has no `.machine` yet, so no
+client offers it.
+
 ### Adding a machine
 
 A machine is a directory in [`targets/`](targets/) and a line in
@@ -221,6 +225,8 @@ Add `--riscv64` to run RISC-V code too, or run [`tools/riscv64.py`](tools/riscv6
 It compares every CIR operation with the host's own code, random calls to and from C with
 Clang's, and random CIR programs with the interpreter, at every level under QEMU. It needs a
 Clang that knows RISC-V, `ld.lld` and `qemu-system-riscv64`.
+[`tools/arm.py`](tools/arm.py) does the first and the last of these for what there is of ARM; `--outputs`
+runs it on Linux.
 
 The [explorer](explorer/) shows what the backend did to a program: each pass, each rule that fired, the graph after every step and the code, in a Mac window or as text and JSON.
 
