@@ -293,6 +293,7 @@ def played(coil, work, code):
         if begun > 10 or not any(seen[begun:] == list(balls(first))[1:len(seen) - begun + 1] for first in range(max(begun - 3, 0), begun + 1)):
             raise SystemExit(f"FAIL ball.coil for {code} at -O{level}: the ball goes {seen}")
     print(f"a program for the Game Boy Advance in {code}, of {size} bytes, draws {len(HELD)} pictures as it should, with buttons held")
+    for level in (0, 1):
         size = gba.cartridge(coil, work / "cir", gba.HERE / "glim.coil", work / "glim.gba", level, TARGETS[code])
         took = gba_glim.played(core, work / "glim.gba")
         print(f"Glim in {code} at -O{level}, of {size} bytes, is lost once and then won: {len(took)} cellars in {sum(took)} pictures")
