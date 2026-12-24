@@ -23,7 +23,8 @@ after `python3 scripts/dev.py build candidate` (they use
   patterns that several machines have. It suggests and does not prove: a rule
   moved to `backend/*.rewrite` is checked by `tests/rules.coil`. (It does not
   read `.select` files.) `twice` finds rules that are another over again, and
-  those that could be one with a list; `build` and `needed` what is made
+  those that could be one with a list; `hidden` the rules nothing gets to, for
+  one before them takes all they are for; `build` and `needed` what is made
   without each rule; `missing` where clang needs less.
 - `disasm.py [a64|x64]` — disassemble the `code:` line a fuzzer seed prints.
 - The sweep against LLVM over the corpus, demos, stdlib suites and examples is
