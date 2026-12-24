@@ -1,0 +1,312 @@
+# Which loops are done several rounds at a time, in which way, and what of the first round
+# still holds in the later ones. The loop as it was stays after them for the rounds that are
+# left, and for all that a test before them does not allow.
+library declarative
+use "native.cir" as cir;
+use "native-backend.cir.ops" as op;
+use "native-backend.view" as v;
+use "native-backend.module" as mod;
+use "native-backend.wasm-plan" as plan;
+use "native-backend.cir.output-recurrence.pass" as rec;
+use "native-backend.cir.output-indexed.pass" as indexed;
+use "native-backend.cir.output-bytes.pass" as bytes;
+use "native-backend.cir.output-reduction.pass" as reduce;
+use "native-backend.targets.wasm.locals.pass" as locals;
+
+# ---------------------------------------------------------------- what a round reads and writes
+
+# Values of the function called in the body, a bit for each.
+#   stable: what is the same in each round.  loads: all that read memory.
+#   checked: records given by their bytes that are the same in each round.
+#   single-store: one store is all a round does, to the same place each time.
+record Effects { stable: i64; loads: i64; checked: i64; single-store: bool; }
+
+record Counts { stores: i64; loads: i64; calls: i64; call: i64; volatile: bool; moving: bool; }
+fn access?(f: ref[cir::Func], x: i64) -> bool = v::op(f, x) == op::STORE or v::op(f, x) == op::LOAD;
+fn moving?(f: ref[cir::Func], b: i64, x: i64) -> bool =
+  let base = v::operand(f, x, 0) in v::op(f, base) == op::SYM or not(rec::steady?(f, b, base));
+fn counted(f: ref[cir::Func], b: i64, n: Counts, x: i64) -> Counts =
+  let o = v::op(f, x) in
+    make Counts {
+      stores = n.stores + if(o == op::STORE, 1, 0);
+      loads = n.loads + if(o == op::LOAD, 1, 0);
+      calls = n.calls + if(o == op::CALL, 1, 0);
+      call = if(o == op::CALL, x, n.call);
+      volatile = n.volatile or (access?(f, x) and cir::volatile?(f, cir::u32-of(x)));
+      moving = n.moving or (o == op::STORE and moving?(f, b, x));
+    };
+reduce counts(f: ref[cir::Func], b: i64) -> Counts {
+  initial = zero[Counts];
+  rows { from k in range(v::block-first(f, b), v::block-end(f, b) - 1); yield = v::inst(f, k); }
+  step = counted(f, b, acc, row);
+}
+
+fn copies?(s: ref[mod::Symbol]) -> bool = any param in s.signature.params: mod::byval?(param.flags);
+
+# A load by an argument of the function called: the same each round if nothing is stored, or if
+# no store reaches it.
+fn stable-load?(f: ref[cir::Func], b: i64, n: Counts, g: ref[cir::Func], x: i64, wide: bool) -> bool =
+  let base = v::operand(g, x, 0) in v::argument?(g, base) and
+    (let i = v::imm(g, base), flags = v::arg-flags(g, i), given = v::operand(f, n.call, i) in
+       (n.stores == 0 and rec::steady?(f, b, given)) or
+       (not(mod::byval?(flags)) and mod::width(flags) == 8 and
+        rec::stable?(f, b, given, v::imm(g, x), v::imm2(g, x) & 255, wide)));
+# A call within it has its result in the locals of the function around it. Another call beside it
+# can have its locals again without a change to that.
+fn stable-value?(f: ref[cir::Func], b: i64, n: Counts, g: ref[cir::Func], x: i64, wide: bool) -> bool =
+  (n.stores == 0 and rec::nested-invariant?(f, b, n.call, g, x)) or
+  (v::op(g, x) == op::LOAD and stable-load?(f, b, n, g, x, wide));
+
+reduce stable(f: ref[cir::Func], b: i64, n: Counts, g: ref[cir::Func], blocks: i64, wide: bool) -> i64 {
+  initial = 0;
+  rows {
+    from i in range(0, blocks);
+    from k in range(v::block-first(g, i), v::block-end(g, i));
+    let x = v::inst(g, k);
+    where stable-value?(f, b, n, g, x, wide);
+    yield = 1 << x;
+  }
+  step = acc | row;
+}
+reduce loads(g: ref[cir::Func], blocks: i64) -> i64 {
+  initial = 0;
+  rows {
+    from i in range(0, blocks);
+    from k in range(v::block-first(g, i), v::block-end(g, i));
+    let x = v::inst(g, k);
+    where v::op(g, x) == op::LOAD;
+    yield = 1 << x;
+  }
+  step = acc | row;
+}
+reduce checked(f: ref[cir::Func], b: i64, call: i64, g: ref[cir::Func]) -> i64 {
+  initial = 0;
+  rows {
+    from i in range(0, v::arg-count(g));
+    where mod::byval?(v::arg-flags(g, i)) and rec::steady?(f, b, v::operand(f, call, i));
+    yield = 1 << i;
+  }
+  step = acc | row;
+}
+
+# The same function put in place again has the same locals. Another in between would write over
+# them, and one with a choice in it might not have written them in the first round.
+fn effects-of-call(p: ref[plan::Plan], f: ref[cir::Func], b: i64, n: Counts, once: bool) -> Effects =
+  let id = v::imm(f, n.call), e = plan::entry(p, id), g = mod::symbol(p.m, id).body in
+    if(e.choice or e.writes or e.ordered or (n.stores > 0 and e.depth > 1), zero[Effects],
+       make Effects {
+         stable = stable(f, b, n, g, e.blocks, p.wide);
+         loads = loads(g, e.blocks);
+         checked = checked(f, b, n.call, g);
+         single-store = once and not(any i in range(0, v::arg-count(g)): mod::byval?(v::arg-flags(g, i)));
+       });
+fn effects(p: ref[plan::Plan], s: ref[mod::Symbol], b: i64) -> Effects =
+  let n = counts(s.body, b), once = n.stores == 1 and n.loads == 0 and not(n.moving) and not(copies?(s)) in choose {
+    p.shared or n.volatile or n.calls > 1 => zero[Effects];
+    n.calls == 0 => make Effects { stable = 0; loads = 0; checked = 0; single-store = once; };
+    else => effects-of-call(p, s.body, b, n, once);
+  };
+
+# The first store is done even if a load after it traps. No later round can see that it is not
+# done again if each load is the same as before or takes its value from a local.
+fn stores-once?(e: Effects, forwarded: i64) -> bool =
+  e.single-store and e.loads == (e.stable | forwarded);
+
+# ---------------------------------------------------------------- a body written several times
+
+# What an instruction is worth; 0 if it is not to be written again.
+fn worth(p: ref[plan::Plan], f: ref[cir::Func], x: i64) -> i64 =
+  let o = v::op(f, x) in choose {
+    o == op::CALL => if(v::imm(f, x) < 0, 0, plan::entry(p, v::imm(f, x)).cost);
+    locals::simple?(f, x) or o == op::LOAD or o == op::STORE or (o >= op::FADD and o <= op::FSQRT)
+      or o == op::SITOFP or o == op::UITOFP => 1;
+    else => 0;
+  };
+reduce body-cost(p: ref[plan::Plan], f: ref[cir::Func], b: i64) -> i64 {
+  initial = 0;
+  rows { from k in range(v::block-first(f, b), v::block-end(f, b) - 1); yield = worth(p, f, v::inst(f, k)); }
+  step = if(acc < 0 or row == 0, -1, acc + row);
+}
+fn times(level: i64, cost: i64) -> i64 = choose {
+  cost < 0 => 0;
+  level == 3 and cost <= 10 => 8;
+  level == 3 and cost <= 20 => 4;
+  cost <= 16 => 4;
+  else => 0;
+};
+
+# ---------------------------------------------------------------- the loop of a function that calls itself
+
+#   linear: each argument is a sum of multiples of all of them, and `count` rounds are one step.
+#   indexed: `count` loads after each other in memory, from one address.
+#   else the body is written `count` times, with a round before them if `peel`.
+#   count: 0 if the loop is left as it is.
+record Batch {
+  round: rec::Loop; count: i64; linear: bool; indexed: bool; peel: bool; down: bool;
+  group: indexed::Group; effects: Effects;
+}
+fn batch(l: rec::Loop, count: i64, linear: bool, peel: bool, e: Effects) -> Batch =
+  make Batch { round = l; count = count; linear = linear; indexed = false; peel = peel; down = false;
+               group = zero[indexed::Group]; effects = e; };
+
+reduce first-group(f: ref[cir::Func], b: i64, index: i64) -> indexed::Group {
+  initial = zero[indexed::Group];
+  rows { from i in range(0, v::arg-count(f)); yield = v::arg(f, i); }
+  step = if(acc.scale != 0, acc, indexed::find(f, b, index, row));
+}
+# The loads come before the narrow conversions that the start of a round makes.
+fn batched?(f: ref[cir::Func], g: indexed::Group) -> bool =
+  g.scale != 0 and not(cir::volatile?(f, cir::u32-of(g.load))) and
+  (let size = v::imm2(f, g.load) & 255, flags = v::arg-flags(f, v::imm(f, g.base)) in
+     (size & (size - 1)) == 0 and (flags == 0 or flags == cir::AF-SIGNED or mod::address?(flags)));
+fn grouped(level: i64, l: rec::Loop, down: bool, g: indexed::Group) -> Batch =
+  make Batch { round = l; count = if(level == 3 and (g.mask & 15) == 15, 16, 8); linear = false; indexed = true;
+               peel = false; down = down; group = g; effects = zero[Effects]; };
+
+fn written-again(p: ref[plan::Plan], s: ref[mod::Symbol], l: rec::Loop) -> Batch =
+  let n = times(p.level, body-cost(p, s.body, l.body)) in
+    if(n == 0, zero[Batch],
+       let e = effects(p, s, l.body), peel = p.level == 3 and e.stable != 0 in
+         batch(l, if(peel, 8, n), false, peel, e));
+fn independent(p: ref[plan::Plan], s: ref[mod::Symbol], l: rec::Loop) -> Batch =
+  let f = s.body in
+    if(p.shared or l.stride != 1 or copies?(s), written-again(p, s, l),
+       let up = rec::changes(f, v::term(f, l.body), l.low) == 1,
+           g = first-group(f, l.body, if(up, l.low, l.high)) in
+         if(batched?(f, g), grouped(p.level, l, not(up), g), written-again(p, s, l)));
+
+# `id`: the function, if a call of itself at its end goes back to its start; -1 if not.
+fn batches(p: ref[plan::Plan], s: ref[mod::Symbol], id: i64) -> Batch =
+  if(id < 0 or p.level < 2, zero[Batch],
+     let f = s.body, l = rec::find(f, id) in choose {
+       l.stride <= 0 => zero[Batch];
+       rec::affine?(f, l.body) => batch(l, if(p.level == 2, 16, 64), true, false, zero[Effects]);
+       not(rec::independent?(f, l.body)) => zero[Batch];
+       else => independent(p, s, l);
+     });
+
+# ---------------------------------------------------------------- bytes one after another
+
+# A loop that writes a byte each round, from `index` to `end`: to `dst` by `store`, and it is
+# `value`, or what `value` loads from `src` if that is not -1. store: -1 if there is none.
+record Bytes { index: i64; end: i64; signed: bool; store: i64; dst: i64; value: i64; src: i64; }
+fn no-bytes() -> Bytes = make Bytes { index = -1; end = -1; signed = false; store = -1; dst = -1; value = -1; src = -1; };
+
+record Bodies { p: ref[plan::Plan]; f: ref[cir::Func]; slots: ref[locals::Slot]; }
+
+# The operation itself, or a function that is only that and is put in place, with two whole
+# words given; what a comparison gives can be C's `bool`. The predicate of a comparison, 0 for
+# another operation, and -1 if it is not the one.
+fn plain?(flags: i64) -> bool = flags == 0 or flags == cir::AF-SIGNED;
+fn only?(s: ref[mod::Symbol], o: i64) -> bool =
+  bytes::primitive?(s.body, o) and
+  (plain?(s.signature.result-flags) or (o == op::ICMP and s.signature.result-flags == mod::RESULT-BIT)) and
+  (all param in s.signature.params: param.ty == op::T-I64 and plain?(param.flags));
+fn operation(st: Bodies, x: i64, o: i64) -> i64 = choose {
+  v::op(st.f, x) == o => if(o == op::ICMP, v::imm(st.f, x), 0);
+  v::op(st.f, x) != op::CALL or v::imm(st.f, x) < 0 => -1;
+  plan::entry(st.p, v::imm(st.f, x)).cost == 0 => -1;
+  else =>
+    let s = mod::symbol(st.p.m, v::imm(st.f, x)), g = s.body in choose {
+      not(only?(s, o)) => -1;
+      o == op::ICMP => v::imm(g, v::inst(g, v::block-first(g, 0)));
+      else => 0;
+    };
+};
+
+fn fixed?(st: Bodies, x: i64) -> bool =
+  let o = v::op(st.f, x) in
+    locals::slot(st.slots, x).literal or v::argument?(st.f, x) or o == op::SYM or o == op::ALLOCA;
+fn one?(st: Bodies, x: i64) -> bool = let s = locals::slot(st.slots, x) in s.literal and s.number == 1;
+fn increment?(st: Bodies, x: i64, index: i64) -> bool = choose {
+  v::op(st.f, x) == op::ADDI => v::imm(st.f, x) == 1 and v::operand(st.f, x, 0) == index;
+  operation(st, x, op::ADD) < 0 => false;
+  else =>
+    let a = v::operand(st.f, x, 0), b = v::operand(st.f, x, 1) in
+      (a == index and one?(st, b)) or (b == index and one?(st, a));
+};
+fn base(st: Bodies, access: i64, index: i64) -> i64 =
+  let root = bytes::address-base(st.f, v::operand(st.f, access, 0), index) in
+    if(root >= 0 and fixed?(st, root), root, -1);
+
+# One way from the test back to it, of four blocks at most: a load of a byte at most, then the
+# store, and nothing else that anyone can tell.
+#   back: the block that goes back.  bad: it is not so.
+record Path { block: i64; left: i64; back: i64; store: i64; read: i64; bad: bool; }
+fn stepped(st: Bodies, w: Path, x: i64, index: i64) -> Path =
+  let f = st.f, o = v::op(f, x), touches = access?(f, x) in
+    make Path {
+      block = w.block; left = w.left; back = w.back;
+      store = if(o == op::STORE, x, w.store);
+      read = if(o == op::LOAD, x, w.read);
+      bad = w.bad or
+        if(touches,
+           cir::volatile?(f, cir::u32-of(x)) or (v::imm2(f, x) & 255) != 1 or w.store >= 0 or (o == op::LOAD and w.read >= 0),
+           not((o == op::CALL and increment?(st, x, index)) or locals::simple?(f, x)));
+    };
+reduce block-of(st: Bodies, w: Path, index: i64) -> Path {
+  initial = w;
+  rows { from k in range(v::block-first(st.f, w.block), v::block-end(st.f, w.block) - 1); yield = v::inst(st.f, k); }
+  step = if(acc.bad, acc, stepped(st, acc, row, index));
+}
+fn onward(f: ref[cir::Func], w: Path, header: i64) -> Path =
+  let to = v::target(f, v::term(f, w.block), 0) in
+    make Path { block = to; left = w.left - 1; back = if(to == header, w.block, -1);
+                store = w.store; read = w.read; bad = w.bad; };
+fn stopped(w: Path) -> Path =
+  make Path { block = w.block; left = 0; back = -1; store = w.store; read = w.read; bad = true; };
+fn passed(st: Bodies, w: Path, header: i64, index: i64) -> Path =
+  let t = v::term(st.f, w.block) in
+    if(t < 0 or v::op(st.f, t) != op::BR or v::param-count(st.f, w.block) != 0, stopped(w),
+       let after = block-of(st, w, index) in if(after.bad, stopped(w), onward(st.f, after, header)));
+follow path(st: Bodies, header: i64, index: i64, first: i64) -> Path {
+  start = make Path { block = first; left = 4; back = -1; store = -1; read = -1; bad = false; };
+  view = node.bad or node.back >= 0;
+  stop = item or node.left == 0;
+  next = passed(st, node, header, index);
+  result = node;
+}
+
+fn written(st: Bodies, w: Path, index: i64, end: i64, signed: bool) -> Bytes =
+  let f = st.f, value = bytes::byte-source(f, v::operand(f, w.store, 1)), dst = base(st, w.store, index),
+      src = if(w.read >= 0, base(st, w.read, index), -1) in
+    if(dst >= 0 and if(w.read < 0, fixed?(st, value), value == w.read and src >= 0),
+       make Bytes { index = index; end = end; signed = signed; store = w.store; dst = dst; value = value; src = src; },
+       no-bytes());
+fn around(st: Bodies, header: i64, test: i64, pred: i64) -> Bytes =
+  let f = st.f, index = v::block-param(f, header, 0), swap = v::operand(f, test, 1) == index,
+      arm = bytes::arm(pred, swap), end = v::operand(f, test, if(swap, 0, 1)) in
+    if(arm < 0 or v::operand(f, test, if(swap, 1, 0)) != index or not(fixed?(st, end)), no-bytes(),
+       let w = path(st, header, index, v::target(f, v::term(f, header), arm)) in
+         if(w.bad or w.back < 0 or w.store < 0, no-bytes(),
+            let next = v::edge-source(f, w.back, 0, index) in
+              if(next < 0 or not(increment?(st, next, index)), no-bytes(),
+                 written(st, w, index, end, pred < 6))));
+
+# At the head of a loop.
+fn moves-bytes(p: ref[plan::Plan], f: ref[cir::Func], slots: ref[locals::Slot], header: i64) -> Bytes =
+  if(p.level < 2 or p.shared or not(p.bulk), no-bytes(),
+     let test = bytes::comparison(f, header) in
+       if(test < 0, no-bytes(),
+          let st = make Bodies { p = p; f = f; slots = slots; }, pred = operation(st, test, op::ICMP),
+              index = v::block-param(f, header, 0) in
+            if(pred < 0 or v::ty(f, index) != op::T-I64 or locals::slot(slots, index).dead, no-bytes(),
+               around(st, header, test, pred))));
+
+# ---------------------------------------------------------------- a call of itself, then an operation
+
+# What is to be done after each call is gathered on the way down instead (output-reduction.pass).
+# That changes how deep the calls are, which must not be seen: so there is no frame, no record
+# is copied for a call, and no other definition can take the function's place.
+fn itself?(p: ref[plan::Plan], s: ref[mod::Symbol]) -> bool =
+  p.level >= 2 and v::calls?(s.body) and not(s.body.frame-escapes) and not(s.body.returns-twice) and
+  not(s.signature.returns-twice) and not(s.signature.variadic) and not(p.object and s.binding == mod::WEAK) and
+  len(s.signature.results) == 1 and s.signature.results[0] == op::T-I64 and plain?(s.signature.result-flags) and
+  (all param in s.signature.params: (param.flags & (cir::AF-SRET | cir::AF-BYVAL)) == 0);
+fn gathers(p: ref[plan::Plan], s: ref[mod::Symbol], id: i64, frame: bool) -> reduce::Reduction =
+  if(frame or not(itself?(p, s)), zero[reduce::Reduction], reduce::find(s.body, id));
+
+# The operation that gathers; what it starts from; and the one that joins that with the last answer.
+fn gather(o: i64) -> i64 = if(o == op::ADDI, op::ADD, o);
+fn start(o: i64) -> i64 = choose { o == op::AND => -1; o == op::MUL => 1; else => 0; };
+fn join(o: i64) -> i64 = if(gather(o) == op::SUB, op::ADD, gather(o));
