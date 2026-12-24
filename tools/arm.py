@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Run what our own backend makes for ARM in QEMU: tools/arm.py COIL [COUNT FIRST]
 
-tests/arm-code.coil and tests/arm-fuzz.coil write the programs and what each of their cases is;
+tests/arm-code.coil, tests/arm-soft.coil and tests/arm-fuzz.coil write the programs and what each of their cases is;
 COUNT and FIRST are which random programs, 300 from 1 on if not given. Needs clang and
 ld.lld with ARM, and qemu-arm (Linux). tests/output.coil writes an object file, which
 tests/arm-object.s calls, and tests/arm-calls.coil one of functions that C calls and that call C.
+What does floating point is our own library (tools/soft.py), for clang's code too.
 """
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import soft
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
 
@@ -27,7 +30,7 @@ def tried(work, name, *arguments):
     (work / f"{name}.s").write_bytes(run(work / name, *arguments))
     # The stack pointer is written into the code's own section.
     run("clang", "-target", "armv4t-unknown-linux-gnueabi", "-mcpu=arm7tdmi", "-c", work / f"{name}.s", "-o", work / f"{name}.o")
-    run("ld.lld", "-static", "-N", "-o", work / f"{name}.elf", work / f"{name}.o")
+    run("ld.lld", "-static", "-N", "-o", work / f"{name}.elf", work / f"{name}.o", work / "soft.o")
     wrong = run("qemu-arm", "-cpu", "ti925t", work / f"{name}.elf", timeout=300)
     names = run(work / name, *arguments, "names").decode().splitlines()
     if wrong:
@@ -91,12 +94,16 @@ def convention(work):
 def main(coil, count, first=1):
     with tempfile.TemporaryDirectory(prefix="arm-code.") as work:
         work = Path(work)
-        for name in ("arm-code", "arm-fuzz", "arm-calls", "output"):
+        for name in ("arm-code", "arm-soft", "arm-fuzz", "arm-calls", "output"):
             run(coil, "build", f"{name}.coil", "--release", "-o", work / name, cwd=TESTS)
+        run(coil, "build", "adapter/cir-cli.coil", "--release", "-o", work / "cir", cwd=TESTS.parent)
+        soft.library(coil, work / "cir", "armv4t-none-eabi", work / "soft.o")
         linked(work)
         convention(work)
         names = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter")
+        names = tried(work, "arm-soft")
+        print(f"{len(names)} cases of floating point in whole numbers on ARM agree with the interpreter")
         names = tried(work, "arm-fuzz", count, first)
         print(f"{len(names) - 1} runs of random programs on ARM agree with the interpreter: {names[-1]}")
 
