@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Run what our own backend makes for ARM in QEMU: tools/arm.py COIL [COUNT FIRST]
+"""Run what our own backend makes for ARM in QEMU: tools/arm.py COIL [COUNT FIRST] [--built DIR]
 
 tests/arm-code.coil, tests/arm-soft.coil and tests/arm-fuzz.coil write the programs and what each of their cases is;
-COUNT and FIRST are which random programs, 300 from 1 on if not given. Needs clang and
+COUNT and FIRST are which random programs, 300 from 1 on if not given. With --built, the
+PROGRAMS are in DIR already (tools/outputs.py compiles them at once, by build()). Needs clang and
 ld.lld with ARM, and qemu-arm (Linux) and qemu-system-arm. tests/output.coil writes an object file, which
 tests/arm-object.s calls, and tests/arm-calls.coil one of functions that C calls and that call C.
 What does floating point is our own library (tools/soft.py), for clang's code too.
 A program for the Game Boy Advance (tools/gba.py) is played in mGBA, for which there is to be a libretro core.
 """
+import argparse
 import glob
 import os
 import subprocess
@@ -20,6 +22,13 @@ import gba_play
 import soft
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
+# What is compiled, and how. The last three hold all the module writers, which take minutes to
+# optimize and then write a few small files.
+PROGRAMS = {"arm-code": ("arm-code.coil", "--release"), "arm-soft": ("arm-soft.coil", "--release"),
+            "arm-fuzz": ("arm-fuzz.coil", "--release"),
+            "arm-calls": ("arm-calls.coil", "--backend", "native", "-O0"),
+            "output": ("output.coil", "--backend", "native", "-O0"),
+            "cir": ("../adapter/cir-cli.coil", "--debug-checks")}
 
 
 def run(*command, **options):
@@ -175,12 +184,27 @@ def played(coil, work):
     print(f"a program for the Game Boy Advance, of {size} bytes, draws {len(HELD)} pictures as it should, with buttons held")
 
 
-def main(coil, count, first=1):
+def build(coil, where, name):
+    source, *options = PROGRAMS[name]
+    source = (TESTS / source).resolve()
+    run(coil, "build", source.name, *options, "-o", where / name, cwd=source.parent)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("coil", type=Path)
+    parser.add_argument("count", nargs="?", default="300")
+    parser.add_argument("first", nargs="?", default="1")
+    parser.add_argument("--built", type=Path)
+    args = parser.parse_args()
+    coil = args.coil.resolve()
     with tempfile.TemporaryDirectory(prefix="arm-code.") as work:
         work = Path(work)
-        for name in ("arm-code", "arm-soft", "arm-fuzz", "arm-calls", "output"):
-            run(coil, "build", f"{name}.coil", "--release", "-o", work / name, cwd=TESTS)
-        run(coil, "build", "adapter/cir-cli.coil", "--release", "-o", work / "cir", cwd=TESTS.parent)
+        for name in PROGRAMS:
+            if args.built:
+                (work / name).symlink_to((args.built / name).resolve(strict=True))
+            else:
+                build(coil, work, name)
         soft.library(coil, work / "cir", "armv4t-none-eabi", work / "soft.o")
         linked(work)
         floating(work)
@@ -190,8 +214,9 @@ def main(coil, count, first=1):
         print(f"{len(names)} cases of ARM code agree with the interpreter")
         names = tried(work, "arm-soft")
         print(f"{len(names)} cases of floating point in whole numbers on ARM agree with the interpreter")
-        names = tried(work, "arm-fuzz", count, first)
+        names = tried(work, "arm-fuzz", args.count, args.first)
         print(f"{len(names) - 1} runs of random programs on ARM agree with the interpreter: {names[-1]}")
 
 
-main(Path(sys.argv[1]).resolve(), *(sys.argv[2:4] or (300, 1)))
+if __name__ == "__main__":
+    main()

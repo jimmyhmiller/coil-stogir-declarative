@@ -12,7 +12,8 @@ WebAssembly execution and interpreter comparisons (tools/outputs.py).
 With --riscv64, also run RISC-V code under QEMU (tools/riscv64.py).
 With --csmith CC, also compare 300 random C programs compiled by CC, a stogir-cc built with
 this backend, with clang's (tools/csmith.py); csmith has to be on PATH, or named by CSMITH.
-With --jobs N, N tests are built at once, and N parts of a fuzzer run; what is checked is the same.
+With --jobs N, N tests are built at once, and N parts of a fuzzer or N pieces of tools/outputs.py run; what is
+checked is the same.
 With --part NAME, run only the checks of one part, of those that the other options ask for; --parts
 lists the parts as JSON. CI gives each a machine of its own. Every check is in one part (PARTS).
 
@@ -774,7 +775,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler")
     parser.add_argument("--count", type=int, default=6000, help="programs each fuzzer runs (default 6000)")
-    parser.add_argument("--jobs", type=int, default=1, help="how many tests are built, and parts of a fuzzer run, at once (default 1)")
+    parser.add_argument("--jobs", type=int, default=1, help="how many tests are built, and parts of a fuzzer or of the output checks run, at once (default 1; the output checks run at least 2)")
     parser.add_argument("--clients", action="store_true", help="also build and run the C and Rust clients")
     parser.add_argument("--clients-only", action="store_true", help="only test CIR clients and text fixtures")
     parser.add_argument("--outputs", action="store_true", help="also run the native, LLVM and direct Wasm module tests")
@@ -1006,7 +1007,7 @@ def main() -> int:
         if result != 0:
             return result
     if checks.begin("outputs", args.outputs or args.cross_ports or args.embedded):
-        extra = ["--cross-ports"] if args.cross_ports else []
+        extra = ["--jobs", str(max(2, args.jobs)), *(["--cross-ports"] if args.cross_ports else [])]
         if args.embedded:
             extra.append("--embedded")
         result = subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])

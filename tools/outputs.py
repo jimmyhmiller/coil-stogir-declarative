@@ -4,11 +4,17 @@
 Run directly or with tools/check.py --outputs. Compile the clients from
 source. All other files live in a fresh temporary directory. Missing tools,
 translates that time out, invalid binaries and wrong results fail the run.
+
+The checks are pieces (pieces()), each in a process and a directory of its own;
+--jobs N runs N of them at once. A piece begins once what it needs has passed.
+When one fails, that is said at once, those that run are finished, no other
+begins, and the failures are said again at the end.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import re
@@ -19,8 +25,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+import traceback
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
+from typing import Callable, NamedTuple
+
+sys.dont_write_bytecode = True
+import arm  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
@@ -66,6 +77,19 @@ def run(*args, cwd=None, env=None, timeout=180, out=None):
     return stdout
 
 
+WORK = Path()  # Where the pieces have their directories, in each of their processes.
+
+
+def set_work(work):
+    global WORK
+    WORK = work
+
+
+def built(name):
+    """A program that a piece of its own compiled."""
+    return WORK / "built" / name
+
+
 def tools():
     have = (sys.platform, platform.machine().lower())
     require(have in {("linux", "x86_64"), ("darwin", "arm64")}, f"no host C caller setup for {have}")
@@ -93,7 +117,7 @@ def build(compiler, name, *options):
 
 
 def client(case, target, backend, level, kind, path, features="", cpu=""):
-    args = [Path.cwd() / "output"] if case == "main" else [Path.cwd() / "output-system", case]
+    args = [built("output")] if case == "main" else [built("output-system"), case]
     actual = backend
     if backend == "auto":
         actual = ("llvm" if kind == "llvm-ir" else "wasm" if target.startswith("wasm")
@@ -153,7 +177,7 @@ def validate(path, *flags):
 
 def wasm_instructions():
     """Each instruction in wasm.isa, by its name, has the number and the types that wasm-tools knows it by."""
-    names = run(Path.cwd() / "wasm-instructions", "instructions.wasm", env=ISOLATED).split()
+    names = run(built("wasm-instructions"), "instructions.wasm", env=ISOLATED).split()
     validate("instructions.wasm")
     text = run("wasm-tools", "print", "instructions.wasm")
     found = [[line.split()[0] for line in body.splitlines()[1:] if line.strip() not in ("", ")")]
@@ -168,8 +192,9 @@ def node(name, *args):
     return run("node", TESTS / f"output-{name}.mjs", *args)
 
 
-def text_targets(exe):
+def text_targets():
     """Drive the text reader through the same target and module API."""
+    exe = built("cir")
     src = TESTS / "cir-text/dispatch.cir"
     flat = src.read_bytes()
     sexpr = run(exe, "--to", "scir", src).encode()
@@ -324,15 +349,19 @@ def armv4t(invoke):
 def client_targets(compiler):
     """Exercise both public bindings, their tool selection and the emitted code."""
     work = Path.cwd()
-    sdk = work / "sdk"
-    run(sys.executable, ROOT / "clients/build.py", "--targets", "--coil", compiler,
-        "--out", sdk, timeout=600)
+    # The crate has clients/build.py make the library, the header and the bindings of both
+    # languages. It is by far the longest compile here, so C is given those same files.
+    said = run("cargo", "test", "--offline", "--features", "targets", "--manifest-path",
+               ROOT / "clients/rust/Cargo.toml", "--message-format", "json-render-diagnostics",
+               "--test", "targets", "--", "--include-ignored",
+               env={"CIR_TEST_OUTPUT": str(work), "CARGO_TARGET_DIR": str(work / "cargo"),
+                    "COIL": str(compiler), "PYTHON": sys.executable}, timeout=1200)
+    made = [json.loads(line) for line in said.splitlines() if line.startswith("{")]
+    made = [Path(message["out_dir"]) for message in made if message["reason"] == "build-script-executed"]
+    require(len(made) == 1, f"cargo ran {len(made)} build scripts, not the crate's one")
+    sdk = made[0]
     run("cc", "-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2", "-I", sdk,
         TESTS / "cir-targets.c", sdk / "libcir.a", "-lm", "-o", "cir-targets")
-    run("cargo", "test", "--offline", "--features", "targets", "--manifest-path",
-        ROOT / "clients/rust/Cargo.toml", "--test", "targets", "--", "--include-ignored",
-        env={"CIR_TEST_OUTPUT": str(work), "CARGO_TARGET_DIR": str(work / "cargo"),
-             "COIL": str(compiler), "PYTHON": sys.executable}, timeout=600)
 
     def emit(triple, backend, kind, level, *paths, expect):
         text = run("./cir-targets", triple, backend, kind, level, *paths,
@@ -481,12 +510,12 @@ PORTS = (
 )
 
 
-def ports(cir):
+def ports():
     # LLVM 21 writes a draft-ABI advisory to stderr. A successful compile
     # must still honor the floating-point ABI chosen by the feature list.
     for features, expected in (("", 1), ("+f", 2), ("+d", 3)):
         for level in LEVELS:
-            run("./output", "loongarch32-linux-gnu", "auto", level, "object", "loong.o", features)
+            run(built("output"), "loongarch32-linux-gnu", "auto", level, "object", "loong.o", features)
             elf = Path("loong.o").read_bytes()
             require(elf[:6] == b"\x7fELF\x01\x01" and elf[36] & 7 == expected,
                     f"incorrect LoongArch32 ELF ABI for {features!r}")
@@ -534,14 +563,14 @@ def ports(cir):
             run(*cc, *flags, opt, "-c", TESTS / f"output-{case}.c", "-o", "peer.o")
             for level in LEVELS:
                 if case == "main":
-                    header = run("./output", triple, "auto", level, "object", "cross.o")
+                    header = run(built("output"), triple, "auto", level, "object", "cross.o")
                     require("backend=llvm " in header and f"pointer={size} layout={endian}-" in header,
                             f"incorrect data model for {triple}: {header}")
                 elif case == "packed":
-                    run(cir, "--target", triple, f"-O{level}", "-o", "cross.o", TESTS / "cir-text/packed.cir")
+                    run(built("cir"), "--target", triple, f"-O{level}", "-o", "cross.o", TESTS / "cir-text/packed.cir")
                 else:
                     reloc = "pic" if cpu == "hexagon" else "default"
-                    run("./output-system", case, triple, "auto", level, "object", "cross.o", "", reloc)
+                    run(built("output-system"), case, triple, "auto", level, "object", "cross.o", "", reloc)
                 run(*linker, "-static", "-e", "_start", "-o", "application", "peer.o", *extra, "cross.o", *libraries)
                 run(f"qemu-{cpu}", "./application", timeout=30)
         ok(f"{triple} O0/O2 C ABI, packed fields, varargs, calls, data and aliases via QEMU")
@@ -583,7 +612,9 @@ def embedded():
     for arch in ("avr", "msp430"):
         narrow_abi(f"{arch}-unknown-none", cpu if arch == "avr" else "")
         # Exercise all four artifacts generated by text_targets and client_targets.
-        drivers = (f"text-{arch}-O0.o", f"c-{arch}.o", f"text-{arch}-O2.o", f"rust-{arch}.o")
+        text, clients = WORK / "text-targets", WORK / "client-targets"
+        drivers = (text / f"text-{arch}-O0.o", clients / f"c-{arch}.o",
+                   text / f"text-{arch}-O2.o", clients / f"rust-{arch}.o")
         for level, driver in enumerate(drivers):
             for case in ("main", "callbacks"):
                 for kind in ("llvm-ir", "object"):
@@ -626,7 +657,7 @@ def target_models():
         ("arm64_32-apple-watchos7", "darwinpcs", 4, "Mach-O arm64 (ILP32)"),
         ("arm64e-apple-ios16", "darwinpcs", 8, "Mach-O arm64"),
     ):
-        out = run(Path.cwd() / "output", triple, "auto", 0, "object", "model.o")
+        out = run(built("output"), triple, "auto", 0, "object", "model.o")
         require(f"backend=llvm abi={abi} pointer={size} " in out, f"{triple} selected {out}")
         header = run("llvm-readobj", "--file-headers", "model.o")
         require(f"Format: {fmt}\n" in header and f"AddressSize: {size * 8}bit\n" in header,
@@ -1078,7 +1109,7 @@ def transfers():
                     features = bulk if simd else bulk + ",-simd128"
                     for kind, suffix in (("wasm", "wasm"), ("object", "o")):
                         path = f"transfers-{tag}.{suffix}"
-                        run(Path.cwd() / "wasm-only", arch, level, kind, path, features, "transfers", env=ISOLATED)
+                        run(built("wasm-only"), arch, level, kind, path, features, "transfers", env=ISOLATED)
                         validate(path)
                         if kind == "object":
                             path = linked(arch, path, f"transfers-linked-{tag}.wasm", "--export-all")
@@ -1112,7 +1143,7 @@ def optimization():
         sizes = []
         for level in range(4):
             path = Path("opt.wasm")
-            run(Path.cwd() / "wasm-only", arch, level, "wasm", path, env=ISOLATED)
+            run(built("wasm-only"), arch, level, "wasm", path, env=ISOLATED)
             validate(path)
             sizes.append(path.stat().st_size)
             node("optimization", arch, level, path)
@@ -1137,7 +1168,7 @@ def numeric(count):
     programs = []
     for level in LEVELS:
         for kind, ext in (("llvm-ir", "ll"), ("object", "o")):
-            run(Path.cwd() / "output-numeric", HOST, level, kind, "num." + ext)
+            run(built("output-numeric"), HOST, level, kind, "num." + ext)
         verify_ir("num.ll", HOST)
         programs.append(f"./numeric{level}")
         run("clang", "-O2", TESTS / "output-numeric.c", "num.o", "-o", programs[-1], "-lm")
@@ -1149,7 +1180,7 @@ def numeric(count):
     for arch in ("wasm32", "wasm64"):
         for level in LEVELS:
             def emit(kind, path, *features):
-                run(Path.cwd() / "wasm-only", arch, level, kind, path, *features, env=ISOLATED)
+                run(built("wasm-only"), arch, level, kind, path, *features, env=ISOLATED)
                 validate(path)
                 return path
 
@@ -1157,7 +1188,7 @@ def numeric(count):
                      linked(arch, emit("object", "numeric.o"), "lib.wasm", "--export-all"),
                      emit("wasm", "legacy.wasm", "-multivalue,-nontrapping-fptoint,-sign-ext")]
             validate("legacy.wasm", "--features=-multi-value,-saturating-float-to-int,-sign-extension")
-            run(Path.cwd() / "output-numeric", arch, level, "object", "num-llvm.o", "+simd128")
+            run(built("output-numeric"), arch, level, "object", "num-llvm.o", "+simd128")
             validate("num-llvm.o")
             paths.append(linked(arch, "num-llvm.o", "num-llvm.wasm", "--export-all",
                                 "--allow-undefined-file=libm.syms"))
@@ -1201,7 +1232,7 @@ def fuzz_object(exe, target, backend, level, first, n):
 
 
 def fuzz(count):
-    exe = Path.cwd() / "output-fuzz"
+    exe = built("output-fuzz")
     reference = {}
     for level in LEVELS:
         # Limit each optimizer invocation to 250 definitions. Every
@@ -1247,7 +1278,7 @@ def cross_fuzz(count, target):
             for first in range(1, count + 1, 250):
                 n = min(250, count - first + 1)
                 Path("seeds.h").write_text("".join(f"SEED({s})\n" for s in range(first, first + n)))
-                run(Path.cwd() / "output-fuzz", target, backend, level, "fuzz.o", first, n,
+                run(built("output-fuzz"), target, backend, level, "fuzz.o", first, n,
                     env=ISOLATED if backend == "native" else None)
                 run("clang", "-target", target, *flags, "-O2", "-ffreestanding", "-fno-builtin",
                     "-fno-stack-protector", "-std=c23", "-I.", "--embed-dir=.", "-c",
@@ -1265,6 +1296,123 @@ def cross_fuzz(count, target):
             ok(f"{target} {backend} O{level} {count * 3} returns and memory images")
 
 
+class Piece(NamedTuple):
+    name: str             # also its directory's, except for what is compiled
+    needs: tuple          # the pieces that have to have passed
+    check: Callable
+    arguments: tuple = ()
+    place: str = ""
+
+
+def tool_errors():
+    run(built("output-errors"), env=ISOLATED)
+    run(built("llvm-tools"))
+    ok("CIR op policy audit, malformed input, invalid IR, missing tools and target features")
+
+
+def build_cir(compiler):
+    run(compiler, "build", "adapter/cir-cli.coil", "--debug-checks", "-o", Path.cwd() / "cir", cwd=ROOT, timeout=600)
+
+
+def arm_code(compiler):
+    ok(run(sys.executable, ROOT / "tools/arm.py", compiler, "--built", WORK / "arm-built", timeout=900).strip())
+
+
+def pieces(compiler, args):
+    """All that is checked. Of those that can begin, the first here does: the long ones, and what others wait for."""
+    main, system, fuzzer = ("output",), ("output", "output-system"), ("output-fuzz",)
+    yield Piece("client-targets", (), client_targets, (compiler,))
+    for name in ("output-system", "output", "output-fuzz"):
+        yield Piece(name, (), build, (compiler, name), "built")
+    if not DARWIN:
+        for name in arm.PROGRAMS:
+            yield Piece(f"arm-{name}", (), arm.build, (compiler, WORK / "arm-built", name), "arm-built")
+    yield Piece("cir", (), build_cir, (compiler,), "built")
+    for name in CLIENTS:
+        if name not in ("output-system", "output", "output-fuzz"):
+            yield Piece(name, (), build, (compiler, name), "built")
+    yield Piece("fuzz", fuzzer, fuzz, (args.count,))
+    if args.cross_fuzz:
+        for target in (APPLE, "aarch64-unknown-linux-gnu", "riscv32-unknown-linux-gnu", "riscv64-unknown-linux-gnu",
+                       *([WIN64] if args.wine else [])):
+            yield Piece(f"cross-fuzz-{target}", fuzzer, cross_fuzz, (args.count, target))
+    if not DARWIN:
+        yield Piece("arm", tuple(f"arm-{name}" for name in arm.PROGRAMS), arm_code, (compiler,))
+    if args.cross_ports:
+        yield Piece("ports", (*system, "cir"), ports)
+    yield Piece("text-targets", ("cir",), text_targets)
+    if args.embedded:
+        yield Piece("embedded", (*system, "text-targets", "client-targets"), embedded)
+    if args.wine:
+        yield Piece("windows", system, windows)
+    if not DARWIN:
+        yield Piece("cross", system, cross)
+    yield Piece("loops", system, loops)
+    yield Piece("transfers", (*system, "wasm-only"), transfers)
+    yield Piece("numeric", ("output-numeric", "wasm-only"), numeric, (args.count,))
+    yield Piece("host", system, host)
+    for arch in ("wasm32", "wasm64"):
+        for level in LEVELS:
+            yield Piece(f"wasm-system-{arch}-O{level}", system, wasm_system, (arch, level))
+    for name, check in (("words", words), ("frames", frames), ("recursion", recursion), ("reachability", reachability),
+                        ("leaves", leaves), ("copies", copies), ("target-models", target_models)):
+        yield Piece(name, system, check)
+    yield Piece("deployment-targets", main, deployment_targets)
+    yield Piece("tool-errors", ("output-errors", "llvm-tools"), tool_errors)
+    yield Piece("instructions", ("wasm-instructions",), wasm_instructions)
+    yield Piece("optimization", ("wasm-only",), optimization)
+
+
+def perform(piece):
+    """In a process of the pool: one piece, in its directory. The seconds it took."""
+    global said
+    began = said = time.monotonic()
+    os.chdir(WORK / (piece.place or piece.name))
+    piece.check(*piece.arguments)
+    return time.monotonic() - began
+
+
+def failure(piece, error):
+    """What went wrong, and in which piece."""
+    if isinstance(error, SystemExit):
+        text = str(error)
+    else:
+        text = "outputs FAIL  " + "".join(traceback.format_exception(error)).rstrip()
+    return f"{text}\n(in {piece.name})"
+
+
+def perform_all(waiting, jobs):
+    names = [piece.name for piece in waiting]
+    require(len(set(names)) == len(names), f"two pieces have one name: {sorted(names)}")
+    for place in {piece.place or piece.name for piece in waiting}:
+        (WORK / place).mkdir()
+    passed, failures, running = set(), [], {}
+    with ProcessPoolExecutor(jobs, initializer=set_work, initargs=(WORK,)) as pool:
+        while True:
+            for piece in list(waiting):
+                if failures or len(running) == jobs:
+                    break
+                if passed.issuperset(piece.needs):
+                    waiting.remove(piece)
+                    running[pool.submit(perform, piece)] = piece
+            if not running:
+                break
+            for future in wait(running, return_when=FIRST_COMPLETED).done:
+                piece = running.pop(future)
+                if error := future.exception():
+                    failures.append(failure(piece, error))
+                    print(failures[-1], file=sys.stderr, flush=True)
+                    continue
+                passed.add(piece.name)
+                print(f"     {piece.name}: {future.result():.1f} s", flush=True)
+                if piece.name in CLIENTS and passed.issuperset(CLIENTS):
+                    ok(f"{len(CLIENTS)} clients compiled without linking LLVM")
+    if failures:
+        raise SystemExit("\n".join([*failures, f"outputs FAIL  {len(failures)} of {len(names)} pieces failed, "
+                                    f"{len(waiting)} were not begun"]))
+    require(not waiting, f"never begun, for what they need never passed: {' '.join(piece.name for piece in waiting)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("compiler", type=Path)
@@ -1276,60 +1424,17 @@ def main():
                         help="run AVR and MSP430 C peers in QEMU and MSPDebug")
     parser.add_argument("--cross-fuzz", action="store_true",
                         help="also run the interpreter corpus via QEMU and optionally --wine (requires Zig or builtins)")
+    parser.add_argument("--jobs", type=int, default=2,
+                        help="how many pieces run at once (default 2); one that compiles takes up to 2.5 GiB")
     args = parser.parse_args()
+    require(args.jobs > 0, "--jobs must be positive")
     require(not (args.cross_fuzz or args.cross_ports or args.embedded) or not DARWIN, "cross tests need Linux")
     require(args.count > 0, "--count must be positive")
     tools()
     compiler = args.compiler.resolve(strict=True)
-    here = Path.cwd()
     with tempfile.TemporaryDirectory(prefix="stogir-outputs-") as work:
-        os.chdir(work)
-        try:
-            # Two large native compiles use roughly five GiB together.
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                list(pool.map(lambda name: build(compiler, name), CLIENTS))
-            ok(f"{len(CLIENTS)} clients compiled without linking LLVM")
-            run("./output-errors", env=ISOLATED)
-            run("./llvm-tools")
-            ok("CIR op policy audit, malformed input, invalid IR, missing tools and target features")
-            cir = Path.cwd() / "cir"
-            run(compiler, "build", "adapter/cir-cli.coil", "--debug-checks", "-o", cir, cwd=ROOT, timeout=600)
-            text_targets(cir)
-            client_targets(compiler)
-            host()
-            target_models()
-            deployment_targets()
-            if not DARWIN:
-                cross()
-                ok(run(sys.executable, ROOT / "tools/arm.py", compiler, timeout=900).strip())
-            if args.cross_ports:
-                ports(cir)
-            if args.embedded:
-                embedded()
-            if args.wine:
-                windows()
-            wasm_instructions()
-            for arch in ("wasm32", "wasm64"):
-                for level in LEVELS:
-                    wasm_system(arch, level)
-            words()
-            frames()
-            recursion()
-            reachability()
-            leaves()
-            copies()
-            loops()
-            transfers()
-            optimization()
-            numeric(args.count)
-            fuzz(args.count)
-            if args.cross_fuzz:
-                for target in (APPLE, "aarch64-unknown-linux-gnu", "riscv32-unknown-linux-gnu", "riscv64-unknown-linux-gnu"):
-                    cross_fuzz(args.count, target)
-                if args.wine:
-                    cross_fuzz(args.count, WIN64)
-        finally:
-            os.chdir(here)
+        set_work(Path(work).resolve())
+        perform_all(list(pieces(compiler, args)), args.jobs)
     print("outputs PASS")
 
 
