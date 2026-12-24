@@ -669,6 +669,20 @@ def target_models():
     ok("LLVM target aliases, vendor and OS fields, x32 and object formats")
 
 
+def many():
+    """More sections than 16 bits number, and a link that drops all that nothing reaches."""
+    Path("many.c").write_text("long long many_first(long long);\nint main(void) { return many_first(5) != 52; }\n")
+    for level in LEVELS:
+        client("many", HOST, "native", level, "object", "many.o")
+        run("clang", "-fuse-ld=lld", "-no-pie", "-Wl,--gc-sections", "many.c", "many.o", "-o", "many")
+        run("./many")
+        left = sorted(set(re.findall(r"\bmany_\w+", run("llvm-readobj", "--symbols", "many"))))
+        require(left == ["many_65998", "many_65999", "many_first", "many_word"], f"a link that drops what nothing reaches left {left[:9]}")
+        run("clang", "-no-pie", "-Wl,--gc-sections", "many.c", "many.o", "-o", "many")
+        run("./many")
+    ok("an ELF object of 66000 functions, each a section of its own, by two linkers that drop what nothing reaches")
+
+
 def deployment_targets():
     for suffix, version in (("macosx", "11.0"), ("macosx10.15", "11.0"), ("macosx14.2.1", "14.2.1"),
                             ("macos15.1", "15.1"), ("darwin23.4", "14.0"), ("darwin25", "26.0"),
@@ -1354,6 +1368,7 @@ def pieces(compiler, args):
         yield Piece("windows", system, windows)
     if not DARWIN:
         yield Piece("cross", system, cross)
+        yield Piece("many", system, many)
     yield Piece("loops", system, loops)
     yield Piece("transfers", (*system, "wasm-only"), transfers)
     yield Piece("numeric", ("output-numeric", "wasm-only"), numeric, (args.count,))
