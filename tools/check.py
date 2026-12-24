@@ -162,6 +162,12 @@ PARTS = {
         "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
     "outputs": ["outputs"],
 }
+# What answers alike on whatever machine it is run: of the languages, of the rules, of CIR as text and of code
+# for other machines, or of a count that does not hang on the code. With --own these are left out, for a machine
+# that is there for its own code, its linker and its system. The others are in SINGLES and main.
+ANYWHERE = {"split", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary", "machine-boundary",
+    "stack-rules", "simulator", "machines", "cir-text", "rules", "arm-words", "thumb-words", "overflows", "policy",
+    "toy", "translate", "cir-interp", "dominance", "trace-machines", "sharing", "retold", "baseline", "scale"}
 
 
 def fail(message: str) -> None:
@@ -171,18 +177,21 @@ def fail(message: str) -> None:
 class Checks:
     """The checks of this run: all, or those of one part. Says when each begins and what it took."""
 
-    def __init__(self, part: str | None) -> None:
+    def __init__(self, part: str | None, own: bool) -> None:
+        self.own = own
         self.known = [name for names in PARTS.values() for name in names]
         self.part, self.asked, self.ran, self.running, self.since = part, set(), 0, "", 0.0
         if twice := {name for name in self.known if self.known.count(name) > 1}:
             fail(f"in more than one of the PARTS: {' '.join(sorted(twice))}")
+        if unknown := ANYWHERE.difference(self.known):
+            fail(f"in ANYWHERE and in none of the PARTS: {' '.join(sorted(unknown))}")
         for name in SINGLES:
             self.wants(name)
 
     def wants(self, name: str) -> bool:
         if name not in self.known:
             fail(f"the check {name} is in none of the PARTS, so no machine would run it")
-        return self.part is None or name in PARTS[self.part]
+        return (self.part is None or name in PARTS[self.part]) and not (self.own and name in ANYWHERE)
 
     def begin(self, name: str, given: bool = True) -> bool:
         """Whether to run this check now; GIVEN says whether the options ask for it."""
@@ -802,6 +811,8 @@ def main() -> int:
                         help="include the output tests and AVR and MSP430 execution")
     parser.add_argument("--riscv64", action="store_true", help="also run RISC-V code under QEMU")
     parser.add_argument("--csmith", metavar="CC", help="also compare random C programs compiled by CC, a stogir-cc built with this backend")
+    parser.add_argument("--own", action="store_true",
+                        help="leave out what answers alike on any machine, and of the outputs all that is not for this one")
     parser.add_argument("--part", choices=PARTS, help="run only the checks of this part")
     parser.add_argument("--parts", action="version", version=json.dumps(list(PARTS)), help="list the parts and stop")
     args = parser.parse_args()
@@ -811,6 +822,8 @@ def main() -> int:
         parser.error("--clients-only cannot be combined with --part")
     if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded or args.riscv64 or args.csmith):
         parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports, --embedded, --riscv64 or --csmith")
+    if args.own and (args.clients_only or args.cross_ports or args.embedded):
+        parser.error("--own cannot be combined with --clients-only, --cross-ports or --embedded")
     if (args.cross_ports or args.embedded) and sys.platform != "linux":
         parser.error("--cross-ports and --embedded need a Linux host")
     csmith = ["--csmith", os.environ["CSMITH"]] if "CSMITH" in os.environ else []
@@ -823,7 +836,7 @@ def main() -> int:
     coil = str(Path(args.compiler).resolve())
     for variable in PROJECT_VARIABLES:
         os.environ.pop(variable, None)
-    checks = Checks(args.part)
+    checks = Checks(args.part, args.own)
     if checks.begin("split"):
         check_split()
     work = Path(tempfile.mkdtemp(prefix="native-backend-tests."))
@@ -1030,7 +1043,7 @@ def main() -> int:
         if result != 0:
             return result
     if checks.begin("outputs", args.outputs or args.cross_ports or args.embedded):
-        extra = ["--jobs", str(max(2, args.jobs)), *(["--cross-ports"] if args.cross_ports else [])]
+        extra = ["--jobs", str(max(2, args.jobs)), *(["--cross-ports"] if args.cross_ports else []), *(["--own"] if args.own else [])]
         if args.embedded:
             extra.append("--embedded")
         result = subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])
