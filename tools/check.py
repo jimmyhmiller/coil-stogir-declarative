@@ -151,7 +151,7 @@ SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
 PARTS = {
-    "clients": ["split", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
+    "clients": ["split", "whole", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
     "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
@@ -165,7 +165,7 @@ PARTS = {
 # What answers alike on whatever machine it is run: of the languages, of the rules, and of code for other
 # machines. With --own these are left out, for a machine that is there for its own code, its linker and its
 # system. The others are in SINGLES and main.
-ANYWHERE = {"split", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary", "machine-boundary",
+ANYWHERE = {"split", "whole", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary", "machine-boundary",
     "stack-rules", "simulator", "machines", "rules", "arm-words", "thumb-words", "overflows", "policy",
     "translate", "cir-interp", "dominance", "trace-machines", "sharing", "retold", "baseline"}
 
@@ -269,6 +269,14 @@ def check_split() -> None:
         if not declarations or declarations[0] != "library declarative":
             fail(f"native infrastructure must use the strict declarative language: {source.name}")
     print("ok   the split: no Coil outside lang/, rt/, adapter/, jit/ and tests/")
+
+
+def check_whole(coil: str, work: Path) -> None:
+    # Every file of the project as a module, those too that no program here has.
+    whole = subprocess.run([coil, "check"], cwd=SOURCES, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if whole.returncode:
+        fail(f"`coil check` without a file failed:\n{whole.stdout[-3000:]}")
+    print("ok   whole: every file of the project checks as a module")
 
 
 def check_library_boundary(coil: str, work: Path) -> None:
@@ -846,6 +854,8 @@ def main() -> int:
         check_cir_text(coil, work, None, None, True)
         shutil.rmtree(work)
         return 0
+    if checks.begin("whole"):
+        check_whole(coil, work)
     if checks.begin("library-boundary"):
         check_library_boundary(coil, work)
     if checks.begin("column-sets"):
