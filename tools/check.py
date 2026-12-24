@@ -514,6 +514,7 @@ def check_stack_rules(coil: str, work: Path) -> None:
         (vector + "block(i64) i32(1) br-if(0) i64(3) end", "", "br-if takes i64, and"),
         (vector + "block br(0) i64(3) drop end i64(1)", "", "nothing comes after br but the end of its block"),
         (vector + "block i64(1) drop else i64(2) end", "", "a block has no else"),
+        ("template t(level) : -> i64 => i64(level)", "", "level is a word of its own in a condition"),
         ("template t : -> i64 => i64(frame-offset)", "", "no number has this name here: frame-offset"),
         ("word there : -> i64\ntemplate t : -> i64 => there", "", "there!"),
         ("template t(x: I64) : -> i64 => x\n" + vector + "t(x)", "", "x is V128, and the template is given I64"),
