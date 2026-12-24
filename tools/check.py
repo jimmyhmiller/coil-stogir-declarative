@@ -538,6 +538,9 @@ def check_machine_boundary(coil: str, work: Path) -> None:
                 fail(f"a copy of targets/{description} was rejected:\n{result.stdout[-3000:]}")
         elif result.returncode == 0 or diagnostic not in result.stdout:
             fail(f"a machine's description was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}")
+        # Every machine there is read, so that the next must not find this one.
+        if kind == "machine":
+            rules.unlink()
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
