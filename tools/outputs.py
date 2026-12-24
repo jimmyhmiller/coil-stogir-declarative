@@ -1315,7 +1315,7 @@ def build_cir(compiler):
 
 
 def arm_code(compiler):
-    ok(run(sys.executable, ROOT / "tools/arm.py", compiler, "--built", WORK / "arm-built", timeout=900).strip())
+    ok(run(sys.executable, ROOT / "tools/arm.py", compiler, "--built", WORK / "built", timeout=900).strip())
 
 
 def pieces(compiler, args):
@@ -1326,7 +1326,8 @@ def pieces(compiler, args):
         yield Piece(name, (), build, (compiler, name), "built")
     if not DARWIN:
         for name in arm.PROGRAMS:
-            yield Piece(f"arm-{name}", (), arm.build, (compiler, WORK / "arm-built", name), "arm-built")
+            if name not in CLIENTS:
+                yield Piece(name, (), arm.build, (compiler, WORK / "built", name), "built")
     yield Piece("cir", (), build_cir, (compiler,), "built")
     for name in CLIENTS:
         if name not in ("output-system", "output", "output-fuzz"):
@@ -1337,7 +1338,7 @@ def pieces(compiler, args):
                        *([WIN64] if args.wine else [])):
             yield Piece(f"cross-fuzz-{target}", fuzzer, cross_fuzz, (args.count, target))
     if not DARWIN:
-        yield Piece("arm", tuple(f"arm-{name}" for name in arm.PROGRAMS), arm_code, (compiler,))
+        yield Piece("arm", tuple(arm.PROGRAMS), arm_code, (compiler,))
     if args.cross_ports:
         yield Piece("ports", (*system, "cir"), ports)
     yield Piece("text-targets", ("cir",), text_targets)
@@ -1425,7 +1426,7 @@ def main():
     parser.add_argument("--cross-fuzz", action="store_true",
                         help="also run the interpreter corpus via QEMU and optionally --wine (requires Zig or builtins)")
     parser.add_argument("--jobs", type=int, default=2,
-                        help="how many pieces run at once (default 2); one that compiles takes up to 2.5 GiB")
+                        help="how many pieces run at once (default 2); one that compiles takes up to 3.5 GiB")
     args = parser.parse_args()
     require(args.jobs > 0, "--jobs must be positive")
     require(not (args.cross_fuzz or args.cross_ports or args.embedded) or not DARWIN, "cross tests need Linux")

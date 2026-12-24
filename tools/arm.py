@@ -14,7 +14,10 @@ import tempfile
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
-PROGRAMS = ("arm-code", "arm-fuzz", "arm-calls", "output")
+# What is compiled, and how. The last two hold all the module writers, which take minutes to
+# optimize and then write a few small files.
+PROGRAMS = {"arm-code": ("--release",), "arm-fuzz": ("--release",),
+            "arm-calls": ("--backend", "native", "-O0"), "output": ("--backend", "native", "-O0")}
 
 
 def run(*command, **options):
@@ -92,7 +95,7 @@ def convention(work):
 
 
 def build(coil, where, name):
-    run(coil, "build", f"{name}.coil", "--release", "-o", where / name, cwd=TESTS)
+    run(coil, "build", f"{name}.coil", *PROGRAMS[name], "-o", where / name, cwd=TESTS)
 
 
 def main():
