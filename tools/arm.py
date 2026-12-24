@@ -55,21 +55,37 @@ def linked(work):
 
 
 def convention(work):
-    """Functions of our own and of clang's that call each other, with C's parameters of all sizes."""
-    start = ".globl _start\n_start:\n bl check\n mov r7, #1\n svc #0\n"
+    """Functions of our own and of clang's that call each other, with C's parameters of all sizes.
+    Clang's are of ARM's instructions and of Thumb's, which a call to or from has to change to."""
+    # What clang calls to multiply 64 bits in Thumb.
+    start = """.globl _start, __aeabi_lmul
+        _start: bl check
+          mov r7, #1
+          svc #0
+        .type __aeabi_lmul, %function
+        __aeabi_lmul: push {r4, lr}
+          mul r4, r0, r3
+          mla r4, r1, r2, r4
+          mov r12, r0
+          umull r0, r3, r12, r2
+          add r1, r3, r4
+          pop {r4, lr}
+          bx lr
+        """
     (work / "start.s").write_text(start)
-    cc = ("clang", "-target", "armv4t-none-eabi", "-marm", "-ffreestanding", "-w")
+    cc = ("clang", "-target", "armv4t-none-eabi", "-ffreestanding", "-w")
     run(*cc, "-c", work / "start.s", "-o", work / "start.o")
     for level in "01":
         made = work / f"calls{level}.o"
         (work / "calls.c").write_bytes(run(work / "arm-calls", level, made))
-        for theirs in ("-O0", "-O2"):
-            run(*cc, theirs, "-fno-inline", "-c", work / "calls.c", "-o", work / "calls.o")
+        for theirs in (("-O0", "-marm"), ("-O2", "-marm"), ("-O0", "-mthumb"), ("-O2", "-mthumb")):
+            run(*cc, *theirs, "-fno-inline", "-c", work / "calls.c", "-o", work / "calls.o")
             run("ld.lld", "-static", "-o", work / "calls", work / "start.o", work / "calls.o", made)
             wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "calls"], timeout=60).returncode
             if wrong:
-                raise SystemExit(f"FAIL arm-calls (200: an address) at -O{level} with clang's {theirs}: {f'function {wrong - 1}' if wrong > 0 else f'signal {-wrong}'}")
-    print("160 functions for ARM and clang's call each other as C has it")
+                raise SystemExit(f"FAIL arm-calls (200: an address) at -O{level} with clang's {' '.join(theirs)}: "
+                                 + (f"function {wrong - 1}" if wrong > 0 else f"signal {-wrong}"))
+    print("160 functions for ARM and clang's call each other as C has it, clang's in ARM's instructions and in Thumb's")
 
 
 def main(coil, count, first=1):
