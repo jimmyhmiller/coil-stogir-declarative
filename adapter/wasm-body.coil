@@ -15,12 +15,9 @@
 (import "native-backend.view" :as view)
 (import "native-backend.targets.wasm.wasm.isa" :as isa)
 (import "native-backend.targets.wasm.wasm.abi" :as abi)
+(import "native-backend.targets.wasm.locals.pass" :as locals :use [Slot Pool])
 (import "native-backend.wasm-binary" :as w :use [Fix])
 (import "native-backend.wasm-plan" :as plan :use [Plan])
-
-(defstruct Slot
-  [(low i64) (high i64) (from-i32 i64) (home i64) (last i64) (uses i64) (next i64)
-   (literal bool) (dead bool) (bit bool) (words bool) (outgoing bool) (number i64) (expr bool) (depth i64)])
 
 (defstruct Layer [(slots (ArrayList Slot)) (locals (ArrayList i64)) (base i64) (count i64)])
 
@@ -36,8 +33,7 @@
    (b (ptr Buf)) (fixes (ArrayList Fix)) (slots (ArrayList Slot))
    (layers (ArrayList Layer)) (nest i64)
    (repeated i64) (forwarded i64) (checked-args i64)
-   (parameters i64) (locals (ArrayList i64)) (temps (ArrayList i64))
-   (heads (ArrayList i64)) (links (ArrayList i64)) (ends (ArrayList i64))
+   (pool (ptr Pool)) (temps (ArrayList i64))
    (base i64) (saved i64) (frame-size i64) (alignment i64) (dynamic bool) (stack-observed bool)
    (tracking bool) (reads (ArrayList Read)) (arm-depth i64) (copy-from i64) (copy-at i64)
    (saves (ArrayList Save)) (latest (ArrayList i64))
@@ -47,11 +43,7 @@
 (defn slot :inline (Always) [(c (ptr Body)) (v i64)] (-> (ptr Slot))
   (prim/index (data (slice (.slots c))) v))
 
-(defn local! [(c (ptr Body)) (ty i64)] (-> i64)
-  (let [i (len (.locals c))]
-    (push! (mut (.locals c)) ty)
-    (push! (mut (.links c)) 0)
-    (+ (.parameters c) i)))
+(defn local! [(c (ptr Body)) (ty i64)] (-> i64) (locals/local! (.pool c) ty))
 
 ;;; Temporaries are private to the emission of one CIR operation. They are
 ;;; allocated on demand and shared between operations of the same kind.
@@ -64,18 +56,6 @@
     (- (get (.temps c) i) 1)))
 
 (defn temp! [(c (ptr Body)) (k i64)] (-> i64) (temporary! c isa/I64 k))
-
-(defn take! [(c (ptr Body)) (ty i64)] (-> i64)
-  (let [k (- isa/I32 ty) head (get (.heads c) k)]
-    (if (= head 0) (local! c ty)
-        (let [id (- head 1)]
-          (set! (mut (.heads c)) k (get (.links c) (- id (.parameters c))))
-          id))))
-
-(defn release! [(c (ptr Body)) (id i64)] (-> void)
-  (let [i (- id (.parameters c)) k (- isa/I32 (get (.locals c) i))]
-    (set! (mut (.links c)) i (get (.heads c) k))
-    (set! (mut (.heads c)) k (+ id 1))))
 
 (defn fail! [(c (ptr Body)) (reason String)] (-> void)
   (plan/fail! (.p c) (format (.a (.p c)) "{}: {}" (.name (.s c)) reason)))
@@ -93,12 +73,12 @@
     (set! (.fixes c) (ArrayList::new [Fix] a))
     (set! (.slots c) (ArrayList::new [Slot] a))
     (set! (.layers c) (ArrayList::new [Layer] a))
-    (set! (.locals c) (ArrayList::new [i64] a))
+    (let [pool (box! a Pool (Pool :first 0 :types (ArrayList::new [i64] a) :links (ArrayList::new [i64] a)
+                                  :heads (ArrayList::new [i64] a)))]
+      ; By the byte of a type.
+      (extend-zeroed! (mut (.heads pool)) 128)
+      (set! (.pool c) pool))
     (set! (.temps c) (ArrayList::new [i64] a))
-    (set! (.heads c) (ArrayList::new [i64] a))
-    (extend-zeroed! (mut (.heads c)) 32)
-    (set! (.links c) (ArrayList::new [i64] a))
-    (set! (.ends c) (ArrayList::new [i64] a))
     (set! (.alignment c) 16)
     (set! (.base c) -1)
     (set! (.saved c) -1)
@@ -199,189 +179,15 @@
     (when (= (view/ty (.f c) v) op/T-I128) (result! c (.high s) private))
     (result! c (.low s) private)))
 
-;;; A tree of these expressions neither traps nor touches floating status,
-;;; memory, or control. Single-use trees can be emitted at their consumer.
-(defn simple? [(f (ptr cir/Func)) (v i64)] (-> bool)
-  (let [o (view/op f v)]
-    (and (= (view/ty f v) op/T-I64) (in-place? o)
-         (or (!= o op/ICMP) (= (view/ty f (view/operand f v 0)) op/T-I64)))))
-
-;;; Operations that can be written in the middle of what uses them. Their rules have no locals
-;;; (tests/wasm-only.coil), which would be those of the rule around them.
-(defn in-place? [(o i64)] (-> bool)
-  (or (and (>= o op/ADD) (<= o op/ASHR))
-      (= o op/NEG) (= o op/NOT) (= o op/SEXT) (= o op/ZEXT)
-      (= o op/ADDI) (= o op/PTRADD) (= o op/COPY) (= o op/SELECT) (= o op/ICMP)))
-
-(defn uses! [(c (ptr Body)) (v i64) (block-id i64) (position i64)] (-> void)
-  (let [f (.f c)]
-    (for [i (range 0 (view/nops f v))]
-      (let [x (view/operand f v i) s (slot c x)]
-        (set! (.uses s) (+ (.uses s) 1))
-        (cond (or (= position 0) (!= (.home s) (+ block-id 1))) (set! (.last s) -1)
-              (and (>= (.last s) 0) (> position (.last s))) (set! (.last s) position))))))
-
-(defn outputs [(f (ptr cir/Func)) (v i64)] (-> i64)
-  (cond (= (view/op f v) op/TAILCALL) 0
-        (= (view/op f v) op/CALL) (view/aux f v)
-        (= (view/ty f v) op/T-VOID) 0 :else 1))
-
-(defn constant! [(s (ptr Slot)) (x i64)] (-> void)
-  (set! (.literal s) true)
-  (set! (.number s) x))
-
-(defn bits [(c (ptr Body)) (v i64) (i i64)] (-> u64)
-  (if (< i (view/nops (.f c) v))
-      (prim/cast u64 (.number (slot c (view/operand (.f c) v i))))
-      (: 0 u64)))
-
-;;; Operands of an ordinary instruction precede it in reverse postorder.
-;;; Only fold integer words. Floating-point status and NaN payloads, wide
-;;; values, and symbolic addresses all stay with the target.
-(defn fold! [(c (ptr Body)) (v i64)] (-> void)
-  (let [f (.f c) s (slot c v) o (view/op f v) n (view/nops f v)]
-    (when (and (= (view/ty f v) op/T-I64) (> n 0) (<= n 3))
-      (cond (= o op/ISCONST)
-              (constant! s (if (.literal (slot c (view/operand f v 0))) 1 0))
-            (and (= o op/SELECT) (.literal (slot c (view/operand f v 0))))
-              (let [chosen (slot c (view/operand f v (if (= (bits c v 0) 0) 2 1)))]
-                (when (.literal chosen) (constant! s (.number chosen))))
-            :else
-              (let [(mut ready) true]
-                (for [i (range 0 n)]
-                  (let [x (view/operand f v i)]
-                    (unless (and (.literal (slot c x)) (= (view/ty f x) op/T-I64)) (set! ready false))))
-                (when ready
-                  (match (op/scalar-value f v (bits c v 0) (bits c v 1) (bits c v 2))
-                    (Some [x] (constant! s (prim/cast i64 x)))
-                    (None [] (do)))))))))
-
-(defn mark! [(c (ptr Body)) (work (mut (ArrayList i64))) (v i64)] (-> void)
-  (let [s (slot c v)]
-    (when (.dead s)
-      (set! (.dead s) false)
-      (unless (.literal s) (push! (mut work) v)))))
-
-;;; Mark backwards from all effects and terminators, including every load
-;;; (which can trap). Follow incoming arguments only for live parameters,
-;;; so cycles of unused loop-carried values disappear together.
-(defn simplify! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
-  (let [f (.f c) (mut work) (ArrayList::new [i64] (.a c))]
-    (for [i (range 0 (flow/count-blocks g))]
-      (let [b (flow/block-at g i)]
-        (when (> b 0)
-          (for [k (range 0 (view/param-count f b))]
-            (set! (.dead (slot c (view/block-param f b k))) true)))
-        (for [k (range (view/block-first f b) (view/block-end f b))]
-          (let [v (view/inst f k)]
-            (if (= (op/role (view/op f v)) op/ROLE-VALUE)
-                (do (fold! c v) (set! (.dead (slot c v)) true))
-                (push! (mut work) v))))))
-    (while (> (len work) 0)
-      (let [v (get work (- (len work) 1))]
-        (pop! (mut work))
-        (if (= (view/op f v) op/BLOCK-PARAM)
-            (let [(mut e) (.pred-first (cir/blk f (.block (view/value f v))))
-                  index (cast u32 (view/imm f v))]
-              (while (!= e (cir/none))
-                (let [edge (cir/edge f e)]
-                  (when (flow/reachable? g (cast i64 (.from edge)))
-                    (mark! c (mut work) (cast i64 (cir/edge-arg f e index))))
-                  (set! e (.next edge)))))
-            (for [i (range 0 (view/nops f v))]
-              (mark! c (mut work) (view/operand f v i))))))))
-
-(defn scan! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
-  (let [f (.f c) p (.p c)]
-    (extend-zeroed! (mut (.slots c)) (view/value-count f))
-    (extend-zeroed! (mut (.ends c)) (+ 1 (len (.insts f))))
-    (for [v (range 0 (view/value-count f))]
-      (when (= (view/op f v) op/CONST) (constant! (slot c v) (view/imm f v))))
-    (when (>= (.level p) 2) (simplify! c g))
-    (for [i (range 0 (flow/count-blocks g))]
-      (let [b (flow/block-at g i)]
-        (for [k (range 0 (view/param-count f b))]
-          (let [v (view/block-param f b k)]
-            (unless (.dead (slot c v)) (plan/note! p (view/ty f v)))))
-        ; Keep an argument live through the branch, including alternate
-        ; destinations and loop backedges. A dead parameter needs no move.
-        (let [term (view/term f b)]
-          (for [j (range 0 (view/targets f term))]
-            (let [to (view/target f term j)]
-              (for [k (range 0 (view/target-arg-count f term j))]
-                (unless (.dead (slot c (view/block-param f to k)))
-                  (let [s (slot c (view/target-arg f term j k))]
-                    (set! (.uses s) (+ (.uses s) 1))
-                    (set! (.last s) -1)))))))
-        (for [k (range (view/block-first f b) (view/block-end f b))]
-          (let [v (view/inst f k) o (view/op f v) s (slot c v)]
-            (unless (or (.dead s) (.literal s))
-              (when (= o op/STACKSAVE) (set! (.stack-observed c) true))
-              (when (or (= o op/DYNALLOCA) (= o op/STACKRESTORE)) (set! (.dynamic c) true))
-              (for [j (range 0 (outputs f v))]
-                (set! (.home (slot c (+ v j))) (+ b 1))
-                (plan/note! p (view/ty f (+ v j))))
-              (uses! c v b (+ k 1)))))))))
-
-;;; Walk each block backwards. When a definition is sunk to the point of
-;;; use, extend the lifetimes of its inputs to that same point. Limit the
-;;; depth of trees to keep emitter recursion bounded on generated programs.
-(defn expressions! [(c (ptr Body)) (b i64)] (-> void)
-  (let [f (.f c) (mut k) (view/block-end f b)]
-    (while (> k (view/block-first f b))
-      (set! k (- k 1))
-      (let [v (view/inst f k) s (slot c v)]
-        (when (and (not (.literal s)) (= (.uses s) 1) (> (.last s) 0) (< (.depth s) 48) (simple? f v))
-          (set! (.expr s) true)
-          (for [i (range 0 (view/nops f v))]
-            (let [x (slot c (view/operand f v i))]
-              (when (and (>= (.last x) 0) (< (.last x) (.last s))) (set! (.last x) (.last s)))
-              (set! (.depth x) (+ (.depth s) 1)))))))))
-
-(defn extension [(flags i64)] (-> i64)
-  (if (and (not (mod/address? flags)) (mod/signed? flags)) isa/I64-EXTEND-I32-S isa/I64-EXTEND-I32-U))
-
-;;; Keep a narrow call result in its physical register class until a
-;;; full CIR word is needed. A host may leave high bits unspecified, so
-;;; calls still normalize the low word immediately on return.
-(defn local-type! [(c (ptr Body)) (v i64)] (-> i64)
-  (let [f (.f c) p (.p c) ty (view/ty f v)]
-    (if (and (> (.level p) 0) (= ty op/T-I64) (= (view/op f v) op/CALL) (= (view/aux f v) 1))
-        (let [flags (.result-flags (mod/call-abi (.m p) (.s c) v))
-              t (plan/abi-type p ty flags) s (slot c v)]
-          (when (= t isa/I32)
-            (set! (.from-i32 s) (extension flags))
-            (set! (.bit s) (!= (& flags mod/RESULT-BIT) 0)))
-          t)
-        (abi/value-type ty))))
-
-;;; Evaluate an effectful call even if its scalar result has no users.
-;;; Such a result needs neither a local nor an ABI conversion.
-(defn discarded? [(c (ptr Body)) (v i64)] (-> bool)
-  (and (>= (.level (.p c)) 1) (= (view/op (.f c) v) op/CALL)
-       (= (view/aux (.f c) v) 1) (= (.uses (slot c v)) 0)))
-
-(defn assign! [(c (ptr Body)) (v i64) (position i64)] (-> void)
-  (let [ty (view/ty (.f c) v) s (slot c v) last (if (= (.last s) 0) position (.last s))]
-    (unless (or (.expr s) (.literal s) (.dead s) (discarded? c v))
-      (set! (.low s) (take! c (local-type! c v)))
-      (when (= ty op/T-I128) (set! (.high s) (take! c isa/I64)))
-      (when (and (> (.level (.p c)) 0) (> last 0) (> position 0))
-        (set! (.next s) (get (.ends c) last))
-        (set! (mut (.ends c)) last (+ v 1))))))
-
-(defn expire! [(c (ptr Body)) (position i64)] (-> void)
-  (let [(mut link) (get (.ends c) position)]
-    (while (> link 0)
-      (let [v (- link 1) s (slot c v)]
-        (release! c (.low s))
-        (when (= (view/ty (.f c) v) op/T-I128) (release! c (.high s)))
-        (set! link (.next s))))))
+;;; targets/wasm/locals.pass says where each value is.
+(defn slots :inline (Always) [(c (ptr Body))] (-> (ptr Slot)) (data (slice (.slots c))))
+(defn discarded? [(c (ptr Body)) (v i64)] (-> bool) (locals/discarded? (.p c) (.f c) (slots c) v))
+(defn local-type! [(c (ptr Body)) (v i64)] (-> i64) (locals/local-type! (.p c) (.s c) (slots c) v))
 
 (defn parameters! [(c (ptr Body))] (-> void)
-  (let [f (.f c) sig (.signature (.s c)) (mut i) 0]
+  (let [f (.f c) sig (.signature (.s c)) pool (.pool c) (mut i) 0]
     (for [param (.params sig)]
-      (set! (.parameters c) (+ (.parameters c) (abi/parts (.ty param)))))
+      (set! (.first pool) (+ (.first pool) (abi/parts (.ty param)))))
     (for [k (range 0 (view/arg-count f))]
       (let [v (view/arg f k) s (slot c v) ty (view/ty f v) flags (.flags (get (.params sig) k))]
         ; Read a wasm32 address straight from the parameter. Extend to
@@ -390,7 +196,7 @@
         (when (= (plan/abi-type (.p c) ty flags) isa/I32)
           (cond (and (> (.level (.p c)) 0) (or (mod/address? flags) (= (mod/width flags) 4))
                      (= (& flags mod/RESULT-BIT) 0))
-                  (set! (.from-i32 s) (extension flags))
+                  (set! (.from-i32 s) (locals/extension flags))
                 (or (= (.level (.p c)) 0) (> (.uses s) 0))
                   (set! (.low s) (local! c isa/I64))))
         (when (= ty op/T-I128) (set! (.high s) (+ i 1)))
@@ -416,22 +222,8 @@
       (set! (.saved c) (local! c (.pointer p)))
       (when (> size 0) (set! (.base c) (local! c (.pointer p)))))))
 
-(defn allocate! [(c (ptr Body)) (g (ptr flow/Analysis))] (-> void)
-  (let [f (.f c)]
-    (stack! c)
-    (for [i (range 0 (flow/count-blocks g))]
-      (let [b (flow/block-at g i)]
-        (when (>= (.level (.p c)) 2) (expressions! c b))
-        ; parameters! bound the entry values to the function ABI.
-        (when (> b 0)
-          (for [j (range 0 (view/param-count f b))] (assign! c (view/block-param f b j) 0)))
-        (for [k (range (view/block-first f b) (view/block-end f b))]
-          (let [v (view/inst f k)]
-            (for [j (range 0 (outputs f v))] (assign! c (+ v j) (+ k 1)))
-            (expire! c (+ k 1))))))))
-
 (defn declarations! [(c (ptr Body)) (decl (ptr Buf))] (-> void)
-  (let [locals (.locals c) (mut groups) 0 (mut i) 0]
+  (let [locals (.types (.pool c)) (mut groups) 0 (mut i) 0]
     (for [j (range 0 (len locals))]
       (when (or (= j 0) (!= (get locals j) (get locals (- j 1)))) (set! groups (+ groups 1))))
     (w/u! decl groups)
@@ -468,7 +260,7 @@
 (defn finish! [(c (ptr Body))] (-> void)
   (let [p (.p c) b (.b c) decl (w/buffer (.a c)) code (.code p)]
     (defer (buf/buf-free! decl))
-    (when (> (+ (len (.locals c)) (.parameters c)) 50000)
+    (when (> (+ (len (.types (.pool c))) (.first (.pool c))) 50000)
       (fail! c "function exceeds the portable limit of 50,000 Wasm locals"))
     (w/end! b)
     (declarations! c decl)
