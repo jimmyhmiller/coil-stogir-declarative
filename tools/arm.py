@@ -12,9 +12,11 @@ A program for the Game Boy Advance (tools/gba.py) is played in mGBA, for which t
 import argparse
 import glob
 import os
+import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gba
@@ -39,24 +41,35 @@ def run(*command, **options):
     return done.stdout
 
 
+# The code is ARM's, or Thumb's where that has rules for what a function does.
+TARGETS = {"ARM": "armv4t-none-eabi", "Thumb": "thumbv4t-none-eabi"}
+
+
 def tried(work, name, *arguments):
-    """What NAME writes, as at -O0 and then as at -O1, where numbers that fit have one register."""
-    os.environ.pop("ARM_SHORT", None)
-    names = tried_as_is(work, name, *arguments)
-    os.environ["ARM_SHORT"] = "1"
-    if tried_as_is(work, name, *arguments) != names:
+    """What NAME writes, as at -O0 and as at -O1, where numbers that fit have one register, and each of ARM's
+    instructions and of Thumb's: run at the same time. How many functions Thumb has rules for, and the names of all."""
+    ways = [(code, short) for code in TARGETS for short in (False, True)]
+    with ThreadPoolExecutor(len(ways)) as pool:
+        said = list(pool.map(lambda way: tried_as(work, *way, name, *arguments), ways))
+    if any(names != said[0][0] for names, _ in said[:2]) or any(names != said[2][0] for names, _ in said[2:]):
         raise SystemExit(f"{name}: what is compiled at -O1 is not all that is at -O0")
-    del os.environ["ARM_SHORT"]
-    return names
+    thumb = [count for _, count in said[2:]]
+    if name != "arm-soft" and min(thumb) < 50:
+        raise SystemExit(f"{name}: only {thumb} functions are of Thumb's instructions")
+    return said[0][0], " and ".join(str(count) for count in thumb)
 
 
-def tried_as_is(work, name, *arguments):
+def tried_as(work, code, short, name, *arguments):
     """Assemble what NAME writes, run it, and say which of its cases are wrong; else the names of all."""
-    (work / f"{name}.s").write_bytes(run(work / name, *arguments))
+    env = {k: v for k, v in os.environ.items() if k not in ("ARM_SHORT", "ARM_THUMB")}
+    env.update({"ARM_SHORT": "1"} if short else {}, **({"ARM_THUMB": "1"} if code == "Thumb" else {}))
+    program, name = work / name, f"{name}-{code}-{'O1' if short else 'O0'}"
+    source = run(program, *arguments, env=env)
+    (work / f"{name}.s").write_bytes(source)
     # The stack pointer is written into the code's own section.
     run("clang", "-target", "armv4t-unknown-linux-gnueabi", "-mcpu=arm7tdmi", "-c", work / f"{name}.s", "-o", work / f"{name}.o")
     run("ld.lld", "-static", "-N", "-o", work / f"{name}.elf", work / f"{name}.o", work / "soft.o")
-    names = run(work / name, *arguments, "names").decode().splitlines()
+    names = run(program, *arguments, "names", env=env).decode().splitlines()
 
     def right(wrong, where):
         if wrong:
@@ -66,47 +79,48 @@ def tried_as_is(work, name, *arguments):
             raise SystemExit(f"{name}: {len(numbers)} of {len(names)} cases are wrong {where}")
     right(run("qemu-arm", "-cpu", "ti925t", work / f"{name}.elf", timeout=300), "as a program for Linux")
     # And where a word at no multiple of its size stops the program (tests/arm-strict.s).
-    run("clang", "-target", "armv5te-none-eabi", "-c", TESTS / "arm-strict.s", "-o", work / "strict.o")
+    run("clang", "-target", "armv5te-none-eabi", "-c", TESTS / "arm-strict.s", "-o", work / f"{name}.strict.o")
     run("ld.lld", "-static", "-N", "-Ttext=0x10000", "-e", "strict", "-o", work / f"{name}.board",
-        work / "strict.o", work / f"{name}.o", work / "soft.o")
+        work / f"{name}.strict.o", work / f"{name}.o", work / "soft.o")
     run("qemu-system-arm", "-M", "versatilepb,audiodev=none0", "-audiodev", "none,id=none0", "-m", "128", "-nodefaults", "-display", "none",
         "-monitor", "none", "-serial", f"file:{work / name}.said", "-semihosting", "-kernel", work / f"{name}.board", timeout=300)
     right((work / f"{name}.said").read_bytes(), "where words have to be at a multiple of their size")
-    return names
+    counted = re.search(rb"^@ (\d+) functions of Thumb", source, re.M)
+    return names, int(counted[1]) if counted else 0
 
 
-def linked(work):
+def linked(work, code):
     """Link an object file of our own with a caller, and run that."""
-    said = subprocess.run([work / "output", "armv4t-none-eabi", "native", "2", "object", work / "o2.o"], capture_output=True, text=True)
-    if said.returncode == 0 or "no optimizer for armv4t" not in said.stdout:
-        raise SystemExit(f"FAIL an object for ARM at -O2 is to be refused: {said.stdout}")
+    said = subprocess.run([work / "output", TARGETS[code], "native", "2", "object", work / "o2.o"], capture_output=True, text=True)
+    if said.returncode == 0 or f"no optimizer for {TARGETS[code].split('-')[0]}" not in said.stdout:
+        raise SystemExit(f"FAIL an object for {code} at -O2 is to be refused: {said.stdout}")
     run("clang", "-target", "armv4t-none-eabi", "-c", TESTS / "arm-object.s", "-o", work / "caller.o")
     for level in "01":
         made = work / f"made{level}.o"
-        run(work / "output", "armv4t-none-eabi", "native", level, "object", made)
+        run(work / "output", TARGETS[code], "native", level, "object", made)
         run("ld.lld", "-static", "-o", work / "linked", work / "caller.o", made)
         wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "linked"], timeout=60).returncode
         if wrong:
-            raise SystemExit(f"FAIL arm-object at -O{level}: {f'number {wrong}' if wrong > 0 else f'signal {-wrong}'}")
-    print("an object file for ARM links, and its functions, alias and pointers are right")
+            raise SystemExit(f"FAIL arm-object for {code} at -O{level}: {f'number {wrong}' if wrong > 0 else f'signal {-wrong}'}")
+    print(f"an object file for {code} links, and its functions, alias and pointers are right")
 
 
-def floating(work):
+def floating(work, code):
     """Object files that call the library, from CIR's text, and a program that has a `floor` and a routine
     of its own: tests/arm-floating.cir, called by tests/arm-floating.c."""
     cc = ("clang", "-target", "armv4t-none-eabi", "-ffreestanding", "-O1")
     run(*cc, "-c", TESTS / "arm-floating.c", "-o", work / "floating.o")
     for level in "01":
         made = work / f"floats{level}.o"
-        run(work / "cir", "--target", "armv4t-none-eabi", "--backend", "native", f"-O{level}", "-o", made, TESTS / "arm-floating.cir")
+        run(work / "cir", "--target", TARGETS[code], "--backend", "native", f"-O{level}", "-o", made, TESTS / "arm-floating.cir")
         run("ld.lld", "-static", "-o", work / "floats", work / "floating.o", made, work / "soft.o")
         wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "floats"], timeout=60).returncode
         if wrong:
-            raise SystemExit(f"FAIL arm-floating at -O{level}: {f'number {wrong}' if wrong > 0 else f'signal {-wrong}'}")
-    print("object files that do floating point link with the library, and with a program that has routines of its own")
+            raise SystemExit(f"FAIL arm-floating for {code} at -O{level}: {f'number {wrong}' if wrong > 0 else f'signal {-wrong}'}")
+    print(f"object files for {code} that do floating point link with the library, and with a program that has routines of its own")
 
 
-def convention(work):
+def convention(work, code):
     """Functions of our own and of clang's that call each other, with C's parameters of all sizes.
     Clang's are of ARM's instructions and of Thumb's, which a call to or from has to change to."""
     # What clang calls to multiply 64 bits in Thumb.
@@ -129,15 +143,15 @@ def convention(work):
     run(*cc, "-c", work / "start.s", "-o", work / "start.o")
     for level in "01":
         made = work / f"calls{level}.o"
-        (work / "calls.c").write_bytes(run(work / "arm-calls", level, made))
+        (work / "calls.c").write_bytes(run(work / "arm-calls", level, made, TARGETS[code]))
         for theirs in (("-O0", "-marm"), ("-O2", "-marm"), ("-O0", "-mthumb"), ("-O2", "-mthumb")):
             run(*cc, *theirs, "-fno-inline", "-c", work / "calls.c", "-o", work / "calls.o")
             run("ld.lld", "-static", "-o", work / "calls", work / "start.o", work / "calls.o", made)
             wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "calls"], timeout=60).returncode
             if wrong:
-                raise SystemExit(f"FAIL arm-calls (200: an address) at -O{level} with clang's {' '.join(theirs)}: "
+                raise SystemExit(f"FAIL arm-calls (200: an address) for {code} at -O{level} with clang's {' '.join(theirs)}: "
                                  + (f"function {wrong - 1}" if wrong > 0 else f"signal {-wrong}"))
-    print("160 functions for ARM and clang's call each other as C has it, clang's in ARM's instructions and in Thumb's")
+    print(f"160 functions for {code} and clang's call each other as C has it, clang's in ARM's instructions and in Thumb's")
 
 
 HELD = [()] * 150 + [("right", "up")] * 20 + [("left",)] * 60 + [("down",)] * 30 + [()] * 140
@@ -173,13 +187,13 @@ def of_console(rows):
     return [[(round(r * 31 / 255), round(g * 63 / 255) >> 1, round(b * 31 / 255)) for r, g, b in row] for row in rows]
 
 
-def played(coil, work):
+def played(coil, work, code):
     """A program for the Game Boy Advance, in an emulator with no window: each picture is as it should be."""
     core = os.environ.get("MGBA_CORE") or next(iter(sorted(glob.glob("/usr/lib/*/libretro/mgba_libretro.so"))), None)
     if core is None or not Path(core).is_file():
         raise SystemExit(f"FAIL no emulator at {core}: mgba_libretro.so is in the package libretro-mgba, and MGBA_CORE may say where")
     for level in (0, 1):
-        size = gba.cartridge(coil, work / "cir", gba.HERE / "ball.coil", work / "ball.gba", level)
+        size = gba.cartridge(coil, work / "cir", gba.HERE / "ball.coil", work / "ball.gba", level, TARGETS[code])
         player, seen, known = gba_play.Player(core, work / "ball.gba"), [], {}
         for held in HELD:
             rows = player.play(1, held)
@@ -191,8 +205,8 @@ def played(coil, work):
         # The first pictures are of a console that starts. Buttons are seen in the next picture or the one after.
         begun = next((i for i in range(1, len(seen)) if seen[i - 1] == (20, 30) != seen[i]), len(HELD))
         if begun > 10 or not any(seen[begun:] == list(balls(first))[1:len(seen) - begun + 1] for first in range(max(begun - 3, 0), begun + 1)):
-            raise SystemExit(f"FAIL ball.coil at -O{level}: the ball goes {seen}")
-    print(f"a program for the Game Boy Advance, of {size} bytes, draws {len(HELD)} pictures as it should, with buttons held")
+            raise SystemExit(f"FAIL ball.coil for {code} at -O{level}: the ball goes {seen}")
+    print(f"a program for the Game Boy Advance in {code}, of {size} bytes, draws {len(HELD)} pictures as it should, with buttons held")
 
 
 def build(coil, where, name):
@@ -215,17 +229,18 @@ def main():
                 (work / name).symlink_to((args.built / name).resolve(strict=True))
             else:
                 build(coil, work, name)
-        soft.library(coil, work / "cir", "armv4t-none-eabi", work / "soft.o")
-        linked(work)
-        floating(work)
-        convention(work)
-        played(coil, work)
-        names = tried(work, "arm-code")
-        print(f"{len(names)} cases of ARM code agree with the interpreter")
-        names = tried(work, "arm-soft")
+        for code, target in TARGETS.items():
+            soft.library(coil, work / "cir", target, work / "soft.o")
+            linked(work, code)
+            floating(work, code)
+            convention(work, code)
+            played(coil, work, code)
+        names, thumb = tried(work, "arm-code")
+        print(f"{len(names)} cases of ARM code agree with the interpreter, and with {thumb} functions in Thumb")
+        names, _ = tried(work, "arm-soft")
         print(f"{len(names)} cases of floating point in whole numbers on ARM agree with the interpreter")
-        names = tried(work, "arm-fuzz", args.count, args.first)
-        print(f"{len(names) - 1} runs of random programs on ARM agree with the interpreter: {names[-1]}")
+        names, runs = tried(work, "arm-fuzz", args.count, args.first)
+        print(f"{len(names) - 1} runs of random programs on ARM agree with the interpreter, and with {runs} functions in Thumb: {names[-1]}")
 
 
 if __name__ == "__main__":
