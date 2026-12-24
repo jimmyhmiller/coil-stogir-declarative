@@ -15,8 +15,7 @@
 (import "native-backend.wasm-body" :as body :use [Body])
 (import "native-backend.wasm-values" :as val)
 (import "native-backend.targets.wasm.calls.pass" :as calls)
-(import "native-backend.wasm-memory" :as mem)
-(import "native-backend.wasm-stack" :as stack)
+(import "native-backend.targets.wasm.numbers.pass" :as numbers)
 
 ;;; What a call needs in memory (calls.pass), and the locals that say where that is and where
 ;;; the stack was.
@@ -31,38 +30,36 @@
           :old (if (> size 0) (body/temporary! c (.pointer (.p c)) 26) -1))))
 
 (defn area-address! [(c (ptr Body)) (base i64) (offset i64)] (-> void)
-  (let [b (.b c)]
-    (w/get! b base)
-    (if (.wide (.p c)) (rules/plus! c offset) (rules/plus32! c offset))))
+  (w/get! (.b c) base)
+  (rules/further! c offset))
 
 (defn assign-var! [(c (ptr Body)) (base i64) (off i64) (size i64) (value i64) (copy i64)] (-> void)
-  (let [b (.b c) ty (view/ty (.f c) value)]
+  (let [b (.b c) ty (view/ty (.f c) value) align (w/log2 size)]
     (w/get! b base)
     (if (>= copy 0)
         (do (area-address! c base copy) (body/word! c))
         (val/low! c value))
-    (if (= ty op/T-I128)
-        (do (mem/access! c ty 8 false true off)
-            (w/get! b base) (val/high! c value)
-            (mem/access! c ty 8 false true (+ off 8)))
-        (mem/access! c ty size false true off))))
+    (cond (= ty op/T-V128) (isa/v128-store! b align off)
+          (= ty op/T-F32) (isa/f32-store! b align off)
+          (= ty op/T-F64) (isa/f64-store! b align off)
+          (= ty op/T-I128)
+            (do (rules/store-word! c 8 off)
+                (w/get! b base) (val/high! c value)
+                (rules/store-word! c 8 (+ off 8)))
+          :else (rules/store-word! c size off))))
 
 (defn copy-argument! [(c (ptr Body)) (base i64) (off i64) (value i64) (size i64)] (-> void)
-  (let [b (.b c)]
-    (cond (and (mem/short? c size) (<= (+ off size) 4294967295))
-            (mem/short! c base off -1 value size false)
-          (.bulk (.p c))
-            (do (area-address! c base off) (val/address! c value)
-                (mem/fixed-transfer! c size false))
-          :else
-            (do (area-address! c base off) (body/word! c)
-                (val/low! c value) (w/i64! b size)
-                (mem/transfer! c false)))))
+  (match (calls/copied (.p c) off size)
+    (0 (rules/argument-one! c base off value size))
+    (1 (rules/argument-parts! c base off value size (body/temporary! c (.pointer (.p c)) 14)))
+    (2 (rules/argument-many! c base off value size))
+    (_ (rules/argument-slowly! c base off value size (body/temp! c 15) (body/temp! c 14) (body/temp! c 13)
+                               (body/temp! c 17) (body/temp! c 16)))))
 
 (defn arguments! [(c (ptr Body)) (v i64) (first i64) (area Area) (variadic bool)] (-> void)
   (let [b (.b c) f (.f c) base (.base area) (mut offset) 0 (mut next) (.vars area)]
     (when (> (.size area) 0)
-      (stack/fixed! c (.old area) base (.size area) (.align area)))
+      (val/room! c (.old area) base (.size area) (.align area)))
     (for [k (range first (view/nops f v))]
       (let [x (view/operand f v k) flags (view/operand-flags f v k) (mut copy) -1]
         (when (calls/copy? f (body/slots c) v k)
@@ -82,11 +79,11 @@
 
 (defn invoke! [(c (ptr Body)) (v i64) (id i64) (tail bool) (abi mod/Call)] (-> void)
   (let [p (.p c) b (.b c)]
-    (when tail (set! (.uses-tail p) true))
+    (when tail (set! (.uses-tail-call p) true))
     (if (>= id 0)
         (do (isa/op! b (if tail isa/RETURN-CALL isa/CALL))
             (body/index! c w/FUNCTION-INDEX id (plan/function-index p id)))
-        (let [ty (plan/indirect-type! p (.f c) v abi)]
+        (let [ty (numbers/indirect-type! p (.f c) v abi)]
           (set! (.table p) true)
           (set! (.indirect p) true)
           (val/address! c (view/operand (.f c) v 0))
@@ -114,45 +111,39 @@
 
 (defn call! [(c (ptr Body)) (v i64) (block-id i64) (k i64)] (-> void)
   (let [p (.p c) f (.f c) b (.b c) id (view/imm f v)
-        abi (mod/call-abi (.m p) (.s c) v) own (.result-flags (.signature (.s c)))
+        abi (mod/call-abi (.m p) (.s c) v)
         first (if (< id 0) 1 0) area (layout! c v first block-id k)
-        tail (= (view/op f v) op/TAILCALL)
-        convert (and tail (calls/converts? p (.s c) id abi))
-        transfer (and tail (not convert) (calls/transfers? p (.s c) (.size area) abi))]
-    (when (and tail (not transfer) (not (.tail-hint abi)))
+        end (calls/ending p (.s c) v (.size area) abi)]
+    (when (.refused end)
       (body/fail! c "required tail transfer needs the tail-call feature and cannot leave a byval copy, vararg area or a frame that is returned to twice"))
     (arguments! c v first area (.variadic abi))
-    (when transfer (stack/leave! c))
-    (invoke! c v id transfer abi)
-    (unless transfer
-      (when (> (.size area) 0) (w/get! b (.old area)) (stack/global! c isa/GLOBAL-SET))
-      (if tail
-          (do (when convert (adapt-tail! c v (.result-flags abi) own))
-              (stack/leave! c)
-              (isa/return! b))
-          (if (body/discarded? c v)
+    (when (.transfers end) (val/leave! c))
+    (invoke! c v id (.transfers end) abi)
+    (unless (.transfers end)
+      (when (> (.size area) 0) (val/back! c (.old area)))
+      (cond (= (view/op f v) op/TAILCALL)
+              (do (when (.converts end) (adapt-tail! c v (.result-flags abi) (.result-flags (.signature (.s c)))))
+                  (val/leave! c)
+                  (isa/return! b))
+            (body/discarded? c v)
               (for [_ (range 0 (abi/parts (view/ty f v)))] (isa/drop! b))
-              (results! c v (.result-flags abi) false))))))
+            :else (results! c v (.result-flags abi) false)))))
 
 ;;; Materialize all changing arguments at their ABI types before any
 ;;; parameter local is overwritten. The entry code repeats the usual
 ;;; conversions, including signed extensions and boolean normalization.
 (defn update! [(c (ptr Body)) (v i64) (repeated bool)] (-> void)
-  (let [f (.f c) b (.b c) n (view/arg-count f) (mut top) (.first (.pool c))]
+  (let [f (.f c) n (view/arg-count f) (mut top) (.first (.pool c))]
     (for [i (range 0 n)]
       (let [x (view/operand f v i) flags (view/operand-flags f v i)]
-        ; A removed copy must still trap on an incomplete source range,
-        ; including when an external caller supplied the incoming address.
-        ; A previous step already checked an unchanged copy, and Wasm
-        ; memories cannot shrink during the rest of this batch.
-        (when (and (mod/byval? flags) (not (and repeated (= x (view/arg f i)))))
+        (when (calls/probes? f v i repeated)
           (val/address! c x)
-          (isa/i32-load8-u! b 0 (- (>> flags 12) 1)) (isa/drop! b))
-        (unless (= x (view/arg f i)) (val/to-abi! c x flags))))
+          (rules/probe! c (>> flags 12)))
+        (unless (calls/stays? f v i) (val/to-abi! c x flags))))
     (for [k (range 0 n)]
-      (let [i (- (- n 1) k) x (view/operand f v i) parts (abi/parts (view/ty f x))]
-        (unless (= x (view/arg f i))
-          (for [j (range 0 parts)] (w/put! b (- (- top 1) j))))
+      (let [i (- (- n 1) k) parts (abi/parts (view/ty f (view/operand f v i)))]
+        (unless (calls/stays? f v i)
+          (for [j (range 0 parts)] (w/put! (.b c) (- (- top 1) j))))
         (set! top (- top parts))))
     (do)))
 
@@ -164,5 +155,5 @@
   (let [f (.f c) flags (.result-flags (.signature (.s c)))]
     (for [i (range 0 (view/nops f v))]
       (val/to-abi! c (view/operand f v i) flags))
-    (stack/leave! c)
+    (val/leave! c)
     (unless last (isa/return! (.b c)))))

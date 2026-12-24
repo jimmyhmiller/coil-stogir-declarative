@@ -16,8 +16,9 @@
 (import "native-backend.wasm-binary" :as w)
 (import "native-backend.wasm-plan" :as plan)
 (import "native-backend.wasm-body" :as body :use [Body Layer])
+(import "native-backend.targets.wasm.wasm.lower" :as rules)
 (import "native-backend.wasm-values" :as val)
-(import "native-backend.targets.wasm.expand.pass" :as expand)
+(import "native-backend.targets.wasm.reuse.pass" :as reuse)
 (import "native-backend.targets.wasm.records.pass" :as records)
 
 ;;; A nested expansion may refer to its caller's locals. Give each
@@ -54,43 +55,25 @@
         (do (val/arg! c v 1) (body/result! c id true))
         (do (body/read! c id)
             (when (!= (& off 7) 0) (w/i64! b (* 8 (& off 7))) (isa/i64-shr-u! b))
-            (val/extend! c (* 8 (& flags 255)) (> flags 255))
+            (rules/extended! c (* 8 (& flags 255)) (if (> flags 255) 1 0))
             (body/save! c v)))))
 
 ;;; Delayed identity expressions extend their source's lifetime to the
 ;;; call site. Use the existing local for the duration of the expansion.
-(defn source [(c (ptr Body)) (x i64)] (-> i64)
-  (let [f (.f c) (mut v) x]
-    (while (and (.expr (body/slot c v))
-                (or (= (view/op f v) op/COPY) (and (= (view/op f v) op/ADDI) (= (view/imm f v) 0))))
-      (set! v (view/operand f v 0)))
-    v))
-
 (defn argument! [(c (ptr Body)) (to (ptr Slot)) (v i64) (i i64) (checked bool)] (-> void)
-  (let [f (.f c) b (.b c) x (source c (view/operand f v i)) ty (view/ty f x)
-        flags (view/operand-flags f v i) abi (plan/abi-type (.p c) ty flags)
-        direct (and (= abi isa/I32) (= (& flags mod/RESULT-BIT) 0)
-                    (or (mod/address? flags) (= (mod/width flags) 4)))
-        src (body/slot c x) o (view/op f x)
-        local (and (not (.literal src)) (not (.expr src)) (!= o op/ALLOCA) (!= o op/SYM))]
+  (let [f (.f c) x (reuse/source f (body/slots c) (view/operand f v i)) ty (view/ty f x)
+        flags (view/operand-flags f v i) abi (plan/abi-type (.p c) ty flags) direct (reuse/direct? abi flags)]
     (when direct
       (set! (.from-i32 to) (locals/extension flags)))
-    (if (and local (if direct (!= (.from-i32 src) 0)
-                             (and (!= abi isa/I32) (= (.from-i32 src) 0))))
-        (set! (.low to) (.low src))
+    (if (reuse/shares? f (body/slots c) x abi direct)
+        (set! (.low to) (.low (body/slot c x)))
         (do (set! (.low to) (local! c i (if direct isa/I32 (abi/value-type ty))))
             (val/to-abi! c x flags)
             (unless direct (val/from-abi! c ty flags))
             (body/result! c (.low to) true)))
-    ; A copy checks the entire source, even if the function only needs
-    ; its first field. A nonwrapping offset checks the last byte too.
-    (when (and (mod/byval? flags) (not checked)
-               (not (and (= (.nest c) 1) (!= (& (.checked-args c) (<< 1 i)) 0)))
-               (not (and (= o op/ALLOCA) (>= (view/imm f x) (>> flags 12))))
-               (not (and (> (.nest c) 1) (view/argument? f x)
-                         (mod/byval? (view/arg-flags f (view/imm f x))))))
+    (when (reuse/probes? f x flags (or checked (and (= (.nest c) 1) (!= (& (.checked-args c) (<< 1 i)) 0))) (> (.nest c) 1))
       (body/read! c (.low to))
-      (isa/i32-load8-u! b 0 (- (>> flags 12) 1)) (isa/drop! b))))
+      (rules/probe! c (>> flags 12)))))
 
 (defn swap! [(c (ptr Body)) (s (ptr Symbol))] (-> void)
   (let [slots (.slots c) frame (layer c)]
@@ -103,63 +86,12 @@
   (swap! c caller)
   (set! (.nest c) (- (.nest c) 1)))
 
-;;; After a store by the parent, the callee can reuse the stored scalar
-;;; until the next possible memory effect. Restrict both source locals
-;;; to arguments, which stay live throughout the expansion.
-(defstruct Stored [(address i64) (ext i64) (value i64) (ty i64) (offset i64)])
-
-(defn stored [(c (ptr Body)) (prev i64)] (-> Stored)
-  (block :check
-    (let [f (.f c)]
-      (when (and (>= prev 0) (= (view/op f prev) op/STORE) (not (cir/volatile? f (cast u32 prev))))
-        (let [a (view/operand f prev 0) x (view/operand f prev 1)
-              base (body/slot c a) src (body/slot c x) ty (view/ty f x)]
-          (when (and (view/argument? f a) (view/argument? f x) (expand/scalar? ty)
-                     (= (view/imm2 f prev) (if (= ty op/T-F32) 4 8)) (= (.from-i32 src) 0)
-                     (not (.words src)) (not (.words base)))
-            (return-from :check
-              (Stored :address (.low base) :ext (.from-i32 base) :value (.low src)
-                      :ty ty :offset (view/imm f prev))))))
-      (Stored :address -1 :ext 0 :value -1 :ty op/T-VOID :offset 0))))
-
-;;; A call may supply the same address for two different parameters.
-;;; Argument locals and previous results are stable for an entire
-;;; expansion. Reuse a matching ordinary load within the same block.
-(defn earlier-local [(c (ptr Body)) (b i64) (k i64) (v i64) (before Stored)] (-> i64)
-  (block :check
-    (let [f (.f c) x (view/operand f v 0) base (body/slot c x)]
-      (when (or (.shared (.p c)) (.words base) (not (view/argument? f x))
-                (cir/volatile? f (cast u32 v)))
-        (return-from :check -1))
-      (for [i (range 0 (- k (view/block-first f b)))]
-        (let [y (view/inst f (- (- k 1) i)) o (view/op f y)]
-          (when (or (= o op/STORE) (= o op/CALL)) (return-from :check -1))
-          (when (= o op/LOAD)
-            (when (cir/volatile? f (cast u32 y)) (return-from :check -1))
-            (let [src (view/operand f y 0) other (body/slot c src)]
-              (when (and (view/argument? f src) (not (.words other))
-                         ; An ordinary offset wraps. A byval memarg also
-                         ; proves its entire source range is in bounds.
-                         (or (= (view/imm f v) 0)
-                             (= (mod/byval? (view/arg-flags f (view/imm f src)))
-                                (mod/byval? (view/arg-flags f (view/imm f x)))))
-                         (= (.low base) (.low other)) (= (.from-i32 base) (.from-i32 other))
-                         (= (view/ty f v) (view/ty f y)) (= (view/imm f v) (view/imm f y))
-                         (= (view/imm2 f v) (view/imm2 f y)))
-                (return-from :check (.low (body/slot c y))))))))
-      (if (and (= b 0) (= (view/ty f v) (.ty before)) (= (view/imm f v) (.offset before))
-               (= (view/imm2 f v) (if (= (.ty before) op/T-F32) 4 8))
-               ; A wrapping store cannot prove a nonwrapping byval range.
-               (or (= (.offset before) 0) (not (mod/byval? (view/arg-flags f (view/imm f x)))))
-               (= (.address before) (.low base)) (= (.ext before) (.from-i32 base)))
-          (.value before) -1))))
-
 (defn enter! [(c (ptr Body)) (v i64) (s (ptr Symbol)) (entry (ptr plan/Entry)) (prev i64)] (-> void)
   (when (= (.nest c) (len (.layers c)))
     (push! (mut (.layers c)) (Layer :slots (ArrayList::new [Slot] (.a c))
                                     :locals (ArrayList::new [i64] (.a c)) :base 0 :count 0)))
   (set! (.nest c) (+ (.nest c) 1))
-  (let [f (.body s) frame (layer c) blocks (.blocks entry) before (stored c prev)]
+  (let [f (.body s) frame (layer c) blocks (.blocks entry) before (reuse/stored (.f c) (body/slots c) prev)]
     (clear! (mut (.slots frame)))
     (extend-zeroed! (mut (.slots frame)) (view/value-count f))
     (for [i (range 0 (view/arg-count f))]
@@ -189,7 +121,7 @@
         (locals/expressions! f (body/slots c) b)
         (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
           (let [x (view/inst f k) slot (body/slot c x)
-                old (if (= (view/op f x) op/LOAD) (earlier-local c b k x before) -1)]
+                old (reuse/held (.p c) f (body/slots c) b k x before)]
             (cond (>= old 0)
                     (do (set! (.low slot) old) (set! (.dead slot) true)
                         (when (= (.nest c) 1) (set! (.forwarded c) (| (.forwarded c) (<< 1 x)))))

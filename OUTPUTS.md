@@ -336,7 +336,8 @@ launcher. [tests/wasm-only.coil](tests/wasm-only.coil) is a runnable client.
 Its instructions are declared in [targets/wasm/wasm.isa](targets/wasm/wasm.isa): the number of
 each, its operands, and what it takes from the stack and leaves there. Which of them compute an
 operation is in [targets/wasm/wasm.lower](targets/wasm/wasm.lower): integers, 128 bits, floating
-point, vectors, loads, stores and atomics. Its [reader](lang/stack_rules.coil) follows what is on the stack through every
+point, vectors, loads, stores, atomics, copies and fills, the stack's pointer, and the loops that
+read or write many places at once. Its [reader](lang/stack_rules.coil) follows what is on the stack through every
 rule, so one that takes what is not there, or leaves something else than the result, does not build.
 What C's arguments and results are on the stack, and where those are
 that a function does not name, is in [targets/wasm/wasm.abi](targets/wasm/wasm.abi). Where blocks
@@ -347,10 +348,13 @@ Beside it, each in a file of its own, is what the writer decides before it write
 [which functions are written where they are called](targets/wasm/expand.pass) and which are [only a
 test for some constants](targets/wasm/membership.pass), [which records are kept in locals](targets/wasm/records.pass),
 [which loops are done several rounds at a time](targets/wasm/loops.pass), what [calls](targets/wasm/calls.pass)
-need in memory, what a [tail call](targets/wasm/tail.pass) may keep of its caller, and [which functions
-a final module needs](targets/wasm/reach.pass).
+need in memory, what a [tail call](targets/wasm/tail.pass) may keep of its caller, [which local or load
+can be used again](targets/wasm/reuse.pass), how [branches and switches](targets/wasm/jumps.pass) go, [which
+functions a final module needs](targets/wasm/reach.pass), and [the numbers](targets/wasm/numbers.pass) of its
+types, functions and data. The writer in `adapter/wasm*.coil` walks the function and has the state of that:
+the locals, what is open around it, and what a linker is to fill in.
 [targets/wasm/module.layout](targets/wasm/module.layout) is the file, for a module that runs and for an
-object. Copies and fills are the writer's own. What takes long is written as text, in
+object. What takes long is written as text, in
 [targets/wasm/math.wat](targets/wasm/math.wat).
 
 `.output = "wasm"` writes an instantiable binary in one pass through the
@@ -375,7 +379,7 @@ before constructing the signature.
 | `.strip` | False. Omit the `name` section and remove functions without a remaining reference in the module. |
 
 At O2 and O3, standalone modules omit private functions unreachable
-from exports and static data. The [reachability pass](adapter/wasm-reach.coil)
+from exports and static data. The [reachability pass](targets/wasm/reach.pass)
 follows aliases, direct calls and symbolic addresses. It keeps all
 declared imports, including unused imports, and all data definitions.
 By default, reachable source functions retain their names and bodies,
@@ -494,7 +498,7 @@ expansion, checks the full source range via a nonwrapping
 Wasm memory offset. Other copies retain a separate range check. Ordinary
 pointer arithmetic still wraps at the address width.
 
-O2 and O3 can keep a [private record](adapter/wasm-records.coil) of
+O2 and O3 can keep a [private record](targets/wasm/records.pass) of
 up to eight words in locals. Each read must see a fully initialized
 field within one word. For a function with a frame, every use of
 that slot must occur in one basic block. The check follows ordinary
