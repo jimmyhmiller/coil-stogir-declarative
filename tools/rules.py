@@ -92,8 +92,7 @@ def build(client: Path) -> None:
 
 # ---- programs
 
-TARGETS = {"x64": ["-target", "x86_64-unknown-linux-gnu"], "a64": ["-target", "arm64-apple-macosx"],
-           "riscv64": ["-target", "riscv64-unknown-linux-gnu"]}
+TARGETS = {"x64": ["-target", "x86_64-unknown-linux-gnu"], "a64": ["-target", "arm64-apple-darwin"]}
 
 
 def programs(catalogue: Path) -> list[tuple[Path, list[str]]]:
@@ -159,6 +158,9 @@ def needed(paths: list[Path], machine: str, level: str, catalogue: Path, each: i
                 whole[program[0]] = made
                 for k in keys:
                     where[k].append(program)
+    if len(whole) < 100:
+        sys.exit(f"rules: only {len(whole)} of {len(all_programs)} programs compiled for {machine} at {level}, which says nothing of the rules; "
+                 f"the last failed with: {make.one(all_programs[-1])[1]!r}"[:900])
     print(f"{len(whole)} of {len(all_programs)} programs compiled for {machine} at {level}; {len(where)} of {len(rules)} rules matched in some")
 
     def without(job: tuple) -> tuple:
@@ -229,54 +231,105 @@ def renamed(words: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def turned(words: tuple[str, ...]) -> tuple[str, ...] | None:
-    """`rule OP(x, NODE(…)) …` the other way round, which its reader tries by itself."""
-    if words[0] != "rule" or len(words) < 3 or words[2] != "(":
-        return None
-    deep, comma, end = 0, None, None
-    for n in range(2, len(words)):
-        deep += (words[n] == "(") - (words[n] == ")")
-        if words[n] == "," and deep == 1:
-            if comma:
-                return None
-            comma = n
-        if deep == 0:
-            end = n
-            break
-    if not comma or not end:
-        return None
-    first, second = words[3:comma], words[comma + 1:end]
-    if len(first) != 1 or len(second) < 2:
-        return None
-    return (*words[:3], *second, ",", *first, *words[end:])
+def operands(words: list[str], both: set[str]) -> list[tuple[int, int, int]]:
+    """Where the two operands of each commutative node begin and end: `(first, comma, end)`. Not of one with a constant on
+    the right, which is where the graph keeps those."""
+    out = []
+    for n, w in enumerate(words[:-1]):
+        if w in both and words[n + 1] == "(":
+            deep, commas = 0, []
+            for m in range(n + 1, len(words)):
+                deep += (words[m] == "(") - (words[m] == ")")
+                if words[m] == "," and deep == 1:
+                    commas.append(m)
+                if deep == 0:
+                    if len(commas) == 1 and [x for x in words[commas[0] + 1:m] if x != "once"][:1] not in (["CONST"], ["number"]):
+                        out.append((n + 2, commas[0], m))
+                    break
+    return out
 
 
-def twice(paths: list[Path], show: int) -> int:
-    """Rules that are another the other way round, which has no use; and families that could be one rule with a list."""
-    both, found = commutative(), 0
+def in_one_order(words: tuple[str, ...], both: set[str]) -> tuple[str, ...]:
+    """A rule in the one of its ways that is first by its words, for the reader tries them all: any commutative node's
+    operands changed about, the names it gives called by their order, and what `when` asks in one order."""
+    words = list(words)
+    if ":" in words and "=>" in words and words.index(":") < words.index("=>"):
+        words = [words[0], *words[words.index(":") + 1:]]   # a rewrite rule, without its name
+    ways, seen = [words], {tuple(words)}
+    for way in ways:
+        for first, comma, end in operands(way, both):
+            other = [*way[:first], *way[comma + 1:end], ",", *way[first:comma], *way[end:]]
+            if tuple(other) not in seen and len(seen) < 4096:
+                seen.add(tuple(other))
+                ways.append(other)
+    def told(way: list[str]) -> tuple[str, ...]:
+        way = list(renamed(tuple(way)))
+        if "when" in way and "=>" in way and way.index("when") < way.index("=>"):
+            a, b = way.index("when"), way.index("=>")
+            asked, deep = [[]], 0
+            for w in way[a + 1:b]:
+                deep += (w == "(") - (w == ")")
+                if w == "and" and deep == 0:
+                    asked.append([])
+                else:
+                    asked[-1].append(w)
+            way = [*way[:a + 1], *(w for one in sorted(asked) for w in (*one, "and")), *way[b:]]
+        return tuple(way)
+    return min(map(told, ways))
+
+
+def repeated(path: Path) -> list[tuple[Rule, Rule]]:
+    """Each rule or case that an earlier one is already, some way round, and that one."""
+    both, first, out = commutative(), {}, []
+    for r in read(path):
+        if r.kind in ("rule", "part"):
+            mine = [in_one_order(w, both) for w in written_out(r)]
+            if all(m in first for m in mine):
+                out.append((r, first[mine[0]]))
+            for m in mine:
+                first.setdefault(m, r)
+    return out
+
+
+def drop(path: Path, rules: list[Rule]) -> None:
+    """Take rules out of their file: with what they go on to, and a comment that was of them alone."""
+    lines, gone = path.read_text().split("\n"), set()
+    for r in rules:
+        n = r.line - 1
+        gone.add(n)
+        while n + 1 < len(lines) and lines[n + 1][:1] in (" ", "\t") and lines[n + 1].strip():
+            n += 1
+            gone.add(n)
+    for n in sorted(gone):
+        if n - 1 not in gone and lines[n - 1].startswith("#"):
+            after = next((m for m in range(n, len(lines)) if m not in gone), None)
+            if after is None or not lines[after].strip() or lines[after].startswith("#"):
+                m = n - 1
+                while m >= 0 and lines[m].startswith("#"):
+                    gone.add(m)
+                    m -= 1
+    path.write_text("\n".join(line for n, line in enumerate(lines) if n not in gone))
+
+
+def twice(paths: list[Path], show: int, write: bool) -> int:
+    """Rules that are another over again, some way round, which have no use; and families that could be one rule with a list."""
+    found = 0
     for path in paths:
+        again = repeated(path)
+        found += len(again)
         rules = [r for r in read(path) if r.kind in ("rule", "part", "template")]
+        whole = {r.line for r, _ in again}
         flat = [(r, w) for r in rules for w in written_out(r)]
-        by = defaultdict(list)
-        for r, w in flat:
-            by[renamed(w)].append(r)
-        twins = Counter()
-        for r, w in flat:
-            other = turned(w)
-            if other and w[1] in both and any(o is not r for o in by.get(renamed(other), [])):
-                twins[r] += 1
-        whole = [r for r, n in twins.items() if n == len(written_out(r))]
-        same = [some for some in by.values() if len(some) > 1 and some[0].kind == "rule"]
-        found += len(whole) + len(same)
-        print(f"\n{path.relative_to(ROOT)}: {len(rules)} rules, parts and templates, {len(flat)} with their lists written out")
-        for some in same:
-            print(f"  the same rule: lines {', '.join(str(r.line) for r in some)}")
-        for r in whole:
-            print(f"  another the other way round, which is tried anyway: {r.line}: {r.text[:130]}")
+        print(f"\n{path.relative_to(ROOT)}: {len(rules)} rules, parts and templates; {len(again)} are another over again" + (", now gone" if write and again else ""))
+        for r, before in again[:show]:
+            print(f"  {r.line} is {before.line}: {r.text[:150]}")
+        if write:
+            drop(path, [r for r, _ in again])
+            continue
         # What two rules differ in, where that is names of operations, instructions and numbers only.
         families = defaultdict(list)
         for r, w in flat:
-            if r in whole:
+            if r.line in whole:
                 continue
             w = renamed(w)
             to = w.index("=>") if "=>" in w else w.index("=") if "=" in w else 0
@@ -678,6 +731,7 @@ def main() -> int:
     parser.add_argument("--cc", type=Path, help="the compiler to ask")
     parser.add_argument("--types", default="i32,u32,i64,u64,u8,i16")
     parser.add_argument("--show", type=int, default=25, help="how many kinds of difference to show")
+    parser.add_argument("--write", action="store_true", help="twice: take the rules that are another over again out of the files")
     parser.add_argument("--match", default="", help="only those with this in an expression's name")
     a = parser.parse_args()
     if a.what == "build":
@@ -685,7 +739,7 @@ def main() -> int:
             parser.error("build needs --client")
         build(a.client)
     elif a.what == "twice":
-        return bool(twice([f.resolve() for f in a.files], a.show))
+        return bool(twice([f.resolve() for f in a.files], a.show, a.write))
     elif a.what == "shared":
         shared([f.resolve() for f in a.files], a.show)
     elif a.what == "missing":
