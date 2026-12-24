@@ -30,6 +30,14 @@ extern word round_trip(word);
 extern struct Big make_big(word);
 extern word consume_big(struct Big);
 extern word record_lent(word);
+extern word lends_on(word, const word *);
+extern word lends_onward(word, const word *);
+extern word lends_often(word, word);
+#if defined(__x86_64__) || defined(__aarch64__)
+#define DEEP 1000000
+#else
+#define DEEP 100
+#endif
 extern struct Pair make_c_pair(word, word);
 extern word unpack(word);
 extern word mixed_args(const word *, word);
@@ -116,6 +124,11 @@ int check_abi(void) {
         word sum = n;
         for (int i = 0; i < 8; i++) sum = sum * 3 + n * (i + 5);
         if (record_lent(n) != sum) return 15;
+        word given = n * 7 + 1, last = given;
+        for (word i = n & 15; i > 0; i--) last = last * 3 + i;
+        if (lends_on(n & 15, &given) != last || given != n * 7 + 1) return 40;
+        if (lends_onward(n & 15, &given) != last || given != n * 7 + 1) return 41;
+        if (lends_often(DEEP, n) != n + (word)DEEP * (DEEP + 1) / 2) return 42;
     }
     for (word x = -2048; x <= 2048; x++) {
         if (extended(x, x * 7) != (word)(int8_t)x - (uint16_t)(x * 7)) return 1;
