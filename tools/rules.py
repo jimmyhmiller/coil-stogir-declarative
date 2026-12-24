@@ -194,6 +194,108 @@ def needed(paths: list[Path], machine: str, level: str, catalogue: Path, each: i
     shutil.rmtree(make.at)
 
 
+# ---- what is said twice
+
+def commutative() -> set[str]:
+    return set(re.findall(r"^node ([A-Z0-9-]+)\(.*\bcommutative\b", (ROOT / "backend/nodes.ir").read_text(), re.M))
+
+
+def written_out(rule: Rule) -> list[tuple[str, ...]]:
+    """The rule as each of those its lists stand for."""
+    words = rule.words
+    at = words.index("[") if "[" in words[:3] and rule.kind in ("rule", "part", "template") else 0
+    if not at:
+        return [tuple(words)]
+    end = words.index("]")
+    ways: list[dict[str, str]] = [{}]
+    for one in " ".join(words[at + 1:end]).split(" ; "):
+        names, rows = one.split(" in ", 1)
+        ways = [{**w, **dict(zip(names.split(), row.split()))} for w in ways for row in rows.split(" , ")]
+    put = lambda word, by: "-".join(by.get(piece, piece) for piece in word.split("-"))
+    return [tuple([*words[:at], *(put(w, by) for w in words[end + 1:])]) for by in ways]
+
+
+def renamed(words: tuple[str, ...]) -> tuple[str, ...]:
+    """With the names a rule gives called by their order, so that two that differ only in them are one."""
+    names: dict[str, str] = {}
+    out, head = [], True
+    for n, w in enumerate(words):
+        if head and re.fullmatch(r"[a-z][\w-]*", w) and w not in ("rule", "part", "template", "once", "as", "when", "in", "is") and not (n + 1 < len(words) and re.fullmatch(r"[a-z][\w-]*", words[n + 1]) and words[n + 1] not in ("as", "when")):
+            names.setdefault(w, f"v{len(names)}")
+        if w in ("when", "=>"):
+            head = False
+        out.append(names.get(w, w))
+    return tuple(out)
+
+
+def turned(words: tuple[str, ...]) -> tuple[str, ...] | None:
+    """`rule OP(x, NODE(…)) …` the other way round, which its reader tries by itself."""
+    if words[0] != "rule" or len(words) < 3 or words[2] != "(":
+        return None
+    deep, comma, end = 0, None, None
+    for n in range(2, len(words)):
+        deep += (words[n] == "(") - (words[n] == ")")
+        if words[n] == "," and deep == 1:
+            if comma:
+                return None
+            comma = n
+        if deep == 0:
+            end = n
+            break
+    if not comma or not end:
+        return None
+    first, second = words[3:comma], words[comma + 1:end]
+    if len(first) != 1 or len(second) < 2:
+        return None
+    return (*words[:3], *second, ",", *first, *words[end:])
+
+
+def twice(paths: list[Path], show: int) -> int:
+    """Rules that are another the other way round, which has no use; and families that could be one rule with a list."""
+    both, found = commutative(), 0
+    for path in paths:
+        rules = [r for r in read(path) if r.kind in ("rule", "part", "template")]
+        flat = [(r, w) for r in rules for w in written_out(r)]
+        by = defaultdict(list)
+        for r, w in flat:
+            by[renamed(w)].append(r)
+        twins = Counter()
+        for r, w in flat:
+            other = turned(w)
+            if other and w[1] in both and any(o is not r for o in by.get(renamed(other), [])):
+                twins[r] += 1
+        whole = [r for r, n in twins.items() if n == len(written_out(r))]
+        same = [some for some in by.values() if len(some) > 1 and some[0].kind == "rule"]
+        found += len(whole) + len(same)
+        print(f"\n{path.relative_to(ROOT)}: {len(rules)} rules, parts and templates, {len(flat)} with their lists written out")
+        for some in same:
+            print(f"  the same rule: lines {', '.join(str(r.line) for r in some)}")
+        for r in whole:
+            print(f"  another the other way round, which is tried anyway: {r.line}: {r.text[:130]}")
+        # What two rules differ in, where that is names of operations, instructions and numbers only.
+        families = defaultdict(list)
+        for r, w in flat:
+            if r in whole:
+                continue
+            w = renamed(w)
+            to = w.index("=>") if "=>" in w else w.index("=") if "=" in w else 0
+            form = tuple("·" if re.fullmatch(r"[A-Z][A-Z0-9-]*|\d+|0x[0-9A-Fa-f]+", x) or (n > to and re.fullmatch(r"[a-z][\w-]*", x) and not re.fullmatch(r"v\d+|out|sf|and|or", x))
+                         else x for n, x in enumerate(w))
+            families[form].append((r, w))
+        big = []
+        for some in families.values():
+            lines = list(dict.fromkeys(r for r, _ in some))
+            if len(lines) > 1 and lines[0].kind != "template":
+                differ = [n for n in range(len(some[0][1])) if len({w[n] for _, w in some}) > 1]
+                kinds = len({tuple(w[n] for _, w in some) for n in differ})
+                big.append(((len(lines) - 1) * len(some[0][1]) - kinds * len(some), kinds, lines))
+        big = sorted((b for b in big if b[0] > 0), key=lambda b: -b[0])
+        print(f"  {len(big)} families of rules could each be one with a list; they are {sum(len(b[2]) for b in big)} rules")
+        for saved, kinds, lines in big[:show]:
+            print(f"    {len(lines)} rules that differ in {kinds}: {', '.join(str(r.line) for r in lines[:12])}: {lines[0].text[:130]}")
+    return found
+
+
 # ---- what is missing: every small expression, against clang
 
 BINARY = {"add": "+", "sub": "-", "mul": "*", "and": "&", "or": "|", "xor": "^", "shl": "<<", "shr": ">>",
@@ -299,7 +401,7 @@ def missing(cc: Path, machine: str, level: str, flags: list[str], show: int, typ
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["build", "needed", "missing"])
+    parser.add_argument("what", choices=["build", "needed", "missing", "twice"])
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--client", type=Path, help="stogir-c's sources")
     parser.add_argument("--catalogue", type=Path, help="where the programs are", default=ROOT / "out")
@@ -316,6 +418,8 @@ def main() -> int:
         if not a.client:
             parser.error("build needs --client")
         build(a.client)
+    elif a.what == "twice":
+        return bool(twice([f.resolve() for f in a.files], a.show))
     elif a.what == "missing":
         if not a.cc:
             parser.error("missing needs --cc")
