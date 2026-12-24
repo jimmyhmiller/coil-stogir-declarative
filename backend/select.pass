@@ -3,6 +3,7 @@
 pass in unit
 use cfg as cfg
 use facts as facts
+use forward as forward
 use mach as mach
 use schedule as schedule
 use frames as frames
@@ -41,7 +42,7 @@ fn address-offset(a: Node) -> Int =
 
 # Whether `n` is a plain load or store of a whole 64-bit integer.
 fn whole-word?(n: Node) -> Bool =
-  n.payload == 0 and ((n is LOAD and n.bits == 64 and not n.float) or (n is STORE and n.in(2).bits == 64 and not n.in(2).float))
+  n.payload == 0 and among-arguments(n) == none and ((n is LOAD and n.bits == 64 and not n.float) or (n is STORE and n.in(2).bits == 64 and not n.in(2).float))
 
 # Whether store `s` writes any of the `bytes` bytes at `at` from what its address
 # is an offset from.
@@ -103,7 +104,7 @@ fn half-stored?(c: Node, base: Node, at: Int, bytes: Int) -> Bool {
 # across those reads, never past a store or ordering constraint. The
 # second address needs only the already available first base.
 fn scaled-pair(c: Node, following: Node) {
-  if c.pair-second or c.payload != 0 or not (c is LOAD or c is STORE) { return }
+  if c.pair-second or c.payload != 0 or not (c is LOAD or c is STORE) or among-arguments(c) != none { return }
   let value = if c is LOAD then c else c.in(2)
   if value.bits != 128 and value.bits != 32 and not (value.bits == 64 and value.float) { return }
   # An extending scalar load costs only one instruction.
@@ -207,7 +208,15 @@ fn show(a: Node) {
   mach.need(a)
 }
 
+# The record that store `n` writes a part of among the arguments of the call it is given to; else none.
+fn among-arguments(n: Node) -> Node =
+  if n is STORE and address-base(n.in(1)) is SLOT and address-base(n.in(1)).passed-at != 0 then address-base(n.in(1)) else none
+
 fn choose(n: Node) {
+  if among-arguments(n) != none {
+    mach.need(n.in(2))
+    return
+  }
   # A pair is emitted as one: neither has a rule of its own, and what they
   # need in registers is their base and, for stores, what they store.
   if n.pair-second { return }
@@ -227,7 +236,8 @@ fn choose(n: Node) {
   n.tile = rule
   lower.mark(n, rule)
   if n is CALL and n.payload != 0 {
-    for i in 2..n.arity { if shown?(n, i) { show(n.in(i)) } else { mach.need(n.in(i)) } }
+    # A record written among the arguments is at no address of the frame's.
+    for i in 2..n.arity { if shown?(n, i) { show(n.in(i)) } else if n.in(i).passed-at == 0 { mach.need(n.in(i)) } }
     mach.need(n.in(1))
     return
   }
@@ -252,7 +262,7 @@ fn widened(d: Int, n: Node) {
 # A boolean is kept as exactly 0 or 1, whatever the other side left above it.
 fn arrive(n: Node, r: Int) {
   if n.float and not frames.floating?(0 - r - 1) { lower.float-from-integer(int(n), r, n.bits / 8) }
-  else if n.float { lower.move-float(int(n), r) }
+  else if n.float { float-copy(int(n), r) }
   else if n.bits == 1 { lower.zero-extend(int(n), r, 1) }
   else { lower.move(int(n), r) }
 }
@@ -299,7 +309,17 @@ setting no-lzcnt: Bool                 # x86-64 may not have LZCNT here
 setting no-tzcnt: Bool                 # x86-64 may not have TZCNT here
 setting no-popcnt: Bool                # nor POPCNT
 setting no-rounding: Bool              # nor the roundings of SSE4.1
+# Where counts are left to counts.pass: the translator of LLVM leaves them only where SSE4.1 is
+# there too, and any other is made by the rule for POPCNT, so nothing else need look.
+fn counts-by-hand?() -> Bool = no-popcnt and sse41
+setting sse41: Bool                    # x86-64 has SSE4.1 here
+setting avx: Bool                      # and AVX: instructions that write another register than those they read
+setting bmi2: Bool                     # and BMI2: shifts by any register, and the low bits of a number
 setting no-updates: Bool               # AArch64 may have no instruction here that updates memory: only exclusive loads and stores
+
+# Whether the last argument placed is bytes copied onto the stack, and how many.
+fn copied?() -> Bool = placed-copy
+fn copied-bytes() -> Int = placed-bytes
 
 fn place(type: Int, how: Word) -> Int {
   let with = int(how & word(255))
@@ -380,29 +400,63 @@ fn place(type: Int, how: Word) -> Int {
   0 - at - 1
 }
 
+# Whether an instruction reads and writes `bytes` bytes `at` bytes from a register. What it does not
+# reach is given an address in a register of its own: the allocator can put a load from the frame,
+# or a store there, between any two instructions, which takes the scratch registers if it is far.
+fn reaches?(at: Int, bytes: Int) -> Bool =
+  if isa.REACH-SCALED == 1 then (if at % bytes == 0 then at / bytes < isa.REACH else at < 256) else at < isa.REACH
+
+# Register `r`'s `bytes` bytes to `at` bytes above the stack pointer.
+fn put-out(r: Int, at: Int, bytes: Int, float: Bool) {
+  if reaches?(at, bytes) {
+    if float { lower.to-stack-float(r, at, bytes) } else { lower.to-stack(r, at, bytes) }
+  } else {
+    let to = mach.fresh()
+    lower.frame-address(to, 0 - abi.STACK - 1, at)
+    if float { lower.store-float(r, to, 0, bytes) } else { lower.store-word(r, to, 0, bytes) }
+  }
+}
+
 # `bytes` bytes from the address `a` holds to `at` bytes above the stack
 # pointer, a word at a time and then what is left. Two words at a time where they are not of
-# an object of this frame: what was only now written there a word at a time could not be read so
-# before it is all in memory.
+# an object of this frame, nor of a record the caller put on the stack for this function: what was
+# only now written there a word at a time could not be read so before it is all in memory.
 fn copy-out(a: Node, at: Int, bytes: Int) {
   let from = lower.operand(a)
+  let stack = 0 - abi.STACK - 1
+  # Where they are read and written from, and which byte of them is there.
+  var source = from
+  var source-at = 0
+  var target = stack
+  var target-at = 0 - at
+  let paired = cfg.on?(33) and not debugging and not (address-base(a) is SLOT) and not forward.given?(address-base(a)) and
+               not only-small and not no-loop-simd
+  var t = 0
   var done = 0
-  if cfg.on?(33) and not debugging and not (address-base(a) is SLOT) and not only-small and not no-loop-simd {
-    while done + 16 <= bytes {
-      let v = mach.fresh-wide()
-      lower.from-stack-float(v, from, done, 16)
-      lower.to-stack-float(v, at + done, 16)
-      done = done + 16
-    }
-  }
-  let t = mach.fresh()
-  var width = 8
+  var width = if paired then 16 else 8
   while width > 0 {
+    if done + width <= bytes and (width == 16 or t == 0) { t = if width == 16 then mach.fresh-wide() else mach.fresh() }
     while done + width <= bytes {
-      lower.from-stack(t, from, done, width)
-      lower.to-stack(t, at + done, width)
+      if not reaches?(done - source-at, width) {
+        source = mach.fresh()
+        lower.frame-address(source, from, done)
+        source-at = done
+      }
+      if not reaches?(done - target-at, width) {
+        target = mach.fresh()
+        lower.frame-address(target, stack, at + done)
+        target-at = done
+      }
+      if width == 16 { lower.from-stack-float(t, source, done - source-at, width) }
+      else { lower.from-stack(t, source, done - source-at, width) }
+      if target != stack {
+        if width == 16 { lower.store-float(t, target, done - target-at, width) }
+        else { lower.store-word(t, target, done - target-at, width) }
+      } else if width == 16 { lower.to-stack-float(t, at + done, width) }
+      else { lower.to-stack(t, at + done, width) }
       done = done + width
     }
+    if width == 16 { t = 0 }
     width = width / 2
   }
 }
@@ -429,9 +483,8 @@ fn pass-arguments(n: Node, staying: Bool) -> Word {
         if moving-out { mach.to-moved(r, moves-by + (0 - at - 1), placed-bytes) }
         else { mach.to-caller(r, 0 - at - 1, placed-bytes) }
       }
-      else if placed-copy { copy-out(a, 0 - at - 1, placed-bytes) }
-      else if a.float { lower.to-stack-float(lower.operand(a), 0 - at - 1, placed-bytes) }
-      else { lower.to-stack(lower.extended(a, 2), 0 - at - 1, placed-bytes) }
+      else if placed-copy { if a.passed-at == 0 { copy-out(a, 0 - at - 1, placed-bytes) } }
+      else { put-out(if a.float then lower.operand(a) else lower.extended(a, 2), 0 - at - 1, placed-bytes, a.float) }
     }
   }
   if staying {
@@ -445,6 +498,15 @@ fn pass-arguments(n: Node, staying: Bool) -> Word {
   }
   passed
 }
+
+# Where a function has vectors of 32 bytes (pairs.pass), every copy of a vector register is
+# of all of it, and their upper halves are cleared before code written for SSE alone runs:
+# a call, or the caller after a return. Each is one instruction with what it follows.
+fn float-copy(d: Int, s: Int) { if frames.whole?() { lower.move-whole(d, s) } else { lower.move-float(d, s) } }
+fn call-symbol(s: Int) { if frames.whole?() { lower.call-symbol-clean(s) } else { lower.call-symbol(s) } }
+fn call-register(f: Int) { if frames.whole?() { lower.call-register-clean(f) } else { lower.call-register(f) } }
+fn tail-symbol(s: Int) { if frames.whole?() { lower.tail-symbol-clean(s) } else { lower.tail-symbol(s) } }
+fn tail-register(f: Int) { if frames.whole?() { lower.tail-register-clean(f) } else { lower.tail-register(f) } }
 
 # What call `n` shows, each by its number; the last of those, or -1. Of a call that
 # sees registers, what is wherever it is as the call runs, which is instruction `at`.
@@ -486,8 +548,8 @@ fn call(n: Node) {
   if cfg.call-sees?(int(n.payload)) { panic("only a call that follows no convention sees registers") }
   let passed = pass-arguments(n, true)
   # Something in the same image is called where it is; anything else through a register.
-  if n.in(1) is SYMBOL { lower.call-symbol(int(n.in(1).payload)) }
-  else { lower.call-register(lower.operand(n.in(1))) }
+  if n.in(1) is SYMBOL { call-symbol(int(n.in(1).payload)) }
+  else { call-register(lower.operand(n.in(1))) }
   mach.mark-call()
   back-from-popping(int(n.payload))
   let writes = call-writes(int(n.payload))
@@ -544,6 +606,12 @@ fn frame-registers-again(writes: Word) {
   }
 }
 
+fn vector-registers() -> Word {
+  var all = word(0)
+  for r in 0..64 { if has-bit(isa.CALLER-SAVED, r) and frames.floating?(r) { all = set-bit(all, r) } }
+  all
+}
+
 # A call that follows no convention: its arguments in the registers its shape
 # pins them to, then the call, or the machine code the shape carries in its
 # place. It writes the registers its shape says, and its results are where the
@@ -575,18 +643,21 @@ fn pinned-call(n: Node) {
     }
     emitting-exact = false
   } else {
-    if n.in(1) is SYMBOL { lower.call-symbol(int(n.in(1).payload)) }
-    else { lower.call-register(lower.operand(n.in(1))) }
+    if n.in(1) is SYMBOL { call-symbol(int(n.in(1).payload)) }
+    else { call-register(lower.operand(n.in(1))) }
     if abi.LINK >= 0 { writes = set-bit(writes, abi.LINK) }
+    # The upper halves are cleared before it, whatever it keeps itself.
+    if frames.whole?() { writes = writes | vector-registers() }
   }
   for k in 0..shape-results(shape) { writes = set-bit(writes, shape-result(shape, k)) }
   mach.mark-call-at(first)
   mach.implicit-at(first, passed, writes)
   mach.shows-from(id(first), first-shown, first-seen)
   mach.say-showing(id(Inst.count), 4, last-shown + 1)
-  pinned-writes = pinned-writes | writes
+  # Putting an argument in its register writes that too, whether or not what is called keeps it.
+  pinned-writes = pinned-writes | writes | passed
   calls = true
-  frame-registers-again(writes)
+  frame-registers-again(writes | passed)
   # In order: taking one may write a register only the emitter uses, which a
   # caller has put first.
   for k in 0..shape-results(shape) {
@@ -626,7 +697,7 @@ fn sixteens(bytes: Int) -> Int = (bytes + 15) / 16 * 16
 # (rt.graph's CALL-POPS), and what this one does.
 fn taken(bytes: Int) -> Int = sixteens(bytes + abi.RETURN-SLOTS * 8) - abi.RETURN-SLOTS * 8
 fn leave() {
-  lower.leave()
+  if frames.whole?() { lower.leave-clean() } else { lower.leave() }
   if pops {
     begin-placing(unkept)
     for j in 0..param-count() { place(int(param-type(j)), param-passing(j)) }
@@ -661,7 +732,10 @@ fn tail-call(n: Node) {
   let own-room = if pops and popping then taken(stack-bytes) else stack-bytes
   let differs = pops and popping and taken(wanted) != own-room
   let moving = (moves?(shape) or (differs and not copies and max(aligned, widest) <= 16)) and pops == popping
-  moving-out = moving
+  # One that wants just as much finds it where this function's own is, which is higher than the
+  # stack pointer comes back to if another here wants more.
+  moving-out = moving or (pops and popping)
+  moves-by = 0
   if moving {
     if copies or max(aligned, widest) > 16 { panic("a call that moves the room for arguments is given copied bytes, or any aligned past 16") }
     moves-by = if pops then taken(stack-bytes) - taken(wanted) else sixteens(stack-bytes) - sixteens(wanted)
@@ -671,8 +745,8 @@ fn tail-call(n: Node) {
     if pops != popping and has-bit(word(shape-marks(shape)), 6) { panic("a call that has to end the function is of one that takes its arguments with it where this one does not, or the other way about") }
     if has-bit(word(shape-marks(shape)), 6) { panic("a call that has to end the function needs more stack for its arguments than the function was given") }
     let given = pass-arguments(n, true)
-    if n.in(1) is SYMBOL { lower.call-symbol(int(n.in(1).payload)) }
-    else { lower.call-register(lower.operand(n.in(1))) }
+    if n.in(1) is SYMBOL { call-symbol(int(n.in(1).payload)) }
+    else { call-register(lower.operand(n.in(1))) }
     mach.mark-call()
     back-from-popping(shape)
     let writes = call-writes(shape)
@@ -684,14 +758,14 @@ fn tail-call(n: Node) {
   }
   let passed = pass-arguments(n, false)
   if n.in(1) is SYMBOL {
-    lower.tail-symbol(int(n.in(1).payload))
+    tail-symbol(int(n.in(1).payload))
     mach.implicit(passed, word(0))
-    if moving { mach.mark-moving(moves-by) }
+    if moving-out { mach.mark-moving(moves-by) }
   } else {
     lower.move(0 - isa.SCRATCH0 - 1, lower.operand(n.in(1)))
-    lower.tail-register(0 - isa.SCRATCH0 - 1)
+    tail-register(0 - isa.SCRATCH0 - 1)
     mach.implicit(passed, word(0))
-    if moving { mach.mark-moving(moves-by) }
+    if moving-out { mach.mark-moving(moves-by) }
   }
 }
 
@@ -902,7 +976,7 @@ fn param(n: Node) {
     arrive(n, 0 - at - 1)
   } else if placed-copy {
     # The parameter is the address of the bytes the caller copied.
-    lower.frame-address(int(n), 0 - abi.STACK - 1, 0 - at - 1)
+    lower.frame-address(int(n), 0 - abi.STACK - 1, 0)
     mach.caller-address(int(n), 0 - at - 1)
   } else {
     if emitting == cfg.entry() and private-inputs and cfg.on?(14) {
@@ -910,8 +984,8 @@ fn param(n: Node) {
       if later != none { later.stack-reads.push(n)  return }
     }
     # Written over when the frame's size is known, so one instruction, which a half may not take.
-    if n.float { lower.from-stack-float(int(n), 0 - abi.STACK - 1, 0 - at - 1, max(placed-bytes, 4)) }
-    else { lower.from-stack(int(n), 0 - abi.STACK - 1, 0 - at - 1, placed-bytes) }
+    if n.float { lower.from-stack-float(int(n), 0 - abi.STACK - 1, 0, max(placed-bytes, 4)) }
+    else { lower.from-stack(int(n), 0 - abi.STACK - 1, 0, placed-bytes) }
     mach.from-caller(int(n), 0 - at - 1, placed-bytes)
   }
 }
@@ -926,7 +1000,7 @@ fn copy(d: Int, n: Node) {
 
 # Register `s` into register `d`; both hold a value of `like`'s kind.
 fn transfer(d: Int, s: Int, like: Node) {
-  if like.float { lower.move-float(d, s) } else { lower.move(d, s) }
+  if like.float { float-copy(d, s) } else { lower.move(d, s) }
 }
 
 # Selection can give a cast its input's register. Follow those aliases
@@ -992,7 +1066,7 @@ fn place-large() {
   var together = 0
   for n in Node { if n is SLOT and n.uses > 0 { together = together + int(n.payload) } }
   if together < 2048 { return }
-  for n in Node { if n is SLOT and n.uses > 0 and n.payload > word(256) and mach.near?(n) { mach.object-offset(n) } }
+  for n in Node { if n is SLOT and n.uses > 0 and n.passed-at == 0 and n.payload > word(256) and mach.near?(n) { mach.object-offset(n) } }
 }
 
 # A function that often leaves early, before anything that needs the frame,
@@ -1131,6 +1205,7 @@ fn strayed?(n: Node) -> Bool =
   n is CONST and origin(n) != 0 and not (any u in users(n): u.block-of == n.block-of and origin(u) == origin(n))
 
 fn run() {
+  if avx and (any n in Node: not n.dead and n.bits == 256) { frames.keep-whole() }
   plan-frame()
   place-large()
   # Raw machine code and an explicit frame address can expose the
@@ -1206,7 +1281,7 @@ fn run() {
     if trace-pc != 0 and b != cfg.entry() {
       emitting-from = 0
       emitting-for = none
-      lower.call-symbol(trace-pc - 1)
+      call-symbol(trace-pc - 1)
       mach.mark-call()
       mach.implicit(word(0), if abi.LINK >= 0 then set-bit(isa.CALLER-SAVED, abi.LINK) else isa.CALLER-SAVED)
       calls = true
@@ -1257,6 +1332,11 @@ fn run() {
           else if first.pair-base is SLOT { lower.store-pair-object(lo-v, hi-v, mach.object-offset(first.pair-base) - first.pair-at) }
           else { lower.store-pair(lo-v, hi-v, lower.operand(first.pair-base), first.pair-at) }
         }
+      }
+      else if among-arguments(n) != none {
+        let at = among-arguments(n).passed-at - 1 + address-offset(n.in(1))
+        let v = lower.operand(n.in(2))
+        put-out(v, at, n.in(2).bits / 8, n.in(2).float)
       }
       else if n.sum != none { sum-branch(n) }
       else if n.summed { }

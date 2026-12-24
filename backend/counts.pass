@@ -1,0 +1,213 @@
+# Bits counted where the machine has no instruction to count them (x86-64 without POPCNT).
+#
+# What is counted is often the signs of bytes that are each all ones or all zeros, the
+# result of comparing vectors byte by byte: a count of the bytes that compared true.
+# The count of each such vector's true bytes is how far below zero they take each byte,
+# and the bytes of several are added up in one (psadbw, against zero, makes two words of
+# that). So a sum of such counts is a subtraction for each vector of 16 bytes, one sum
+# of bytes, and the two words added: no signs taken out of the vector, and nothing
+# counted bit by bit. The vectors whose signs went to the same bits of the counted word
+# are kept to one sum each, so that the low and high halves of vectors of 32 bytes stay
+# halves (backend/pairs.pass).
+#
+# Every other count is made the usual way, with additions of pairs, fours and bytes, and
+# the bytes added by a product, here, so that its constants are seen to be the same in
+# each round of a loop. This looks only where SSE4.1 is there (select.counts-by-hand?):
+# elsewhere x64.lower's rule for POPCNT makes the same.
+pass in unit
+import target as isa
+use select as select
+
+state count-terms: [Node]              # of one sum, the vectors of bytes whose signs it counts
+state count-shifts: [Int]              # and where in the word counted each one's signs went
+state count-roots: [Node]
+state count-leaf: Int                  # where the terms of the count at hand start
+state counted-done: [Node]             # counts done by bytes
+state sum-parts: [Node]                # the leaves of the sum at hand
+state counts-made: Int
+
+# Whether each byte of `c` is all ones or all zeros.
+fn byte-mask?(c: Node, depth: Int) -> Bool {
+  if depth == 0 or c.type != ir.T-V128 { return false }
+  if c is VCEQ8 or c is VCGT8 { return true }
+  if c is SIMD2 and (c.payload == word(0x174) or c.payload == word(0x164)) { return true }
+  if c is CONST and (c.payload == word(0)) { return true }
+  if c is VAND or c is VOR or c is VXOR or c is VANDNOT { return byte-mask?(c.in(0), depth - 1) and byte-mask?(c.in(1), depth - 1) }
+  if c is VSPLAT64 and c.in(0) is CONST { return c.in(0).payload == word(0) or c.in(0).payload == word(0) - word(1) }
+  false
+}
+
+# The vectors whose signs make up `n`, each at the bit it starts at, if that is all `n` is:
+# each in its own 16 bits. Gives how many bits of `n` may be set, or -1 if it is not so;
+# `at` is how far up what `n` is goes in the word counted.
+fn signs-terms(n: Node, at: Int) -> Int {
+  if at > 48 { return 0 - 1 }
+  if n is ZEXT or n is BITCAST { return signs-terms(n.in(0), at) }
+  if n is TRUNC {
+    let t = signs-terms(n.in(0), at)
+    return if t >= 0 and t <= n.bits then t else 0 - 1
+  }
+  if n is AND and n.in(1) is CONST {
+    let t = signs-terms(n.in(0), at)
+    if t < 0 or t >= 64 { return 0 - 1 }
+    let low = (word(1) << word(t)) - word(1)
+    return if (n.in(1).payload & low) == low then t else 0 - 1
+  }
+  if n is VSIGNS8 {
+    if not byte-mask?(n.in(0), 6) { return 0 - 1 }
+    for i in count-leaf..count-shifts.len { if count-shifts[i] == at { return 0 - 1 } }
+    count-terms.push(n.in(0))
+    count-shifts.push(at)
+    return 16
+  }
+  if n is SHL and n.in(1) is CONST {
+    let k = int(n.in(1).payload)
+    if k % 16 != 0 or k <= 0 or k > 48 { return 0 - 1 }
+    let t = signs-terms(n.in(0), at + k)
+    # (What is moved out at the top is not counted.)
+    return if t < 0 or t + k > n.bits then 0 - 1 else t + k
+  }
+  if n is OR {
+    let a = signs-terms(n.in(0), at)
+    if a < 0 { return a }
+    let b = signs-terms(n.in(1), at)
+    if b < 0 { return b }
+    return if a > b then a else b
+  }
+  0 - 1
+}
+
+# What is made wider may be looked through only if it is a count itself: a sum of fewer bits
+# comes round where one of more does not.
+fn wider-count?(n: Node) -> Bool = n is ZEXT and n.in(0) is POPCNT
+
+# The top of the sum `n` is a term of, through additions only it reads.
+fn sum-root(n: Node) -> Node {
+  var x = n
+  var going = true
+  while going {
+    going = false
+    if x.uses == 1 {
+      for y in users(x) {
+        if not y.dead and (y is ADD or wider-count?(y)) and y.bits >= x.bits and y.bits <= 64 { x = y  going = true }
+      }
+    }
+  }
+  x
+}
+
+fn sum-leaves(n: Node, root: Node) {
+  if (n is ADD or wider-count?(n)) and (n == root or n.uses == 1) and n.bits <= 64 {
+    if n is ZEXT { sum-leaves(n.in(0), root) }
+    else { sum-leaves(n.in(0), root)  sum-leaves(n.in(1), root) }
+  } else { sum-parts.push(n) }
+}
+
+# The leaves of a sum that are counts this can do, and what they count.
+fn counted?(leaf: Node) -> Bool {
+  count-leaf = count-terms.len
+  leaf is POPCNT and leaf.uses == 1 and signs-terms(leaf.in(0), 0) >= 0
+}
+
+# Only the first `n` terms.
+fn keep-terms(n: Int) {
+  var t: [Node] = []
+  var s: [Int] = []
+  for i in 0..n { t.push(count-terms[i])  s.push(count-shifts[i]) }
+  count-terms.clear()
+  count-shifts.clear()
+  for i in 0..n { count-terms.push(t[i])  count-shifts.push(s[i]) }
+}
+
+fn to-type(v: Node, t: Node) -> Node =
+  if t.bits == 64 and t.type == v.type then v
+  else if t.bits == 64 then ir.bitcast!(mut graph, t.type, v)
+  else ir.trunc!(mut graph, t.type, v)
+
+fn by-bytes(root: Node) {
+  sum-parts.clear()
+  sum-leaves(root, root)
+  var leaves: [Node] = []
+  for l in sum-parts { leaves.push(l) }
+  count-terms.clear()
+  count-shifts.clear()
+  var rest: [Node] = []
+  var done: [Node] = []
+  for l in leaves {
+    let mark = count-terms.len
+    let ok = counted?(l)
+    if tracing { print("; counts: sum {} has {} ({}), {} terms, counted {}", int(root), int(l), l.name, count-terms.len, ok) }
+    if ok { done.push(l) }
+    else {
+      keep-terms(mark)
+      rest.push(l)
+    }
+  }
+  let counted = done.len
+  if tracing { print("; counts: sum {} counts {} by bytes", int(root), counted) }
+  if counted == 0 or count-terms.len > 255 { return }
+  from(root)
+  let zero = ir.make-const!(mut graph, ir.T-V128, word(0))
+  var words: Node = none
+  for k in 0..4 {
+    let at = k * 16
+    var acc: Node = none
+    for i in 0..count-terms.len {
+      if count-shifts[i] == at { acc = ir.vsub8!(mut graph, if acc == none then zero else acc, count-terms[i]) }
+    }
+    if acc != none {
+      let s = ir.vsad8!(mut graph, acc, zero)
+      words = if words == none then s else ir.vadd64!(mut graph, words, s)
+    }
+  }
+  var sum = to-type(ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, words), ir.vhigh64!(mut graph, words)), root)
+  for l in rest { sum = ir.add!(mut graph, root.type, sum, if l.type == root.type then l else if l.bits < root.bits then ir.zext!(mut graph, root.type, l) else ir.bitcast!(mut graph, root.type, l)) }
+  from(none)
+  replace-uses(root, sum)
+  for l in done { counted-done.push(l) }
+  counts-made = counts-made + 1
+}
+
+# The count of the bits of `x`, by pairs, fours and bytes.
+fn bit-by-bit(p: Node) {
+  from(p)
+  let x = if p.in(0).bits < 64 then ir.zext!(mut graph, ir.T-I64, p.in(0)) else p.in(0)
+  let k5 = ir.make-const!(mut graph, ir.T-I64, word(0x5555555555555555))
+  let k3 = ir.make-const!(mut graph, ir.T-I64, word(0x3333333333333333))
+  let kf = ir.make-const!(mut graph, ir.T-I64, word(0x0F0F0F0F0F0F0F0F))
+  let k1 = ir.make-const!(mut graph, ir.T-I64, word(0x0101010101010101))
+  let a = ir.sub!(mut graph, ir.T-I64, x, ir.and!(mut graph, ir.T-I64, ir.shr!(mut graph, ir.T-I64, x, ir.make-const!(mut graph, ir.T-I64, word(1))), k5))
+  let b = ir.add!(mut graph, ir.T-I64, ir.and!(mut graph, ir.T-I64, a, k3), ir.and!(mut graph, ir.T-I64, ir.shr!(mut graph, ir.T-I64, a, ir.make-const!(mut graph, ir.T-I64, word(2))), k3))
+  let c = ir.and!(mut graph, ir.T-I64, ir.add!(mut graph, ir.T-I64, b, ir.shr!(mut graph, ir.T-I64, b, ir.make-const!(mut graph, ir.T-I64, word(4)))), kf)
+  let d = ir.shr!(mut graph, ir.T-I64, ir.mul!(mut graph, ir.T-I64, c, k1), ir.make-const!(mut graph, ir.T-I64, word(56)))
+  let v = to-type(d, p)
+  from(none)
+  replace-uses(p, v)
+}
+
+fn changed?() -> Bool = counts-made > 0
+
+fn run() {
+  counts-made = 0
+  if not select.counts-by-hand?() { return }
+  var counts: [Node] = []
+  for n in Node { if n is POPCNT and not n.dead and n.bits <= 64 { counts.push(n) } }
+  if counts.len == 0 { return }
+  count-roots.clear()
+  counted-done.clear()
+  if isa.VECTORS != 0 {
+    for p in counts {
+      count-terms.clear()
+      count-shifts.clear()
+      if counted?(p) {
+        let r = sum-root(p)
+        var seen = false
+        for q in count-roots { if q == r { seen = true } }
+        if not seen { count-roots.push(r) }
+      }
+    }
+    for r in count-roots { by-bytes(r) }
+  }
+  if tracing { for p in counts { print("; counts: {} of {} ({}), {} uses, root {}", int(p), int(p.in(0)), p.in(0).name, p.uses, int(sum-root(p))) } }
+  for p in counts { if not p.dead and p.uses > 0 and not (any q in counted-done: q == p) { bit-by-bit(p)  counts-made = counts-made + 1 } }
+}

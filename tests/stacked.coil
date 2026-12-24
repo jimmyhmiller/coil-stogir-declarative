@@ -1,0 +1,282 @@
+;;; What a call puts on the stack: records copied there, at every multiple of 8 and past what an
+;;; instruction reaches; words in another order than this function was given them, further from the
+;;; stack pointer than an instruction reaches; both under memory reserved as the function runs; tail calls
+;;; in one function that want more room and no more; and a ring of arguments with no register free.
+;;; From the compile straight from CIR and from the optimizer, against what the sums are.
+(module tests.stacked)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format!])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native-backend.cir-forms" :as forms)
+(import "native-backend.cir-read" :as read)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.target" :as target)
+(import "tests.direct" :as direct)
+(target/machine-import "native-backend.machine-{}" :as machine)
+
+;;; As many words as there are registers for, on any machine.
+(const REGISTERS 8)
+;;; Words enough that those after them are further than 32 KB from the stack pointer.
+(const FAR 4300)
+(const ROOM 65536)
+
+(defn builder [] (-> StringBuilder) (StringBuilder::new (malloc-allocator)))
+
+;;; ", %{name}0: i64, %{name}1: i64" and so on, and the same without the types.
+(defn parameters! [(sb (mut StringBuilder)) (name String) (n i64) (how i64)] (-> void)
+  (for [k (range 0 n)]
+    (format! sb "{}%{}{}: i64" (if (= k 0) "" ", ") name k)
+    (when (!= how 0) (format! sb " [flags={}]" how))))
+
+;;; The first function of `text`, at -O`level`: where its code is.
+(defn made [(text String) (level i64)] (-> u64)
+  (let [program (match (read/parse text false (malloc-allocator)) (Ok [x] x) (Err [d] (panic "{}: {}" (.message d) text)))
+        f (.f (get (.functions program) 0))]
+    (if (= level 0)
+      (.at (direct/load-compiled f false))
+      (let [(mut settings) (machine/settings-read) (mut out) (machine/compiled-none)]
+        (machine/compile-to! (p/cast (ptr machine/Module) 0) settings f (p/cast (ptr asm/Asm) 0) 0 (cast i32 level) -1 false (mut out))
+        (p/cast u64 (.base (jit/map-bytes (.code out))))))))
+
+(defn call3 [(at u64) (a u64) (b u64) (c u64)] (-> u64)
+  (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64] u64) (p/cast (ptr i8) at))] (f a b c)))
+
+(defn weigh [(sum u64) (v u64) (weight i64)] (-> u64) (p/iadd sum (p/imul v (cast u64 weight))))
+
+;;; Σ (i + 1) * the i-th of `n` words, as CIR, %s{n} at last.
+(defn weighed! [(sb (mut StringBuilder)) (name String) (n i64)] (-> void)
+  (format! sb "    %s0 = and %{}0, 0\n" name)
+  (for [k (range 0 n)] (format! sb "    %m{} = mul %{}{}, {}\n    %s{} = add %s{}, %m{}\n" k name k (+ k 1) (+ k 1) k k)))
+
+;;; g(n words, `copies` records of `size` bytes, a word): the word times 3, and each of the records'
+;;; bytes that are looked at and the words times numbers of their own.
+(defn looked? [(size i64) (o i64)] (-> bool)
+  (or (< size 100) (= (% o 4093) 0) (= (% o 4096) 8) (= o 32767) (= o 32768) (> o (- size 4))))
+
+(defn copies-out [(n i64) (copies i64) (size i64) (how i64)] (-> String)
+  (let [(mut sb) (builder) (mut k) 0]
+    (format! (mut sb) "fn @g(")
+    (parameters! (mut sb) "w" n 0)
+    (format! (mut sb) ", ")
+    (parameters! (mut sb) "c" copies how)
+    (format! (mut sb) ", %z: i64) -> i64 {{\ne:\n    %t0 = mul %z, 3\n")
+    (for [c (range 0 copies)]
+      (for [o (range 0 size)]
+        (when (looked? size o)
+          (format! (mut sb) "    %l{}: i64 = load %c{} [offset={}, bytes=1]\n    %x{} = mul %l{}, {}\n    %t{} = add %t{}, %x{}\n" k c o k k (+ 7 (* 2 k)) (+ k 1) k k)
+          (set! k (+ k 1)))))
+    (weighed! (mut sb) "w" n)
+    (format! (mut sb) "    %r = add %t{}, %s{}\n    ret %r\n}}\n" k n)
+    (as-str sb)))
+
+;;; f(p, q, g): the words are 1, 2, …, the records all of what is at p, or by turns of that and what is at q.
+(defn copies-in [(n i64) (copies i64) (how i64) (same bool)] (-> String)
+  (let [(mut sb) (builder)]
+    (format! (mut sb) "fn @f(%p: i64, %q: i64, %g: i64) -> i64 {{\ne:\n    %r = call %g(")
+    (for [k (range 0 n)] (format! (mut sb) "{}, " (+ k 1)))
+    (for [c (range 0 copies)] (format! (mut sb) "{}!{}, " (if (or same (= (% c 2) 0)) "%p" "%q") how))
+    (format! (mut sb) "77) -> i64\n    ret %r\n}}\n")
+    (as-str sb)))
+
+(defn copied [(level i64) (n i64) (copies i64) (size i64) (align i64) (same bool) (b (ptr u8))] (-> i64)
+  (let [how (| 2048 (| (* size 4096) (if (= align 16) 1 0)))
+        first (p/cast u64 b) second (+ first (cast u64 (/ ROOM 2)))
+        (mut want) (: 231 u64) (mut k) 0]
+    (for [i (range 0 (/ ROOM 2))]
+      (p/store! (p/index b i) (cast u8 (% (+ (* i 37) 11) 251)))
+      (p/store! (p/index b (+ i (/ ROOM 2))) (cast u8 (% (+ (* i 53) 5) 241))))
+    (for [c (range 0 copies)]
+      (for [o (range 0 size)]
+        (when (looked? size o)
+          (set! want (weigh want (cast u64 (p/load (p/index b (+ o (if (or same (= (% c 2) 0)) 0 (/ ROOM 2)))))) (+ 7 (* 2 k))))
+          (set! k (+ k 1)))))
+    (for [i (range 0 n)] (set! want (weigh want (cast u64 (+ i 1)) (+ i 1))))
+    (let [got (call3 (made (copies-in n copies how same) level) first second (made (copies-out n copies size how) level))]
+      (if (= got want) 0
+        (do (println "stacked at -O{}: {} copies of {} bytes, aligned to {}, after {} words: {} and not {}" level copies size align n got want) 1)))))
+
+;;; h(n words): their sum, the i-th times i + 1.
+(defn summed [(n i64) (pops bool)] (-> String)
+  (let [(mut sb) (builder)]
+    (format! (mut sb) "fn @h(")
+    (parameters! (mut sb) "a" n 0)
+    (format! (mut sb) ") -> i64{} {{\ne:\n" (if pops " [pops=true]" ""))
+    (weighed! (mut sb) "a" n)
+    (format! (mut sb) "    ret %s{}\n}}\n" n)
+    (as-str sb)))
+
+(defn other [(n i64) (k i64)] (-> i64) (% (+ (* k 7) 3) n))
+(defn word [(k i64)] (-> i64) (+ (* k k) 5))
+
+;;; turn(n words, h) calls h with those in another order; begin(b, turn, h) gives it what is at b.
+(defn turned [(level i64) (n i64) (b (ptr u8))] (-> i64)
+  (let [(mut turn) (builder) (mut begin) (builder) (mut want) (: 0 u64)]
+    (format! (mut turn) "fn @turn(")
+    (parameters! (mut turn) "a" n 0)
+    (format! (mut turn) ", %h: i64) -> i64 {{\ne:\n    %r = call %h(")
+    (format! (mut begin) "fn @begin(%b: i64, %t: i64, %h: i64) -> i64 {{\ne:\n")
+    (for [k (range 0 n)]
+      (p/store! (p/index (p/cast (ptr i64) b) k) (word k))
+      (set! want (weigh want (cast u64 (word (other n k))) (+ k 1)))
+      (format! (mut begin) "    %a{}: i64 = load %b [offset={}, bytes=8]\n" k (* k 8))
+      (format! (mut turn) "{}%a{}" (if (= k 0) "" ", ") (other n k)))
+    ; (Something to do after it, that it is no tail call.)
+    (format! (mut turn) ") -> i64\n    %x = add %r, %a1\n    ret %x\n}}\n")
+    (format! (mut begin) "    %r = call %t(")
+    (for [k (range 0 n)] (format! (mut begin) "%a{}, " k))
+    (format! (mut begin) "%h) -> i64\n    ret %r\n}}\n")
+    (set! want (p/iadd want (cast u64 (word 1))))
+    (let [got (call3 (made (as-str begin) level) (p/cast u64 b) (made (as-str turn) level) (made (summed n false) level))]
+      (if (= got want) 0 (do (println "stacked at -O{}: {} words in another order: {} and not {}" level n got want) 1)))))
+
+;;; Room reserved as the function runs is above the words of a call after it.
+(defn reserved [(level i64) (n i64) (align i64)] (-> i64)
+  (let [(mut sb) (builder) (mut want) (: 0 u64)]
+    (format! (mut sb) "fn @f(%x: i64, %n: i64, %h: i64) -> i64 {{\ne:\n    %d = dynalloca %n [align={}]\n" align)
+    (format! (mut sb) "    store %d, %x [bytes=8]\n    %w = and %d, {}\n    %y = add %x, %w\n    %r = call %h(" (- align 1))
+    (for [k (range 0 n)]
+      (format! (mut sb) "{}{}" (if (= k 0) "" ", ") (if (= (% k 3) 0) "%y" "9"))
+      (set! want (weigh want (if (= (% k 3) 0) (: 1234567 u64) (: 9 u64)) (+ k 1))))
+    (format! (mut sb) ") -> i64\n    %v: i64 = load %d [bytes=8]\n    %s = add %r, %v\n    ret %s\n}}\n")
+    (set! want (p/iadd want 1234567))
+    (let [got (call3 (made (as-str sb) level) 1234567 100 (made (summed n false) level))]
+      (if (= got want) 0 (do (println "stacked at -O{}: {} words under room aligned to {}: {} and not {}" level n align got want) 1)))))
+
+(defn given [(x u64) (k i64)] (-> u64) (if (= k 0) x (p/imul x (cast u64 (+ k 2)))))
+
+;;; f(x, 11 words, few, many) ends by calling `few` with as many words as it was given or `many` with `n`, all
+;;; three taking their arguments with them; begin(x, f, b), with the other two at b, calls it twice and
+;;; has a word of its own to add.
+(defn left [(level i64) (n i64) (b (ptr u8))] (-> i64)
+  (let [(mut f) (builder) (mut begin) (builder) (mut bad) 0 count 14]
+    (format! (mut f) "fn @f(")
+    (parameters! (mut f) "a" count 0)
+    (format! (mut f) ") -> i64 [pops=true] {{\ne:\n    %c = and %a0, 1\n    condbr %c, m, w\nm:\n    %r = call %a13(")
+    (for [k (range 0 n)] (format! (mut f) "{}%a{}" (if (= k 0) "" ", ") (% k 12)))
+    (format! (mut f) ") -> i64 [action=0x800]\n    ret %r\nw:\n    %t = call %a12(")
+    (for [k (range 0 count)] (format! (mut f) "{}%a{}" (if (= k 0) "" ", ") (% (+ 5 (* k 5)) 12)))
+    (format! (mut f) ") -> i64 [action=0x800]\n    ret %t\n}}\n")
+    (format! (mut begin) "fn @begin(%x: i64, %f: i64, %b: i64) -> i64 {{\ne:\n    %few: i64 = load %b [bytes=8]\n    %many: i64 = load %b [offset=8, bytes=8]\n    %d = alloca [size=64, align=8]\n    store %d, %x [offset=16, bytes=8]\n")
+    (for [k (range 1 12)] (format! (mut begin) "    %a{} = mul %x, {}\n" k (+ k 2)))
+    (for [turn (range 0 2)]
+      (format! (mut begin) "    %r{} = call %f(%x" turn)
+      (for [k (range 1 12)] (format! (mut begin) ", %a{}" k))
+      (format! (mut begin) ", %few, %many) -> i64 [action=0x800]\n"))
+    (format! (mut begin) "    %v: i64 = load %d [offset=16, bytes=8]\n    %s = add %r0, %r1\n    %t = add %s, %v\n    ret %t\n}}\n")
+    (let [f-at (made (as-str f) level) begin-at (made (as-str begin) level) words (p/cast (ptr u64) b)]
+      (p/store! words (made (summed count true) level))
+      (p/store! (p/index words 1) (made (summed n true) level))
+      (for [x [(: 6 u64) (: 7 u64)]]
+        (let [(mut want) (: 0 u64) odd (= (& x 1) 1)]
+          (if odd
+            (for [k (range 0 n)] (set! want (weigh want (given x (% k 12)) (+ k 1))))
+            (for [k (range 0 count)] (set! want (weigh want (given x (% (+ 5 (* k 5)) 12)) (+ k 1)))))
+          (set! want (p/iadd (p/imul want 2) x))
+          (let [got (call3 begin-at x f-at (p/cast u64 b))]
+            (when (!= got want)
+              (println "stacked at -O{}: a function ends by calling one with {} words: {} and not {}" level (if odd n count) got want)
+              (set! bad (+ bad 1)))))))
+    bad))
+
+(defn ring-sum [(words (ptr u64)) (w0 u64) (w1 u64) (w2 u64) (w3 u64) (w4 u64) (w5 u64) (at i64)] (-> u64)
+  (let [(mut s) (: 0 u64) (mut k) 1]
+    (for [w [w0 w1 w2 w3 w4 w5 (p/load (p/index words at)) (p/load (p/index words (+ at 1))) (p/load (p/index words (+ at 2)))]]
+      (set! s (weigh s w k))
+      (set! k (+ k 1)))
+    s))
+
+;;; f's words and what is read go round among the registers that arguments are passed in, with a value in
+;;; every other. h's sum tells whether each came where it is to go.
+(defn ring [(level i64) (b (ptr u8))] (-> i64)
+  (let [f "fn @f(%p: i64, %q: i64, %a2: i64, %a3: i64 [flags=0x18800], %a4: i64, %a5: i64, %a6: i64 [flags=0x18800], %a7: i64, %a8: i64, %a9: i64) -> i64 {
+e:
+    %dm = and %q, 255
+    %dn = add %dm, 64
+    %dy = dynalloca %dn [align=16]
+    %see: i64 = load %p [offset=4104, bytes=8]
+    %t2 = call %see() -> i64
+    store %p, %a2 [offset=8192, bytes=8]
+    %t4: i64 = load %a3 [offset=8, bytes=8]
+    %t6: i64 = load %p [offset=4112, bytes=8]
+    %t7: i64 = load %p [offset=288, bytes=8]
+    %t10: i64 = load %p [offset=256, bytes=8]
+    %t11 = call %t6(%p, %q, %a6!0x18800, %a5, %t7, %a2, %t10) -> i64
+    store %p, %t11 [offset=8200, bytes=8]
+    %c1 = and %q, 16
+    condbr %c1, b1, b2
+b1:
+    ret %a2
+b2:
+    %t18: i64 = load %p [offset=4112, bytes=8]
+    %t20 = call %t18(%a7, %a8, %a3!0x18800, %a9, %a4, 1, 2) -> i64
+    ret %t20
+}
+"
+        h "fn @h(%w0: i64, %w1: i64, %c: i64 [flags=0x18800], %w2: i64, %w3: i64, %w4: i64, %w5: i64) -> i64 {
+e:
+    %w6: i64 = load %c [bytes=8]
+    %w7: i64 = load %c [offset=8, bytes=8]
+    %w8: i64 = load %c [offset=16, bytes=8]
+"
+        begin "fn @begin(%p: i64, %q: i64, %f: i64) -> i64 {
+e:
+    %r1 = addi %p [offset=1024]
+    %r2 = addi %p [offset=1048]
+    %r = call %f(%p, %q, 12, %r1!0x18800, 14, 15, %r2!0x18800, 17, 18, 19) -> i64
+    %x: i64 = load %p [offset=8200, bytes=8]
+    %y = mul %x, 1000003
+    %z = add %y, %r
+    ret %z
+}
+"
+        see "fn @see() -> i64 {
+e:
+    ret 5
+}
+"
+        words (p/cast (ptr u64) b)
+        base (p/cast u64 b)
+        (mut sum) (builder)]
+    (format! (mut sum) "{}" h)
+    (weighed! (mut sum) "w" 9)
+    (format! (mut sum) "    ret %s9\n}}\n")
+    (for [k (range 0 2048)] (p/store! (p/index words k) (cast u64 (+ 100 (* k 3)))))
+    (p/store! (p/index words 513) (made see level))
+    (p/store! (p/index words 514) (made (as-str sum) level))
+    (let [first (ring-sum words base 3 15 (p/load (p/index words 36)) 12 (p/load (p/index words 32)) 131)
+          second (ring-sum words 17 18 19 14 1 2 128)
+          got (call3 (made begin level) base 3 (made f level))
+          want (p/iadd (p/imul first 1000003) second)]
+      (if (= got want) 0 (do (println "stacked at -O{}: a ring of arguments: {} and not {}" level got want) 1)))))
+
+(defn main [] (-> i64)
+  (let [(mut wrong) 0 (mut tried) 0
+        b (p/cast (ptr u8) (p/alloc-heap (array u8 ROOM)))]
+    (for [level [0 2 3]]
+      (for [size [1 8 12 16 17 24 31 40 56 88]]
+        (for [copies (range 1 4)]
+          (for [before (range 0 3)]
+            (for [same [true false]]
+              (when (or same (> copies 1))
+                (set! wrong (+ wrong (copied level (+ REGISTERS before) copies size 8 same b)))
+                (set! tried (+ tried 1))
+                (when (= (% size 16) 0)
+                  (set! wrong (+ wrong (copied level (+ REGISTERS before) copies size 16 same b)))
+                  (set! tried (+ tried 1))))))))
+      (for [before (range 0 2)]
+        (set! wrong (+ wrong (copied level (+ REGISTERS before) 1 32767 8 true b)))
+        (set! wrong (+ wrong (copied level (+ REGISTERS before) 3 9003 8 false b)))
+        (set! wrong (+ wrong (copied level (+ FAR before) 2 99 8 false b)))
+        (set! wrong (+ wrong (turned level (+ 20 before) b)))
+        (set! wrong (+ wrong (turned level (+ FAR before) b))))
+      (for [n [20 520 5000]]
+        (for [align [16 64 4096 16384]] (set! wrong (+ wrong (reserved level n align)))))
+      (for [n [3 15 40 FAR]] (set! wrong (+ wrong (left level n b))))
+      (set! wrong (+ wrong (ring level b)))
+      (set! tried (+ tried 31)))
+    (println "stacked: {} of {} calls wrong" wrong tried)
+    (if (= wrong 0) 0 1)))
