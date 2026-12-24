@@ -1301,6 +1301,7 @@ def main():
             deployment_targets()
             if not DARWIN:
                 cross()
+                ok(run(sys.executable, ROOT / "tools/arm.py", compiler, timeout=900).strip())
             if args.cross_ports:
                 ports(cir)
             if args.embedded:
