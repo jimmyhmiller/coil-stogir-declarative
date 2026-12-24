@@ -157,6 +157,8 @@ pub struct FunctionOptions {
     pub no_rounding: bool,
     /// It takes its room for arguments with it as it returns, as LLVM's tailcc has it.
     pub pops: bool,
+    /// The x86-64 this is for has the instructions of FMA.
+    pub has_fma: bool,
     pub sse41: bool,
     pub avx: bool,
     pub avx2: bool,
@@ -223,6 +225,7 @@ impl Builder {
             no_popcnt: x.no_popcnt,
             no_rounding: x.no_rounding,
             pops: x.pops,
+            has_fma: x.has_fma,
             sse41: x.sse41,
             avx: x.avx,
             avx2: x.avx2,

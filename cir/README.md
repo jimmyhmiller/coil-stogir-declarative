@@ -272,7 +272,7 @@ several results, an indirect call and a shim with inline code and a relocation.
   `frame-escapes`, `returns-twice`, `unkept`, `pops`, `keeps-none`, `elsewhere`,
   `no-routines`, `memory-routine`,
   `no-contract`, `no-lzcnt`, `no-tzcnt`, `no-popcnt`, `no-rounding`,
-  `no-updates`, `sse41`, `avx`, `avx2` and `bmi2`. The native builder can also
+  `no-updates`, `has-fma`, `sse41`, `avx`, `avx2` and `bmi2`. The native builder can also
   infer that a frame address escapes. The program printer preserves the
   original hint even when the builder infers additional escapes.
 - Function parameters support `flags` and `sret`. Mark an infrequent block
@@ -450,6 +450,16 @@ from the low bit upward. Fields default to zero where that value is
 allowed. Mark a field `optional` to place it in the generated clients'
 options structs with a zero default. Calls, branches and result bindings
 express their structural fields directly in the syntax.
+
+`promises` before the `=` gives a condition that whoever makes the
+instruction says will hold. The interpreter stops with a trap where it does
+not. The backend relies on it, so an untrue promise in native code can give any
+result. `PTRADD` and `ADDI` have one such field, `inside`: 1 says that the
+address made is in the same object as `p`, or just past its end, and so is
+null only where `p` is. It is 0 unless set, which promises nothing. Set it only
+where the source language guarantees it, as C does for a pointer and a number
+added. [say-inside!](../native/cir.pass) sets it on an instruction already
+built.
 
 For a new ordinary operation, edit `cir.ops`. The reader, checker, printers
 and generated C and Rust clients pick it up together. With `--clients`,
