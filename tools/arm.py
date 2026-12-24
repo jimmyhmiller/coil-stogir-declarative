@@ -204,6 +204,16 @@ def reached(work, code):
     print(f"functions for {code} reach far memory, and what they call last by its address")
 
 
+def coded(work, code):
+    """Machine code in a function is of the target's instructions: refused where the function has to be of the others."""
+    run(work / "arm-calls", "code", work / "coded.o", TARGETS[code])
+    said = subprocess.run([work / "arm-calls", "code-and-multiply", work / "coded.o", TARGETS[code]], capture_output=True, text=True)
+    if code != "Thumb" and said.returncode:
+        raise SystemExit(f"FAIL machine code in a function for {code}: {said.stderr[-1000:]}")
+    if code == "Thumb" and (not said.returncode or "it has machine code of" not in said.stdout + said.stderr):
+        raise SystemExit(f"FAIL machine code of Thumb in a function of ARM's instructions was not refused: {said.stdout[-500:]}{said.stderr[-500:]}")
+
+
 HELD = [()] * 150 + [("right", "up")] * 20 + [("left",)] * 60 + [("down",)] * 30 + [()] * 140
 
 
@@ -286,6 +296,7 @@ def main():
             convention(work, code)
             frames(work, code)
             reached(work, code)
+            coded(work, code)
             played(coil, work, code)
         names, thumb = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter, and with {thumb} functions in Thumb")
