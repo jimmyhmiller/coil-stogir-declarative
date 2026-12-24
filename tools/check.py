@@ -502,6 +502,8 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("a64/a64.machine", "", "", None),
         ("a64/a64.machine", "triple aarch64\n", "", "say what a target triple calls the machine"),
         ("a64/a64.machine", "object macho on darwin", "object macho on plan9", "a system is linux or darwin"),
+        ("a64/a64.machine", "object elf on linux\n", "object elf on linux\nonly slow\n", "expected `quick`"),
+        ("arm/arm.machine", "", "", None),
         ("a64/a64.isa", "", "", None),
         ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
         ("a64/a64.isa", "fill 0\n", "fill 256\n", "what is between functions is one byte"),
