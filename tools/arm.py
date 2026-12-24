@@ -6,12 +6,17 @@ COUNT and FIRST are which random programs, 300 from 1 on if not given. Needs cla
 ld.lld with ARM, and qemu-arm (Linux) and qemu-system-arm. tests/output.coil writes an object file, which
 tests/arm-object.s calls, and tests/arm-calls.coil one of functions that C calls and that call C.
 What does floating point is our own library (tools/soft.py), for clang's code too.
+A program for the Game Boy Advance (tools/gba.py) is played in mGBA, for which there is to be a libretro core.
 """
+import glob
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+import gba
+import gba_play
 import soft
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
@@ -115,6 +120,42 @@ def convention(work):
     print("160 functions for ARM and clang's call each other as C has it, clang's in ARM's instructions and in Thumb's")
 
 
+HELD = [()] * 150 + [("right", "up")] * 20 + [("left",)] * 60 + [("down",)] * 30 + [()] * 140
+
+
+def balls(first):
+    """Where examples/gba/ball.coil has its ball in each picture, if what is HELD at `first` is what it sees first."""
+    x, y, across, down = 20, 30, 2, 1
+    for picture in range(len(HELD)):
+        yield x, y
+        held = HELD[picture + first] if picture + first < len(HELD) else ()
+        across = min(across + 1, 4) if "right" in held else max(across - 1, -4) if "left" in held else across
+        down = min(down + 1, 4) if "down" in held else max(down - 1, -4) if "up" in held else down
+        across = across if 0 <= x + across <= 224 else -across
+        down = down if 0 <= y + down <= 144 else -down
+        x, y = x + across, y + down
+
+
+def played(coil, work):
+    """A program for the Game Boy Advance, in an emulator with no window: its ball is where it should be."""
+    core = next((core for core in map(Path, [os.environ.get("MGBA_CORE", "")] + sorted(glob.glob("/usr/lib/*/libretro/mgba_libretro.so")))
+                 if core.is_file()), None)
+    if core is None:
+        raise SystemExit("FAIL no mgba_libretro.so (the package libretro-mgba, or the path in MGBA_CORE)")
+    for level in (0, 1):
+        size = gba.cartridge(coil, work / "cir", gba.HERE / "ball.coil", work / "ball.gba", level)
+        player, seen = gba_play.Player(core, work / "ball.gba"), []
+        for held in HELD:
+            rows = player.play(1, held)
+            inside = [(x, y) for y, row in enumerate(rows or []) for x, pixel in enumerate(row) if pixel != rows[0][0]]
+            seen.append((min(x for x, _ in inside), min(y for _, y in inside)) if inside else None)
+        # The first pictures are of a console that starts. Buttons are seen in the next picture or the one after.
+        begun = next((i for i, at in enumerate(seen) if at and at != (20, 30)), len(HELD))
+        if begun > 10 or not any(seen[begun:] == list(balls(first))[1:len(seen) - begun + 1] for first in range(max(begun - 3, 0), begun + 1)):
+            raise SystemExit(f"FAIL ball.coil at -O{level}: the ball goes {seen}")
+    print(f"a program for the Game Boy Advance, of {size} bytes, draws {len(HELD)} pictures as it should, with buttons held")
+
+
 def main(coil, count, first=1):
     with tempfile.TemporaryDirectory(prefix="arm-code.") as work:
         work = Path(work)
@@ -125,6 +166,7 @@ def main(coil, count, first=1):
         linked(work)
         floating(work)
         convention(work)
+        played(coil, work)
         names = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter")
         names = tried(work, "arm-soft")
