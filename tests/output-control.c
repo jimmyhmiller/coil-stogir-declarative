@@ -23,6 +23,9 @@ extern int64_t grows(int64_t, int64_t);
 #ifdef __wasm__
 extern int64_t at_zero(int64_t);
 #endif
+extern _Bool whole_0(int64_t, int64_t);
+extern int8_t whole_1(int64_t, int64_t);
+extern uint16_t whole_2(int64_t, int64_t);
 
 int check_control(void) {
 #ifdef __wasm__
@@ -63,6 +66,13 @@ int check_control(void) {
     for (int i = 0; i < 9; i++)
         if (lent(i, 42) != 1042 + i * (i + 1) / 2) return 11;
     if (lent(1000000, 42) != 500000501042LL) return 12;
+    /* Said to be whole, a narrow result needs nothing done after the call. */
+#ifdef DEEP
+    const int64_t rounds = 10000001;
+#else
+    const int64_t rounds = 3;
+#endif
+    if (whole_0(rounds, 70001) != 1 || whole_1(rounds, 200) != -56 || whole_2(rounds, 70001) != 4465) return 15;
 #ifdef TAIL_CONVENTION
     /* Each round adds itself and 1 to 12. */
     if (grows(1000000, 42) != 42 + 500000500000LL + 78000000LL + 42 + 1 + 78) return 14;

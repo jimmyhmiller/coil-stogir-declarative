@@ -194,7 +194,7 @@ def node(name, *args):
     return run("node", TESTS / f"output-{name}.mjs", *args)
 
 
-def text_targets():
+def text_targets(own):
     """Drive the text reader through the same target and module API."""
     exe = built("cir")
     src = TESTS / "cir-text/dispatch.cir"
@@ -216,7 +216,7 @@ def text_targets():
     scir = Path("access.scir")
     require(not invoke("--to", "scir", access, "-o", scir), "text file output also printed on stdout")
     require(invoke("--to", "cir", scir, "-o", "-") == access.read_bytes(), "lost memory access facts")
-    for arch in ("wasm32", "wasm64"):
+    for arch in () if own else ("wasm32", "wasm64"):
         triple = f"{arch}-unknown-unknown"
         module = f"text-{arch}.wasm"
         args = ["--target", triple, "--to", "wasm", "-O2", "--print-backend"]
@@ -431,7 +431,9 @@ def host():
                     require("client.cir" in run("llvm-dwarfdump", "--debug-info", "host.o"),
                             "missing source metadata in host.o")
                 flags = [] if DARWIN else ["-no-pie"]
-                run("clang", "-O2", *flags, TESTS / f"output-{case}.c", "host.o", "-o", "caller")
+                # Ours turns every tail call that may be one into a jump, at -O0 too.
+                deep = ["-DDEEP"] if backend == "auto" else []
+                run("clang", "-O2", *flags, *deep, TESTS / f"output-{case}.c", "host.o", "-o", "caller")
                 run("./caller")
             client("thread", HOST, backend, level, "object", "thread.o")
             for flags in ([[]] if DARWIN else [["-no-pie"], ["-pie"]]):
@@ -1203,7 +1205,7 @@ def numeric(count):
             ok(f"{arch} O{level} wide, floating point, SIMD, FMA ({n} random per type), host byte comparison")
 
 
-def words():
+def words(own):
     oracle = TESTS / "output-words.py"
     run(sys.executable, oracle, "words.bin")
     for level in LEVELS:
@@ -1211,7 +1213,7 @@ def words():
             client("words", HOST, backend, level, "object", "words.o")
             run("clang", "-shared", "words.o", "-o", "words.so")
             run(sys.executable, oracle, "words.bin", "./words.so")
-        for arch in ("wasm32", "wasm64"):
+        for arch in () if own else ("wasm32", "wasm64"):
             client("words", arch, "wasm", level, "wasm", "words.wasm")
             client("words", arch, "llvm", level, "object", "words.o")
             node("words", "words.bin", "words.wasm", linked(arch, "words.o", "words-llvm.wasm", "--export-all"))
@@ -1325,6 +1327,9 @@ def pieces(compiler, args):
         yield Piece(name, (), build, (compiler, name), "built")
     if args.own:
         yield Piece("fuzz", fuzzer, fuzz, (args.count, True))
+        yield Piece("cir", (), arm.build, (compiler, WORK / "built", "cir"), "built")
+        yield Piece("text-targets", ("cir",), text_targets, (True,))
+        yield Piece("words", system, words, (True,))
         yield Piece("host", system, host)
         yield Piece("deployment-targets", main, deployment_targets)
         return
@@ -1342,7 +1347,7 @@ def pieces(compiler, args):
         yield Piece("arm", tuple(arm.PROGRAMS), arm_code, (compiler,))
     if args.cross_ports:
         yield Piece("ports", (*system, "cir"), ports)
-    yield Piece("text-targets", ("cir",), text_targets)
+    yield Piece("text-targets", ("cir",), text_targets, (False,))
     if args.embedded:
         yield Piece("embedded", (*system, "text-targets", "client-targets"), embedded)
     if args.wine:
@@ -1356,7 +1361,8 @@ def pieces(compiler, args):
     for arch in ("wasm32", "wasm64"):
         for level in LEVELS:
             yield Piece(f"wasm-system-{arch}-O{level}", system, wasm_system, (arch, level))
-    for name, check in (("words", words), ("frames", frames), ("recursion", recursion), ("reachability", reachability),
+    yield Piece("words", system, words, (False,))
+    for name, check in (("frames", frames), ("recursion", recursion), ("reachability", reachability),
                         ("leaves", leaves), ("copies", copies), ("target-models", target_models)):
         yield Piece(name, system, check)
     yield Piece("deployment-targets", main, deployment_targets)

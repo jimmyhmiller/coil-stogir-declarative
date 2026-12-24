@@ -162,12 +162,12 @@ PARTS = {
         "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
     "outputs": ["outputs"],
 }
-# What answers alike on whatever machine it is run: of the languages, of the rules, of CIR as text and of code
-# for other machines, or of a count that does not hang on the code. With --own these are left out, for a machine
-# that is there for its own code, its linker and its system. The others are in SINGLES and main.
+# What answers alike on whatever machine it is run: of the languages, of the rules, and of code for other
+# machines. With --own these are left out, for a machine that is there for its own code, its linker and its
+# system. The others are in SINGLES and main.
 ANYWHERE = {"split", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary", "machine-boundary",
-    "stack-rules", "simulator", "machines", "cir-text", "rules", "arm-words", "thumb-words", "overflows", "policy",
-    "toy", "translate", "cir-interp", "dominance", "trace-machines", "sharing", "retold", "baseline", "scale"}
+    "stack-rules", "simulator", "machines", "rules", "arm-words", "thumb-words", "overflows", "policy",
+    "translate", "cir-interp", "dominance", "trace-machines", "sharing", "retold", "baseline"}
 
 
 def fail(message: str) -> None:
