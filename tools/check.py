@@ -543,6 +543,36 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
+def refusals(coil: str, work: Path, name: str, source: str, cases: list, beside: tuple = ()) -> int:
+    """SOURCE, a machine's rules, with each case's change: refused with what the case says, or right where it says None.
+    How many were refused."""
+    def one(number: int) -> str:
+        added, removed, diagnostic = cases[number]
+        home = work / f"{name}-{number}"
+        home.mkdir()
+        (home / "Coil.toml").write_text(
+            f'[package]\nname = "{name}"\nsource-roots = ["."]\n'
+            f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, home.resolve()))} }}\n'
+            '[modules]\n"boundary.lower" = "rules.lower"\n')
+        for file in beside:
+            shutil.copy(file, home / file.name)
+        (home / "rules.lower").write_text((source.replace(removed, "") if removed else source) + added + "\n")
+        (home / "check.coil").write_text('(module boundary.check)\n(import "boundary.lower" :as rules)\n')
+        result = subprocess.run([coil, "check", str(home / "check.coil")], cwd=home,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if diagnostic is None:
+            return "" if result.returncode == 0 else f"right rules were refused:\n{added}{result.stdout[-3000:]}"
+        if result.returncode == 0 or diagnostic not in result.stdout:
+            return f"{added or 'a rule less'} was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}"
+        return ""
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        wrong = [text for text in pool.map(one, range(len(cases))) if text]
+    if wrong:
+        fail("\n".join(wrong))
+    return sum(said is not None for _, _, said in cases)
+
+
 def check_stack_rules(coil: str, work: Path) -> None:
     """WebAssembly's rules with one more, or one changed, that is wrong: each is refused where it is written."""
     source = (SOURCES / "targets" / "wasm" / "wasm.lower").read_text()
@@ -605,29 +635,25 @@ def check_stack_rules(coil: str, work: Path) -> None:
         ("rule ATOMIC-LOAD(p) when bytes == 3 => address(p) i64-atomic-load(3, 0)", "", "ask for shared"),
     ]
 
-    def one(number: int) -> str:
-        added, removed, diagnostic = cases[number]
-        home = work / f"stack-rules-{number}"
-        home.mkdir()
-        (home / "Coil.toml").write_text(
-            '[package]\nname = "stack-rules"\nsource-roots = ["."]\n'
-            f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, home.resolve()))} }}\n'
-            '[modules]\n"boundary.lower" = "rules.lower"\n')
-        (home / "rules.lower").write_text((source.replace(removed, "") if removed else source) + added + "\n")
-        (home / "check.coil").write_text('(module boundary.check)\n(import "boundary.lower" :as rules)\n')
-        result = subprocess.run([coil, "check", str(home / "check.coil")], cwd=home,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if diagnostic is None:
-            return "" if result.returncode == 0 else f"right rules were refused:\n{added}{result.stdout[-3000:]}"
-        if result.returncode == 0 or diagnostic not in result.stdout:
-            return f"{added or 'a rule less'} was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}"
-        return ""
+    refused = refusals(coil, work, "stack-rules", source, cases)
+    print(f"ok   stack rules: {refused} rules that are wrong for an operand stack are refused where they are written")
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        wrong = [text for text in pool.map(one, range(len(cases))) if text]
-    if wrong:
-        fail("\n".join(wrong))
-    print(f"ok   stack rules: {sum(said is not None for _, _, said in cases)} rules that are wrong for an operand stack are refused where they are written")
+
+def check_parts(coil: str, work: Path) -> None:
+    """x86-64's rules with a part that is wrong: each is refused where it is written."""
+    machine = SOURCES / "targets" / "x64"
+    source = (machine / "x64.lower").read_text()
+    pair = "part two ADD(x, y) => nothing is x, y\n"
+    any_too = pair + "part two x => nothing is x, x\n"
+    cases = [
+        (pair + "part two SUB(x, y) => nothing is x", "", "every case of a part says as much"),
+        (any_too + "part two SUB(x, y) => nothing is x, y", "", "those come last"),
+        (any_too + "rule two t => move(out, t)", "", "cannot start at a part that matches anything"),
+        ("part one-of ADD(x, y) => nothing is 1\nrule SMAX(once one-of t, z) => move(out, t)", "", "says one number of what it matched, which is code(t)"),
+        ("part two ADD(x, y) => nothing is $a, y", "", "a temporary first named after `is`"),
+    ]
+    refused = refusals(coil, work, "parts", source, cases, (machine / "x64.isa",))
+    print(f"ok   parts: {refused} parts of rules that are wrong are refused where they are written")
 
 
 def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> None:
@@ -828,6 +854,7 @@ def main() -> int:
         check_machine_boundary(coil, work)
     if checks.begin("stack-rules"):
         check_stack_rules(coil, work)
+        check_parts(coil, work)
     if checks.begin("simulator"):
         check_simulator(coil)
 
