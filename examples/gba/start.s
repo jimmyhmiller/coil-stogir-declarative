@@ -20,6 +20,20 @@ begin:
     ldr sp, =0x03007fa0
     msr cpsr_c, #0x1f
     ldr sp, =0x03007f00
+    ldr r0, =data_kept          @ the variables that are something at first
+    ldr r1, =data_start
+    ldr r2, =data_end
+copy:
+    cmp r1, r2
+    ldrlo r3, [r0], #4
+    strlo r3, [r1], #4
+    blo copy
+    ldr r2, =bss_end            @ and those that are zero
+    mov r3, #0
+clear:
+    cmp r1, r2
+    strlo r3, [r1], #4
+    blo clear
     bl main
 stop:
     b stop

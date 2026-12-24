@@ -6,9 +6,11 @@ MEMORY {
 ENTRY(_start)
 SECTIONS {
     .text : { KEEP(*(.header)) *(.text*) *(.rodata*) } > cartridge
-    .data : { *(.data*) } > fast AT > cartridge
-    .bss (NOLOAD) : { *(.bss*) *(COMMON) } > fast
+    /* Variables. start.s puts there what those in .data are at first, which is in the cartridge, and zeros in .bss. */
+    .data : ALIGN(4) { data_start = .; *(.data*) . = ALIGN(4); data_end = .; } > fast AT > cartridge
+    data_kept = LOADADDR(.data);
+    .bss (NOLOAD) : ALIGN(4) { *(.bss*) *(COMMON) . = ALIGN(4); bss_end = .; } > fast
     /DISCARD/ : { *(.ARM.attributes) *(.comment) }
 }
-ASSERT(SIZEOF(.data) == 0, "start.s does not copy data from the cartridge yet")
-ASSERT(SIZEOF(.bss) == 0, "start.s does not clear memory yet")
+/* The stack comes down from 0x03007f00 to meet them. */
+ASSERT(bss_end <= 0x03006000, "the variables take more than 24 KB, which leaves less than 8 KB for the stack")
