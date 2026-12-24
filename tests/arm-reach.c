@@ -1,4 +1,6 @@
-// Calls the functions of arm-reach.cir. 0 if all is right, or the number of what is not.
+// Calls the functions of arm-reach.cir (tools/arm.py), which do what takes ARM or Thumb more than one instruction to
+// reach: the address of a function, or a number, called last; and memory farther from an address than one instruction
+// adds. 0 if all is right, or the number of what is not.
 long long last_by_address(long long), last_by_number(long long), far_load(char *, int);
 void far_store(char *, int, long long);
 long long callee(long long x) { return x * 3 + 1; }
