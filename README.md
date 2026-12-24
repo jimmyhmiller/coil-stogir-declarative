@@ -66,11 +66,13 @@ smallest to start from. What is written for each:
 | `elf.layout` or another | Its object file. |
 | `room.pass`, `peephole.pass`, `simd.pass` | The passes that are the machine's own. |
 
-The compiler of `-O0` and `-O1`, in [`direct/`](direct/), is written once for any machine:
-[`machine.needs`](direct/machine.needs) lists what it asks of one, and `direct/M.select` is
-the machine that gives it. Of the optimizer, every other pass in `targets/M` is one line, `same ../../backend/X.pass`: the shared pass, compiled for
-this machine. The last piece is `adapter/machine-M.instance`, and `Coil.toml` names that
-and `M.isa` (`native-backend.machine-M` and `native-backend.M.target`). A template or an instruction that is missing is an error that names it.
+Everything else is written once for any machine, and compiled for each. What it asks of one
+is listed in [`direct/machine.needs`](direct/machine.needs) for the compiler of `-O0` and `-O1`,
+in [`direct/`](direct/), and in [`backend/machine.needs`](backend/machine.needs) for the optimizer, in
+[`backend/`](backend/); `direct/M.select` and `M.lower` are the machine that gives it. The state of the
+passes is one for all machines, so what a machine's own pass keeps is declared in
+[`backend/own.pass`](backend/own.pass). The last piece is `adapter/machine-M.instance`, and `Coil.toml` names that
+and `M.isa` (`native-backend.machine-M` and `native-backend.M.target`). Whatever is missing is an error that names it.
 
 The optimizing adapter can turn a call in return position into a jump,
 including when a void wrapper discards a scalar result. It keeps the
@@ -173,7 +175,7 @@ are generated from the same [operation declarations](cir/cir.ops).
 | [`.layout`](targets/a64/macho.layout) | The ordered blocks and fields that make up an object file, including headers and relocation records. Also how the file writes a C name, and whether another image may replace a definition it exports. |
 | [`.machine`](targets/a64/a64.machine), [`.machines`](targets/all.machines) | What a machine is chosen by, and the list of them. |
 | [`.needs`](direct/machine.needs) | What passes that are written once for any machine ask of one: registers, conventions, instruction templates and selection. |
-| [`.unit`](targets/a64/a64.unit) | The set of schemas, target descriptions, rules, and passes that make up a compiler. |
+| [`.unit`](backend/optimizer.unit) | The set of schemas, target descriptions, rules, and passes that make up a compiler. |
 | [`.pipeline`](backend/plans.pipeline) | Named plans that order the passes. A plan can repeat a group of steps until it stops changing the graph. |
 
 The [calculator in `tests/toy/`](tests/toy/) is a small example you can read end to end. Its rewrite file contains this rule:
