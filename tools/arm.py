@@ -29,6 +29,9 @@ def main(coil):
         run("clang", "-target", "armv4t-unknown-linux-gnueabi", "-mcpu=arm7tdmi", "-c", work / "code.s", "-o", work / "code.o")
         run("ld.lld", "-static", "-N", "-o", work / "code", work / "code.o")
         wrong = run("qemu-arm", "-cpu", "ti925t", work / "code", timeout=300)
+        refused = subprocess.run([work / "arm-code", "misplaced"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if refused.returncode == 0 or b"in-place" not in refused.stdout:
+            raise SystemExit("FAIL a word in the frame that is not at a multiple of 4 was not refused:\n" + refused.stdout[-2000:].decode(errors="replace"))
         names = run(work / "arm-code", "names").decode().splitlines()
         if wrong:
             numbers = [int.from_bytes(wrong[i:i + 4], "little") for i in range(0, len(wrong), 4)]
