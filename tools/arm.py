@@ -37,7 +37,7 @@ def tried(work, name, *arguments):
     return names
 
 
-def main(coil, count, first):
+def main(coil, count, first=1):
     with tempfile.TemporaryDirectory(prefix="arm-code.") as work:
         work = Path(work)
         for name in ("arm-code", "arm-fuzz"):
@@ -48,4 +48,4 @@ def main(coil, count, first):
         print(f"{len(names) - 1} runs of random programs on ARM agree with the interpreter: {names[-1]}")
 
 
-main(Path(sys.argv[1]).resolve(), *(sys.argv[2:4] if len(sys.argv) > 3 else (300, 1)))
+main(Path(sys.argv[1]).resolve(), *(sys.argv[2:4] or (300, 1)))
