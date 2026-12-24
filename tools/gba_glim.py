@@ -116,7 +116,8 @@ def lit(glim, cellar, number, folder):
         if glim.lives() != 3:
             raise SystemExit(f"FAIL glim: a drop was met in cellar {number} where there should be none")
     glim.play(4)
-    dark = [(x, y) for y in range(HIGH) for x in range(WIDE) if (glim.square(x, y) == "*") != (cellar[y][x] == ".")]
+    # The flame is in front of the last; that it is lit too is seen from what comes next.
+    dark = [(x, y) for y in range(HIGH) for x in range(WIDE) if (x, y) != at and (glim.square(x, y) == "*") != (cellar[y][x] == ".")]
     if dark:
         raise SystemExit(f"FAIL glim: in cellar {number} squares {dark} are not as they should be when all lamps are lit")
     return step * STEP
