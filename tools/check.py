@@ -444,6 +444,14 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("a64/a64.isa", "", "", None),
         ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
         ("a64/a64.isa", "fill 0\n", "fill 256\n", "what is between functions is one byte"),
+        ("arm/arm.isa", "", "", None),
+        ("arm/arm.isa", "inst b(to: label)                    = 1110 1010 (to - 8)[25:2]", "inst b(to: label) = 1110 1010 (to - away)[25:2]",
+         "what is taken from one a number"),
+        ("arm/arm.isa", "inst b(to: label)                    = 1110 1010 (to - 8)[25:2]", "inst b(to: label) = 1110 1010 (to - 8)[25:3] to[2:2]",
+         "the fields of to have different numbers added"),
+        ("arm/arm.abi", "", "", None),
+        ("arm/arm.abi", "\nfloats none\n", "\nfloats\n", "name the registers, or say `none`"),
+        ("arm/arm.abi", "float-results none\n", "float-results r16\n", "the target has no register r16"),
     ]
     for description, said, instead, diagnostic in cases:
         source = (SOURCES / "targets" / description).read_text()
