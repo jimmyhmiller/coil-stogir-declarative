@@ -1,25 +1,45 @@
 ;;; Values on the Wasm operand stack. An expression is evaluated only at
 ;;; its use. Code outside this file need not know which values have locals.
 (module native-backend.wasm-values)
-(import "native.buf" :as buf :use [Buf])
-(import "native.cir" :as cir)
+(import "native.buf" :use [Buf])
 (import "native-backend.cir.ops" :as op)
 (import "native-backend.view" :as view)
 (import "native-backend.module" :as mod)
 (import "native-backend.targets.wasm.wasm.isa" :as isa)
 (import "native-backend.targets.wasm.locals.pass" :as locals)
+(import "native-backend.targets.wasm.numbers.pass" :as numbers)
 (import "native-backend.targets.wasm.wasm.abi" :as abi)
 (import "native-backend.targets.wasm.wasm.lower" :as rules)
 (import "native-backend.wasm-binary" :as w)
 (import "native-backend.wasm-plan" :as plan)
 (import "native-backend.wasm-body" :as body :use [Body slot])
 
-(defn extend! [(c (ptr Body)) (width i64) (signed bool)] (-> void)
-  (if signed (rules/sign-extend! c width) (rules/zero-extend! c width)))
-
 ;;; An operand that is known, and what it is.
 (defn constant? [(c (ptr Body)) (v i64)] (-> bool) (.literal (slot c v)))
 (defn constant-of [(c (ptr Body)) (v i64)] (-> i64) (.number (slot c v)))
+(defn frame-offset [(c (ptr Body)) (v i64)] (-> i64) (.number (slot c v)))
+
+;; What wasm.lower says that the module or the function has.
+
+(defn stack-global! [(c (ptr Body)) (opcode i64)] (-> void)
+  (let [p (.p c)]
+    (set! (.stack p) true)
+    (isa/op! (.b c) opcode)
+    (body/index! c w/GLOBAL-INDEX (plan/sp-symbol p) 0)))
+(defn stack-pointer! [(c (ptr Body))] (-> void) (stack-global! c isa/GLOBAL-GET))
+(defn set-stack-pointer! [(c (ptr Body))] (-> void) (stack-global! c isa/GLOBAL-SET))
+;;; For a relocatable object the linker defines __stack_low.
+(defn stack-low! [(c (ptr Body))] (-> void)
+  (let [p (.p c)]
+    (set! (.checked p) true)
+    (body/pointer-constant! c (plan/low-symbol p) 0 (.low p) false)))
+(defn frame-base! [(c (ptr Body))] (-> void) (body/read! c (.base c)))
+(defn frame-end! [(c (ptr Body))] (-> void) (w/get! (.b c) (if (>= (.base c) 0) (.base c) (.saved c))))
+(defn combined! [(c (ptr Body)) (operation i64)] (-> void) (isa/op! (.b c) (rules/instruction-of operation)))
+(defn symbol-address! [(c (ptr Body)) (id i64) (more i64)] (-> void)
+  (let [p (.p c) m (.m p)]
+    (body/pointer-constant! c id more (numbers/address! p id more)
+                            (= (.kind (mod/symbol m (mod/target-id m id))) mod/FUNCTION))))
 
 (defn constant! [(b (ptr Buf)) (ty i64) (lo i64) (hi i64)] (-> void)
   (cond (= ty op/T-F32) (isa/f32-const! b lo)
@@ -30,12 +50,10 @@
         :else (w/i64! b lo)))
 
 (defn low! [(c (ptr Body)) (v i64)] (-> void)
-  (let [f (.f c) b (.b c) s (slot c v) o (view/op f v)]
+  (let [f (.f c) b (.b c) s (slot c v)]
     (cond (.literal s) (constant! b (view/ty f v) (.number s) (view/imm2 f v))
-          (.expr s) (expression! c v)
+          (locals/by-rule? s (view/op f v)) (unless (rules/emit! c v) (body/fail! c "invalid Wasm expression"))
           (!= (.from-i32 s) 0) (do (body/read! c (.low s)) (isa/op! b (.from-i32 s)))
-          (= o op/SYM) (do (body/symbol! c v) (body/word! c))
-          (= o op/ALLOCA) (do (body/read! c (.base c)) (body/word! c) (rules/plus! c (.number s)))
           :else (body/read! c (.low s)))))
 
 (defn high! [(c (ptr Body)) (v i64)] (-> void)
@@ -53,76 +71,42 @@
 ;;; The low 32 bits of a word, where only those reach an ABI or address boundary. A value
 ;;; made where it is used is made in 32 bits, if wasm.lower says how.
 (defn narrow! [(c (ptr Body)) (v i64)] (-> void)
-  (let [f (.f c) b (.b c) s (slot c v) o (view/op f v)]
+  (let [b (.b c) s (slot c v)]
     (cond (.literal s) (w/i32! b (.number s))
           (!= (.from-i32 s) 0) (body/read! c (.low s))
-          (and (= o op/SYM) (not (.wide (.p c)))) (body/symbol! c v)
-          (and (= o op/ALLOCA) (not (.wide (.p c))))
-            (do (body/read! c (.base c)) (rules/plus32! c (.number s)))
-          (and (.expr s) (rules/narrow! c v)) (do)
+          (and (locals/by-rule? s (view/op (.f c) v)) (rules/narrow! c v)) (do)
           :else (do (low! c v) (isa/i32-wrap-i64! b)))))
 
 (defn address! [(c (ptr Body)) (v i64)] (-> void)
   (if (.wide (.p c)) (low! c v) (narrow! c v)))
 
-(defn bounded? [(f (ptr cir/Func)) (ptr i64) (offset i64) (size i64)] (-> bool)
-  (and (>= offset 0) (view/argument? f ptr)
-       (let [flags (view/arg-flags f (view/imm f ptr))]
-         (and (mod/byval? flags) (<= offset (- (>> flags 12) size))))))
-
-;;; Leave a single address on the stack. Fold an alloca's displacement
-;;; or byval field into the memarg only within the declared object.
-;;; In an expanded read-only call the last field can therefore check
-;;; that the complete source object fits, even near address wraparound.
+;;; Leave one address on the stack, and give the offset for the instruction that reaches memory.
 (defn place! [(c (ptr Body)) (v i64) (size i64)] (-> i64)
-  (let [b (.b c) f (.f c) ptr (view/operand f v 0) offset (view/imm f v)]
-    (cond (and (>= (.level (.p c)) 1) (= (view/op f ptr) op/ALLOCA)
-               (>= offset 0) (<= offset (- (view/imm f ptr) size)))
-            (do (body/read! c (.base c)) (+ (.number (body/slot c ptr)) offset))
-          (and (>= (.level (.p c)) 1) (bounded? f ptr offset size))
-            (do (address! c ptr) offset)
-          :else
-            ; An arbitrary word plus offset wraps to pointer width.
-            ; A memarg offset would use a non-wrapping effective address.
-            (do (address! c ptr)
-                (if (.wide (.p c)) (rules/plus! c offset) (rules/plus32! c offset))
-                0))))
-
-(defn bit? [(c (ptr Body)) (v i64)] (-> bool)
-  (let [f (.f c) o (view/op f v)]
-    (or (.bit (slot c v)) (= o op/ICMP) (= o op/FCMP)
-        (= o op/ADDO) (= o op/SUBO) (= o op/MULO)
-        (and (= o op/ZEXT) (= (view/imm f v) 1)))))
+  (let [f (.f c) x (view/operand f v 0) offset (view/imm f v)
+        n (locals/displacement (.p c) f (body/slots c) x offset size)]
+    (if (and (>= n 0) (= (view/op f x) op/ALLOCA)) (body/read! c (.base c)) (address! c x))
+    (if (>= n 0) n (do (rules/further! c offset) 0))))
 
 ;;; A one-bit conversion truncates. In particular 2 becomes false.
 ;;; A branch on the unconverted word tests the entire value instead.
 (defn bit! [(c (ptr Body)) (v i64)] (-> void)
-  (let [s (slot c v) b (.b c)]
-    (if (.literal s) (w/i32! b (& (.number s) 1))
+  (let [s (slot c v)]
+    (if (.literal s) (w/i32! (.b c) (& (.number s) 1))
         (do (narrow! c v)
-            (unless (bit? c v) (w/i32! b 1) (isa/i32-and! b))))))
+            (unless (locals/bit? s (.f c) v) (rules/lowest-bit! c))))))
 
-(defn condition! [(c (ptr Body)) (v i64) (invert bool)] (-> void)
-  (let [f (.f c) b (.b c) s (slot c v) o (view/op f v)]
-    (cond (.literal s) (w/i32! b (if (= (= (.number s) 0) invert) 1 0))
-          (and (.expr s) (or (= o op/SEXT) (= o op/ZEXT)) (= (view/imm f v) 1))
-            (do (bit! c (view/operand f v 0)) (when invert (isa/i32-eqz! b)))
-          (or (!= (.from-i32 s) 0) (bit? c v))
-            (do (narrow! c v) (when invert (isa/i32-eqz! b)))
-          :else (do (low! c v) (isa/i64-eqz! b) (unless invert (isa/i32-eqz! b))))))
+(defn condition! [(c (ptr Body)) (v i64) (opposite bool)] (-> void)
+  (let [f (.f c) s (slot c v) how (locals/test-of s f v) invert (if opposite 1 0)]
+    (cond (= how locals/KNOWN) (w/i32! (.b c) (if (= (= (.number s) 0) opposite) 1 0))
+          (= how locals/WHOLE) (do (low! c v) (rules/whether! c invert))
+          :else (do (if (= how locals/HALF) (narrow! c v) (bit! c (view/operand f v 0)))
+                    (rules/inverted! c invert)))))
 
 (defn truth! [(c (ptr Body)) (v i64)] (-> void)
   (condition! c v false))
 
-(defn expression! [(c (ptr Body)) (v i64)] (-> void)
-  (unless (rules/emit! c v) (body/fail! c "invalid Wasm expression")))
-
 (defn normalize32! [(c (ptr Body)) (flags i64)] (-> void)
-  (let [width (* 8 (mod/width flags))]
-    (cond (mod/address? flags) (do)
-          (!= (& flags mod/RESULT-BIT) 0) (rules/zero-extend32! c 1)
-          (mod/signed? flags) (rules/sign-extend32! c width)
-          :else (rules/zero-extend32! c width))))
+  (rules/cleaned! c (locals/upper flags) (locals/width flags)))
 
 (defn from-abi! [(c (ptr Body)) (ty i64) (flags i64)] (-> void)
   (when (= (plan/abi-type (.p c) ty flags) isa/I32)
@@ -132,7 +116,7 @@
 (defn to-abi! [(c (ptr Body)) (v i64) (flags i64)] (-> void)
   (let [ty (view/ty (.f c) v)]
     (cond (mod/address? flags) (address! c v)
-          (!= (& flags mod/RESULT-BIT) 0) (bit! c v)
+          (locals/result-bit? flags) (bit! c v)
           (= (plan/abi-type (.p c) ty flags) isa/I32)
             (do (narrow! c v) (normalize32! c flags))
           :else (value! c v))))
@@ -146,3 +130,23 @@
           (from-abi! c ty (.flags (get (.params sig) k)))
           (body/write! c (.low s)))
         (set! index (+ index (abi/parts ty)))))))
+
+;; ---------------------------------------------------------------- the frame
+
+;;; Room of `size` bytes, and in `old` where the stack was.
+(defn room! [(c (ptr Body)) (old i64) (base i64) (size i64) (align i64)] (-> void)
+  (when (and (not (.wide (.p c))) (>= size 4294967296)) (body/fail! c "call area exceeds the Wasm address space"))
+  (rules/room! c old base size align (.low (.p c))))
+
+(defn enter! [(c (ptr Body))] (-> void)
+  (when (>= (.saved c) 0)
+    (if (= (.frame-size c) 0)
+        (do (stack-pointer! c) (w/put! (.b c) (.saved c)))
+        (room! c (.saved c) (.base c) (.frame-size c) (.alignment c)))))
+
+(defn back! [(c (ptr Body)) (old i64)] (-> void)
+  (w/get! (.b c) old)
+  (set-stack-pointer! c))
+
+(defn leave! [(c (ptr Body))] (-> void)
+  (when (>= (.saved c) 0) (back! c (.saved c))))
