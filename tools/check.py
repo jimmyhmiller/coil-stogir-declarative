@@ -880,7 +880,11 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             fail(f"{label} did not finish in {timeout} s")
         if result.returncode != 0:
-            fail(f"{label} exited {result.returncode}:\n{result.stdout[-3000:]}")
+            # What failed may be far before the end, and may not fail again.
+            handle, path = tempfile.mkstemp(prefix=f"native-backend-{re.sub('[^A-Za-z0-9]+', '-', label)}-", suffix=".txt")
+            with os.fdopen(handle, "w") as whole:
+                whole.write(result.stdout)
+            fail(f"{label} exited {result.returncode}, all it said is in {path}:\n{result.stdout[-3000:]}")
         return result.stdout
 
     if args.jobs > 1:
