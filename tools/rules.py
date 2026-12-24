@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Whether the rules are the best there are: which are of no use, which say the same, which are missing.
+
+    tools/rules.py build --client STOGIR_C          a compiler in which each rule can be left out
+    tools/rules.py needed FILE… [--machine x64]     what is made without each rule of FILE, against what is made with it
+    tools/rules.py twice FILE…                      rules that differ in one thing, and the operation a family lacks
+
+A rule is one at the margin of a file: a list (`rule [Op in …]`) is one, as it is written once.
+"""
+import argparse, itertools, json, os, re, shutil, subprocess, sys, tempfile, threading
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HOME = ROOT / "out/rules"
+WATCHED = HOME / "client/out/bin/watched"
+TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|0x[0-9A-Fa-f]+|[$]?[A-Za-z_][\w?!]*(?:-(?=[A-Za-z0-9_])[\w?!]+)*|\d+|=>|==|!=|<=|>=|<<|>>|\|\||&&|\.\.|\S')
+
+
+# ---- the files
+
+class Rule:
+    """What stands at the margin: `words` are its tokens, `line` where it begins."""
+    def __init__(self, path: Path, line: int):
+        self.path, self.line, self.words, self.text = path, line, [], ""
+
+    @property
+    def kind(self) -> str:
+        return self.words[0]
+
+    def __str__(self) -> str:
+        return f"{self.path.name}:{self.line}"
+
+
+def read(path: Path) -> list[Rule]:
+    out: list[Rule] = []
+    for number, line in enumerate(path.read_text().split("\n"), 1):
+        code = re.sub(r'^((?:[^"#]|"(?:\\.|[^"\\])*")*)#.*$', r"\1", line).rstrip()
+        if not code:
+            continue
+        if code[0] not in " \t":
+            out.append(Rule(path, number))
+        out[-1].words += TOKEN.findall(code)
+        out[-1].text += (" " if out[-1].text else "") + code.strip()
+    return out
+
+
+def key(path: Path, line: int) -> int:
+    """The number of a rule, as lang/text.coil's rule-key has it."""
+    h = 0
+    for c in path.name.encode():
+        h = (h * 31 + c) % 251
+    return h * 8192 + line
+
+
+def rules_of(paths: list[Path]) -> dict[int, Rule]:
+    found: dict[int, Rule] = {}
+    for path in paths:
+        for r in read(path):
+            if r.kind in ("rule", "part", "template"):
+                if key(path, r.line) in found:
+                    sys.exit(f"rules: {r} and {found[key(path, r.line)]} have one number: ask for one of the files at a time")
+                found[key(path, r.line)] = r
+    return found
+
+
+# ---- a compiler in which each rule can be left out
+
+def build(client: Path) -> None:
+    """The backend and its client copied, with the one constant of lang/text.coil the other way."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    for name in ("client", "coil-stogir-declarative"):
+        shutil.rmtree(HOME / name, ignore_errors=True)
+    leave = shutil.ignore_patterns("out", ".git", ".worktrees", "build")
+    shutil.copytree(ROOT, HOME / "coil-stogir-declarative", ignore=leave)
+    shutil.copytree(client.resolve(), HOME / "client", ignore=leave)
+    text = HOME / "coil-stogir-declarative/lang/text.coil"
+    was = text.read_text()
+    if was.count("(const WATCHED false)") != 1:
+        sys.exit("rules: lang/text.coil has no WATCHED to turn on")
+    text.write_text(was.replace("(const WATCHED false)", "(const WATCHED true)"))
+    WATCHED.parent.mkdir(parents=True)
+    ran = subprocess.run(["coil", "build", ".", "--meta-opt=2", "--release", "--backend", "llvm", "-o", str(WATCHED)],
+                         cwd=HOME / "client", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if ran.returncode:
+        sys.exit("rules: the compiler was not built:\n" + ran.stdout[-3000:])
+    print(f"built {WATCHED.relative_to(ROOT)}")
+
+
+# ---- programs
+
+TARGETS = {"x64": ["-target", "x86_64-unknown-linux-gnu"], "a64": ["-target", "arm64-apple-macosx"],
+           "riscv64": ["-target", "riscv64-unknown-linux-gnu"]}
+
+
+def programs(catalogue: Path) -> list[tuple[Path, list[str]]]:
+    """Real programs, the client's tests and benchmarks, and llvm-test-suite's."""
+    out = []
+    for d in ["sqlite", "lua/src", "zlib", "bzip2", "quickjs", "coremark"]:
+        flags = ["-Isimple", '-DCOMPILER_FLAGS="x"', "-DITERATIONS=1"] if d == "coremark" else []
+        out += [(f, flags) for f in sorted((catalogue / "catalogue/progs" / d).glob("*.c"))]
+    for d in ["tests", "benchmarks/small"]:
+        out += [(f, []) for f in sorted((HOME / "client" / d).glob("*.c"))]
+    suite = catalogue / "suite/src"
+    for d in ["SingleSource/Benchmarks", *(f"MultiSource/Benchmarks/{n}" for n in ("TSVC", "Olden", "MiBench", "Ptrdist"))]:
+        out += [(f, ["-DSMALL_PROBLEM_SIZE"]) for f in sorted((suite / d).rglob("*.c"))]
+    return out
+
+
+class Compiles:
+    def __init__(self, machine: str, level: str):
+        self.at, self.machine, self.level = tempfile.mkdtemp(prefix="rules-"), machine, level
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        self.flags = [*TARGETS[machine], level, "-w", "-I.", "-I.."] + ([] if machine == "a64" else ["-isystem", sdk + "/usr/include"])
+
+    def one(self, program: tuple, without: int | None = None, used: Path | None = None) -> tuple[str, object]:
+        """("made", object), ("no", why) or ("slow", "")."""
+        source, flags = program
+        to = Path(f"{self.at}/{threading.get_ident()}.o")
+        env = dict(os.environ)
+        if without is not None:
+            env["DECLARATIVE_WITHOUT"] = str(without)
+        if used:
+            env["DECLARATIVE_USED"] = str(used)
+        try:
+            ran = subprocess.run([WATCHED, *self.flags, *flags, "-c", source.name, "-o", to], cwd=source.parent, env=env, capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return "slow", ""
+        return ("no", ran.stderr[-300:].decode(errors="replace")) if ran.returncode else ("made", to.read_bytes())
+
+
+def code_size(object_file: bytes) -> int:
+    """The bytes of instructions in an object: ELF's executable sections, or Mach-O's __text."""
+    if object_file[:4] == b"\x7fELF":
+        word = lambda at, n: int.from_bytes(object_file[at:at + n], "little")
+        head, each, count = word(0x28, 8), word(0x3A, 2), word(0x3C, 2)
+        return sum(word(head + k * each + 0x20, 8) for k in range(count) if word(head + k * each + 8, 8) & 4)
+    if object_file[:4] == b"\xcf\xfa\xed\xfe":
+        at = object_file.index(b"__text\0")
+        return int.from_bytes(object_file[at + 40:at + 48], "little")
+    sys.exit("rules: neither ELF nor Mach-O")
+
+
+def needed(paths: list[Path], machine: str, level: str, catalogue: Path, each: int, jobs: int) -> None:
+    rules, make, all_programs = rules_of(paths), Compiles(machine, level), programs(catalogue)
+
+    def uses(program: tuple) -> tuple:
+        with tempfile.NamedTemporaryFile(dir=make.at) as said:
+            how, made = make.one(program, used=Path(said.name))
+            return program, made if how == "made" else None, {int(n) for n in said.read().split()} & rules.keys()
+    where: dict[int, list] = defaultdict(list)
+    whole: dict = {}
+    with ThreadPoolExecutor(jobs) as pool:
+        for program, made, keys in pool.map(uses, all_programs):
+            if made is not None:
+                whole[program[0]] = made
+                for k in keys:
+                    where[k].append(program)
+    print(f"{len(whole)} of {len(all_programs)} programs compiled for {machine} at {level}; {len(where)} of {len(rules)} rules matched in some")
+
+    def without(job: tuple) -> tuple:
+        k, program = job
+        how, made = make.one(program, without=k)
+        return k, program, how, made
+    # Of the programs a rule matches in, the smallest: they are as good and sooner compiled. And one that is large.
+    work = []
+    for k, some in where.items():
+        some = sorted(some, key=lambda p: p[0].stat().st_size)
+        work += [(k, p) for p in dict.fromkeys((q[0], tuple(q[1])) for q in some[:each - 1] + some[-1:])]
+    found: dict[int, list] = defaultdict(list)
+    with ThreadPoolExecutor(jobs) as pool:
+        for k, program, how, made in pool.map(without, work):
+            was = whole[program[0]]
+            found[k].append(("cannot", 0) if how != "made" else ("same", 0) if made == was else ("other", code_size(made) - code_size(was)))
+    said = {k: ("never" if k not in where else "same" if all(h == "same" for h, _ in found[k]) else
+                "must" if any(h == "cannot" for h, _ in found[k]) else "gain" if sum(n for _, n in found[k]) > 0 else
+                "even" if sum(n for _, n in found[k]) == 0 else "loss") for k in rules}
+    means = {"never": "matched in no program", "same": "matched, and the code is the same without it",
+             "loss": "the code is smaller without it", "even": "other code of the same size without it",
+             "gain": "the code is larger without it", "must": "some program cannot be compiled without it"}
+    for path in paths:
+        mine = {k: r for k, r in rules.items() if r.path == path}
+        print(f"\n{path.relative_to(ROOT)}")
+        for what, text in means.items():
+            print(f"  {sum(said[k] == what for k in mine):5} {text}")
+        for what in ("same", "loss", "even", "never"):
+            for k, r in mine.items():
+                if said[k] == what:
+                    print(f"  {what:5} {sum(n for _, n in found[k]):+6} in {len(where[k]):4}  {r.line}: {r.text[:150]}")
+    HOME.joinpath(f"needed-{machine}{level}.json").write_text(json.dumps(
+        {str(rules[k]): [said[k], len(where[k]), sum(n for _, n in found[k])] for k in rules}, indent=0))
+    shutil.rmtree(make.at)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("what", choices=["build", "needed"])
+    parser.add_argument("files", nargs="*", type=Path)
+    parser.add_argument("--client", type=Path, help="stogir-c's sources")
+    parser.add_argument("--catalogue", type=Path, help="where the programs are", default=ROOT / "out")
+    parser.add_argument("--machine", choices=TARGETS, default="x64")
+    parser.add_argument("--level", default="-O2")
+    parser.add_argument("--each", type=int, default=4, help="programs to compile without each rule")
+    parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) - 4))
+    a = parser.parse_args()
+    if a.what == "build":
+        if not a.client:
+            parser.error("build needs --client")
+        build(a.client)
+    else:
+        needed([f.resolve() for f in a.files], a.machine, a.level, a.catalogue.resolve(), a.each, a.jobs)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
