@@ -197,7 +197,7 @@ def reached(work, code):
     run("clang", "-target", "armv4t-none-eabi", "-ffreestanding", "-O1", "-c", TESTS / "arm-reach.c", "-o", work / "reach.o")
     for level in "01":
         run(work / "cir", "--target", TARGETS[code], "--backend", "native", f"-O{level}", "-o", work / "reached.o", TESTS / "arm-reach.cir")
-        run("ld.lld", "-static", "-o", work / "reached", work / "enter.o", work / "reach.o", work / "reached.o")
+        run("ld.lld", "-static", "--section-start=.known=0x4000000", "-o", work / "reached", work / "enter.o", work / "reach.o", work / "reached.o")
         wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "reached"], timeout=60).returncode
         if wrong:
             raise SystemExit(f"FAIL arm-reach for {code} at -O{level}: {f'number {wrong}' if wrong > 0 else f'signal {-wrong}'}")
