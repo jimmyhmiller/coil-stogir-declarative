@@ -1310,10 +1310,6 @@ def tool_errors():
     ok("CIR op policy audit, malformed input, invalid IR, missing tools and target features")
 
 
-def build_cir(compiler):
-    run(compiler, "build", "adapter/cir-cli.coil", "--debug-checks", "-o", Path.cwd() / "cir", cwd=ROOT, timeout=600)
-
-
 def arm_code(compiler):
     ok(run(sys.executable, ROOT / "tools/arm.py", compiler, "--built", WORK / "built", timeout=900).strip())
 
@@ -1324,11 +1320,8 @@ def pieces(compiler, args):
     yield Piece("client-targets", (), client_targets, (compiler,))
     for name in ("output-system", "output", "output-fuzz"):
         yield Piece(name, (), build, (compiler, name), "built")
-    if not DARWIN:
-        for name in arm.PROGRAMS:
-            if name not in CLIENTS:
-                yield Piece(name, (), arm.build, (compiler, WORK / "built", name), "built")
-    yield Piece("cir", (), build_cir, (compiler,), "built")
+    for name in ("cir", *(() if DARWIN else ("arm-calls", "arm-fuzz", "arm-soft", "arm-code"))):
+        yield Piece(name, (), arm.build, (compiler, WORK / "built", name), "built")
     for name in CLIENTS:
         if name not in ("output-system", "output", "output-fuzz"):
             yield Piece(name, (), build, (compiler, name), "built")
