@@ -37,6 +37,7 @@ fn main() {
         .arg("--out")
         .arg(&out)
         .args(env::var_os("CARGO_FEATURE_TARGETS").map(|_| "--targets"))
+        .args(env::var_os("COIL").into_iter().flat_map(|coil| ["--coil".into(), coil]))
         .status()
         .expect("could not run the CIR client generator");
     assert!(status.success(), "building the CIR clients failed");

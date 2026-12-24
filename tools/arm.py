@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Run what our own backend makes for ARM in QEMU: tools/arm.py COIL [COUNT FIRST]
+"""Run what our own backend makes for ARM in QEMU: tools/arm.py COIL [COUNT FIRST] [--built DIR]
 
 tests/arm-code.coil and tests/arm-fuzz.coil write the programs and what each of their cases is;
-COUNT and FIRST are which random programs, 300 from 1 on if not given. Needs clang and
+COUNT and FIRST are which random programs, 300 from 1 on if not given. With --built, the
+PROGRAMS are in DIR already (tools/outputs.py compiles them at once, by build()). Needs clang and
 ld.lld with ARM, and qemu-arm (Linux). tests/output.coil writes an object file, which
 tests/arm-object.s calls, and tests/arm-calls.coil one of functions that C calls and that call C.
 """
+import argparse
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
+PROGRAMS = ("arm-code", "arm-fuzz", "arm-calls", "output")
 
 
 def run(*command, **options):
@@ -88,17 +91,31 @@ def convention(work):
     print("160 functions for ARM and clang's call each other as C has it, clang's in ARM's instructions and in Thumb's")
 
 
-def main(coil, count, first=1):
+def build(coil, where, name):
+    run(coil, "build", f"{name}.coil", "--release", "-o", where / name, cwd=TESTS)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("coil", type=Path)
+    parser.add_argument("count", nargs="?", default="300")
+    parser.add_argument("first", nargs="?", default="1")
+    parser.add_argument("--built", type=Path)
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="arm-code.") as work:
         work = Path(work)
-        for name in ("arm-code", "arm-fuzz", "arm-calls", "output"):
-            run(coil, "build", f"{name}.coil", "--release", "-o", work / name, cwd=TESTS)
+        for name in PROGRAMS:
+            if args.built:
+                (work / name).symlink_to((args.built / name).resolve(strict=True))
+            else:
+                build(args.coil.resolve(), work, name)
         linked(work)
         convention(work)
         names = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter")
-        names = tried(work, "arm-fuzz", count, first)
+        names = tried(work, "arm-fuzz", args.count, args.first)
         print(f"{len(names) - 1} runs of random programs on ARM agree with the interpreter: {names[-1]}")
 
 
-main(Path(sys.argv[1]).resolve(), *(sys.argv[2:4] or (300, 1)))
+if __name__ == "__main__":
+    main()

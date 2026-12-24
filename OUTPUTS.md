@@ -582,7 +582,7 @@ single-rounding fused multiply-add inside the module.
 
 ## Validation
 
-The native suite remains independent. The output gate builds seven Coil
+The native suite remains independent. The output gate builds eight Coil
 clients, the command-line driver and the C and Rust target examples. It
 checks dynamic dependencies, empties the tool path for native and direct
 emission, compares integer parameter and return attributes with Clang,
@@ -601,10 +601,17 @@ model, including calls that switch instruction sets.
 ```sh
 python3 tools/check.py "$(command -v coil)" --outputs --count 6000
 # Just the module gate
-python3 tools/outputs.py "$(command -v coil)" --count 6000
+python3 tools/outputs.py "$(command -v coil)" --count 6000 --jobs 4
 # Extended Linux runs
 python3 tools/outputs.py "$(command -v coil)" --count 6000 --cross-ports --embedded --cross-fuzz --wine
 ```
+
+The gate is made of pieces, each in a process and a directory of its own, and
+`--jobs N` runs N of them at once (2 unless given; `tools/check.py` passes its
+own on). A piece that compiles takes up to 2.5 GiB. When one fails, that is said
+at once, the ones that run are finished, no other begins, and every failure is
+said again at the end. The longest piece compiles the library of the C and Rust
+clients, once for both: no number of jobs makes the gate shorter than that.
 
 For each seed at O0 and O2 the gate runs the interpreter and checks
 eight outputs. Those include native and LLVM host objects, direct
