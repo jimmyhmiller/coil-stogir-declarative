@@ -1,0 +1,126 @@
+# What a call needs in memory, and whether a call at a function's end goes on to the other
+# function, back to the start of its own, or is a call and a return.
+library declarative
+use "native.cir" as cir;
+use "native-backend.cir.ops" as op;
+use "native-backend.view" as v;
+use "native-backend.module" as mod;
+use "native-backend.wasm-plan" as plan;
+use "native-backend.cir.output-flow.pass" as flow;
+use "native-backend.targets.wasm.wasm.abi" as abi;
+use "native-backend.targets.wasm.locals.pass" as locals;
+use "native-backend.targets.wasm.tail.pass" as tail;
+
+# ---------------------------------------------------------------- the area of a call
+
+# The arguments that a variadic function was not told of are first, `vars` bytes, and then the
+# copies of records passed by their bytes.
+#   records: some argument is such a record.  bad: one of the first kind cannot be in memory.
+record Area { size: i64; vars: i64; align: i64; records: bool; bad: bool; }
+fn up(n: i64, to: i64) -> i64 = (n + to - 1) & (0 - to);
+fn variadic-bytes(p: ref[plan::Plan], ty: i64, flags: i64) -> i64 =
+  abi::variadic-size(p.m.target.pointer-bytes, ty, flags);
+
+fn with-argument(p: ref[plan::Plan], a: Area, ty: i64, flags: i64) -> Area =
+  let more = (flags & cir::AF-VARIADIC) != 0, n = if(more, variadic-bytes(p, ty, flags), 0),
+      vars = if(more, up(a.vars, n) + n, a.vars) in
+    make Area { size = vars; vars = vars; align = a.align; records = a.records or mod::byval?(flags);
+                bad = a.bad or (more and not(abi::variadic?(ty))); };
+reduce variadics(p: ref[plan::Plan], f: ref[cir::Func], x: i64, first: i64) -> Area {
+  initial = make Area { size = 0; vars = 0; align = abi::AREA; records = false; bad = false; };
+  rows { from i in range(first, v::nops(f, x)); yield = i; }
+  step = with-argument(p, acc, v::ty(f, v::operand(f, x, row)), v::operand-flags(f, x, row));
+}
+fn copy?(f: ref[cir::Func], slots: ref[locals::Slot], x: i64, i: i64) -> bool =
+  mod::byval?(v::operand-flags(f, x, i)) and not(locals::slot(slots, v::operand(f, x, i)).outgoing);
+fn with-copy(a: Area, bytes: i64, align: i64) -> Area =
+  make Area { size = up(a.size, align) + bytes; vars = a.vars; align = if(align > a.align, align, a.align);
+              records = a.records; bad = a.bad; };
+reduce with-copies(f: ref[cir::Func], slots: ref[locals::Slot], x: i64, first: i64, a: Area) -> Area {
+  initial = a;
+  rows { from i in range(first, v::nops(f, x)); where copy?(f, slots, x, i); yield = v::operand-flags(f, x, i); }
+  step = with-copy(acc, row >> 12, cir::af-byval-align(cir::u32-of(row)));
+}
+fn whole(a: Area) -> Area =
+  make Area { size = up(a.size, abi::AREA); vars = a.vars; align = a.align; records = a.records; bad = a.bad; };
+
+# A record made for one call only is a copy that nobody else has, and is passed as it is. All
+# uses of it are the call and what fills it, in the same block, so each round of a loop fills it
+# again: from the last byte down to the first, or all of it at once. 64 instructions are looked
+# at, which keeps long blocks linear.
+record Making { at: i64; left: i64; high: i64; uses: i64; bad: bool; }
+fn passed-by(m: Making) -> Making =
+  make Making { at = m.at - 1; left = m.left - 1; high = m.high; uses = m.uses; bad = false; };
+fn filled(f: ref[cir::Func], m: Making, x: i64, bytes: i64) -> Making =
+  let y = v::inst(f, m.at), store = v::op(f, y) == op::STORE,
+      start = if(store, v::imm(f, y), 0), size = if(store, v::imm2(f, y) & 255, v::imm(f, y)) in
+    make Making {
+      at = m.at - 1; left = m.left - 1; high = start; uses = m.uses - 1;
+      bad = cir::volatile?(f, cir::u32-of(y)) or start < 0 or
+            not(start == m.high - size or (start == 0 and size == bytes));
+    };
+fn fills?(f: ref[cir::Func], y: i64, x: i64) -> bool =
+  let o = v::op(f, y) in (o == op::STORE or o == op::MEMZERO or o == op::MEMCPY) and v::operand(f, y, 0) == x;
+follow made?(f: ref[cir::Func], b: i64, k: i64, x: i64, bytes: i64, uses: i64) -> bool {
+  start = make Making { at = k - 1; left = 64; high = bytes; uses = uses; bad = false; };
+  view = node.uses == 0;
+  stop = item or node.bad or node.left == 0 or node.at < v::block-first(f, b);
+  next = if(fills?(f, v::inst(f, node.at), x), filled(f, node, x, bytes), passed-by(node));
+  result = item and not(node.bad) and node.high == 0;
+}
+fn made-for?(f: ref[cir::Func], slots: ref[locals::Slot], b: i64, k: i64, x: i64, flags: i64) -> bool =
+  let bytes = flags >> 12, uses = locals::slot(slots, x).uses - 1 in
+    mod::byval?(flags) and v::op(f, x) == op::ALLOCA and v::imm(f, x) == bytes and
+    v::imm2(f, x) >= cir::af-byval-align(cir::u32-of(flags)) and (flags & cir::AF-VARIADIC) == 0 and
+    uses >= 1 and uses <= 64 and made?(f, b, k, x, bytes, uses);
+
+scatter outgoing!(s: ref[locals::Slot]) inline { field s.outgoing = true; }
+sweep made!(f: ref[cir::Func], slots: ref[locals::Slot], x: i64, first: i64, b: i64, k: i64) {
+  rows {
+    from i in range(first, v::nops(f, x));
+    where made-for?(f, slots, b, k, v::operand(f, x, i), v::operand-flags(f, x, i));
+    yield = v::operand(f, x, i);
+  }
+  apply = outgoing!(locals::slot(slots, row));
+}
+
+# `seen`: something here moves the stack's pointer or asks where it is, which can give a record
+# a second address.
+fn alone?(p: ref[plan::Plan], f: ref[cir::Func], x: i64, seen: bool) -> bool =
+  p.level >= 2 and v::op(f, x) == op::CALL and not(p.shared) and not(seen) and not(f.returns-twice);
+rewrite area!(p: ref[plan::Plan], f: ref[cir::Func], slots: ref[locals::Slot], x: i64, first: i64, b: i64, k: i64, seen: bool) -> Area {
+  let a = variadics(p, f, x, first);
+  apply made!(f, slots, x, first, b, k) when a.records and alone?(p, f, x, seen);
+  result = whole(if(a.records, with-copies(f, slots, x, first, a), a));
+}
+
+# ---------------------------------------------------------------- at the end of a function
+
+fn converts?(p: ref[plan::Plan], s: ref[mod::Symbol], id: i64, call: mod::Call) -> bool =
+  call.result-flags != s.signature.result-flags or tail::convert?(p.m, id, call);
+# Whoever requires a transfer answers for the frame.
+fn transfers?(p: ref[plan::Plan], s: ref[mod::Symbol], size: i64, call: mod::Call) -> bool =
+  p.tail and size == 0 and not(s.body.returns-twice) and (not(s.body.frame-escapes) or not(call.tail-hint));
+
+# A function that goes on to itself goes back to its start. Without optimization that is only
+# where a copy would otherwise need more stack each time. Another definition can take the place
+# of a weak one in an object file.
+fn round?(p: ref[plan::Plan], s: ref[mod::Symbol], x: i64) -> bool =
+  v::op(s.body, x) == op::TAILCALL and v::imm(s.body, x) >= 0 and mod::symbol(p.m, v::imm(s.body, x)).name == s.name;
+reduce first-round(p: ref[plan::Plan], s: ref[mod::Symbol], g: ref[flow::Analysis]) -> i64 {
+  initial = -1;
+  rows {
+    from i in range(0, flow::count-blocks(g));
+    let x = v::term(s.body, flow::block-at(g, i));
+    where round?(p, s, x);
+    yield = v::imm(s.body, x);
+  }
+  step = if(acc >= 0, acc, row);
+}
+fn itself(p: ref[plan::Plan], s: ref[mod::Symbol], g: ref[flow::Analysis], moves-stack: bool) -> i64 =
+  if(s.signature.variadic or moves-stack or s.body.frame-escapes or s.body.returns-twice or
+     (p.object and s.binding == mod::WEAK), -1,
+     let copies = tail::copies?(s) in
+       if(not(copies) and p.tail and p.level == 0, -1,
+          let id = first-round(p, s, g) in
+            if(id >= 0 and copies and not(tail::reusable?(p.m.target, s, g, id)), -1, id)));

@@ -3,16 +3,11 @@
 ;;; the exit, including inclusive endpoints.
 (module native-backend.wasm-loop)
 (import "coil.primitive" :as prim)
-(import "native.cir" :as cir)
-(import "native-backend.module" :as mod)
 (import "native-backend.view" :as view)
-(import "native-backend.cir.ops" :as op)
-(import "native-backend.wasm-plan" :as plan)
 (import "native-backend.cir.output-recurrence.pass" :as rec :use [Loop Forms])
 (import "native-backend.targets.wasm.wasm.isa" :as isa)
 (import "native-backend.targets.wasm.wasm.lower" :as rules)
 (import "native-backend.wasm-binary" :as w)
-(import "native-backend.targets.wasm.locals.pass" :as locals)
 (import "native-backend.wasm-body" :as body :use [Body slot])
 (import "native-backend.wasm-values" :as val)
 
@@ -41,13 +36,6 @@
     (w/end! b)
     (w/end! b)))
 
-(defn changed? [(st (ptr Forms)) (i i64)] (-> bool)
-  (block :check
-    (let [x (view/arg (.f st) i)]
-      (for [k (range 0 (+ (.n st) 1))]
-        (unless (= (rec/coefficient st x k) (if (= k i) 1 0)) (return-from :check true)))
-      false)))
-
 (defn update! [(c (ptr Body)) (st (ptr Forms)) (x i64)] (-> void)
   (let [f (.f c) b (.b c) offset (rec/coefficient st x (.n st)) (mut ready) false]
     (for [k (range 0 (.n st))]
@@ -70,92 +58,8 @@
     ; All new values coexist on the operand stack before the first
     ; write. Swapping or reusing an argument cannot clobber a source.
     (for [i (range 0 n)]
-      (when (changed? st i) (update! c st (view/arg f i))))
+      (when (rec/changed? st i) (update! c st (view/arg f i))))
     (for [k (range 0 n)]
       (let [i (- (- n k) 1)]
-        (when (changed? st i) (w/put! (.b c) (.low (slot c (view/arg f i)))))))
+        (when (rec/changed? st i) (w/put! (.b c) (.low (slot c (view/arg f i)))))))
     (finish! c)))
-
-;;; A second option for small bodies with effects or ordered arithmetic.
-;;; Charge expanded callees to the same budget as the loop itself.
-(defn repetitions [(c (ptr Body)) (b i64)] (-> i64)
-  (block :check
-    (let [f (.f c) p (.p c) (mut cost) 0]
-      (unless (rec/independent? f b) (return-from :check 0))
-      (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
-        (let [v (view/inst f k) o (view/op f v)]
-          (cond (= o op/CALL)
-                  (let [id (view/imm f v)]
-                    (when (< id 0) (return-from :check 0))
-                    (let [n (.cost (plan/entry p id))]
-                      (when (= n 0) (return-from :check 0))
-                      (set! cost (+ cost n))))
-                (or (locals/simple? f v) (= o op/LOAD) (= o op/STORE)
-                    (and (>= o op/FADD) (<= o op/FSQRT)) (= o op/SITOFP) (= o op/UITOFP))
-                  (set! cost (+ cost 1))
-                :else (return-from :check 0))))
-      (cond (and (= (.level p) 3) (<= cost 10)) 8
-            (and (= (.level p) 3) (<= cost 20)) 4
-            (<= cost 16) 4
-            :else 0))))
-
-;;; Repeated expansions of the same straight-line leaf get the same
-;;; locals. A sibling expansion would overwrite them. A conditional
-;;; expansion could skip initialization on the first step.
-(defstruct Memory [(stable i64) (loads i64) (checked i64) (single-store bool)])
-
-(defn memory [(c (ptr Body)) (b i64)] (-> Memory)
-  (block :check
-    (let [f (.f c) p (.p c) (mut call) -1 (mut mask) 0
-          (mut reads) 0 (mut checked) 0 (mut stores) 0 (mut combine) true]
-      (when (.shared p) (return-from :check (zeroed Memory)))
-      (for [param (.params (.signature (.s c)))]
-        (when (mod/byval? (.flags param)) (set! combine false)))
-      (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
-        (let [v (view/inst f k) o (view/op f v)]
-          (when (and (or (= o op/STORE) (= o op/LOAD)) (cir/volatile? f (cast u32 v)))
-            (return-from :check (zeroed Memory)))
-          (when (= o op/LOAD) (set! combine false))
-          (when (= o op/STORE)
-            (set! stores (+ stores 1))
-            (let [base (view/operand f v 0)]
-              (unless (or (= (view/op f base) op/CONST)
-                          (and (view/argument? f base)
-                               (= (view/operand f (view/term f b) (view/imm f base)) base)))
-                (set! combine false))))
-          (when (= o op/CALL)
-            (when (>= call 0) (return-from :check (zeroed Memory)))
-            (set! call v))))
-      (when (< call 0)
-        (return-from :check (Memory :stable 0 :loads 0 :checked 0 :single-store (and combine (= stores 1)))))
-      (let [id (view/imm f call) e (plan/entry p id) g (.body (mod/symbol (.m p) id))]
-        (when (or (.choice e) (.writes e) (.ordered e) (and (> stores 0) (> (.depth e) 1)))
-          (return-from :check (zeroed Memory)))
-        (for [i (range 0 (view/arg-count g))]
-          (when (mod/byval? (view/arg-flags g i))
-            (set! combine false)
-            (when (rec/steady? f b (view/operand f call i))
-              (set! checked (| checked (<< 1 i))))))
-        (for [block (range 0 (.blocks e))]
-          (for [k (range (view/block-first g block) (view/block-end g block))]
-            (let [v (view/inst g k)]
-              ; The nested result lives in the parent's expansion layer.
-              ; A sibling can reuse the child's locals without changing it.
-              (when (and (= stores 0) (rec/nested-invariant? f b call g v))
-                (set! mask (| mask (<< 1 v))))
-              (when (= (view/op g v) op/LOAD)
-                (set! reads (| reads (<< 1 v)))
-                (let [base (view/operand g v 0)]
-                  (when (view/argument? g base)
-                    (let [i (view/imm g base) flags (view/arg-flags g i) arg (view/operand f call i)]
-                      (when (or (and (= stores 0) (rec/steady? f b arg))
-                                (and (not (mod/byval? flags)) (= (mod/width flags) 8)
-                                     (rec/stable? f b arg (view/imm g v) (& (view/imm2 g v) 255) (.wide p))))
-                        (set! mask (| mask (<< 1 v))))))))))))
-      (Memory :stable mask :loads reads :checked checked :single-store (and combine (= stores 1))))))
-
-;;; The first store executes even when a following load traps. Later
-;;; steps cannot observe it when every load is either invariant or
-;;; forwarded from a local, including the value of the store itself.
-(defn combine? [(m Memory) (c (ptr Body))] (-> bool)
-  (and (.single-store m) (= (.loads m) (| (.stable m) (.forwarded c)))))
