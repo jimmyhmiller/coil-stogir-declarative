@@ -1,6 +1,5 @@
 ;;; Linear-memory operations. Odd-sized word accesses use only the bytes
-;;; requested, including at the very end of memory. Atomic instructions
-;;; provide sequential consistency even when CIR permits a weaker order.
+;;; requested, including at the very end of memory.
 (module native-backend.wasm-memory)
 (import "native.buf" :use [Buf])
 (import "native.cir" :as cir)
@@ -15,84 +14,16 @@
 (import "native-backend.wasm-values" :as val)
 (import "native-backend.wasm-stack" :as stack)
 
-(defn load-op [(size i64) (signed bool)] (-> i64)
-  (get (if signed [isa/I64-LOAD8-S isa/I64-LOAD16-S isa/I64-LOAD32-S isa/I64-LOAD]
-                  [isa/I64-LOAD8-U isa/I64-LOAD16-U isa/I64-LOAD32-U isa/I64-LOAD]) (w/log2 size)))
-
-(defn store-op [(size i64)] (-> i64)
-  (get [isa/I64-STORE8 isa/I64-STORE16 isa/I64-STORE32 isa/I64-STORE] (w/log2 size)))
-
-(defn access! [(b (ptr Buf)) (ty i64) (size i64) (signed bool) (store bool) (off i64)] (-> void)
-  (cond (= ty op/T-V128) (isa/op! b (if store isa/V128-STORE isa/V128-LOAD))
-        (= ty op/T-F32) (isa/op! b (if store isa/F32-STORE isa/F32-LOAD))
-        (= ty op/T-F64) (isa/op! b (if store isa/F64-STORE isa/F64-LOAD))
-        :else (isa/op! b (if store (store-op size) (load-op size signed))))
-  (w/memarg! b (w/log2 size) off))
-
-(defn bounded? [(f (ptr cir/Func)) (ptr i64) (offset i64) (size i64)] (-> bool)
-  (and (>= offset 0) (view/argument? f ptr)
-       (let [flags (view/arg-flags f (view/imm f ptr))]
-         (and (mod/byval? flags) (<= offset (- (>> flags 12) size))))))
-
-;;; Leave a single address on the stack. Fold an alloca's displacement
-;;; or byval field into the memarg only within the declared object.
-;;; In an expanded read-only call the last field can therefore check
-;;; that the complete source object fits, even near address wraparound.
-(defn address! [(c (ptr Body)) (v i64) (size i64)] (-> i64)
-  (let [b (.b c) f (.f c) ptr (view/operand f v 0) offset (view/imm f v)]
-    (cond (and (>= (.level (.p c)) 1) (= (view/op f ptr) op/ALLOCA)
-               (>= offset 0) (<= offset (- (view/imm f ptr) size)))
-            (do (body/read! c (.base c)) (+ (.number (body/slot c ptr)) offset))
-          (and (>= (.level (.p c)) 1) (bounded? f ptr offset size))
-            (do (val/address! c ptr) offset)
-          :else
-            ; An arbitrary word plus offset wraps to pointer width.
-            ; A memarg offset would use a non-wrapping effective address.
-            (do (val/address! c ptr)
-                (if (.wide (.p c)) (rules/plus! c offset) (rules/plus32! c offset))
-                0))))
-
-(defn split! [(c (ptr Body)) (v i64) (store bool) (size i64) (signed bool)] (-> void)
-  (let [b (.b c) addr (body/temporary! c (.pointer (.p c)) 0) source (body/temp! c 1)
-        off (address! c v size) (mut i) 0]
-    (w/put! b addr)
-    (when store (val/arg! c v 1) (w/put! b source))
-    (while (< i size)
-      ; Store chunks in descending address order. The highest chunk
-      ; contains the last byte, so its bounds check covers every write.
-      (let [left (- size i) n (cond store (& left (- 0 left))
-                                     (>= left 4) 4 (>= left 2) 2 :else 1)]
-        (w/get! b addr)
-        (if store
-            (let [at (- left n)]
-              (w/get! b source)
-              (when (> at 0) (w/i64! b (* 8 at)) (isa/i64-shr-u! b))
-              (access! b op/T-I64 n false true (+ off at)))
-            (do (access! b op/T-I64 n (and signed (= (+ i n) size)) false (+ off i))
-                (when (> i 0)
-                  (w/i64! b (* 8 i)) (isa/i64-shl! b)
-                  (isa/i64-or! b))))
-        (set! i (+ i n))))))
+(defn access! [(c (ptr Body)) (ty i64) (size i64) (signed bool) (store bool) (off i64)] (-> void)
+  (let [b (.b c) align (w/log2 size)]
+    (cond (= ty op/T-V128) (if store (isa/v128-store! b align off) (isa/v128-load! b align off))
+          (= ty op/T-F32) (if store (isa/f32-store! b align off) (isa/f32-load! b align off))
+          (= ty op/T-F64) (if store (isa/f64-store! b align off) (isa/f64-load! b align off))
+          store (rules/store-word! c size off)
+          :else (rules/load-word! c size (if signed 1 0) off))))
 
 (defn memory! [(c (ptr Body)) (v i64)] (-> void)
-  (let [f (.f c) b (.b c) store (= (view/op f v) op/STORE)
-        x (if store (view/operand f v 1) v) ty (view/ty f x)
-        shape (view/imm2 f v) size (& shape 255) signed (> shape 255)]
-    (cond
-      (= ty op/T-I128)
-        (let [addr (body/temporary! c (.pointer (.p c)) 0) off (address! c v 16)]
-          (w/tee! b addr)
-          ; Loads leave low then high on the stack. Store high first
-          ; for the same all-or-nothing bounds check as split!.
-          (when store (val/high! c x))
-          (access! b op/T-I64 8 false store (if store (+ off 8) off))
-          (w/get! b addr)
-          (when store (val/low! c x))
-          (access! b op/T-I64 8 false store (if store off (+ off 8))))
-      (!= (& size (- size 1)) 0) (split! c v store size signed)
-      :else (let [off (address! c v size)]
-              (when store (val/low! c x))
-              (access! b ty size signed store off)))))
+  (unless (rules/emit! c v) (body/fail! c "no WebAssembly selection for this access")))
 
 ;;; Reuse an earlier read through an argument, including across call
 ;;; expansions. Nonzero offsets must have the same wrapping semantics.
@@ -107,7 +38,7 @@
       (when (and (.tracking c) (view/argument? f x) (!= ty op/T-I128))
         (let [src (body/slot c x) base (.low src) ext (.from-i32 src)
               dst (.low (body/slot c v)) off (view/imm f v) shape (view/imm2 f v)
-              bounded (and (!= off 0) (bounded? f x off (& shape 255)))]
+              bounded (and (!= off 0) (val/bounded? f x off (& shape 255)))]
           (for [r (.reads c)]
             (when (and (= (.base r) base) (= (.ext r) ext) (= (.ty r) ty)
                        (= (.off r) off) (= (.shape r) shape) (= (.bounded r) bounded))
@@ -241,14 +172,14 @@
                         (when many (w/tee! b from))))
         (if fill
             (when vector (isa/i8x16-splat! b)) ; i8x16.splat takes the low byte
-            (access! b (if (= width 16) op/T-V128 op/T-I64) width false false at))
+            (access! c (if (= width 16) op/T-V128 op/T-I64) width false false at))
         (set! at (+ at width))))
     (while (> at 0)
       ; The last chunk is the low set bit of the remaining length,
       ; capped at the selected load width.
       (let [width (chunk (& at (- 0 at)) vector)]
         (set! at (- at width))
-        (access! b (if (= width 16) op/T-V128 op/T-I64) width false true (+ off at))))))
+        (access! c (if (= width 16) op/T-V128 op/T-I64) width false true (+ off at))))))
 
 ;;; Destination and source are already addresses. The known count
 ;;; fits the index type, including all encoded byval sizes.
@@ -274,101 +205,3 @@
                 (if zero (w/i64! b 0) (val/low! c src))
                 (if fixed (w/i64! b size) (val/low! c count))
                 (transfer! c fill)))))
-
-;;; Atomic instructions, each by the size of what it reaches: 1, 2, 4 and 8 bytes.
-(def ATOMIC-LOADS [isa/I64-ATOMIC-LOAD8-U isa/I64-ATOMIC-LOAD16-U isa/I64-ATOMIC-LOAD32-U isa/I64-ATOMIC-LOAD])
-(def ATOMIC-STORES [isa/I64-ATOMIC-STORE8 isa/I64-ATOMIC-STORE16 isa/I64-ATOMIC-STORE32 isa/I64-ATOMIC-STORE])
-(def ATOMIC-EXCHANGES
-  [isa/I64-ATOMIC-RMW8-CMPXCHG-U isa/I64-ATOMIC-RMW16-CMPXCHG-U isa/I64-ATOMIC-RMW32-CMPXCHG-U isa/I64-ATOMIC-RMW-CMPXCHG])
-;;; The same four for each update, in the order of CIR's: add, sub, and, or, xor, exchange.
-(def ATOMIC-UPDATES
-  [isa/I64-ATOMIC-RMW8-ADD-U isa/I64-ATOMIC-RMW16-ADD-U isa/I64-ATOMIC-RMW32-ADD-U isa/I64-ATOMIC-RMW-ADD
-   isa/I64-ATOMIC-RMW8-SUB-U isa/I64-ATOMIC-RMW16-SUB-U isa/I64-ATOMIC-RMW32-SUB-U isa/I64-ATOMIC-RMW-SUB
-   isa/I64-ATOMIC-RMW8-AND-U isa/I64-ATOMIC-RMW16-AND-U isa/I64-ATOMIC-RMW32-AND-U isa/I64-ATOMIC-RMW-AND
-   isa/I64-ATOMIC-RMW8-OR-U isa/I64-ATOMIC-RMW16-OR-U isa/I64-ATOMIC-RMW32-OR-U isa/I64-ATOMIC-RMW-OR
-   isa/I64-ATOMIC-RMW8-XOR-U isa/I64-ATOMIC-RMW16-XOR-U isa/I64-ATOMIC-RMW32-XOR-U isa/I64-ATOMIC-RMW-XOR
-   isa/I64-ATOMIC-RMW8-XCHG-U isa/I64-ATOMIC-RMW16-XCHG-U isa/I64-ATOMIC-RMW32-XCHG-U isa/I64-ATOMIC-RMW-XCHG])
-
-(defn atomic-op! [(b (ptr Buf)) (op i64) (size i64)] (-> void)
-  (isa/op! b op)
-  (w/memarg! b (w/log2 size) 0))
-
-(defn choose! [(c (ptr Body)) (arg i64) (old i64) (width i64) (update i64)] (-> void)
-  (let [b (.b c) signed (< update 8) max (= (& update 1) 0)]
-    (w/get! b arg) (w/get! b old)
-    (w/get! b arg) (w/get! b old)
-    (when signed (val/extend! c width true))
-    (isa/op! b (if signed (if max isa/I64-GT-S isa/I64-LT-S) (if max isa/I64-GT-U isa/I64-LT-U)))
-    (isa/select! b)))
-
-(defn minmax! [(c (ptr Body)) (v i64) (size i64) (update i64)] (-> void)
-  (let [b (.b c) addr (body/temporary! c (.pointer (.p c)) 0)
-        arg (body/temp! c 1) old (body/temp! c 2) expected (body/temp! c 3)
-        signed (< update 8) width (* 8 size)]
-    (w/tee! b addr)
-    (atomic-op! b (get ATOMIC-LOADS (w/log2 size)) size)
-    (w/put! b old)
-    (val/arg! c v 1)
-    (val/extend! c width signed)
-    (w/put! b arg)
-    (w/loop! b)
-    (w/get! b addr)
-    (w/get! b old) (w/tee! b expected)
-    (choose! c arg old width update)
-    (atomic-op! b (get ATOMIC-EXCHANGES (w/log2 size)) size)
-    (w/tee! b old) (w/get! b expected) (isa/i64-ne! b)
-    (w/br-if! b 0)
-    (w/end! b)
-    (w/get! b old)))
-
-;;; Private memory cannot be observed by another thread. Everything from
-;;; the read through the write is straight-line code with no host calls.
-;;; Keep the same natural alignment trap as the threads instructions.
-(defn private! [(c (ptr Body)) (v i64) (o i64) (size i64) (update i64)] (-> void)
-  (let [b (.b c) a (body/temporary! c (.pointer (.p c)) 0)
-        wide (.wide (.p c)) width (* 8 size)]
-    (val/address! c (view/operand (.f c) v 0))
-    (when (> size 1)
-      (w/tee! b a)
-      (w/address! b wide (- size 1)) (isa/i-and! b wide)
-      (when wide (isa/i32-wrap-i64! b))
-      (w/if! b) (isa/unreachable! b) (w/end! b)
-      (w/get! b a))
-    (cond
-      (= o op/ATOMIC-LOAD) (access! b op/T-I64 size false false 0)
-      (= o op/ATOMIC-STORE) (do (val/arg! c v 1) (access! b op/T-I64 size false true 0))
-      :else
-        (let [old (body/temp! c 1)]
-          (when (= size 1) (w/tee! b a))
-          (access! b op/T-I64 size false false 0)
-          (w/put! b old)
-          (if (= o op/CMPXCHG)
-              (do (w/get! b old) (val/arg! c v 1) (val/extend! c width false)
-                  (isa/i64-eq! b) (w/if! b)
-                  (w/get! b a) (val/arg! c v 2)
-                  (access! b op/T-I64 size false true 0)
-                  (w/end! b))
-              (do (w/get! b a)
-                  (cond (< update 5)
-                          (do (w/get! b old) (val/arg! c v 1)
-                              (isa/op! b (get [isa/I64-ADD isa/I64-SUB isa/I64-AND isa/I64-OR isa/I64-XOR] update)))
-                        (= update 5) (val/arg! c v 1)
-                        :else (let [arg (body/temp! c 2)]
-                                (val/arg! c v 1) (val/extend! c width (< update 8))
-                                (w/put! b arg)
-                                (choose! c arg old width update)))
-                  (access! b op/T-I64 size false true 0)))
-          (w/get! b old)))))
-
-(defn atomic! [(c (ptr Body)) (v i64)] (-> void)
-  (let [f (.f c) b (.b c) o (view/op f v) size (view/imm2 f v) update (& (view/imm f v) 15)]
-    (cond
-        (= o op/FENCE)
-          (when (.shared (.p c)) (isa/atomic-fence! b))
-        (not (.shared (.p c))) (private! c v o size update)
-        :else (do (val/address! c (view/operand f v 0))
-            (cond (= o op/ATOMIC-LOAD) (atomic-op! b (get ATOMIC-LOADS (w/log2 size)) size)
-                  (= o op/ATOMIC-STORE) (do (val/arg! c v 1) (atomic-op! b (get ATOMIC-STORES (w/log2 size)) size))
-                  (= o op/CMPXCHG) (do (val/arg! c v 1) (val/arg! c v 2) (atomic-op! b (get ATOMIC-EXCHANGES (w/log2 size)) size))
-                  (< update 6) (do (val/arg! c v 1) (atomic-op! b (get ATOMIC-UPDATES (+ (* 4 update) (w/log2 size))) size))
-                  :else (minmax! c v size update))))))
