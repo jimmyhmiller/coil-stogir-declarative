@@ -172,7 +172,7 @@ are generated from the same [operation declarations](cir/cir.ops).
 | [`.abi`](targets/a64/a64.abi) | Calling convention details such as argument and result registers, stack placement, and frame conventions. Or, for a machine without registers, what C's types are on its stack: [WebAssembly](targets/wasm/wasm.abi). |
 | [`.lower`](targets/a64/a64.lower) | Rules that match graph nodes and emit target instructions, plus reusable instruction templates. For a machine with no registers, [WebAssembly](targets/wasm/wasm.lower), the rules are of CIR operations, and write for a stack. |
 | [`.select`](targets/a64/direct/a64.select) | Rules that select instructions directly from CIR during the `-O0` and `-O1` walk. |
-| [`.layout`](targets/a64/macho.layout) | The ordered blocks and fields that make up an object file, including headers and relocation records. Also how the file writes a C name, and whether another image may replace a definition it exports. |
+| [`.layout`](targets/a64/macho.layout) | The ordered blocks and fields that make up an object file, including headers and relocation records. Also how the file writes a C name, and whether another image may replace a definition it exports. Or a file of a program's own records, with lengths and counts that come before what they are of: [WebAssembly](targets/wasm/module.layout). |
 | [`.machine`](targets/a64/a64.machine), [`.machines`](targets/all.machines) | What a machine is chosen by, and the list of them. |
 | [`.needs`](direct/machine.needs) | What passes that are written once for any machine ask of one: registers, conventions, instruction templates and selection. |
 | [`.unit`](backend/optimizer.unit) | The set of schemas, target descriptions, rules, and passes that make up a compiler. |

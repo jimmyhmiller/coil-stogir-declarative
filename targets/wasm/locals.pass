@@ -1,0 +1,341 @@
+# Where each value of a function is for WebAssembly: nowhere, if it is known or nothing needs
+# it; on the operand stack, if its one reader can have it computed there; or in a local, which
+# others of its type have before and after it.
+#
+# A place is where an instruction is among all of the function's, from 1 on; what is given to a
+# block is there from its start, at 0.
+library declarative
+use "native.cir" as cir;
+use "native-backend.cir.ops" as op;
+use "native-backend.view" as v;
+use "native-backend.folded" as folded;
+use "native-backend.module" as mod;
+use "native-backend.cir.output-flow.pass" as flow;
+use "native-backend.targets.wasm.wasm.isa" as isa;
+use "native-backend.targets.wasm.wasm.abi" as abi;
+use "native-backend.wasm-plan" as plan;
+
+# Of a value.
+#   low, high: its local, and for 128 bits that of the upper half.
+#   from-i32: if its local is an i32, the instruction that makes a word of it.  bit: that is 0 or 1.
+#   home: one more than the block it is made in.  uses: how many read it.
+#   last: the last place in its own block that does; -1 if any elsewhere does, 0 if none.
+#   next: one more than the next value whose local is free after the same place.
+#   literal: it is `number`, known now.  expr: it is computed where it is read.
+#   depth: how many such are around it.  dead: nothing needs it.
+#   words: a record that is kept in locals.  outgoing: a copy made for the function called.
+record Slot {
+  low: i64; high: i64; from-i32: i64; home: i64; last: i64; uses: i64; next: i64;
+  literal: bool; dead: bool; bit: bool; words: bool; outgoing: bool; number: i64; expr: bool; depth: i64;
+}
+fn slot(slots: ref[Slot], x: i64) -> ref[Slot] = offset(slots, x);
+fn results(f: ref[cir::Func], x: i64) -> i64 =
+  if(v::op(f, x) == op::TAILCALL, 0, if(v::op(f, x) == op::CALL, v::aux(f, x), if(v::ty(f, x) == op::T-VOID, 0, 1)));
+
+record Locals {
+  p: ref[plan::Plan] = p;
+  s: ref[mod::Symbol] = s;
+  f: ref[cir::Func] = s.body;
+  g: ref[flow::Analysis] = g;
+  slots: ref[Slot] = slots;
+  pool: ref[Pool] = pool;
+  ends: list[i64] = repeat[i64](1 + len(s.body.insts), 0);
+  # Whether anything here moves the stack's pointer, and whether anything asks where it is.
+  moves-stack: bool = false;
+  sees-stack: bool = false;
+  live: Live = Live-new() drop Live-free!;
+}
+construct Locals as create(p: ref[plan::Plan], s: ref[mod::Symbol], g: ref[flow::Analysis], slots: ref[Slot], pool: ref[Pool]);
+release Locals as release!(st);
+fn at(st: ref[Locals], x: i64) -> ref[Slot] = slot(st.slots, x);
+fn nth-block(st: ref[Locals], i: i64) -> i64 = flow::block-at(st.g, i);
+
+# ---------------------------------------------------------------- the locals there are
+
+# Those of the function itself come first, `first` of them. Locals of one type that are free
+# are a list: `heads` has one more than the first, by type, and `links` the next.
+record Pool { first: i64; types: list[i64]; links: list[i64]; heads: list[i64]; }
+insert add!(pool: ref[Pool], type: i64) -> i64 { column pool.types = type; column pool.links = 0; }
+rewrite local!(pool: ref[Pool], type: i64) -> i64 {
+  create i = add!(pool, type);
+  result = pool.first + i;
+}
+scatter unlink!(pool: ref[Pool], type: i64, i: i64) inline { write pool.heads at type = pool.links[i]; }
+rewrite reuse!(pool: ref[Pool], type: i64, i: i64) -> i64 {
+  apply unlink!(pool, type, i);
+  result = i;
+}
+rewrite take!(pool: ref[Pool], type: i64) -> i64 {
+  let head = pool.heads[type];
+  create i = if(head == 0, add!(pool, type), reuse!(pool, type, head - 1));
+  result = pool.first + i;
+}
+scatter free!(pool: ref[Pool], id: i64) inline {
+  let i = id - pool.first;
+  let type = pool.types[i];
+  write pool.links at i = pool.heads[type];
+  write pool.heads at type = i + 1;
+}
+
+# ---------------------------------------------------------------- what is known
+
+scatter know!(s: ref[Slot], n: i64) inline { field s.literal = true; field s.number = n; }
+sweep constants!(f: ref[cir::Func], slots: ref[Slot]) {
+  rows { from x in range(0, v::value-count(f)); where v::op(f, x) == op::CONST; yield = x; }
+  apply = know!(slot(slots, row), v::imm(f, row));
+}
+
+# Words only: how a machine rounds, what bits a NaN has and where a symbol is are its own.
+fn number(st: ref[Locals], x: i64, k: i64) -> i64 =
+  if(k < v::nops(st.f, x), at(st, v::operand(st.f, x, k)).number, 0);
+fn known?(st: ref[Locals], x: i64) -> bool = at(st, x).literal and v::ty(st.f, x) == op::T-I64;
+fn result-of(st: ref[Locals], x: i64) -> folded::Folded =
+  let o = v::op(st.f, x) in choose {
+    o == op::ISCONST => make folded::Folded { known = true; number = if(at(st, v::operand(st.f, x, 0)).literal, 1, 0); };
+    o == op::SELECT and at(st, v::operand(st.f, x, 0)).literal and
+      at(st, v::operand(st.f, x, if(number(st, x, 0) == 0, 2, 1))).literal =>
+        make folded::Folded { known = true; number = number(st, x, if(number(st, x, 0) == 0, 2, 1)); };
+    o != op::SELECT and (all k in range(0, v::nops(st.f, x)): known?(st, v::operand(st.f, x, k))) =>
+      folded::folded(st.f, x, number(st, x, 0), number(st, x, 1), number(st, x, 2));
+    else => make folded::Folded { known = false; number = 0; };
+  };
+rewrite fold!(st: ref[Locals], x: i64) -> void {
+  let n = result-of(st, x);
+  require n.known;
+  apply know!(at(st, x), n.number);
+}
+# A block comes after all that its instructions read, so what they read is known by then.
+sweep folds!(st: ref[Locals]) {
+  rows {
+    from i in range(0, flow::count-blocks(st.g));
+    from k in range(v::block-first(st.f, nth-block(st, i)), v::block-end(st.f, nth-block(st, i)));
+    let x = v::inst(st.f, k);
+    where op::role(v::op(st.f, x)) == op::ROLE-VALUE and v::ty(st.f, x) == op::T-I64
+      and v::nops(st.f, x) > 0 and v::nops(st.f, x) <= 3;
+    yield = x;
+  }
+  apply = fold!(st, row);
+}
+
+# ---------------------------------------------------------------- what is needed
+
+# From everything that does something back to what it reads; a load does, since it can trap.
+# What is passed to a block is needed only if what it becomes there is, so values that go round
+# a loop for each other alone all go.
+facts Live(st: ref[Locals]) in live {
+  fold live(value: i64) -> i64 over v::value-count(st.f) from 0 by max;
+  rule live(v::operand(st.f, x, n)) = 1
+    if from i in range(0, flow::count-blocks(st.g)),
+       from k in range(v::block-first(st.f, nth-block(st, i)), v::block-end(st.f, nth-block(st, i))),
+       let x = v::inst(st.f, k), where op::role(v::op(st.f, x)) != op::ROLE-VALUE,
+       from n in range(0, v::nops(st.f, x));
+  rule live(v::operand(st.f, x, n)) = 1
+    if with live(value) = yes, let x = cir::i64-of(value), where v::op(st.f, x) != op::BLOCK-PARAM and not(at(st, x).literal),
+       from n in range(0, v::nops(st.f, x));
+  rule live(cir::i64-of(cir::edge-arg(st.f, e, cir::u32-of(v::imm(st.f, x))))) = 1
+    if with live(value) = yes, let x = cir::i64-of(value), where v::op(st.f, x) == op::BLOCK-PARAM,
+       chain e from (cir::blk(st.f, v::value(st.f, x).block)).pred-first until cir::none() next (cir::edge(st.f, e)).next,
+       where flow::reachable?(st.g, cir::i64-of((cir::edge(st.f, e)).from));
+}
+scatter dead-parameters!(st: ref[Locals]) {
+  from i in range(0, flow::count-blocks(st.g));
+  let b = nth-block(st, i);
+  where b > 0;
+  from k in range(0, v::param-count(st.f, b));
+  field at(st, v::block-param(st.f, b, k)).dead = live(st, v::block-param(st.f, b, k)) == 0;
+}
+scatter dead-values!(st: ref[Locals]) {
+  from i in range(0, flow::count-blocks(st.g));
+  from k in range(v::block-first(st.f, nth-block(st, i)), v::block-end(st.f, nth-block(st, i)));
+  let x = v::inst(st.f, k);
+  where op::role(v::op(st.f, x)) == op::ROLE-VALUE;
+  field at(st, x).dead = live(st, x) == 0;
+}
+
+# ---------------------------------------------------------------- who reads what
+
+scatter homes!(f: ref[cir::Func], slots: ref[Slot], x: i64, b: i64) {
+  from j in range(0, results(f, x));
+  field slot(slots, x + j).home = b + 1;
+}
+scatter uses!(f: ref[cir::Func], slots: ref[Slot], x: i64, b: i64, place: i64) {
+  from k in range(0, v::nops(f, x));
+  let s = slot(slots, v::operand(f, x, k));
+  field s.uses = s.uses + 1;
+  field s.last = if(s.home != b + 1, -1, if(s.last >= 0 and place > s.last, place, s.last));
+}
+# What a block gets from another is read when it is left, whichever way.
+scatter passes!(st: ref[Locals], b: i64) {
+  let term = v::term(st.f, b);
+  from j in range(0, v::targets(st.f, term));
+  let to = v::target(st.f, term, j);
+  from k in range(0, v::target-arg-count(st.f, term, j));
+  where not(at(st, v::block-param(st.f, to, k)).dead);
+  let s = at(st, v::target-arg(st.f, term, j, k));
+  field s.uses = s.uses + 1;
+  field s.last = -1;
+}
+scatter stack-uses!(st: ref[Locals], o: i64) {
+  where o == op::STACKSAVE or o == op::STACKRESTORE or o == op::DYNALLOCA;
+  field st.sees-stack = st.sees-stack or o == op::STACKSAVE;
+  field st.moves-stack = st.moves-stack or o != op::STACKSAVE;
+}
+pipeline reads!(st: ref[Locals], b: i64, k: i64) {
+  run stack-uses!(st, v::op(st.f, v::inst(st.f, k)));
+  run homes!(st.f, st.slots, v::inst(st.f, k), b);
+  run uses!(st.f, st.slots, v::inst(st.f, k), b, k + 1);
+}
+sweep instruction-reads!(st: ref[Locals], b: i64) {
+  rows {
+    from k in range(v::block-first(st.f, b), v::block-end(st.f, b));
+    let s = at(st, v::inst(st.f, k));
+    where not(s.dead or s.literal);
+    yield = k;
+  }
+  apply = reads!(st, b, row);
+}
+pipeline block-reads!(st: ref[Locals], b: i64) {
+  run passes!(st, b);
+  run instruction-reads!(st, b);
+}
+sweep all-reads!(st: ref[Locals]) {
+  rows { from i in range(0, flow::count-blocks(st.g)); yield = nth-block(st, i); }
+  apply = block-reads!(st, row);
+}
+
+pipeline simplify!(st: ref[Locals]) {
+  run folds!(st);
+  run Live-derive!(st);
+  run dead-parameters!(st);
+  run dead-values!(st);
+}
+rewrite scan!(st: ref[Locals]) -> void {
+  apply constants!(st.f, st.slots);
+  apply simplify!(st) when st.p.level >= 2;
+  apply all-reads!(st);
+}
+
+# ---------------------------------------------------------------- what stays on the stack
+
+# Operations that can be written in the middle of what uses them. Their rules have no locals
+# (tests/wasm-only.coil), which would be those of the rule around them.
+fn in-place?(o: i64) -> bool =
+  o >= op::ADD and o <= op::ASHR or o == op::NEG or o == op::NOT or o == op::SEXT or o == op::ZEXT
+  or o == op::ADDI or o == op::PTRADD or o == op::COPY or o == op::SELECT or o == op::ICMP;
+# A tree of these neither traps nor touches memory, floating status or where control goes.
+fn simple?(f: ref[cir::Func], x: i64) -> bool =
+  v::ty(f, x) == op::T-I64 and in-place?(v::op(f, x)) and
+  (v::op(f, x) != op::ICMP or v::ty(f, v::operand(f, x, 0)) == op::T-I64);
+
+# What is computed where it is read reads its own operands only there. The writer goes as deep
+# as such a tree is, which is why that has an end.
+const DEEPEST = 48;
+scatter sink!(f: ref[cir::Func], slots: ref[Slot], x: i64) {
+  let s = slot(slots, x);
+  from k in range(0, v::nops(f, x));
+  let y = slot(slots, v::operand(f, x, k));
+  field y.last = if(y.last >= 0 and y.last < s.last, s.last, y.last);
+  field y.depth = s.depth + 1;
+}
+scatter in-place!(s: ref[Slot]) inline { field s.expr = true; }
+pipeline express!(f: ref[cir::Func], slots: ref[Slot], x: i64) {
+  run in-place!(slot(slots, x));
+  run sink!(f, slots, x);
+}
+# From its end to its start, so that what reads a value has its place first.
+sweep expressions!(f: ref[cir::Func], slots: ref[Slot], b: i64) {
+  rows {
+    from i in range(0, v::block-end(f, b) - v::block-first(f, b));
+    let x = v::inst(f, v::block-end(f, b) - 1 - i);
+    let s = slot(slots, x);
+    where not(s.literal) and s.uses == 1 and s.last > 0 and s.depth < DEEPEST and simple?(f, x);
+    yield = x;
+  }
+  apply = express!(f, slots, row);
+}
+sweep all-expressions!(st: ref[Locals]) {
+  rows { from i in range(0, flow::count-blocks(st.g)); yield = nth-block(st, i); }
+  apply = expressions!(st.f, st.slots, row);
+}
+
+# ---------------------------------------------------------------- which local
+
+# What a call gives stays the i32 it is until a word is asked for. The one called may not say
+# what is above the bits that count, so it is made a word at once where it is not one of those.
+fn extension(flags: i64) -> i64 =
+  if(not(mod::address?(flags)) and mod::signed?(flags), isa::I64-EXTEND-I32-S, isa::I64-EXTEND-I32-U);
+scatter narrow!(s: ref[Slot], flags: i64) inline {
+  field s.from-i32 = extension(flags);
+  field s.bit = (flags & mod::RESULT-BIT) != 0;
+}
+fn one-word-call?(p: ref[plan::Plan], f: ref[cir::Func], x: i64) -> bool =
+  p.level > 0 and v::ty(f, x) == op::T-I64 and v::op(f, x) == op::CALL and v::aux(f, x) == 1;
+rewrite narrowed!(p: ref[plan::Plan], sl: ref[Slot], flags: i64) -> i64 {
+  let type = plan::abi-type(p, op::T-I64, flags);
+  apply narrow!(sl, flags) when type == isa::I32;
+  result = type;
+}
+rewrite local-type!(p: ref[plan::Plan], s: ref[mod::Symbol], slots: ref[Slot], x: i64) -> i64 {
+  create type = if(one-word-call?(p, s.body, x),
+                   narrowed!(p, slot(slots, x), mod::call-abi(p.m, s, x).result-flags),
+                   abi::value-type(v::ty(s.body, x)));
+  result = type;
+}
+
+# A call is made even if nothing reads what it gives, which then needs no local.
+fn discarded?(p: ref[plan::Plan], f: ref[cir::Func], slots: ref[Slot], x: i64) -> bool =
+  p.level >= 1 and v::op(f, x) == op::CALL and v::aux(f, x) == 1 and slot(slots, x).uses == 0;
+
+scatter low!(s: ref[Slot], id: i64) inline { field s.low = id; }
+scatter high!(s: ref[Slot], id: i64) inline { field s.high = id; }
+scatter until!(st: ref[Locals], x: i64, last: i64) inline {
+  field at(st, x).next = st.ends[last];
+  write st.ends at last = x + 1;
+}
+rewrite assign!(st: ref[Locals], x: i64, place: i64) -> void {
+  let s = at(st, x);
+  let ty = v::ty(st.f, x);
+  let last = if(s.last == 0, place, s.last);
+  require not(s.expr or s.literal or s.dead or discarded?(st.p, st.f, st.slots, x));
+  apply plan::note!(st.p, ty);
+  apply low!(s, take!(st.pool, local-type!(st.p, st.s, st.slots, x)));
+  apply high!(s, take!(st.pool, isa::I64)) when ty == op::T-I128;
+  apply until!(st, x, last) when st.p.level > 0 and last > 0 and place > 0;
+}
+rewrite free-value!(st: ref[Locals], x: i64) -> void {
+  apply free!(st.pool, at(st, x).low);
+  apply free!(st.pool, at(st, x).high) when v::ty(st.f, x) == op::T-I128;
+}
+sweep expire!(st: ref[Locals], place: i64) {
+  rows { chain link from st.ends[place] until 0 next at(st, link - 1).next; yield = link - 1; }
+  apply = free-value!(st, row);
+}
+
+sweep assign-parameters!(st: ref[Locals], b: i64) {
+  rows { from k in range(0, if(b > 0, v::param-count(st.f, b), 0)); yield = v::block-param(st.f, b, k); }
+  apply = assign!(st, row, 0);
+}
+sweep assign-results!(st: ref[Locals], k: i64) {
+  rows { let x = v::inst(st.f, k); from j in range(0, results(st.f, x)); yield = x + j; }
+  apply = assign!(st, row, k + 1);
+}
+pipeline step!(st: ref[Locals], k: i64) {
+  run assign-results!(st, k);
+  run expire!(st, k + 1);
+}
+sweep steps!(st: ref[Locals], b: i64) {
+  rows { from k in range(v::block-first(st.f, b), v::block-end(st.f, b)); yield = k; }
+  apply = step!(st, row);
+}
+pipeline block!(st: ref[Locals], b: i64) {
+  run assign-parameters!(st, b);
+  run steps!(st, b);
+}
+sweep blocks!(st: ref[Locals]) {
+  rows { from i in range(0, flow::count-blocks(st.g)); yield = nth-block(st, i); }
+  apply = block!(st, row);
+}
+rewrite allocate!(st: ref[Locals]) -> void {
+  apply all-expressions!(st) when st.p.level >= 2;
+  apply blocks!(st);
+}

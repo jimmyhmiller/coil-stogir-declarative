@@ -341,7 +341,10 @@ rule, so one that takes what is not there, or leaves something else than the res
 What C's arguments and results are on the stack, and where those are
 that a function does not name, is in [targets/wasm/wasm.abi](targets/wasm/wasm.abi). Where blocks
 and loops begin and end is found by [cir/output-structure.pass](cir/output-structure.pass), which
-names no instruction. Copies and fills are the writer's own. What takes long is written as text, in
+names no instruction. [targets/wasm/locals.pass](targets/wasm/locals.pass) finds what is known, what is
+needed, what is computed where it is read, and which local each other value has.
+[targets/wasm/module.layout](targets/wasm/module.layout) is the file, for a module that runs and for an
+object. Copies and fills are the writer's own. What takes long is written as text, in
 [targets/wasm/math.wat](targets/wasm/math.wat).
 
 `.output = "wasm"` writes an instantiable binary in one pass through the
