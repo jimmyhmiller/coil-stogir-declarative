@@ -135,7 +135,7 @@ error. The module boundary checks symbols and their types, call and return
 signatures, operand ranges, dominance, CFG edges, target features, immediates
 and stack requirements. `verify/capability` gives the per-opcode check
 before building a body. [cir/cir.output](cir/cir.output) lists result and
-operand patterns, requirements and instruction names. Its reader checks
+operand patterns, requirements and the names LLVM has for them. Its reader checks
 coverage against [cir/cir.ops](cir/cir.ops).
 
 ### Exhaustive switches and traps
@@ -334,9 +334,12 @@ For a Wasm-only binary import [native-backend.wasm](adapter/wasm.coil).
 launcher. [tests/wasm-only.coil](tests/wasm-only.coil) is a runnable client.
 
 Its instructions are declared in [targets/wasm/wasm.isa](targets/wasm/wasm.isa): the number of
-each, its operands, and what it takes from the stack and leaves there. The writer, the table of
-operations ([cir/cir.output](cir/cir.output)) and the arithmetic written as text
-([targets/wasm/math.wat](targets/wasm/math.wat)) all go by that file.
+each, its operands, and what it takes from the stack and leaves there. Which of them compute an
+operation is in [targets/wasm/wasm.lower](targets/wasm/wasm.lower): integers, 128 bits, floating
+point and vectors. Its [reader](lang/stack_rules.coil) follows what is on the stack through every
+rule, so one that takes what is not there, or leaves something else than the result, does not build.
+Memory, calls and control flow are the writer's own. What takes long is written as text, in
+[targets/wasm/math.wat](targets/wasm/math.wat).
 
 `.output = "wasm"` writes an instantiable binary in one pass through the
 module API. It has no implicit start function. Supply a host object for
