@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Make the library of floating point and division in whole numbers: tools/soft.py COIL TARGET OBJECT
 
+Its symbols are weak: what another library has of them comes first. Needs llvm-objcopy.
 rt/soft_routines.coil is compiled to CIR by COIL for the machine here, and that CIR, which has only
 whole numbers in it, to OBJECT for TARGET (armv4t-none-eabi) by adapter/cir-cli.coil.
 """
@@ -45,6 +46,7 @@ def library(coil, cir, target, made, level=1):
                               capture_output=True, text=True)
         if done.returncode:
             raise SystemExit(f"FAIL the library for {target}: {done.stdout[-1000:]}{done.stderr[-3000:]}")
+        subprocess.run(["llvm-objcopy", "--weaken", made], check=True)
 
 
 if __name__ == "__main__":

@@ -66,6 +66,21 @@ def linked(work):
     print("an object file for ARM links, and its functions, alias and pointers are right")
 
 
+def floating(work):
+    """Object files that call the library, from CIR's text, and a program that has a `floor` and a routine
+    of its own: tests/arm-floating.cir, called by tests/arm-floating.c."""
+    cc = ("clang", "-target", "armv4t-none-eabi", "-ffreestanding", "-O1")
+    run(*cc, "-c", TESTS / "arm-floating.c", "-o", work / "floating.o")
+    for level in "01":
+        made = work / f"floats{level}.o"
+        run(work / "cir", "--target", "armv4t-none-eabi", "--backend", "native", f"-O{level}", "-o", made, TESTS / "arm-floating.cir")
+        run("ld.lld", "-static", "-o", work / "floats", work / "floating.o", made, work / "soft.o")
+        wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "floats"], timeout=60).returncode
+        if wrong:
+            raise SystemExit(f"FAIL arm-floating at -O{level}: {f'number {wrong}' if wrong > 0 else f'signal {-wrong}'}")
+    print("object files that do floating point link with the library, and with a program that has routines of its own")
+
+
 def convention(work):
     """Functions of our own and of clang's that call each other, with C's parameters of all sizes.
     Clang's are of ARM's instructions and of Thumb's, which a call to or from has to change to."""
@@ -108,6 +123,7 @@ def main(coil, count, first=1):
         run(coil, "build", "adapter/cir-cli.coil", "--release", "-o", work / "cir", cwd=TESTS.parent)
         soft.library(coil, work / "cir", "armv4t-none-eabi", work / "soft.o")
         linked(work)
+        floating(work)
         convention(work)
         names = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter")

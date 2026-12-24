@@ -158,10 +158,11 @@ check the high bits before narrowing a 64-bit selector.
 ARMv4T has no instructions for it, so the native backend does it in whole numbers: signs in
 place, and the rest by calls with values as their bits, in the registers that whole numbers of
 their size have (AAPCS32 without floating registers). An object that does floating point
-refers to `__aeabi_dadd`, `__aeabi_fmul`, `sqrt`, `fmaf` and so on (`rt/soft_names.coil`), and
+refers to `__aeabi_dadd`, `__aeabi_fmul`, `__soft_sqrt` and so on (`rt/soft_names.coil`), and
 one that divides 64 bits to `__divdi3` and its like. `tools/soft.py COIL armv4t-none-eabi soft.o`
-makes a library of them all from `rt/soft_routines.coil`; link it after the object. It has what
-our own code calls, and not all that a C compiler may.
+makes a library of them all from `rt/soft_routines.coil`; link it after the object. Its
+symbols are weak, so another library's come first; `llvm-objcopy` makes them so. It has what our
+own code calls, and not all that a C compiler may, nor C's `sqrt` and `floor`.
 
 ## Symbols and calling conventions
 
