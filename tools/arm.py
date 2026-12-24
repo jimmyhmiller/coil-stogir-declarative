@@ -3,7 +3,8 @@
 
 tests/arm-code.coil and tests/arm-fuzz.coil write the programs and what each of their cases is;
 COUNT and FIRST are which random programs, 300 from 1 on if not given. Needs clang and
-ld.lld with ARM, and qemu-arm (Linux).
+ld.lld with ARM, and qemu-arm (Linux). tests/output.coil writes an object file, which
+tests/arm-object.s calls.
 """
 import subprocess
 import sys
@@ -37,11 +38,28 @@ def tried(work, name, *arguments):
     return names
 
 
+def linked(work):
+    """Link an object file of our own with a caller, and run that."""
+    said = subprocess.run([work / "output", "armv4t-none-eabi", "native", "2", "object", work / "o2.o"], capture_output=True, text=True)
+    if said.returncode == 0 or "no optimizer for armv4t" not in said.stdout:
+        raise SystemExit(f"FAIL an object for ARM at -O2 is to be refused: {said.stdout}")
+    run("clang", "-target", "armv4t-none-eabi", "-c", TESTS / "arm-object.s", "-o", work / "caller.o")
+    for level in "01":
+        made = work / f"made{level}.o"
+        run(work / "output", "armv4t-none-eabi", "native", level, "object", made)
+        run("ld.lld", "-static", "-o", work / "linked", work / "caller.o", made)
+        wrong = subprocess.run(["qemu-arm", "-cpu", "ti925t", work / "linked"], timeout=60).returncode
+        if wrong:
+            raise SystemExit(f"FAIL arm-object at -O{level}: {f'number {wrong}' if wrong > 0 else f'signal {-wrong}'}")
+    print("an object file for ARM links, and its functions, alias and pointers are right")
+
+
 def main(coil, count, first=1):
     with tempfile.TemporaryDirectory(prefix="arm-code.") as work:
         work = Path(work)
-        for name in ("arm-code", "arm-fuzz"):
+        for name in ("arm-code", "arm-fuzz", "output"):
             run(coil, "build", f"{name}.coil", "--release", "-o", work / name, cwd=TESTS)
+        linked(work)
         names = tried(work, "arm-code")
         print(f"{len(names)} cases of ARM code agree with the interpreter")
         names = tried(work, "arm-fuzz", count, first)
