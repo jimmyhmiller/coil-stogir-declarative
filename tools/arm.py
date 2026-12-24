@@ -150,7 +150,7 @@ def played(coil, work):
             inside = [(x, y) for y, row in enumerate(rows or []) for x, pixel in enumerate(row) if pixel != rows[0][0]]
             seen.append((min(x for x, _ in inside), min(y for _, y in inside)) if inside else None)
         # The first pictures are of a console that starts. Buttons are seen in the next picture or the one after.
-        begun = next((i for i, at in enumerate(seen) if at and at != (20, 30)), len(HELD))
+        begun = next((i for i in range(1, len(seen)) if seen[i - 1] == (20, 30) != seen[i]), len(HELD))
         if begun > 10 or not any(seen[begun:] == list(balls(first))[1:len(seen) - begun + 1] for first in range(max(begun - 3, 0), begun + 1)):
             raise SystemExit(f"FAIL ball.coil at -O{level}: the ball goes {seen}")
     print(f"a program for the Game Boy Advance, of {size} bytes, draws {len(HELD)} pictures as it should, with buttons held")
