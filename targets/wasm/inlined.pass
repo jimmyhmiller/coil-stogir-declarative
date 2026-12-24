@@ -1,0 +1,232 @@
+# A function written where it is called: where each of its values is while it is. Functions so
+# written stand in each other, a layer for each, which has locals of its own that every
+# function written at the same depth has again. What it is given stays where it is, if that is
+# a local of the type it wants (reuse.pass), and what it loads may be in a local already.
+#
+# A record that is in locals (records.pass) is a word in each of them, after each other.
+library declarative
+use "native.cir" as cir;
+use "native-backend.cir.ops" as op;
+use "native-backend.view" as v;
+use "native-backend.module" as mod;
+use "native-backend.wasm-plan" as plan;
+use "native-backend.cir.output-choice.pass" as choice;
+use "native-backend.targets.wasm.wasm.isa" as isa;
+use "native-backend.targets.wasm.wasm.abi" as abi;
+use "native-backend.targets.wasm.wasm.lower" as rules;
+use "native-backend.targets.wasm.locals.pass" as locals;
+use "native-backend.targets.wasm.records.pass" as records;
+use "native-backend.targets.wasm.reuse.pass" as reuse;
+use "native-backend.wasm-binary" as binary;
+use "native-backend.wasm-body" as body;
+use "native-backend.wasm-values" as val;
+
+fn layer(c: ref[body::Body]) -> ref[body::Layer] = c.layers[c.nest - 1];
+fn bit?(set: i64, i: i64) -> bool = (set & (1 << i)) != 0;
+
+# ---------------------------------------------------------------- a layer's locals
+
+# The k-th of a type: `locals` has one more than each, by both, and 0 for one not asked for yet.
+fn nth(k: i64, type: i64) -> i64 = 4 * k + (isa::I32 - type);
+rewrite room!(l: ref[body::Layer], n: i64) -> void {
+  apply extend-zeroed!(borrow(l.locals), n - len(l.locals)) when n > len(l.locals);
+}
+scatter has!(l: ref[body::Layer], i: i64, id: i64) inline { write l.locals at i = id + 1; }
+rewrite new-local!(c: ref[body::Body], i: i64, type: i64) -> i64 {
+  create id = body::local!(c, type);
+  apply has!(layer(c), i, id);
+  result = id;
+}
+rewrite local!(c: ref[body::Body], k: i64, type: i64) -> i64 {
+  let i = nth(k, type);
+  apply room!(layer(c), i + 1);
+  create id = if(layer(c).locals[i] == 0, new-local!(c, i, type), layer(c).locals[i] - 1);
+  result = id;
+}
+
+# ---------------------------------------------------------------- records in locals
+
+fn words(f: ref[cir::Func], x: i64) -> i64 = v::imm(f, x) >> 3;
+scatter words!(l: ref[body::Layer], n: i64, first: i64) inline { field l.count = n; field l.base = first; }
+rewrite more-words!(c: ref[body::Body], n: i64) -> void {
+  create first = records::words!(c.pool, n);
+  apply words!(layer(c), n, first);
+}
+rewrite record!(c: ref[body::Body], x: i64) -> void {
+  let n = words(c.f, x);
+  apply more-words!(c, n) when n > layer(c).count;
+  apply records::kept!(body::slot(c, x), layer(c).base);
+}
+sweep records!(c: ref[body::Body]) {
+  rows { from id in c.f.allocas; yield = cir::i64-of(id); }
+  apply = record!(c, row);
+}
+
+pipeline zero-word!(c: ref[body::Body], id: i64) {
+  run binary::i64!(c.b, 0);
+  run body::result!(c, id, true);
+}
+sweep zero!(c: ref[body::Body], x: i64) {
+  rows { from i in range(0, words(c.f, x)); yield = body::slot(c, x).low + i; }
+  apply = zero-word!(c, row);
+}
+pipeline write!(c: ref[body::Body], x: i64, id: i64) {
+  run val::arg!(c, x, 1);
+  run body::result!(c, id, true);
+}
+pipeline down!(c: ref[body::Body], bits: i64) {
+  run binary::i64!(c.b, bits);
+  run isa::i64-shr-u!(c.b);
+}
+rewrite read!(c: ref[body::Body], x: i64, id: i64) -> void {
+  let within = v::imm(c.f, x) & 7;
+  let shape = v::imm2(c.f, x);
+  apply body::read!(c, id);
+  apply down!(c, 8 * within) when within != 0;
+  apply rules::extended!(c, 8 * (shape & 255), if(shape > 255, 1, 0));
+  apply body::save!(c, x);
+}
+# A load or a store of such a record.
+rewrite access!(c: ref[body::Body], x: i64) -> void {
+  let id = body::slot(c, v::operand(c.f, x, 0)).low + (v::imm(c.f, x) >> 3);
+  let store = v::op(c.f, x) == op::STORE;
+  apply write!(c, x, id) when store;
+  apply read!(c, x, id) when not(store);
+}
+
+# ---------------------------------------------------------------- what it is given
+
+scatter in-local!(to: ref[locals::Slot], id: i64) inline { field to.low = id; }
+scatter as-i32!(to: ref[locals::Slot], flags: i64) inline { field to.from-i32 = locals::extension(flags); }
+rewrite copied!(c: ref[body::Body], to: ref[locals::Slot], i: i64, x: i64, flags: i64, direct: bool) -> void {
+  let ty = v::ty(c.f, x);
+  create id = local!(c, i, if(direct, isa::I32, abi::value-type(ty)));
+  apply in-local!(to, id);
+  apply val::to-abi!(c, x, flags);
+  apply val::from-abi!(c, ty, flags) when not(direct);
+  apply body::result!(c, id, true);
+}
+pipeline probe!(c: ref[body::Body], id: i64, bytes: i64) {
+  run body::read!(c, id);
+  run rules::probe!(c, bytes);
+}
+# `checked`: the function itself finds out that all of a record it is given is in memory.
+rewrite value!(c: ref[body::Body], to: ref[locals::Slot], call: i64, i: i64, checked: bool) -> void {
+  let x = reuse::source(c.f, body::slots(c), v::operand(c.f, call, i));
+  let flags = v::operand-flags(c.f, call, i);
+  let type = plan::abi-type(c.p, v::ty(c.f, x), flags);
+  let direct = reuse::direct?(type, flags);
+  let shares = reuse::shares?(c.f, body::slots(c), x, type, direct);
+  let sure = checked or (c.nest == 1 and bit?(c.checked-args, i));
+  apply as-i32!(to, flags) when direct;
+  apply in-local!(to, body::slot(c, x).low) when shares;
+  apply copied!(c, to, i, x, flags, direct) when not(shares);
+  apply probe!(c, to.low, flags >> 12) when reuse::probes?(c.f, x, flags, sure, c.nest > 1);
+}
+rewrite argument!(c: ref[body::Body], g: ref[cir::Func], call: i64, i: i64, checked: bool) -> void {
+  let from = body::slot(c, v::operand(c.f, call, i));
+  let to = borrow(layer(c).slots[v::arg(g, i)]);
+  apply records::kept!(to, from.low) when from.words;
+  apply value!(c, to, call, i, checked) when not(from.words);
+}
+sweep arguments!(c: ref[body::Body], g: ref[cir::Func], call: i64, checked: i64) {
+  rows { from i in range(0, v::arg-count(g)); yield = i; }
+  apply = argument!(c, g, call, row, bit?(checked, row));
+}
+
+# ---------------------------------------------------------------- who reads what
+
+pipeline reads!(c: ref[body::Body], x: i64, b: i64, place: i64) {
+  run locals::homes!(c.f, body::slots(c), x, b);
+  run locals::uses!(c.f, body::slots(c), x, b, place);
+}
+record At { block: i64; at: i64; }
+sweep all-reads!(c: ref[body::Body], blocks: i64) {
+  rows {
+    from b in range(0, blocks);
+    from k in range(v::block-first(c.f, b), v::block-end(c.f, b));
+    yield = make At { block = b; at = k; };
+  }
+  apply = reads!(c, v::inst(c.f, row.at), row.block, row.at + 1);
+}
+# The two values of a choice are read as its two ways are left.
+scatter left-with!(s: ref[locals::Slot]) inline { field s.uses = s.uses + 1; field s.last = -1; }
+sweep chosen!(c: ref[body::Body]) {
+  rows { from k in range(0, 2); yield = choice::value(c.f, k); }
+  apply = left-with!(body::slot(c, row));
+}
+
+# ---------------------------------------------------------------- where each value is
+
+scatter next!(l: ref[body::Layer], n: i64) inline { field l.next = n; }
+scatter found!(s: ref[locals::Slot], id: i64) inline { field s.low = id; field s.dead = true; }
+scatter dead!(s: ref[locals::Slot]) inline { field s.dead = true; }
+scatter forwarded!(c: ref[body::Body], set: i64) inline { field c.forwarded = set; }
+rewrite result!(c: ref[body::Body], x: i64) -> void {
+  create type = body::local-type!(c, x);
+  create id = local!(c, layer(c).next, type);
+  apply in-local!(body::slot(c, x), id);
+  apply next!(layer(c), layer(c).next + 1);
+}
+sweep results!(c: ref[body::Body], x: i64) {
+  rows { from j in range(0, locals::results(c.f, x)); yield = x + j; }
+  apply = result!(c, row);
+}
+# In each round of a loop written several times (loops.pass) a value has the same local, so one
+# that is the same in all is computed in the first.
+rewrite place!(c: ref[body::Body], a: At, before: reuse::Stored) -> void {
+  let x = v::inst(c.f, a.at);
+  let s = body::slot(c, x);
+  let held = reuse::held(c.p, c.f, body::slots(c), a.block, a.at, x, before);
+  apply found!(s, held) when held >= 0;
+  apply forwarded!(c, c.forwarded | (1 << x)) when held >= 0 and c.nest == 1;
+  apply results!(c, x) when held < 0 and not(s.expr or body::discarded?(c, x));
+  apply dead!(s) when c.nest == 1 and bit?(c.repeated, x);
+}
+sweep places!(c: ref[body::Body], b: i64, before: reuse::Stored) {
+  rows { from k in range(v::block-first(c.f, b), v::block-end(c.f, b) - 1); yield = make At { block = b; at = k; }; }
+  apply = place!(c, row, before);
+}
+pipeline block!(c: ref[body::Body], b: i64, before: reuse::Stored) {
+  run locals::expressions!(c.f, body::slots(c), b);
+  run places!(c, b, before);
+}
+sweep blocks!(c: ref[body::Body], blocks: i64, before: reuse::Stored) {
+  rows { from b in range(0, blocks); yield = b; }
+  apply = block!(c, row, before);
+}
+
+# ---------------------------------------------------------------- in and out
+
+insert more-layers!(c: ref[body::Body]) -> i64 {
+  column c.layers = make body::Layer { slots = list[locals::Slot](); locals = list[i64](); base = 0; count = 0; next = 0; };
+}
+scatter nest!(c: ref[body::Body], n: i64) inline { field c.nest = n; }
+scatter change!(c: ref[body::Body], l: ref[body::Layer], slots: list[locals::Slot], s: ref[mod::Symbol]) inline {
+  field c.slots = l.slots;
+  field l.slots = slots;
+  field c.s = s;
+  field c.f = s.body;
+}
+pipeline begin!(l: ref[body::Layer], g: ref[cir::Func]) {
+  run fill!(l.slots, v::value-count(g), zero[locals::Slot]);
+  run next!(l, v::arg-count(g));
+}
+rewrite enter!(c: ref[body::Body], call: i64, s: ref[mod::Symbol], e: ref[plan::Entry], previous: i64) -> void {
+  let before = reuse::stored(c.f, body::slots(c), previous);
+  create added = if(c.nest == len(c.layers), more-layers!(c), 0);
+  apply nest!(c, c.nest + 1);
+  apply begin!(layer(c), s.body);
+  apply arguments!(c, s.body, call, e.checked);
+  apply change!(c, layer(c), c.slots, s);
+  apply records!(c);
+  apply locals::constants!(c.f, body::slots(c));
+  apply all-reads!(c, e.blocks);
+  apply chosen!(c) when e.choice;
+  apply forwarded!(c, 0) when c.nest == 1;
+  apply blocks!(c, e.blocks, before);
+}
+pipeline leave!(c: ref[body::Body], caller: ref[mod::Symbol]) {
+  run change!(c, layer(c), c.slots, caller);
+  run nest!(c, c.nest - 1);
+}
