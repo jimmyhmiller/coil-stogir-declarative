@@ -17,6 +17,18 @@ static int check(void) {
     if (half(products(3, 4, 4)) != half(4)) return 5;
     if (whole(-7.75f) != -7) return 6;
     if (known(1, 2) != 0) return 7;
+    // Clang divides numbers of 32 bits with the library's __aeabi_idivmod and its like.
+    static const int values[] = {0, 1, -1, 7, -7, 10, 1000003, -1000003, 0x7fffffff, -0x7fffffff - 1};
+    for (int i = 0; i < 10; i++) for (int k = 1; k < 10; k++) {
+        volatile int a = values[i], b = values[k];
+        volatile unsigned c = a, d = b;
+        if (a == values[9] && b == -1) continue;
+        int q = a / b, r = a % b;
+        unsigned p = c / d, s = c % d;
+        if (q * b + r != a || (r < 0 ? -(unsigned)r : r) >= (b < 0 ? -(unsigned)b : b) || (r && (r < 0) != (a < 0))) return 8;
+        if (p * d + s != c || s >= d || (d > c && p)) return 9;
+        if (a / b != q || c / d != p) return 10;
+    }
     return 0;
 }
 
