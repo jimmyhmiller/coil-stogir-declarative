@@ -72,6 +72,8 @@ def drops(cellar):
             x, y, across, down = drop
             if x % 16 == y % 16 == 0 and cellar[y // 16 + down][x // 16 + across] == "#":
                 across, down = -across, -down
+                if cellar[y // 16 + down][x // 16 + across] == "#":
+                    raise SystemExit(f"FAIL glim: the drop at {(x // 16, y // 16)} has no way to go")
             drop[:] = x + across, y + down, across, down
         yield seen
 
