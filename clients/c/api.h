@@ -95,6 +95,10 @@ static inline void cir_access(CirBuilder *f, uint32_t domain, uint32_t group, ui
     cir_raw_access(f, domain, group, path, bytes, grants);
 }
 
+/* Promise that the address the preceding load or store touches is at a multiple of
+ * as many bytes as it touches, or of a register's if that is less. */
+static inline void cir_aligned(CirBuilder *f) { cir_raw_aligned(f); }
+
 /* Edge arguments live until the branch call returns. Use cir_to for no arguments. */
 static inline CirEdge cir_edge(CirBlock b, const CirValue *args, size_t n) {
     return (CirEdge){b, (CirValue *)args, (int64_t)n, 0};

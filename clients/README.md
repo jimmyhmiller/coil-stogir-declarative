@@ -157,6 +157,14 @@ Word loads and stores take any size from 1 through 8 bytes. For example,
 touches only those three bytes. See [memory sizes](../cir/README.md#integer-widths)
 for the other types and restrictions on atomic operations.
 
+## Aligned addresses
+
+An address may be any number unless you say otherwise. After a load or store,
+`cir_aligned(f)` in C or `f.aligned()?` in Rust promises that what it touches
+is at a multiple of as many bytes, or of a register's if that is less. Some
+machines (ARMv4T) otherwise have to go a byte at a time. A wrong promise reads
+or writes something else, or stops the program.
+
 ## Memory certificates
 
 After an ordinary load or store, an atomic store or a call, use

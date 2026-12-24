@@ -77,6 +77,7 @@ static void access_facts(void) {
     CirBuilder *f = cir_begin("access_facts", CIR_I64, &error);
     CirValue p = cir_arg(f, CIR_I64), n = cir_arg(f, CIR_I64);
     cir_store(f, p, n, 4);
+    cir_aligned(f);
     cir_access(f, 1, 8, 0, 4, 3);
     CirValue v = cir_load(f, CIR_I64, p, 4);
     cir_access(f, 1, 8, 0, 4, 3);
@@ -160,6 +161,10 @@ static void errors(void) {
     f = cir_begin("no_branch", CIR_VOID, NULL);
     cir_branch_profile(f, 1, 0, 0, 1, 100);
     invalid(f, "invalid branch profile");
+
+    f = cir_begin("not_aligned", CIR_VOID, NULL);
+    cir_aligned(f);
+    invalid(f, "only a load or store");
 
     f = cir_begin("no_access", CIR_VOID, NULL);
     cir_access(f, 1, 1, 0, 4, 3);
