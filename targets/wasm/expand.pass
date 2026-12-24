@@ -1,0 +1,250 @@
+# Which functions are written where they are called, by what that costs, and what is known of
+# one that is. Each has a cost that has those of all it calls in it. Only functions found in an
+# earlier round are written into another, so none is in itself, and how deep they go does not
+# hang on the order in which they are defined.
+library declarative
+use "native.cir" as cir;
+use "native-backend.cir.ops" as op;
+use "native-backend.view" as v;
+use "native-backend.module" as mod;
+use "native-backend.wasm-plan" as plan;
+use "native-backend.cir.output-choice.pass" as choice;
+use "native-backend.targets.wasm.locals.pass" as locals;
+use "native-backend.targets.wasm.membership.pass" as membership;
+use "native-backend.targets.wasm.tail.pass" as tail;
+
+fn scalar?(ty: i64) -> bool = ty == op::T-I64 or ty == op::T-F32 or ty == op::T-F64;
+fn volatile?(f: ref[cir::Func], x: i64) -> bool = cir::volatile?(f, cir::u32-of(x));
+fn called(p: ref[plan::Plan], f: ref[cir::Func], x: i64) -> ref[plan::Entry] = plan::entry(p, v::imm(f, x));
+# Only a final module can take it that the linker puts no other definition in a function's place.
+fn own?(p: ref[plan::Plan], s: ref[mod::Symbol]) -> bool = not(p.object) or s.binding == mod::LOCAL;
+
+# A transfer that is only hoped for can be a call. One that is required, or whose result is
+# another than this function's, stays one.
+fn tail?(p: ref[plan::Plan], s: ref[mod::Symbol], x: i64) -> bool =
+  let call = mod::call-abi(p.m, s, x) in call.tail-hint and call.result-flags == s.signature.result-flags;
+fn expand?(p: ref[plan::Plan], s: ref[mod::Symbol], x: i64) -> bool =
+  v::imm(s.body, x) >= 0 and called(p, s.body, x).cost > 0 and
+  (v::op(s.body, x) != op::TAILCALL or tail?(p, s, x));
+
+# ---------------------------------------------------------------- a small record of its own
+
+# A record of `bytes` bytes that nobody else sees can be words in locals: each store is a whole
+# word, and each read is within one that is written by then (`written`, a bit for each).
+fn word-read?(p: ref[plan::Plan], f: ref[cir::Func], x: i64) -> bool =
+  if(v::op(f, x) == op::LOAD,
+     v::ty(f, x) == op::T-I64 and not(volatile?(f, x)) and (v::imm(f, x) & 7) + (v::imm2(f, x) & 255) <= 8,
+     tail::calls?(v::op(f, x)) and called(p, f, x).word-reads);
+fn private-use?(p: ref[plan::Plan], f: ref[cir::Func], x: i64, i: i64, bytes: i64, written: i64) -> bool =
+  let o = v::op(f, x), at = v::imm(f, x), size = v::imm2(f, x) in choose {
+    o == op::STORE =>
+      i == 0 and size == 8 and v::ty(f, v::operand(f, x, 1)) == op::T-I64 and
+      at >= 0 and at <= bytes - 8 and (at & 7) == 0 and not(volatile?(f, x));
+    o == op::LOAD =>
+      at >= 0 and at <= bytes - (size & 255) and word-read?(p, f, x) and (written & (1 << (at >> 3))) != 0;
+    tail::calls?(o) =>
+      let flags = v::operand-flags(f, x, i), used = flags >> 12, words = (1 << ((used + 7) >> 3)) - 1 in
+        mod::byval?(flags) and used <= bytes and word-read?(p, f, x) and (written & words) == words;
+    else => false;
+  };
+fn word-of(f: ref[cir::Func], x: i64) -> i64 = 1 << (v::imm(f, x) >> 3);
+
+# ---------------------------------------------------------------- what a function costs
+
+# What does not change as a function is gone through.
+#   storage: the one record it has in its frame, of `bytes` bytes; -1 if none.
+#   byval: the arguments that are records given by their bytes.
+#   limit: what it may cost.  last: the block it ends in.  choice: it is one choice between two values.
+record Terms {
+  p: ref[plan::Plan]; f: ref[cir::Func]; round: i64;
+  storage: i64; bytes: i64; byval: i64; limit: i64; last: i64; choice: bool;
+}
+#   available: the values made by now.  written: words of the record that are.
+#   word-reads: arguments that are records are read a word at a time at most.
+#   checked: those of which the last byte is read whatever happens.
+#   writes, ordered: to memory that others see; and accesses that must stay as they are.
+record Cost {
+  total: i64; available: i64; written: i64; checked: i64;
+  word-reads: bool; writes: bool; ordered: bool; bad: bool;
+}
+
+reduce constants(f: ref[cir::Func]) -> i64 {
+  initial = 0;
+  rows { from x in range(0, v::value-count(f)); where v::op(f, x) == op::CONST or v::op(f, x) == op::SYM; yield = 1 << x; }
+  step = acc | row;
+}
+record Arguments { all: i64; byval: i64; copies: i64; addresses: i64; bad: bool; }
+fn with-argument(a: Arguments, bit: i64, param: mod::Parameter) -> Arguments =
+  let copy = mod::byval?(param.flags) in
+    make Arguments {
+      all = a.all | bit;
+      byval = if(copy, a.byval | bit, a.byval);
+      copies = a.copies + if(copy, 1, 0);
+      addresses = a.addresses + if(mod::address?(param.flags) and not(copy), 1, 0);
+      bad = a.bad or not(scalar?(param.ty));
+    };
+reduce arguments(s: ref[mod::Symbol]) -> Arguments {
+  initial = zero[Arguments];
+  rows { from i in range(0, v::arg-count(s.body)); yield = i; }
+  step = with-argument(acc, 1 << v::arg(s.body, row), s.signature.params[row]);
+}
+
+# What the instruction itself costs; 0 if it cannot be in another function.
+fn worth(t: Terms, x: i64) -> i64 =
+  let f = t.f, o = v::op(f, x) in choose {
+    o == op::STORE => if(v::operand(f, x, 0) != t.storage and volatile?(f, x), 0, 1);
+    tail::calls?(o) => if(v::imm(f, x) < 0, 0, let e = called(t.p, f, x) in if(e.depth < t.round, e.cost, 0));
+    o == op::LOAD or locals::simple?(f, x) or (o >= op::FADD and o <= op::FSQRT) => 1;
+    else => 0;
+  };
+# A store anywhere in it could be to what a record that is given by its bytes is a copy of.
+fn done(t: Terms, c: Cost, x: i64) -> Cost =
+  let f = t.f, o = v::op(f, x), n = worth(t, x), call = tail::calls?(o) and n > 0,
+      total = c.total + n,
+      writes = c.writes or (o == op::STORE and v::operand(f, x, 0) != t.storage) or (call and called(t.p, f, x).writes) in
+    make Cost {
+      total = total; available = c.available; written = c.written; checked = c.checked; word-reads = c.word-reads;
+      writes = writes;
+      ordered = c.ordered or (o == op::LOAD and volatile?(f, x)) or (call and called(t.p, f, x).ordered);
+      bad = n == 0 or total > t.limit or (writes and t.byval != 0);
+    };
+
+# The last byte of a record is read with no way for the address to wrap, maybe by a function
+# within this one. Less than the whole of it is not enough.
+fn covers?(t: Terms, x: i64, i: i64, size: i64) -> bool =
+  let f = t.f in
+    if(v::op(f, x) == op::LOAD, v::imm(f, x) == size - (v::imm2(f, x) & 255),
+       tail::calls?(v::op(f, x)) and v::operand-flags(f, x, i) >> 12 == size and
+       (called(t.p, f, x).checked & (1 << i)) != 0);
+fn within?(t: Terms, x: i64, i: i64, size: i64) -> bool =
+  let f = t.f, o = v::op(f, x) in
+    (o == op::LOAD and not(volatile?(f, x)) and v::imm(f, x) >= 0 and v::imm(f, x) <= size - (v::imm2(f, x) & 255)) or
+    (tail::calls?(o) and mod::byval?(v::operand-flags(f, x, i)) and v::operand-flags(f, x, i) >> 12 <= size);
+fn read(t: Terms, c: Cost, x: i64, i: i64) -> Cost =
+  let f = t.f, y = v::operand(f, x, i), bit = 1 << y, own = y == t.storage, copy = (t.byval & bit) != 0,
+      size = if(copy, v::arg-flags(f, v::imm(f, y)) >> 12, 0),
+      ok = (c.available & bit) != 0 and scalar?(v::ty(f, y)) and
+           (not(own) or private-use?(t.p, f, x, i, t.bytes, c.written)) and (not(copy) or within?(t, x, i, size)) in
+    make Cost {
+      total = c.total; available = c.available;
+      written = if(ok and own and v::op(f, x) == op::STORE, c.written | word-of(f, x), c.written);
+      checked = if(ok and copy and covers?(t, x, i, size), c.checked | (1 << v::imm(f, y)), c.checked);
+      word-reads = c.word-reads and (not(ok and copy) or word-read?(t.p, f, x));
+      writes = c.writes; ordered = c.ordered; bad = not(ok);
+    };
+reduce reads(t: Terms, c: Cost, x: i64) -> Cost {
+  initial = c;
+  rows { from i in range(0, v::nops(t.f, x)); yield = i; }
+  step = if(acc.bad, acc, read(t, acc, x, row));
+}
+fn made(c: Cost, x: i64, n: i64, ok: bool) -> Cost =
+  make Cost {
+    total = c.total; available = c.available | (((1 << n) - 1) << x); written = c.written; checked = c.checked;
+    word-reads = c.word-reads; writes = c.writes; ordered = c.ordered; bad = c.bad or not(ok);
+  };
+# What ends a block is no work of its own, except a call.
+fn through(t: Terms, c: Cost, b: i64, x: i64) -> Cost =
+  let f = t.f, a = if(x == v::term(f, b) and v::op(f, x) != op::TAILCALL, c, done(t, c, x)) in
+    if(a.bad, a,
+       let r = reads(t, a, x), n = locals::results(f, x) in
+         if(r.bad or n == 0, r, made(r, x, n, all j in range(0, n): scalar?(v::ty(f, x + j)))));
+reduce cost(t: Terms, given: i64) -> Cost {
+  initial = make Cost { total = 1; available = given; written = 0; checked = 0;
+                        word-reads = true; writes = false; ordered = false; bad = false; };
+  rows {
+    from b in range(0, t.last + 1);
+    from k in range(v::block-first(t.f, b), v::block-end(t.f, b));
+    yield = make At { block = b; value = v::inst(t.f, k); };
+  }
+  step = if(acc.bad, acc, through(t, acc, row.block, row.value));
+}
+record At { block: i64; value: i64; }
+
+# The block a function ends in if each of them only goes on to the next, and -1 if not so. What
+# the producer has kept after a return is no part of it.
+fn onward?(f: ref[cir::Func], b: i64) -> bool =
+  let t = v::term(f, b) in t >= 0 and v::op(f, t) == op::BR and v::target(f, t, 0) == b + 1 and b + 1 < v::block-count(f);
+fn ends?(p: ref[plan::Plan], s: ref[mod::Symbol], x: i64) -> bool =
+  x >= 0 and (v::op(s.body, x) == op::RET or (v::op(s.body, x) == op::TAILCALL and tail?(p, s, x)));
+follow straight(p: ref[plan::Plan], s: ref[mod::Symbol]) -> i64 {
+  start = 0;
+  view = onward?(s.body, node);
+  stop = not(item);
+  next = node + 1;
+  result = if(ends?(p, s, v::term(s.body, node)), node, -1);
+}
+
+fn storage(f: ref[cir::Func]) -> i64 = if(len(f.allocas) == 1, cir::i64-of(f.allocas[0]), -1);
+fn possible?(p: ref[plan::Plan], s: ref[mod::Symbol], bytes: i64) -> bool =
+  let f = s.body in
+    not(s.signature.variadic) and not(s.signature.returns-twice) and not(f.returns-twice) and own?(p, s) and
+    v::block-count(f) <= 4 and len(f.allocas) <= 1 and bytes <= 64 and (bytes & 7) == 0 and
+    not(p.shared and bytes > 0) and v::value-count(f) <= 48 and v::arg-count(f) <= 8;
+
+# A record in the frame is worth more, as making and leaving the frame go too; so is one given
+# by its bytes; and with the same address given twice several loads can be one.
+fn limit(p: ref[plan::Plan], a: Arguments, frame: bool, choice: bool) -> i64 =
+  1 + if(choice, if(p.level == 2, 12, 24),
+         if(p.level == 2, 6, 14) + if(frame, 2, 0) + 4 * a.copies + if(a.addresses >= 2 and not(p.shared), 6, 0));
+
+# As an entry of the plan has it.  blocks: how many are written.
+record Expansion {
+  cost: i64; blocks: i64; checked: i64; word-reads: bool; writes: bool; ordered: bool; choice: bool;
+  members: membership::Members;
+}
+fn chosen?(f: ref[cir::Func], c: Cost) -> bool =
+  all k in range(0, 2): let x = choice::value(f, k) in scalar?(v::ty(f, x)) and (c.available & (1 << x)) != 0;
+fn expansion(t: Terms, c: Cost) -> Expansion =
+  if(c.bad or (t.choice and not(chosen?(t.f, c))), zero[Expansion],
+     make Expansion { cost = c.total; blocks = t.last + 1; checked = c.checked; word-reads = c.word-reads;
+                      writes = c.writes; ordered = c.ordered; choice = t.choice; members = zero[membership::Members]; });
+fn of-body(p: ref[plan::Plan], s: ref[mod::Symbol], round: i64, storage: i64, bytes: i64, a: Arguments) -> Expansion =
+  let f = s.body, frame = storage >= 0, choice = choice::eligible?(f),
+      last = if(choice, choice::join(f) - 1, straight(p, s)) in
+    if(a.bad or last < 0 or (p.shared and a.byval != 0) or (choice and (frame or a.byval != 0)), zero[Expansion],
+       let t = make Terms { p = p; f = f; round = round; storage = storage; bytes = bytes; byval = a.byval;
+                            limit = limit(p, a, frame, choice); last = last; choice = choice; } in
+         expansion(t, cost(t, a.all | constants(f) | if(frame, 1 << storage, 0))));
+fn told(m: membership::Members) -> Expansion =
+  make Expansion { cost = m.cost; blocks = 0; checked = 0; word-reads = false;
+                   writes = false; ordered = false; choice = false; members = m; };
+fn expansion-of(p: ref[plan::Plan], s: ref[mod::Symbol], round: i64) -> Expansion =
+  let m = if(round == 1, membership::of(s, own?(p, s)), zero[membership::Members]) in
+    if(m.cost > 0, told(m),
+       let storage = storage(s.body), bytes = if(storage >= 0, v::imm(s.body, storage), 0) in
+         if(possible?(p, s, bytes), of-body(p, s, round, storage, bytes, arguments(s)), zero[Expansion]));
+
+# ---------------------------------------------------------------- round after round
+
+record Growing { p: ref[plan::Plan] = p; grew: bool = true; }
+construct Growing as growing(p: ref[plan::Plan]);
+scatter grew!(st: ref[Growing], so: bool) inline { field st.grew = so; }
+scatter found!(e: ref[plan::Entry], x: Expansion, round: i64) {
+  field e.cost = x.cost; field e.depth = round; field e.blocks = x.blocks; field e.checked = x.checked;
+  field e.word-reads = x.word-reads; field e.writes = x.writes; field e.ordered = x.ordered;
+  field e.choice = x.choice; field e.members = x.members;
+}
+rewrite try!(st: ref[Growing], id: i64, round: i64) -> void {
+  let x = expansion-of(st.p, mod::symbol(st.p.m, id), round);
+  require x.cost > 0;
+  apply found!(plan::entry(st.p, id), x, round);
+  apply grew!(st, true);
+}
+sweep tries!(st: ref[Growing], round: i64) {
+  rows {
+    from id in range(0, len(st.p.m.symbols));
+    let s = mod::symbol(st.p.m, id);
+    where s.kind == mod::FUNCTION and not(s.imported) and plan::entry(st.p, id).cost == 0;
+    yield = id;
+  }
+  apply = try!(st, row, round);
+}
+rewrite round!(st: ref[Growing], round: i64) -> void {
+  require st.grew;
+  apply grew!(st, false);
+  apply tries!(st, round);
+}
+sweep expansions!(st: ref[Growing]) {
+  rows { from round in range(1, choose { st.p.level < 2 => 1; st.p.level == 2 => 4; else => 5; }); yield = round; }
+  apply = round!(st, row);
+}
