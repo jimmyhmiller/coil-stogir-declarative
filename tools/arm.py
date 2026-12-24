@@ -40,6 +40,15 @@ def run(*command, **options):
 
 
 def tried(work, name, *arguments):
+    """What NAME writes, as at -O0 and then as at -O1, where numbers that fit have one register."""
+    os.environ.pop("ARM_SHORT", None)
+    names = tried_as_is(work, name, *arguments)
+    os.environ["ARM_SHORT"] = "1"
+    tried_as_is(work, name, *arguments)
+    return names
+
+
+def tried_as_is(work, name, *arguments):
     """Assemble what NAME writes, run it, and say which of its cases are wrong; else the names of all."""
     (work / f"{name}.s").write_bytes(run(work / name, *arguments))
     # The stack pointer is written into the code's own section.
