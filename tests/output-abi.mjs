@@ -61,6 +61,11 @@ if (mode === 'linked') {
     memory().setBigInt64(192, x, true);
     assert.equal(e.mixed_args(p, x), 2n * x + 6n);
     assert.equal(e.invoke(callback, x), x + 8n);
+    let last = x;
+    for (let i = x & 15n; i > 0n; i--) last = last * 3n + i;
+    assert.equal(e.lends_on(x & 15n, p), last);
+    assert.equal(e.lends_onward(x & 15n, p), last);
+    assert.equal(e.lends_often(100n, x), x + 5050n);
     assert.equal(e.__stack_pointer.value, before);
   }
 }
