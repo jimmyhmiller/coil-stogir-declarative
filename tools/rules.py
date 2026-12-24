@@ -206,7 +206,10 @@ def commutative() -> set[str]:
 def written_out(rule: Rule) -> list[tuple[str, ...]]:
     """The rule as each of those its lists stand for."""
     words = rule.words
+    # (`part name[…]` is asked with that: a list comes before a part's name.)
     at = words.index("[") if "[" in words[:3] and rule.kind in ("rule", "part", "template") else 0
+    if rule.kind == "part" and at != 1:
+        at = 0
     if not at:
         return [tuple(words)]
     end = words.index("]")
@@ -395,6 +398,10 @@ def pattern_of(words: list[str], numbers: set[str]) -> Pattern | None:
                 at += 1
         elif at < len(words) and re.fullmatch(r"[a-z][\w-]*", words[at]) and words[at] not in ("as", "when"):
             op, name = "CONST" if word in numbers else word, words[at]
+            at += 1
+        elif at < len(words) and words[at] == "[" and "]" in words[at:]:
+            at = words.index("]", at) + 1   # what a part is asked with
+            op, name = word, words[at]
             at += 1
         else:
             name = word
