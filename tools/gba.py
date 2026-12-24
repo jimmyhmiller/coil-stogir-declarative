@@ -5,6 +5,9 @@ The program is compiled to CIR by COIL for the machine here, and that CIR for AR
 and our own floating point (tools/soft.py). examples/gba/start.s runs its `main!`. Needs clang with ARM
 for that file, ld.lld and llvm-objcopy. tools/gba_play.py plays a cartridge.
 
+A program may have no data of its own yet, neither variables nor constant tables: what it has is said as CIR,
+and that says functions. The linker stops at one, with the name that is not there.
+
 A console starts only a cartridge with a picture that is Nintendo's; ours has none, and is for emulators.
 """
 import os

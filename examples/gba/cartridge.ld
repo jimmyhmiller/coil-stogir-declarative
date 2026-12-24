@@ -11,3 +11,4 @@ SECTIONS {
     /DISCARD/ : { *(.ARM.attributes) *(.comment) }
 }
 ASSERT(SIZEOF(.data) == 0, "start.s does not copy data from the cartridge yet")
+ASSERT(SIZEOF(.bss) == 0, "start.s does not clear memory yet")

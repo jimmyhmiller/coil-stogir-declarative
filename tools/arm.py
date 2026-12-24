@@ -136,19 +136,38 @@ def balls(first):
         x, y = x + across, y + down
 
 
+def ball_picture(x, y):
+    """The whole screen with the ball at (x, y), each pixel as the console has it: red, green and blue of 0 to 31."""
+    ground, *colours = (2, 4, 10), (20, 5, 3), (29, 11, 5), (31, 28, 20)
+    rows = [[ground] * 240 for _ in range(160)]
+    for v in range(16):
+        for u in range(16):
+            far, light = (2 * u - 15) ** 2 + (2 * v - 15) ** 2, (2 * u - 10) ** 2 + (2 * v - 9) ** 2
+            if far <= 250:
+                rows[y + v][x + u] = colours[2 if light < 20 else 1 if far < 150 else 0]
+    return rows
+
+
+def of_console(rows):
+    """What the emulator shows, which has six bits of green, as the console's five of each colour."""
+    return [[(round(r * 31 / 255), round(g * 63 / 255) >> 1, round(b * 31 / 255)) for r, g, b in row] for row in rows]
+
+
 def played(coil, work):
-    """A program for the Game Boy Advance, in an emulator with no window: its ball is where it should be."""
-    core = next((core for core in map(Path, [os.environ.get("MGBA_CORE", "")] + sorted(glob.glob("/usr/lib/*/libretro/mgba_libretro.so")))
-                 if core.is_file()), None)
-    if core is None:
-        raise SystemExit("FAIL no mgba_libretro.so (the package libretro-mgba, or the path in MGBA_CORE)")
+    """A program for the Game Boy Advance, in an emulator with no window: each picture is as it should be."""
+    core = os.environ.get("MGBA_CORE") or next(iter(sorted(glob.glob("/usr/lib/*/libretro/mgba_libretro.so"))), None)
+    if core is None or not Path(core).is_file():
+        raise SystemExit(f"FAIL no emulator at {core}: mgba_libretro.so is in the package libretro-mgba, and MGBA_CORE may say where")
     for level in (0, 1):
         size = gba.cartridge(coil, work / "cir", gba.HERE / "ball.coil", work / "ball.gba", level)
-        player, seen = gba_play.Player(core, work / "ball.gba"), []
+        player, seen, known = gba_play.Player(core, work / "ball.gba"), [], {}
         for held in HELD:
             rows = player.play(1, held)
             inside = [(x, y) for y, row in enumerate(rows or []) for x, pixel in enumerate(row) if pixel != rows[0][0]]
-            seen.append((min(x for x, _ in inside), min(y for _, y in inside)) if inside else None)
+            at = (min(x for x, _ in inside), min(y for _, y in inside)) if inside else None
+            if at and at[0] <= 224 and at[1] <= 144 and of_console(rows) != known.setdefault(at, ball_picture(*at)):
+                at = (at, "another picture")
+            seen.append(at)
         # The first pictures are of a console that starts. Buttons are seen in the next picture or the one after.
         begun = next((i for i in range(1, len(seen)) if seen[i - 1] == (20, 30) != seen[i]), len(HELD))
         if begun > 10 or not any(seen[begun:] == list(balls(first))[1:len(seen) - begun + 1] for first in range(max(begun - 3, 0), begun + 1)):
