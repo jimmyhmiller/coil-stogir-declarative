@@ -6,7 +6,6 @@
 (import "coil.scratch" :use [ScratchArena])
 (import "coil.string" :use [format])
 (import "native-backend.rt.scratch" :as scratch)
-(import "native.cir" :as cir)
 (import "native-backend.cir.ops" :as op)
 (import "native-backend.view" :as view)
 (import "native-backend.cir.output-flow.pass" :as flow)
@@ -18,21 +17,21 @@
 (import "native-backend.wasm-binary" :as w)
 (import "native-backend.wasm-plan" :as plan :use [Plan Entry])
 (import "native-backend.targets.wasm.module.layout" :as layout)
+(import "native-backend.targets.wasm.numbers.pass" :as numbers)
 (import "native-backend.wasm-body" :as body :use [Body])
 (import "native-backend.wasm-values" :as val)
 (import "native-backend.wasm-flow" :as cfg :use [Structure])
 (import "native-backend.wasm-switch" :as switch)
 (import "native-backend.wasm-calls" :as calls)
 (import "native-backend.targets.wasm.calls.pass" :as passing)
-(import "native-backend.wasm-indexed" :as indexed)
 (import "native-backend.wasm-loop" :as loops)
 (import "native-backend.targets.wasm.loops.pass" :as batch :use [Batch])
 (import "native-backend.cir.output-choice.pass" :as choice)
 (import "native-backend.targets.wasm.records.pass" :as records)
 (import "native-backend.targets.wasm.expand.pass" :as expand)
+(import "native-backend.targets.wasm.reuse.pass" :as reuse)
 (import "native-backend.wasm-leaf" :as leaf)
 (import "native-backend.targets.wasm.reach.pass" :as reach)
-(import "native-backend.wasm-stack" :as stack)
 (import "native-backend.targets.wasm.math.wat" :as math)
 (import "native-backend.targets.wasm.wasm.lower" :as rules)
 (import "native-backend.wasm-memory" :as mem)
@@ -44,24 +43,9 @@
           :else (Ok (target/describe o (target/built-in-layout (target/arch-of (.triple o))) 0)))))
 
 (defn operation! [(c (ptr Body)) (v i64) (o i64)] (-> void)
-  (let [f (.f c) b (.b c)]
-    ; Keep the read set only across operations known to be pure.
-    (when (and (> (len (.reads c)) 0) (not (locals/simple? f v))) (body/forget! c))
-    (cond
-      (or (= o op/MEMCPY) (= o op/MEMZERO) (= o op/MEMCPYV)
-          (= o op/MEMMOVEV) (= o op/MEMSETV)) (mem/bulk! c v)
-      (= o op/STACKSAVE) (stack/pointer! c)
-      (= o op/STACKRESTORE) (stack/restore! c v)
-      (= o op/DYNALLOCA) (stack/allocate! c v)
-      (rules/emit! c v) (do)
-      :else (body/fail! c (format (.a c) "no WebAssembly selection for {}" (op/name o))))))
-
-;;; Only skip pure expressions in this same block. In particular a call
-;;; or a volatile read must separate a store from a later expansion.
-(defn prior [(f (ptr cir/Func)) (b i64) (k i64)] (-> i64)
-  (let [first (view/block-first f b) (mut i) k]
-    (while (and (> i first) (locals/simple? f (view/inst f (- i 1)))) (set! i (- i 1)))
-    (if (> i first) (view/inst f (- i 1)) -1)))
+  ; Keep the read set only across operations known to be pure.
+  (when (and (> (len (.reads c)) 0) (not (locals/simple? (.f c) v))) (body/forget! c))
+  (unless (rules/emit! c v) (body/fail! c (format (.a c) "no WebAssembly selection for {}" (op/name o)))))
 
 (defn inline-call! [(c (ptr Body)) (v i64) (id i64) (prev i64)] (-> void)
   (let [keep (not (body/discarded? c v))]
@@ -74,7 +58,7 @@
     (for [k (range (view/block-first f b) (- (view/block-end f b) 1))]
       (let [x (view/inst f k) o (view/op f x)]
         (unless (or (.expr (body/slot c x)) (.dead (body/slot c x)))
-          (cond (= o op/CALL) (inline-call! c x (view/imm f x) (prior f b k))
+          (cond (= o op/CALL) (inline-call! c x (view/imm f x) (reuse/prior f b k))
                 (and (or (= o op/STORE) (= o op/LOAD)) (.words (body/slot c (view/operand f x 0))))
                   (leaf/access! c x o)
                 (= o op/LOAD) (mem/load! c x)
@@ -97,12 +81,11 @@
 
 ;;; Whether the word on the operand stack is one of those the function tells.
 (defn member! [(c (ptr Body)) (e (ptr Entry)) (flags i64)] (-> void)
-  (let [m (.members e) b (.b c)]
-    (if (> (.limit m) 0)
-        (rules/within! c (.away m) (.limit m))
-        (rules/among! c (body/temp! c 0) (.away m) (.mask m)))
-    (when (.invert m) (isa/i32-eqz! b))
-    (when (= (plan/abi-type (.p c) op/T-I64 flags) isa/I64) (isa/i64-extend-i32-u! b))))
+  (let [m (.members e)]
+    ; A local is asked for only where it is written.
+    (if (> (.limit m) 0) (rules/within! c (.away m) (.limit m)) (rules/among! c (body/temp! c 0) (.away m) (.mask m)))
+    (rules/inverted! c (if (.invert m) 1 0))
+    (when (= (plan/abi-type (.p c) op/T-I64 flags) isa/I64) (isa/i64-extend-i32-u! (.b c)))))
 
 ;;; Expand a costed call tree onto the operand stack. Each nested
 ;;; live result crosses the same ABI conversion as a physical call.
@@ -120,7 +103,7 @@
               (let [blocks (.blocks entry) last (- blocks 1) ret (view/term f last)]
                 (for [b (range 0 blocks)] (inline-block! c b))
                 (if (= (view/op f ret) op/TAILCALL)
-                    (expand! c ret (view/imm f ret) keep (prior f last (- (view/block-end f last) 1)))
+                    (expand! c ret (view/imm f ret) keep (reuse/prior f last (- (view/block-end f last) 1)))
                     (when keep
                       (for [i (range 0 (view/nops f ret))] (val/to-abi! c (view/operand f ret i) flags))))))
           (leaf/leave! c caller)))))
@@ -128,8 +111,8 @@
 (defn call! [(c (ptr Body)) (v i64) (b i64) (k i64)] (-> void)
   (let [p (.p c) f (.f c) id (view/imm f v) tail (= (view/op f v) op/TAILCALL)]
     (if (expand/expand? p (.s c) v)
-        (if tail (do (expand! c v id true (prior f b k)) (stack/leave! c) (isa/return! (.b c)))
-            (inline-call! c v id (prior f b k)))
+        (if tail (do (expand! c v id true (reuse/prior f b k)) (val/leave! c) (isa/return! (.b c)))
+            (inline-call! c v id (reuse/prior f b k)))
         (do (body/forget! c) (calls/call! c v b k)))))
 
 (defn instruction! [(c (ptr Body)) (b i64) (k i64)] (-> void)
@@ -162,7 +145,7 @@
         (when repeat
           (set! (.checked-args c) (.checked effects))
           (set! (.repeated c) (.stable effects)))
-        (iteration! c b repeat (and repeat (< step (- count 1)) (batch/stores-once? effects (.forwarded c))))))
+        (iteration! c b repeat (batch/skips-store? a step (.forwarded c)))))
     (set! (.repeated c) 0)
     (set! (.checked-args c) 0)
     (loops/finish! c)))
@@ -171,7 +154,7 @@
   (let [a (batch/batches (.p c) (.s c) id) n (.count a)]
     (cond (= n 0) (do)
           (.linear a) (loops/affine! c (.round a) n)
-          (.indexed a) (indexed/batch! c (.group a) (.round a) (if (.down a) -1 1) n)
+          (.indexed a) (loops/gather! c a)
           :else (unroll! c a))))
 
 (defn terminate! [(s (ptr Structure)) (b i64) (term i64) (self i64)] (-> void)
@@ -230,15 +213,6 @@
         (isa/unreachable! b)
         true))))
 
-;;; Across basic blocks, only a single incoming edge from the code
-;;; just emitted proves that every saved value is available. The
-;;; function entry has an additional implicit incoming edge.
-(defn follows? [(f (ptr cir/Func)) (prev i64) (b i64)] (-> bool)
-  (let [e (.pred-first (cir/blk f (cast u32 b)))]
-    (and (!= b 0) (!= e (cir/none))
-         (let [edge (get (.edges f) (cast i64 e))]
-           (and (= (.next edge) (cir/none)) (= (cast i64 (.from edge)) prev))))))
-
 (defn function! [(p (ptr Plan)) (a (dyn Allocator)) (id i64)] (-> void)
   (let [sym (mod/symbol (.m p) id) prepared (mod/word-body a sym)
         c (body/setup a p prepared) f (.body prepared)
@@ -254,20 +228,25 @@
       (locals/scan! l)
       (set! (.dynamic c) (.moves-stack l))
       (set! (.stack-observed c) (.sees-stack l))
-      (body/parameters! c)
+      (locals/parameters! l)
       (when (records/possible? p prepared (or (.dynamic c) (.stack-observed c)))
         (let [(mut mine) (records/create p prepared g (body/slots c) (.pool c)) r (cast (ptr records/Records) (mut mine))]
           (defer (records/release! r))
           (records/promote! r)))
       (if (= (.mask (.members e)) 0)
-          (do (body/stack! c) (locals/allocate! l))
+          (do (locals/frame! l)
+              (set! (.frame-size c) (.frame l))
+              (set! (.alignment c) (.alignment l))
+              (set! (.saved c) (.saved l))
+              (set! (.base c) (.base l))
+              (locals/allocate! l))
           (do (val/low! c (view/arg f 0))
               (member! c e (.result-flags (.signature sym))))))
     (when (= (.error p) "")
       (unless (or (!= (.mask (.members (plan/entry p id))) 0) (reduction! c id))
         (let [s (cfg/structure c g) self (passing/itself p (.s c) g (.dynamic c)) buf (.b c)]
           (defer (cfg/release! s))
-          (stack/enter! c)
+          (val/enter! c)
           (batches! c self)
           (when (>= self 0)
             (w/loop! buf)
@@ -277,7 +256,7 @@
           (set! (.tracking c) (and (>= (.level p) 2) (not (.shared p))))
           (let [(mut prev) -1]
             (for [b (.order s)]
-              (when (and (> (len (.reads c)) 0) (not (follows? f prev b))) (body/forget! c))
+              (when (and (> (len (.reads c)) 0) (not (reuse/only-from? f b prev))) (body/forget! c))
               (cfg/enter! s b)
               (prefix! c b 1)
               (terminate! s b (view/term f b) self)
@@ -304,7 +283,7 @@
       (let [(mut found) (reach/reaching p) r (cast (ptr reach/Reaching) (mut found))]
         (defer (reach/release! r))
         (reach/mark! r))
-      (plan/layout! p)
+      (numbers/layout! p)
       (for [i (range (.imports p) (len (.function-ids p)))]
         (when (!= (.error p) "") (break))
         (ScratchArena::recycle! work)

@@ -506,7 +506,22 @@ def check_stack_rules(coil: str, work: Path) -> None:
         (vector + "i64(1) set $x i64(2) set $y mul-high($x, $y, $x)", "", "the template writes $x, and is given it twice"),
         (vector + "i32(1) if(i64) i64(3) end", "", "an if that leaves a value has an else"),
         (vector + "i32(1) if(i64) i64(3) else i32(3) end", "", "the if leaves i64, and this leaves i32"),
-        (vector + "i32(1) if i32(1) br-if(0) end i64(1)", "", "br-if goes on with a loop"),
+        ("template t : -> i64 => i32(1) if i32(1) br-if(0) end i64(1)", "", None),
+        (vector + "i32(1) if br-if(0) end i64(1)", "", "br-if takes i32, and nothing is on the stack"),
+        ("template t(may set $a: i64) : -> => block i32(1) if br(1) end i64(3) set $a end", "", None),
+        (vector + "block i32(1) if br(1) end i64(3) set $a end $a", "", "nothing is sure to have written $a yet"),
+        ("template t : -> i64 => block(i64) i64(3) i32(1) br-if(0) end", "", None),
+        (vector + "block(i64) i32(1) br-if(0) i64(3) end", "", "br-if takes i64, and"),
+        (vector + "block br(0) i64(3) drop end i64(1)", "", "nothing comes after br but the end of its block"),
+        (vector + "block i64(1) drop else i64(2) end", "", "a block has no else"),
+        ("template t(level) : -> i64 => i64(level)", "", "level is a word of its own in a condition"),
+        ("template t : -> i64 => i64(frame-offset)", "", "no number has this name here: frame-offset"),
+        ("word there : -> i64\ntemplate t : -> i64 => there", "", "there!"),
+        ("template t(x: I64) : -> i64 => x\n" + vector + "t(x)", "", "x is V128, and the template is given I64"),
+        ("template t(x: I64) : -> i64 => x\n" + vector + "t(low)", "", "the template is given an operand"),
+        ("template t(may set $a: i64) : -> => i32(1) if i64(1) set $a end\ntemplate u(may set $q: i64) : -> => t($q)", "", None),
+        ("template t(may set $a: i64) : -> => i32(1) if i64(1) set $a end\n" + vector + "t($q) $q", "",
+         "nothing is sure to have written $q yet"),
         (vector + "loop i64(1) end i64(1)", "", "the loop leaves"),
         (vector + "i32(1) if unreachable drop end i64(1)", "", "nothing comes after unreachable"),
         (vector + "truth(x) i64-extend-i32-u", "", "x is not one word"),
@@ -545,7 +560,7 @@ def check_stack_rules(coil: str, work: Path) -> None:
         wrong = [text for text in pool.map(one, range(len(cases))) if text]
     if wrong:
         fail("\n".join(wrong))
-    print(f"ok   stack rules: {len(cases) - 2} rules that are wrong for an operand stack are refused where they are written")
+    print(f"ok   stack rules: {sum(said is not None for _, _, said in cases)} rules that are wrong for an operand stack are refused where they are written")
 
 
 def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> None:

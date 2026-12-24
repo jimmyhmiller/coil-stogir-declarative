@@ -1,24 +1,11 @@
-;;; Linear memory: which loads can use an earlier one, and how a copy or fill is best done. What
-;;; a load, a store and an atomic operation are is in targets/wasm/wasm.lower.
+;;; Linear memory: the loads that the writer remembers (targets/wasm/reuse.pass says which can be used
+;;; again). What a load, a store, a copy and an atomic
+;;; operation are is in targets/wasm/wasm.lower.
 (module native-backend.wasm-memory)
 (import "native.cir" :as cir)
-(import "native-backend.cir.ops" :as op)
-(import "native-backend.view" :as view)
-(import "native-backend.output-target" :as target)
-(import "native-backend.targets.wasm.wasm.isa" :as isa)
+(import "native-backend.targets.wasm.reuse.pass" :as reuse)
 (import "native-backend.targets.wasm.wasm.lower" :as rules)
-(import "native-backend.wasm-binary" :as w)
 (import "native-backend.wasm-body" :as body :use [Body Read])
-(import "native-backend.wasm-values" :as val)
-(import "native-backend.wasm-stack" :as stack)
-
-(defn access! [(c (ptr Body)) (ty i64) (size i64) (signed bool) (store bool) (off i64)] (-> void)
-  (let [b (.b c) align (w/log2 size)]
-    (cond (= ty op/T-V128) (if store (isa/v128-store! b align off) (isa/v128-load! b align off))
-          (= ty op/T-F32) (if store (isa/f32-store! b align off) (isa/f32-load! b align off))
-          (= ty op/T-F64) (if store (isa/f64-store! b align off) (isa/f64-load! b align off))
-          store (rules/store-word! c size off)
-          :else (rules/load-word! c size (if signed 1 0) off))))
 
 (defn memory! [(c (ptr Body)) (v i64)] (-> void)
   (unless (rules/emit! c v) (body/fail! c "no WebAssembly selection for this access")))
@@ -28,178 +15,20 @@
 ;;; The first load stays in place and still checks the source range.
 (defn load! [(c (ptr Body)) (v i64)] (-> void)
   (block :done
-    (let [f (.f c) x (view/operand f v 0) ty (view/ty f v)]
+    (let [f (.f c)]
       (when (cir/volatile? f (cast u32 v))
         (body/forget! c)
         (memory! c v) (body/save! c v)
         (return-from :done (do)))
-      (when (and (.tracking c) (view/argument? f x) (!= ty op/T-I128))
-        (let [src (body/slot c x) base (.low src) ext (.from-i32 src)
-              dst (.low (body/slot c v)) off (view/imm f v) shape (view/imm2 f v)
-              bounded (and (!= off 0) (val/bounded? f x off (& shape 255)))]
+      (when (and (.tracking c) (reuse/remembered? f v))
+        (let [now (reuse/read-by f (body/slots c) v (.arm-depth c)) dst (.value now)]
           (for [r (.reads c)]
-            (when (and (= (.base r) base) (= (.ext r) ext) (= (.ty r) ty)
-                       (= (.off r) off) (= (.shape r) shape) (= (.bounded r) bounded))
+            (when (reuse/same-place? r now)
               (unless (= (.value r) dst)
                 (body/read! c (.value r))
                 (body/save! c v))
               (return-from :done (do))))
           (memory! c v) (body/save! c v)
-          (when (and (!= base dst) (< (len (.reads c)) 8))
-            (push! (mut (.reads c)) (Read :base base :value dst :ext ext :ty ty
-                                          :off off :shape shape :bounded bounded :depth (.arm-depth c))))
+          (when (and (!= (.base now) dst) (< (len (.reads c)) reuse/MOST)) (push! (mut (.reads c)) now))
           (return-from :done (do))))
       (memory! c v) (body/save! c v))))
-
-;;; Lower -bulk-memory to a byte loop. Both memcpy and memmove can use
-;;; the overlap-safe form. Advance from the end if the source is lower.
-(defn byte-loop! [(c (ptr Body)) (fill bool) (dst i64) (src i64) (n i64) (back bool)] (-> void)
-  (let [b (.b c) i (body/temp! c 16)]
-    (if back (w/get! b n) (w/i64! b 0))
-    (w/put! b i)
-    (w/loop! b)
-    (when back
-      (w/get! b i) (w/i64! b 1) (isa/i64-sub! b) (w/put! b i))
-    (w/get! b dst) (w/get! b i) (isa/i64-add! b) (body/wrap! c)
-    (w/get! b src)
-    (if fill (isa/i32-wrap-i64! b)
-        (do (w/get! b i) (isa/i64-add! b) (body/wrap! c)
-            (isa/i32-load8-u! b 0 0)))
-    (isa/i32-store8! b 0 0)
-    (w/get! b i)
-    (if back
-        (do (isa/i64-eqz! b) (isa/i32-eqz! b))
-        (do (w/i64! b 1) (isa/i64-add! b) (w/tee! b i) (w/get! b n) (isa/i64-lt-u! b)))
-    (w/br-if! b 0)
-    (w/end! b)))
-
-;;; Check ceil((address + count) / page-size) against memory.size. Add
-;;; the page numbers separately from the low bits so neither a wrapped
-;;; end address nor a full address space overflows a word. This includes
-;;; the one-past address for empty ranges. No write can precede a trap.
-(defn outside! [(c (ptr Body)) (address i64) (n i64) (pages i64)] (-> void)
-  (let [b (.b c)]
-    ; Two zero-extended 32-bit words have an exact 64-bit sum.
-    (if (.wide (.p c))
-        (do
-          (w/get! b address) (w/i64! b 16) (isa/i64-shr-u! b)
-          (w/get! b n) (w/i64! b 16) (isa/i64-shr-u! b)
-          (isa/i64-add! b)
-          (w/get! b address) (w/i64! b 65535) (isa/i64-and! b)
-          (w/get! b n) (w/i64! b 65535) (isa/i64-and! b)
-          (isa/i64-add! b) (w/i64! b 65535) (isa/i64-add! b)
-          (w/i64! b 16) (isa/i64-shr-u! b)
-          (isa/i64-add! b)
-          (w/get! b pages))
-        (do (w/get! b address) (w/get! b n) (isa/i64-add! b)
-            (w/get! b pages) (w/i64! b 16) (isa/i64-shl! b)))
-    (isa/i64-gt-u! b)))
-
-(defn check-range! [(c (ptr Body)) (address i64) (n i64) (pages i64)] (-> void)
-  (let [b (.b c)]
-    (unless (.wide (.p c))
-      (w/get! b address) (body/wrap! c) (body/word! c) (w/put! b address))
-    (outside! c address n pages)
-    (stack/trap-if! c)))
-
-(defn bulk-op! [(c (ptr Body)) (fill bool)] (-> void)
-  (let [b (.b c)]
-    (set! (.uses-bulk (.p c)) true)
-    (if fill (isa/memory-fill! b) (isa/memory-copy! b))))
-
-;;; Input is a destination, source or fill byte, and count, all I64.
-(defn transfer! [(c (ptr Body)) (fill bool)] (-> void)
-  (let [b (.b c) p (.p c) n (body/temp! c 13) src (body/temp! c 14)]
-    (w/put! b n)
-    (w/put! b src)
-    (unless (.wide p)
-      (w/get! b n) (w/i64! b 4294967295) (isa/i64-gt-u! b) (stack/trap-if! c))
-    (if (.bulk p)
-        (do (body/wrap! c)
-            (w/get! b src) (if fill (isa/i32-wrap-i64! b) (body/wrap! c))
-            (w/get! b n) (body/wrap! c)
-            (bulk-op! c fill))
-        (let [dst (body/temp! c 15) pages (body/temp! c 17)]
-          (w/put! b dst)
-          (isa/memory-size! b) (body/word! c) (w/put! b pages)
-          (check-range! c dst n pages)
-          (unless fill (check-range! c src n pages))
-          (w/get! b n) (isa/i64-eqz! b) (isa/i32-eqz! b) (w/if! b)
-          (if fill (byte-loop! c true dst src n false)
-              (do (w/get! b dst) (w/get! b src) (isa/i64-gt-u! b)
-                  (w/if! b) (byte-loop! c false dst src n true)
-                  (w/else! b) (byte-loop! c false dst src n false)
-                  (w/end! b)))
-          (w/end! b)))))
-
-;;; Expand small transfers without touching bytes outside the range.
-;;; Evaluate both addresses once, then load every chunk before storing
-;;; any of them. The highest store comes first. If the destination is
-;;; short it traps before a byte has changed, just like memory.copy.
-;;; BASE >= 0 denotes a pointer-width call area local. Otherwise DST is a CIR value.
-(defn short? [(c (ptr Body)) (size i64)] (-> bool)
-  (and (> (.level (.p c)) 0) (> size 0) (<= size 32) (not (.shared (.p c)))))
-
-(defn chunk [(remaining i64) (vector bool)] (-> i64)
-  (cond (and vector (>= remaining 16)) 16 (>= remaining 8) 8 (>= remaining 4) 4 (>= remaining 2) 2 :else 1))
-
-(defn short! [(c (ptr Body)) (base i64) (off i64) (dst i64)
-              (src i64) (size i64) (fill bool)] (-> void)
-  (let [b (.b c) p (.p c) pointer (.pointer p)
-        vector (and (>= (.level p) 2) (>= size 16) (or (not fill) (= (& size 15) 0))
-                    (target/enabled? (.features (.opts p)) "simd128" true))
-        many (!= size (chunk size vector))
-        to (if (and many (< base 0)) (body/temporary! c pointer 15) -1)
-        source-type (if fill (if vector isa/I32 isa/I64) pointer)
-        from (if (and many (>= src 0)) (body/temporary! c source-type 14) -1)
-        (mut at) 0]
-    (when vector (set! (.simd p) true))
-    (while (< at size)
-      (let [width (chunk (- size at) vector)]
-        (cond (>= base 0) (w/get! b base)
-              (> at 0) (w/get! b to)
-              :else (do (val/address! c dst) (when many (w/tee! b to))))
-        (cond (< src 0) (if vector (w/i32! b 0) (w/i64! b 0))
-              (> at 0) (w/get! b from)
-              :else (do (cond (not fill) (val/address! c src)
-                              vector (val/narrow! c src)
-                              :else (do (val/low! c src)
-                                        (when (> size 1)
-                                          (w/i64! b 255) (isa/i64-and! b)
-                                          (w/i64! b 72340172838076673) (isa/i64-mul! b))))
-                        (when many (w/tee! b from))))
-        (if fill
-            (when vector (isa/i8x16-splat! b)) ; i8x16.splat takes the low byte
-            (access! c (if (= width 16) op/T-V128 op/T-I64) width false false at))
-        (set! at (+ at width))))
-    (while (> at 0)
-      ; The last chunk is the low set bit of the remaining length,
-      ; capped at the selected load width.
-      (let [width (chunk (& at (- 0 at)) vector)]
-        (set! at (- at width))
-        (access! c (if (= width 16) op/T-V128 op/T-I64) width false true (+ off at))))))
-
-;;; Destination and source are already addresses. The known count
-;;; fits the index type, including all encoded byval sizes.
-(defn fixed-transfer! [(c (ptr Body)) (size i64) (fill bool)] (-> void)
-  (w/address! (.b c) (.wide (.p c)) size)
-  (bulk-op! c fill))
-
-(defn bulk! [(c (ptr Body)) (v i64)] (-> void)
-  (let [f (.f c) b (.b c) o (view/op f v) zero (= o op/MEMZERO)
-        fill (or zero (= o op/MEMSETV)) fixed (or zero (= o op/MEMCPY))
-        dst (view/operand f v 0) src (if zero -1 (view/operand f v 1))
-        count (if fixed -1 (view/operand f v 2))
-        size (cond fixed (view/imm f v)
-                   (.literal (body/slot c count)) (.number (body/slot c count))
-                   :else -1)]
-    (cond (short? c size) (short! c -1 0 dst src size fill)
-          (and (.bulk (.p c)) (>= size 0) (<= size 4294967295))
-            (do (val/address! c dst)
-                (cond zero (w/i32! b 0) fill (val/narrow! c src) :else (val/address! c src))
-                (fixed-transfer! c size fill))
-          :else
-            (do (val/low! c dst)
-                (if zero (w/i64! b 0) (val/low! c src))
-                (if fixed (w/i64! b size) (val/low! c count))
-                (transfer! c fill)))))
