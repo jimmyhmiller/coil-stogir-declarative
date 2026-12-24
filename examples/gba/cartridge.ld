@@ -10,6 +10,10 @@ SECTIONS {
     .data : ALIGN(4) { data_start = .; *(.data*) . = ALIGN(4); data_end = .; } > fast AT > cartridge
     data_kept = LOADADDR(.data);
     .bss (NOLOAD) : ALIGN(4) { *(.bss*) *(COMMON) . = ALIGN(4); bss_end = .; } > fast
+    /* The names, which are not on the cartridge. Any other section is an error (tools/gba.py). */
+    .symtab 0 : { *(.symtab) }
+    .strtab 0 : { *(.strtab) }
+    .shstrtab 0 : { *(.shstrtab) }
     /DISCARD/ : { *(.ARM.attributes) *(.ARM.exidx*) *(.comment) *(.note*) *(.debug*) }
 }
 /* The stack comes down from 0x03007f00 to meet them. */
