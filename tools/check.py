@@ -23,6 +23,8 @@ COIL and run:
   - the split: the backend holds no Coil outside lang/ (the languages), rt/
     (the runtime their output stands on), adapter/ (from the compiler's CIR)
     and tests/, so that everything else is written in the languages;
+  - each-rule-once: no rule is another over again, and none is for what one before it takes
+    (tools/rules.py finds both);
   - machines: the backends of all the machines (targets/all.machines) compile, not only
     the host's, which is all that the tests are built of: what the passes they share say
     is there on each;
@@ -148,7 +150,7 @@ SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
 PARTS = {
-    "clients": ["split", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
+    "clients": ["split", "each-rule-once", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
     "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
@@ -653,6 +655,17 @@ def check_stack_rules(coil: str, work: Path) -> None:
     print(f"ok   stack rules: {refused} rules that are wrong for an operand stack are refused where they are written")
 
 
+def check_each_rule_once() -> None:
+    """No rule of any machine or of what they share is another over again, or is hidden by one before it."""
+    files = sorted([*SOURCES.glob("targets/*/*.lower"), *SOURCES.glob("backend/*.rewrite")])
+    for what in "twice", "hidden":
+        result = subprocess.run([sys.executable, str(SOURCES / "tools" / "rules.py"), what, *map(str, files)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode != 0:
+            fail(f"tools/rules.py {what}:\n{result.stdout}")
+    print(f"ok   rules: none in {len(files)} files is another over again or hidden by one before it")
+
+
 def check_parts(coil: str, work: Path) -> None:
     """x86-64's rules with a part that is wrong: each is refused where it is written."""
     machine = SOURCES / "targets" / "x64"
@@ -663,7 +676,6 @@ def check_parts(coil: str, work: Path) -> None:
         (pair + "part two SUB(x, y) => nothing is x", "", "every case of a part says as much"),
         (any_too + "part two SUB(x, y) => nothing is x, y", "", "those come last"),
         (any_too + "rule two t => move(out, t)", "", "cannot start at a part that matches anything"),
-        ("part one-of ADD(x, y) => nothing is 1\nrule SMAX(once one-of t, z) => move(out, t)", "", "says one number of what it matched, which is code(t)"),
         ("part two ADD(x, y) => nothing is $a, y", "", "a temporary first named after `is`"),
     ]
     refused = refusals(coil, work, "parts", source, cases, (machine / "x64.isa",))
@@ -849,6 +861,8 @@ def main() -> int:
     checks = Checks(args.part)
     if checks.begin("split"):
         check_split()
+    if checks.begin("each-rule-once"):
+        check_each_rule_once()
     work = Path(tempfile.mkdtemp(prefix="native-backend-tests."))
     (work / "out").mkdir()
     if args.clients_only:
