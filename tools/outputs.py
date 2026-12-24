@@ -19,7 +19,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,8 +39,14 @@ def require(test, reason):
         raise SystemExit(f"outputs FAIL  {reason}")
 
 
+said = time.monotonic()
+
+
 def ok(message):
-    print(f"ok   {message}", flush=True)
+    """Say what was checked, and the seconds since the last thing said."""
+    global said
+    before, said = said, time.monotonic()
+    print(f"ok   {message} [{said - before:.1f} s]", flush=True)
 
 
 def run(*args, cwd=None, env=None, timeout=180, out=None):
@@ -1279,9 +1284,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="stogir-outputs-") as work:
         os.chdir(work)
         try:
-            # Two large native compiles use roughly five GiB together.
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                list(pool.map(lambda name: build(compiler, name), CLIENTS))
+            # One at a time: a large native compile may take eight GiB, and GitHub's machines have 16.
+            for name in CLIENTS:
+                build(compiler, name)
             ok(f"{len(CLIENTS)} clients compiled without linking LLVM")
             run("./output-errors", env=ISOLATED)
             run("./llvm-tools")

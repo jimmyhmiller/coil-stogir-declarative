@@ -213,6 +213,10 @@ LLVM verification and Wasm execution. CI runs both `--clients` and
 `--outputs`. [Output validation](OUTPUTS.md#validation) lists the tools
 and cross-target checks.
 
+Add `--part NAME` to run only one part of the checks asked for; `--parts` lists the parts.
+CI runs each on a Linux machine of its own. A new check goes into one of the `PARTS` in
+`tools/check.py`, and every run stops with an error if it is in none.
+
 Add `--riscv64` to run RISC-V code too, or run [`tools/riscv64.py`](tools/riscv64.py) by itself.
 It compares every CIR operation with the host's own code, random calls to and from C with
 Clang's, and random CIR programs with the interpreter, at every level under QEMU. It needs a
