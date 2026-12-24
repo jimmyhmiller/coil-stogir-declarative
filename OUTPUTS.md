@@ -339,9 +339,14 @@ operation is in [targets/wasm/wasm.lower](targets/wasm/wasm.lower): integers, 12
 point, vectors, loads, stores and atomics. Its [reader](lang/stack_rules.coil) follows what is on the stack through every
 rule, so one that takes what is not there, or leaves something else than the result, does not build.
 What C's arguments and results are on the stack, and where those are
+<<<<<<< origin/wasm-3
 that a function does not name, is in [targets/wasm/wasm.abi](targets/wasm/wasm.abi). Where blocks
 and loops begin and end is found by [cir/output-structure.pass](cir/output-structure.pass), which
 names no instruction. Copies and fills are the writer's own. What takes long is written as text, in
+=======
+that a function does not name, is in [targets/wasm/wasm.abi](targets/wasm/wasm.abi). Copies and
+fills and control flow are the writer's own. What takes long is written as text, in
+>>>>>>> wasm-file
 [targets/wasm/math.wat](targets/wasm/math.wat).
 
 `.output = "wasm"` writes an instantiable binary in one pass through the
