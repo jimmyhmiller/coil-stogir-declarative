@@ -353,7 +353,7 @@ a particular member and representation within the group. Use the exact
 access size, one of 1, 2, 4, 8 or 16 bytes. Omit the certificate for
 other sizes, for volatile and shown accesses and for other atomic operations.
 
-Grant bit 0 certifies a reader and bit 1 certifies a writer. Use 1, 2 or 3.
+Grant bit 0 certifies a reader and bit 1 certifies a writer: 1, 2 or 3.
 In one domain, a certified write cannot supply any bytes of a certified
 read in a different group. That is a semantic promise by the producer.
 Different paths alone imply nothing. If two types overlap, assign them a
@@ -377,6 +377,12 @@ is moved above the tests that guard it.
 Grant bit 3, only together with bit 2, promises that the bytes are there to be
 read, and are what they will be, wherever the address is not zero. A pass
 that knows that much (`native/cir-rounds.pass`) may make the load earlier.
+
+Grant bit 4, on a load of eight bytes as a word, promises that what is read is an
+address and is not zero. It may stand alone: 16 says this and nothing of what may be
+written there. A comparison of that address with zero, or of one said to be inside the
+same object, is then known. It holds where the program makes the load, so it goes where
+a pass makes another load in its place.
 
 ```cir
 store %p, %n [bytes=4, access=(1, 7, 0, 4, 3)]
