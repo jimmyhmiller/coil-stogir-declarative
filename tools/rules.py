@@ -423,10 +423,16 @@ def asked(words: list[str]) -> list[tuple[str, ...]]:
     return [tuple(o) for o in out if o]
 
 
-def within(a: Shape, b: Shape, names: dict[str, str], both: set[str]) -> list[dict[str, str]]:
-    """The ways in which whatever is `b` is `a` too: what the names of `a` are called in `b`."""
+def within(a: Shape, b: Shape, names: dict[str, str], both: set[str], parts: dict[str, list["Case"]] = {}) -> list[dict[str, str]]:
+    """The ways in which whatever is `b` is `a` too: what the names of `a` are called in `b`. A part takes what any
+    of its cases (`parts`) does that asks for nothing besides."""
     if a.once and not b.once:
         return []
+    if a.op != b.op and any(not c.holds and within(c.shape, b, {}, both, parts) for c in parts.get(a.op.split(" ")[0], ())):
+        names = dict(names)
+        if a.name and names.setdefault(a.name, b.name or f"(unnamed {id(b)})") != (b.name or f"(unnamed {id(b)})"):
+            return []
+        return [names]
     if (a.op and a.op != b.op) or (a.type and a.type != b.type):
         return []
     if a.payload and not re.fullmatch(NAME, a.payload) and a.payload != b.payload:
@@ -443,7 +449,7 @@ def within(a: Shape, b: Shape, names: dict[str, str], both: set[str]) -> list[di
     for order in ([b.kids, b.kids[::-1]] if a.op in both and len(b.kids) == 2 else [b.kids]):
         some = [names]
         for x, y in zip(a.kids, order):
-            some = [n for s in some for n in within(x, y, s, both)]
+            some = [n for s in some for n in within(x, y, s, both, parts)]
         ways += some
     return ways
 
@@ -471,13 +477,13 @@ class Case:
         if rule.path.name == "wasm.lower" and head[-2:] == ["as", "i32"]:
             self.of = "rule as i32"   # what a node is made by where a half of it is wanted
 
-    def hides(self, other: "Case", both: set[str]) -> bool:
+    def hides(self, other: "Case", both: set[str], parts: dict[str, list["Case"]]) -> bool:
         """Whether whatever `other` is for is taken by this one, before it."""
         if self.of != other.of:
             return False
         theirs = set(other.holds)
         return any(all(tuple(n.get(w, w) for w in one) in theirs for one in self.holds)
-                   for n in within(self.shape, other.shape, {}, both))
+                   for n in within(self.shape, other.shape, {}, both, parts))
 
 
 def hidden(paths: list[Path], show: int) -> int:
@@ -485,13 +491,21 @@ def hidden(paths: list[Path], show: int) -> int:
     found, both = 0, commutative()
     for path in paths:
         before, out = defaultdict(list), []
-        for r in read(path):
+        rules = read(path)
+        parts = defaultdict(list)
+        for r in rules:
+            if r.kind == "part":
+                for w in written_out(r):
+                    case = Case(r, w)
+                    parts[case.of.split(" ")[1]].append(case)
+        for r in rules:
             if r.kind not in ("rule", "part", "template"):
                 continue
             mine = [Case(r, w) for w in written_out(r)]
             for case in mine:
                 key = (case.of, case.shape.op)
-                by = next((b for k in {key, (case.of, "")} for b in before[k] if b.hides(case, both)), None)
+                by = next((b for k in [key, *(k for k in list(before) if k[0] == case.of and k != key and not k[1][:1].isupper())]
+                           for b in before[k] if b.hides(case, both, parts)), None)
                 if by and by.rule is not r:
                     out.append((r, by.rule))
                 before[key].append(case)
