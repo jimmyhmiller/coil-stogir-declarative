@@ -166,7 +166,7 @@ are generated from the same [operation declarations](cir/cir.ops).
 | [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions. |
 | [`.flow`](backend/facts.flow) | Facts about values and how to derive them from inputs. Rewrite guards can use facts such as a value’s upper bound on bit width. |
 | [`.pass`](backend/alloc.pass) | Compiler algorithms that work over entities such as nodes and blocks. A pass declares typed columns for its data, while the language implementation handles the columns’ storage. |
-| [`.isa`](targets/a64/a64.isa) | Registers, register classes, instruction operands, and the bits or bytes that encode each instruction. |
+| [`.isa`](targets/a64/a64.isa) | Registers, register classes, instruction operands, and the bits or bytes that encode each instruction. For a machine with no registers, [WebAssembly](targets/wasm/wasm.isa), what each instruction takes from its stack and leaves there. |
 | [`.abi`](targets/a64/a64.abi) | Calling convention details such as argument and result registers, stack placement, and frame conventions. |
 | [`.lower`](targets/a64/a64.lower) | Rules that match graph nodes and emit target instructions, plus reusable instruction templates. |
 | [`.select`](targets/a64/direct/a64.select) | Rules that select instructions directly from CIR during the `-O0` and `-O1` walk. |
