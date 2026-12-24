@@ -17,6 +17,14 @@ after `python3 scripts/dev.py build candidate` (they use
   backend against LLVM's `-O0 -g` build (`debugger-trace.py` takes one trace).
 - `csmith.py STOGIR-CC` — random C programs of csmith's at every level, against
   clang (`check.py --csmith STOGIR-CC` runs it after the other tests).
+- `rules.py` — whether the rules are the best there are. `shared` reads every
+  machine's `.lower` and finds the rules that say what is true of any machine:
+  those made by the very calls a smaller pattern is made by, by cause, and the
+  patterns that several machines have. It suggests and does not prove: a rule
+  moved to `backend/*.rewrite` is checked by `tests/rules.coil`. (It does not
+  read `.select` files.) `twice` finds rules that are another over again, and
+  those that could be one with a list; `build` and `needed` what is made
+  without each rule; `missing` where clang needs less.
 - `disasm.py [a64|x64]` — disassemble the `code:` line a fuzzer seed prints.
 - The sweep against LLVM over the corpus, demos, stdlib suites and examples is
   `scripts/tests/stogir-x86-sweep.py`.

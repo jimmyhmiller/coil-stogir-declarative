@@ -4,7 +4,8 @@
     tools/rules.py build --client STOGIR_C          a compiler in which each rule can be left out
     tools/rules.py needed FILE… [--machine x64]     what is made without each rule of FILE, against what is made with it
     tools/rules.py missing --cc CC [--machine x64]  small expressions of every shape for which clang needs less
-    tools/rules.py twice FILE…                      rules that differ in one thing, and the operation a family lacks
+    tools/rules.py twice FILE…                      rules that are another over again, and those that could be one with a list
+    tools/rules.py shared [FILE…]                   what the machines' files say that is true of any machine
 
 A rule is one at the margin of a file: a list (`rule [Op in …]`) is one, as it is written once.
 """
@@ -296,6 +297,267 @@ def twice(paths: list[Path], show: int) -> int:
     return found
 
 
+# ---- what the machines' files say that is true of any machine
+
+class Pattern:
+    """A node with what it is of, a part, or a variable (`op` is "" then)."""
+    def __init__(self, op: str, kids: list, name: str = ""):
+        self.op, self.kids, self.name = op, kids, name
+
+    def size(self) -> int:
+        return bool(self.op) + sum(k.size() for k in self.kids)
+
+    def ops(self) -> set[str]:
+        return {self.op} - {""} | {o for k in self.kids for o in k.ops()}
+
+    def shape(self, both: set[str]) -> str:
+        """Without names, and with the operands of what may be turned round in one order."""
+        if not self.op:
+            return "_"
+        kids = [k.shape(both) for k in self.kids]
+        return self.op + (f"({', '.join(sorted(kids, reverse=True) if self.op in both else kids)})" if kids else "")
+
+
+def pattern_of(words: list[str], numbers: set[str]) -> Pattern | None:
+    """The pattern at the front of `words`; `numbers` are the parts that only constants are."""
+    at = 0
+    def one() -> Pattern:
+        nonlocal at
+        while words[at] == "once":
+            at += 1
+        word = words[at]
+        at += 1
+        kids, op, name = [], "", ""
+        if re.fullmatch(r"[A-Z][A-Z0-9-]*", word):
+            op = word
+            if at < len(words) and words[at] == "(":
+                at += 1
+                while words[at] != ")":
+                    kids.append(one())
+                    if words[at] == ",":
+                        at += 1
+                at += 1
+            elif at < len(words) and re.fullmatch(r"[a-z][\w-]*|\d+", words[at]) and words[at] not in ("as", "when"):
+                name = words[at]
+                at += 1
+        elif at < len(words) and re.fullmatch(r"[a-z][\w-]*", words[at]) and words[at] not in ("as", "when"):
+            op, name = "CONST" if word in numbers else word, words[at]
+            at += 1
+        else:
+            name = word
+        while at < len(words) and words[at] not in (",", ")"):
+            at += 1   # `as` and what may follow it
+        return Pattern(op, kids, name)
+    try:
+        return one()
+    except IndexError:
+        return None
+
+
+class Selected:
+    """One rule of a `.lower`, its lists written out: a pattern, when it holds, and the calls it is made by."""
+    def __init__(self, rule: Rule, words: tuple[str, ...], numbers: set[str]):
+        self.rule = rule
+        arrow = words.index("=>")
+        head = list(words[1:arrow])
+        cut = head.index("when") if "when" in head else len(head)
+        self.pattern, self.guard = pattern_of(head[:cut], numbers), head[cut + 1:]
+        self.text = " ".join(head[:cut])
+        self.calls = calls_of(list(words[arrow + 1:]))
+        self.constants = {k.name for k in every(self.pattern) if k.op == "CONST"} if self.pattern else set()
+        self.width = next((int(self.guard[n + 2]) for n in range(len(self.guard) - 2)
+                           if self.guard[n:n + 2] == ["width", "=="] and self.guard[n + 2].isdigit()), 0)
+
+
+def every(p: Pattern) -> list[Pattern]:
+    return [p] + [q for k in p.kids for q in every(k)]
+
+
+def calls_of(words: list[str]) -> list[tuple[str, list[list[str]]]]:
+    """`f(a, b + 1) ; g(c)` as names with the words of each argument."""
+    out, at = [], 0
+    while at < len(words):
+        name, args = words[at], []
+        at += 1
+        if at < len(words) and words[at] == "(":
+            deep, now = 1, []
+            at += 1
+            while at < len(words) and deep:
+                w = words[at]
+                deep += (w == "(") - (w == ")")
+                if deep == 1 and w == ",":
+                    args.append(now)
+                    now = []
+                elif deep:
+                    now.append(w)
+                at += 1
+            args.append(now)
+        out.append((name, args))
+        while at < len(words) and words[at] == ";":
+            at += 1
+    return out
+
+
+def number_text(words: list[str], width: int) -> str | None:
+    """An argument as Python, if it is arithmetic of numbers alone."""
+    known = {"width": str(width), "log2": "log2", "~": "~"}
+    out = [known.get(w, w) for w in words]
+    return " ".join(out) if all(re.fullmatch(r"[a-z][\w]*|\d+|0x[0-9A-Fa-f]+|[-+*/%&|^()~]|<<|>>", w) for w in out) else None
+
+
+def alike(small: Selected, large: Selected) -> dict[str, str] | None:
+    """What the names of `small` are to be for it to be made by the very calls of `large`; None if by none."""
+    if [c[0] for c in small.calls] != [c[0] for c in large.calls] or not small.calls:
+        return None
+    # What is only the register of an operand (`=> x`), or nothing at all, is no instruction to compare.
+    if all(not args for _, args in small.calls):
+        return None
+    of: dict[str, tuple[str, ...]] = {}
+    free = {k.name for k in every(small.pattern)} | {w for _, args in small.calls for a in args for w in a if w == "$"}
+    words = lambda a: re.findall(r"\$ ?[\w-]+|\S+", " ".join(a))
+    waiting = []
+    def bind(name: str, to: list[str]) -> bool:
+        return of.setdefault(name, tuple(to)) == tuple(to)
+    for (_, ours), (_, theirs) in zip(small.calls, large.calls):
+        if len(ours) != len(theirs):
+            return None
+        for a, b in zip(ours, theirs):
+            a, b = words(a), words(b)
+            if len(a) == 1 and (a[0] in free or a[0].startswith("$")):
+                if a[0].startswith("$") and not b[0].startswith("$") or not bind(a[0], b):
+                    return None
+            elif a == ["sf"] and (b in (["sf"], ["0"], ["1"])):
+                # Of 32 bits or of 64, which is to be the same all through.
+                if b != ["sf"] and small.width and (small.width == 64) != (b == ["1"]) or not bind("sf", b):
+                    return None
+            elif a != b:
+                waiting.append((a, b))
+    for a, b in waiting:
+        # Not in the same words: the same number for every constant there may be?
+        wide = 32 if of.get("sf") == ("0",) else 64
+        if len(a) == len(b) and all(x == y or x in free and bind(x, [y]) for x, y in zip(a, b)):
+            continue
+        ours, theirs = number_text(a, wide), number_text(b, wide)
+        mine, its = [w for w in dict.fromkeys(a) if w in small.constants], [w for w in dict.fromkeys(b) if w in large.constants]
+        if ours is None or theirs is None or len(mine) != 1 or len(its) != 1:
+            return None
+        def value(text: str, name: str, k: int) -> int | None:
+            try:
+                return eval(text, {"__builtins__": {}}, {name: k, "log2": lambda v: v.bit_length() - 1})
+            except (NameError, SyntaxError, TypeError, ValueError, ZeroDivisionError):
+                return None
+        got = [(value(ours, mine[0], k), value(theirs, its[0], k)) for k in range(1, wide)]
+        if any(x is None or x != y for x, y in got) or not bind(mine[0], [its[0]]):
+            return None
+    return {k: " ".join(v) for k, v in of.items()}
+
+
+CAUSES = {
+    "width": "only the width differs: extended, cut or masked around the same operation",
+    "zero": "an operand is zero, which has a register of its own",
+    "memory": "with something in memory: look whether it is what the machine's loads do",
+    "other": "another way to write the same number",
+}
+
+
+def cause(large: Selected, small: Selected, of: dict[str, str]) -> str:
+    """Why a rule is made as a smaller one is, by what its pattern has more of."""
+    more = Counter(k.op for k in every(large.pattern) if k.op) - Counter(k.op for k in every(small.pattern) if k.op)
+    if set(more) & {"LOAD", "STORE", "memory", "place"} or small.pattern.op == "LOAD" != large.pattern.op:
+        return "memory"
+    if any(v in ("zr", "zero") for v in of.values()):
+        return "zero"
+    if set(more) & {"ZEXT", "SEXT", "TRUNC", "AND"} and set(more) <= {"ZEXT", "SEXT", "TRUNC", "AND", "CONST"}:
+        return "width"
+    return "other"
+
+
+def shared(paths: list[Path], show: int) -> int:
+    """Two kinds of rule that are not of one machine: one made by the calls that a smaller pattern is made by, which says
+    only that the two patterns are the same number; and a pattern that several machines' files have."""
+    both = commutative()
+    machines = [p for p in paths if p.suffix == ".lower"] or sorted(p for p in (ROOT / "targets").glob("*/*.lower"))
+    rewrites = sorted((ROOT / "backend").glob("*.rewrite"))
+    said = defaultdict(list)
+    for path in rewrites:
+        for r in read(path):
+            if r.kind == "rule":
+                for w in written_out(r):
+                    if ":" in w and "=>" in w:
+                        head = list(w[w.index(":") + 1:w.index("=>")])
+                        p = pattern_of(head[:head.index("when")] if "when" in head else head, set())
+                        if p and p.size() > 1:
+                            said[p.shape(both)].append(r)
+    shapes: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    unread = []
+    for path in machines:
+        rules = read(path)
+        cases = defaultdict(set)
+        for r in rules:
+            if r.kind == "part":
+                for w in written_out(r):
+                    cases[w[1]].add(w[2])
+        numbers = {name for name, ops in cases.items() if ops == {"CONST"}}
+        mine = []
+        for r in rules:
+            if r.kind == "rule":
+                for w in written_out(r):
+                    one = Selected(r, w, numbers) if "=>" in w else None
+                    if one and one.pattern:
+                        mine.append(one)
+                    else:
+                        unread.append(r)
+        if not mine:
+            print(f"{path.name}: no rules of patterns, passed over")
+        by = defaultdict(list)
+        for one in mine:
+            by[tuple(c[0] for c in one.calls)].append(one)
+        for large in mine:
+            n = large.pattern.size()
+            if n < 2:
+                continue
+            found = None
+            for small in sorted(by[tuple(c[0] for c in large.calls)], key=lambda s: s.pattern.size()):
+                if small.pattern.size() >= n:
+                    break
+                if small.rule is not large.rule and (of := alike(small, large)) is not None:
+                    found = small, of
+                    break
+            shapes[large.pattern.shape(both)][path.stem].append((large, found))
+    if unread:
+        print(f"{len(unread)} rules could not be read: {', '.join(map(str, unread[:8]))}")
+    facts = {s: m for s, m in shapes.items() if any(f for some in m.values() for _, f in some)}
+    why: dict[str, dict[Rule, tuple]] = defaultdict(dict)
+    for shape, by_machine in facts.items():
+        for some in by_machine.values():
+            for large, f in some:
+                if f and all(large.rule not in w for w in why.values()):
+                    why[cause(large, *f)][large.rule] = (large, *f, shape)
+    print(f"\n{sum(len(w) for w in why.values())} rules are made by the very calls a smaller pattern is made by. They say that two patterns are the same "
+          "number,\nwhich a shared rule can say once if it is so for every machine:")
+    for name, text in CAUSES.items():
+        of_each = Counter(r.path.stem for r in why[name])
+        print(f"  {len(why[name]):4}  {text}   ({', '.join(f'{k} {n}' for k, n in sorted(of_each.items()))})")
+    for name, text in CAUSES.items():
+        # First what most machines have.
+        some = sorted(why[name].items(), key=lambda x: (-len(facts[x[1][3]]), x[1][3], x[0].path.stem, x[0].line))
+        print(f"\n{text}")
+        last = ""
+        for rule, (large, small, of, shape) in some[:show]:
+            if shape != last:
+                print(f"  {shape}   [{', '.join(facts[shape])}]" + (f"   shared rules have this pattern: {', '.join(dict.fromkeys(map(str, said[shape])))}" if shape in said else ""))
+                last = shape
+            where = ", ".join(f"{k} = {v}" for k, v in of.items() if not k.startswith("$") and k not in ("_", v))
+            print(f"    {rule}: {large.text}\n        as {small.rule}: {small.text}" + (f", with {where}" if where else ""))
+        if len(some) > show:
+            print(f"  … and {len(some) - show} more rules (--show)")
+    both_have = sorted((s, m) for s, m in shapes.items() if len(m) > 1 and s not in facts)
+    print(f"\n{len(both_have)} other patterns that several machines have, of which the instruction may be each machine's own:")
+    for shape, by_machine in both_have[:show]:
+        print(f"    {shape}   " + "; ".join(f"{k} {', '.join(str(n) for n in dict.fromkeys(o.rule.line for o, _ in v))}" for k, v in by_machine.items()))
+    return len(facts)
+
+
 # ---- what is missing: every small expression, against clang
 
 BINARY = {"add": "+", "sub": "-", "mul": "*", "and": "&", "or": "|", "xor": "^", "shl": "<<", "shr": ">>",
@@ -401,7 +663,7 @@ def missing(cc: Path, machine: str, level: str, flags: list[str], show: int, typ
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["build", "needed", "missing", "twice"])
+    parser.add_argument("what", choices=["build", "needed", "missing", "twice", "shared"])
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--client", type=Path, help="stogir-c's sources")
     parser.add_argument("--catalogue", type=Path, help="where the programs are", default=ROOT / "out")
@@ -420,6 +682,8 @@ def main() -> int:
         build(a.client)
     elif a.what == "twice":
         return bool(twice([f.resolve() for f in a.files], a.show))
+    elif a.what == "shared":
+        shared([f.resolve() for f in a.files], a.show)
     elif a.what == "missing":
         if not a.cc:
             parser.error("missing needs --cc")
