@@ -56,7 +56,9 @@ numbers, memory and calls by the compile straight from CIR, at `-O0` and `-O1`, 
 object file for `armv4t-none-eabi`. Floating point is done in whole numbers, by [a step](native/cir-soft.pass)
 before that compile and [a library](OUTPUTS.md#floating-point-on-arm). Numbers and addresses are
 passed as C has them; a record passed by its bytes, and the optimizer, are refused with an error.
-LLVM is the default for it.
+LLVM is the default for it. [`tools/gba.py`](tools/gba.py) makes a Game Boy Advance cartridge of a Coil
+program, such as [a ball that the buttons push](examples/gba/ball.coil), for emulators, and
+[`tools/gba_play.py`](tools/gba_play.py) plays one without a window.
 
 ### Adding a machine
 
@@ -234,8 +236,8 @@ Add `--riscv64` to run RISC-V code too, or run [`tools/riscv64.py`](tools/riscv6
 It compares every CIR operation with the host's own code, random calls to and from C with
 Clang's, and random CIR programs with the interpreter, at every level under QEMU. It needs a
 Clang that knows RISC-V, `ld.lld` and `qemu-system-riscv64`.
-[`tools/arm.py`](tools/arm.py) does the first and the last of these for what there is of ARM; `--outputs`
-runs it on Linux.
+[`tools/arm.py`](tools/arm.py) does the first and the last of these for what there is of ARM, and plays that ball
+in mGBA; `--outputs` runs it on Linux.
 
 The [explorer](explorer/) shows what the backend did to a program: each pass, each rule that fired, the graph after every step and the code, in a Mac window or as text and JSON.
 
