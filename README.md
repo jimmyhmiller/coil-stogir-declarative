@@ -56,7 +56,9 @@ numbers, memory and calls by the compile straight from CIR, at `-O0` and `-O1`, 
 object file for `armv4t-none-eabi`. Floating point is done in whole numbers, by [a step](native/cir-soft.pass)
 before that compile and [a library](OUTPUTS.md#floating-point-on-arm). Numbers and addresses are
 passed as C has them; a record passed by its bytes, and the optimizer, are refused with an error.
-LLVM is the default for it. [`tools/gba.py`](tools/gba.py) makes a Game Boy Advance cartridge of a Coil
+LLVM is the default for it. For `thumbv4t-none-eabi` functions are in [Thumb](targets/thumb/), its
+instructions of 16 bits, which are smaller and in a cartridge faster; one that Thumb's rules refuse is
+ARM's in the same object file. [`tools/gba.py`](tools/gba.py) makes a Game Boy Advance cartridge of a Coil
 program, such as [a ball that the buttons push](examples/gba/ball.coil), for emulators, and
 [`tools/gba_play.py`](tools/gba_play.py) plays one without a window.
 

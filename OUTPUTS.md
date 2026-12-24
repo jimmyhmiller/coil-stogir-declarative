@@ -112,7 +112,7 @@ means the producer must supply the platform's C argument classification.
 | Requested backend | Targets and selection | Output |
 | --- | --- | --- |
 | `auto` | Native for x86-64 Linux GNU/musl and arm64 macOS/Darwin. Direct for wasm32 and wasm64. LLVM for other triples or an explicit IR request. | By selected backend |
-| `native` | x86-64 Linux System V LP64, Apple arm64, and by name RV64GC Linux (no vectors or halves) and `armv4t-none-eabi` (levels 0 and 1; whole numbers of up to 64 bits, and `f32` and `f64` by [routines](#floating-point-on-arm)). A versioned Apple triple sets the Mach-O deployment minimum, with a floor of macOS 11. | `object` |
+| `native` | x86-64 Linux System V LP64, Apple arm64, and by name RV64GC Linux (no vectors or halves), and `armv4t-none-eabi` and `thumbv4t-none-eabi` (levels 0 and 1; whole numbers of up to 64 bits, and `f32` and `f64` by [routines](#floating-point-on-arm)). A versioned Apple triple sets the Mach-O deployment minimum, with a floor of macOS 11. | `object` |
 | `llvm` | Targets registered with the selected LLVM, including native targets and both Wasm widths. Requires 16-, 32- or 64-bit data pointers. | `object` or `llvm-ir` |
 | `wasm` | wasm32 or wasm64, including triples with a host suffix | `object` or `wasm` |
 
@@ -152,6 +152,14 @@ explicit `llvm.trap` call for a trap. Optimized direct Wasm tests an
 exhaustive two-case tag once. An exhaustive dense switch can index a
 branch table directly after adjusting the tag. Other dense switches
 check the high bits before narrowing a 64-bit selector.
+
+### Thumb
+
+`thumbv4t-none-eabi` has the calling convention and limits of `armv4t-none-eabi`, and functions in Thumb's
+instructions. Thumb has no rules for products of 64 bits, wide choices and shifts by an unknown count,
+rotations, counts of bits, atomic updates or frames of more than 8 KB. A function with one of those is compiled for ARM,
+into the same object file, whose symbols say which each is. Code of the one kind calls the other
+by the linker: ld.lld puts a few instructions between them where it has to.
 
 ### Floating point on ARM
 
