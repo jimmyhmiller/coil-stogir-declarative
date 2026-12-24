@@ -469,8 +469,9 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         '[package]\nname = "machine-boundary"\nsource-roots = ["."]\n'
         f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, boundary.resolve()))} }}\n'
         '[modules]\n"boundary.abi" = "rules.abi"\n"boundary.isa" = "rules.isa"\n"boundary.layout" = "rules.layout"\n'
-        '"boundary.machine" = "a64/a64.machine"\n')
+        '"boundary.machine.a64" = "a64/a64.machine"\n"boundary.machine.arm" = "arm/arm.machine"\n')
     (boundary / "a64").mkdir()
+    (boundary / "arm").mkdir()
     driver = boundary / "check.coil"
     cases = [
         ("x64/x64.abi", "", "", None),
@@ -528,9 +529,9 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         shutil.copy(SOURCES / "targets" / machine / f"{machine}.isa", boundary / "rules.isa")
         # A machine is said in a directory of its name.
         rules = boundary / (description if kind == "machine" else f"rules.{kind}")
-        rules.parent.mkdir(exist_ok=True)
         rules.write_text(source.replace(said, instead) if said else source)
-        driver.write_text(f'(module boundary.check)\n(import "boundary.{kind}" :as facts)\n')
+        module = f"machine.{machine}" if kind == "machine" else kind
+        driver.write_text(f'(module boundary.check)\n(import "boundary.{module}" :as facts)\n')
         result = subprocess.run([coil, "check", str(driver)], cwd=boundary,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if diagnostic is None:
@@ -538,10 +539,6 @@ def check_machine_boundary(coil: str, work: Path) -> None:
                 fail(f"a copy of targets/{description} was rejected:\n{result.stdout[-3000:]}")
         elif result.returncode == 0 or diagnostic not in result.stdout:
             fail(f"a machine's description was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}")
-        # Every machine there is read, so that the next must not find this one.
-        if kind == "machine":
-            rules.unlink()
-            rules.parent.rmdir()
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
