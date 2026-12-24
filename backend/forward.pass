@@ -667,6 +667,50 @@ fn excludes?(s: Node, id: Int, address: Node) -> Bool =
   id != 0 and (s is ATOMIC-STORE or s.payload == 0) and cfg.on?(61) and cannot-supply?(access-id(s), id) and
   not same-address?(base(s.in(1)), base(address))
 
+# ---- what is left of a number that was partly written over
+#
+# A record is often cleared, and then written in pieces that are not where the clearing's
+# were: eight bytes at 0, then eight at 5. The first five are still what they were. They are
+# as many numbers as it takes, each of a size there is, for each to be so of itself: whatever
+# happens to what was written over them, or to one of them, tells nothing of the others.
+
+state still-at: [Node]
+state still-as: [Node]
+state still-kind: [Int]
+
+fn number-type(bytes: Int) -> Int = if bytes == 4 then int(ir.T-U32) else if bytes == 2 then int(ir.T-U16) else int(ir.T-U8)
+
+# Bytes `from` to `to` of number `v`, which is at `a`.
+fn leave(a: Node, v: Node, k: Int, from: Int, to: Int) {
+  var pos = from
+  while pos < to {
+    var width = 4
+    while width > to - pos { width = width / 2 }
+    let off = word(offset(a) + pos)
+    still-at.push(if off == word(0) then base(a) else ir.add!(mut graph, base(a).type, base(a), ir.make-const!(mut graph, base(a).type, off)))
+    let t = id(number-type(width))
+    still-as.push(if v is CONST then ir.make-const!(mut graph, t, (v.payload >> word(8 * pos)) & ((word(1) << word(8 * width)) - word(1)))
+      else ir.trunc!(mut graph, t, if pos == 0 then v else ir.shr!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, word(8 * pos)))))
+    still-kind.push(k)
+    pos = pos + width
+  }
+}
+
+# What store `s` of `bytes` bytes leaves of the `i`th that is known, if it is written into it.
+fn note-left(s: Node, bytes: Int, i: Int) {
+  let v = as[i]
+  if not cfg.on?(50) or debugging or not for-all?(i) or not integer?(v) or only-read?(i) or base(at[i]) != base(s.in(1)) { return }
+  let size = type-bytes(v.type)
+  let into = offset(s.in(1)) - offset(at[i])
+  if into >= size or into + bytes <= 0 or (into <= 0 and into + bytes >= size) { return }
+  if still-at.len > 16 { return }
+  from(s)
+  if into > 0 { leave(at[i], v, kind[i] & 15, 0, into) }
+  if into + bytes < size { leave(at[i], v, kind[i] & 15, into + bytes, size) }
+  from(none)
+  grow-nodes()
+}
+
 # Store `s`: what is known of memory it may have written is known no longer.
 fn written(s: Node, b: Block) {
   let plain = s is ATOMIC-STORE or s.payload == 0
@@ -674,6 +718,9 @@ fn written(s: Node, b: Block) {
   let bytes = type-bytes(s.in(2).type)
   let of = kind-of(s)
   var kept = 0
+  still-at.clear()
+  still-as.clear()
+  still-kind.clear()
   for i in 0..at.len {
     let y = base(at[i])
     let whole = lasting?(kind[i] >> 6) or (confined?(y, b) and y != base(address)) or apart?(address, bytes, at[i], as[i]) or (lies-before(s) > 0 and has-no-room?(y, lies-before(s) + bytes))
@@ -686,12 +733,17 @@ fn written(s: Node, b: Block) {
       as[kept] = as[i]
       kind[kept] = kind[i] | guard
       kept = kept + 1
-    }
+    } else if plain { note-left(s, bytes, i) }
   }
   while at.len > kept {
     at.pop()
     as.pop()
     kind.pop()
+  }
+  for i in 0..still-at.len {
+    at.push(still-at[i])
+    as.push(still-as[i])
+    kind.push(still-kind[i])
   }
 }
 
@@ -916,16 +968,42 @@ fn common(b: Block) {
 
 fn integer?(n: Node) -> Bool = not n.float and n.bits > 1 and n.bits <= 64
 
+# Whether the `i`th that is known is so because it was read there. What was read in one place
+# and written in another was written.
+fn only-read?(i: Int) -> Bool = as[i] is LOAD and same-address?(as[i].in(1), at[i])
+
 # The fact that says what the byte `at-byte` from address `root` is; -1 if none
 # does. Only what was written counts: part of what was read is as well read.
 fn covering(root: Node, at-byte: Int) -> Int {
   for i in reverse 0..at.len {
-    if for-all?(i) and base(at[i]) == root and integer?(as[i]) and not (as[i] is LOAD) {
+    if for-all?(i) and base(at[i]) == root and integer?(as[i]) and not only-read?(i) {
       let skip = at-byte - offset(at[i])
       if skip >= 0 and skip < type-bytes(as[i].type) { return i }
     }
   }
   -1
+}
+
+# The number that `v` is some of the bytes of, and which is the first of them.
+fn whole-of(v: Node) -> Node =
+  if not (v is TRUNC) or not integer?(v.in(0)) then v
+  else if v.in(0) is SHR and v.in(0).in(1) is CONST and (v.in(0).in(1).payload & word(7)) == word(0) and int(v.in(0).in(1).payload) + v.bits <= v.in(0).bits then v.in(0).in(0) else v.in(0)
+fn part-of-whole(v: Node) -> Int = if v is TRUNC and whole-of(v) != v.in(0) and whole-of(v) != v then int(v.in(0).in(1).payload) / 8 else 0
+
+# How far from `start` on the bytes go that are next to each other in the number that the
+# `i`th that is known is some of: past it, if what comes after is more of the same.
+fn same-run(i: Int, root: Node, start: Int, size: Int) -> Int {
+  let v = whole-of(as[i])
+  let origin-at = offset(at[i]) - part-of-whole(as[i])
+  var end = offset(at[i]) + type-bytes(as[i].type)
+  var going = not (as[i] is CONST)
+  while going and end < start + size {
+    let j = covering(root, end)
+    going = j >= 0 and not (as[j] is CONST) and whole-of(as[j]) == v and offset(at[j]) - part-of-whole(as[j]) == origin-at and
+      offset(at[j]) + type-bytes(as[j].type) > end
+    if going { end = offset(at[j]) + type-bytes(as[j].type) }
+  }
+  end - start
 }
 
 # What load `l` reads, put together from the values last written there, or
@@ -943,7 +1021,7 @@ fn assembled(l: Node) -> Node {
   while pos < size {
     let i = covering(root, start + pos)
     if i < 0 { return none }
-    pos = offset(at[i]) + type-bytes(as[i].type) - start
+    pos = same-run(i, root, start, size)
     parts = parts + 1
     constant = constant and as[i] is CONST
     if parts > 4 and not constant { return none }
@@ -953,9 +1031,21 @@ fn assembled(l: Node) -> Node {
   pos = 0
   while pos < size {
     let i = covering(root, start + pos)
+    var end = min(size, offset(at[i]) + type-bytes(as[i].type) - start)
+    let far = min(size, same-run(i, root, start, size))
     var v = as[i]
-    let skip = start + pos - offset(at[i])
-    let end = min(size, offset(at[i]) + type-bytes(v.type) - start)
+    var skip = start + pos - offset(at[i])
+    if far > end {
+      # All of these are what one number has next to each other.
+      v = whole-of(as[i])
+      skip = skip + part-of-whole(as[i])
+      end = far
+      if skip + (end - pos) < type-bytes(v.type) {
+        if skip > 0 { v = ir.shr!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, word(8 * skip))) }
+        v = ir.and!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, (word(1) << word(8 * (end - pos))) - word(1)))
+        skip = 0
+      }
+    }
     if skip > 0 { v = ir.shr!(mut graph, v.type, v, ir.make-const!(mut graph, v.type, word(8 * skip))) }
     if v.bits > l.bits { v = ir.trunc!(mut graph, type, v) }
     else if v.bits < l.bits { v = ir.zext!(mut graph, type, v) }
