@@ -5,7 +5,7 @@ MEMORY {
 }
 ENTRY(_start)
 SECTIONS {
-    .text : { KEEP(*(.header)) *(.text*) *(.rodata*) } > cartridge
+    .text : { KEEP(*(.header)) *(.text*) *(.rodata*) *(.data.rel.ro*) } > cartridge
     /* Variables. start.s puts there what those in .data are at first, which is in the cartridge, and zeros in .bss. */
     .data : ALIGN(4) { data_start = .; *(.data*) . = ALIGN(4); data_end = .; } > fast AT > cartridge
     data_kept = LOADADDR(.data);
