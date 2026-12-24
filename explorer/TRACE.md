@@ -30,7 +30,7 @@ Nodes are numbered from 1; 0 is no node. A number is not used again within a par
 |---|---|
 | `command` | `text`: the command that was recorded. First, if the explorer recorded it. |
 | `run` | A compiler begins. One can start others, which add to the same file; the numbers of symbols and of `position` lines are each one's own. |
-| `unit` | The tables other lines index: `name`; `operations`, with `operands` (names of each one's inputs) and `roles`; `types`; `columns`, with `keys` (what each is by: `Node`, `Block`, `Inst`, or empty for a single value) and `holds` (what it holds); `instructions`; `registers`; `tiles` (`file:line` of each selection rule). |
+| `unit` | The tables other lines index: `name`; `machine`, the one compiled for; `operations`, with `operands` (names of each one's inputs) and `roles`; `types`; `columns`, with `keys` (what each is by: `Node`, `Block`, `Inst`, or empty for a single value) and `holds` (what it holds); `instructions`; `registers`; `tiles` (`file:line` of each selection rule). |
 | `function` | `v`: the version of this format, 1. `name`, `symbol`, `part`, `at` (ns). |
 | `position` | `token`, `path`, `line`, `column` (0 if not known): a place in the program. Once, before it is first used. |
 | `program` | `path`, `text`: a file of the program that places are in. A second one for the same path takes the place of the first: a language may give the compiler a text with every place kept and the words blanked, and `explorer record` then adds the file's own. |
