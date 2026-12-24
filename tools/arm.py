@@ -7,7 +7,7 @@ PROGRAMS are in DIR already (tools/outputs.py compiles them at once, by build())
 ld.lld with ARM, and qemu-arm (Linux) and qemu-system-arm. tests/output.coil writes an object file, which
 tests/arm-object.s calls, and tests/arm-calls.coil one of functions that C calls and that call C.
 What does floating point is our own library (tools/soft.py), for clang's code too.
-A program for the Game Boy Advance (tools/gba.py) is played in mGBA, for which there is to be a libretro core.
+Two programs for the Game Boy Advance (tools/gba.py) are played in mGBA, for which there is to be a libretro core.
 """
 import argparse
 import glob
@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gba
+import gba_glim
 import gba_play
 import soft
 
@@ -292,6 +293,9 @@ def played(coil, work, code):
         if begun > 10 or not any(seen[begun:] == list(balls(first))[1:len(seen) - begun + 1] for first in range(max(begun - 3, 0), begun + 1)):
             raise SystemExit(f"FAIL ball.coil for {code} at -O{level}: the ball goes {seen}")
     print(f"a program for the Game Boy Advance in {code}, of {size} bytes, draws {len(HELD)} pictures as it should, with buttons held")
+        size = gba.cartridge(coil, work / "cir", gba.HERE / "glim.coil", work / "glim.gba", level, TARGETS[code])
+        took = gba_glim.played(core, work / "glim.gba")
+        print(f"Glim in {code} at -O{level}, of {size} bytes, is lost once and then won: {len(took)} cellars in {sum(took)} pictures")
 
 
 def build(coil, where, name):
