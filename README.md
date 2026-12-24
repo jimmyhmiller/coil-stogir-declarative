@@ -52,8 +52,11 @@ or half-precision floats, which are refused with an error, so a module for it go
 unless the native backend is asked for by name.
 
 [ARM](targets/arm/) (ARMv4T, the processor of a Game Boy Advance) is being written: whole
-numbers, memory and calls by the compile straight from CIR. It has no `.machine` yet, so no
-client offers it.
+numbers, memory and calls by the compile straight from CIR, at `-O0` and `-O1`, into an
+object file for `armv4t-none-eabi`. It has no floating point and no optimizer, both of which are
+refused with an error, and a function's arguments are not all where C has them yet
+([`arm.abi`](targets/arm/arm.abi) says which), so for now only our own code can call it with
+less than 64 bits. LLVM is the default for it.
 
 ### Adding a machine
 
@@ -70,13 +73,19 @@ smallest to start from. What is written for each:
 | `elf.layout` or another | Its object file. |
 | `room.pass`, `peephole.pass`, `simd.pass` | The passes that are the machine's own. |
 
+A machine can begin with the compile straight from CIR alone: `only quick` in its `.machine`
+says so, as [`targets/arm/arm.machine`](targets/arm/arm.machine) does. It then needs of
+`M.lower` just the templates `direct/` asks for, and none of the passes, and is an instance of
+[`adapter/only-quick.coil`](adapter/only-quick.coil) and not of `adapter/machine.coil`. What both
+share is [`adapter/quick.coil`](adapter/quick.coil).
+
 Everything else is written once for any machine, and compiled for each. What it asks of one
 is listed in [`direct/machine.needs`](direct/machine.needs) for the compiler of `-O0` and `-O1`,
 in [`direct/`](direct/), and in [`backend/machine.needs`](backend/machine.needs) for the optimizer, in
 [`backend/`](backend/); `direct/M.select` and `M.lower` are the machine that gives it. The state of the
 passes is one for all machines, so what a machine's own pass keeps is declared in
-[`backend/own.pass`](backend/own.pass). The last piece is `adapter/machine-M.instance`, and `Coil.toml` names that
-and `M.isa` (`native-backend.machine-M` and `native-backend.M.target`). Whatever is missing is an error that names it.
+[`backend/own.pass`](backend/own.pass). The last pieces are `adapter/machine-M.instance` and `adapter/quick-M.instance`, and `Coil.toml` names those
+and `M.isa` (`native-backend.machine-M`, `native-backend.quick-M` and `native-backend.M.target`). Whatever is missing is an error that names it.
 
 The optimizing adapter can turn a call in return position into a jump,
 including when a void wrapper discards a scalar result. It keeps the
