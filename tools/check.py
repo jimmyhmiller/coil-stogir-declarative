@@ -453,6 +453,78 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
+def check_stack_rules(coil: str, work: Path) -> None:
+    """WebAssembly's rules with one more, or one changed, that is wrong: each is refused where it is written."""
+    source = (SOURCES / "targets" / "wasm" / "wasm.lower").read_text()
+    vector = "rule VLOW64(x) when has(sign-ext) => "
+    narrow = "rule ICMP(x: I64, y) as i32 => x y compare(predicate)\n"
+    load = "rule LOAD(p): F32 => place(bytes) f32-load(log2(bytes), at)\n"
+    expanded = "rule [T F in F32 f32, F64 f64, V128 v128] LOAD(p): T => place(bytes) F-load(log2(bytes), at)\n"
+    for text in (narrow, expanded):
+        if source.count(text) != 1:
+            fail(f"targets/wasm/wasm.lower does not say {text!r} once")
+    # What is added at the end, what is taken out, and what is said of it.
+    cases = [
+        ("", "", None),
+        (load, expanded, None),
+        (vector + "i64x2-extract-lane(0)", "", "takes v128, and nothing is on the stack"),
+        (vector + "x y", "", "no operand, template or instruction named y"),
+        (vector + "x x", "", "the result is i64, and this leaves v128 v128"),
+        (vector + "x i64-eqz", "", "i64-eqz takes i64, and on the stack is v128"),
+        ("rule VLOW64(x) => x i64x2-extract-lane(0) i64-extend8-s", "", "ask for has(sign-ext)"),
+        ("rule VLOW64(x) when not has(sign-ext) => x i64x2-extract-lane(0) i64-extend8-s", "", "ask for has(sign-ext)"),
+        ("rule VLOW64(x) when has(sign-ext) or wide => x i64x2-extract-lane(0) i64-extend8-s", "", "ask for has(sign-ext)"),
+        ("rule VLOW64(x) when has(sign-ext) == wide => x i64x2-extract-lane(0) i64-extend8-s", "", "ask for has(sign-ext)"),
+        (vector + "$t", "", "nothing is sure to have written $t yet"),
+        (vector + "low($q)", "", "nothing is sure to have written $q yet"),
+        (vector + "i64(1) set $t i32(1) set $t $t", "", "$t holds i64, not i32"),
+        (vector + "i32(1) if(i64) i64(3) tee $a else $a end", "", "nothing is sure to have written $a yet"),
+        (vector + "i32(1) if i64(3) set $a end $a", "", "nothing is sure to have written $a yet"),
+        (vector + "i64(1) set $x i64(2) set $y mul-high($x, $y, $x)", "", "the template writes $x, and is given it twice"),
+        (vector + "i32(1) if(i64) i64(3) end", "", "an if that leaves a value has an else"),
+        (vector + "i32(1) if(i64) i64(3) else i32(3) end", "", "the if leaves i64, and this leaves i32"),
+        (vector + "i32(1) if i32(1) br-if(0) end i64(1)", "", "br-if goes on with a loop"),
+        (vector + "loop i64(1) end i64(1)", "", "the loop leaves"),
+        (vector + "i32(1) if unreachable drop end i64(1)", "", "nothing comes after unreachable"),
+        (vector + "truth(x) i64-extend-i32-u", "", "x is not one word"),
+        (vector + "call nowhere", "", "the library has no function nowhere"),
+        ("rule VLOW64(x) => x i64x2-extract-lane(1)", "", "a rule above is for all that this is for"),
+        ("rule UDIV(x: I128, CONST k) when k == 0 => i64(0) i64(0)", "", "k is not one word"),
+        ("rule NEG(x: I64) as i32 => i32(x) set $t i32(0) $t i32-sub", "", "a rule `as i32` has no locals"),
+        ("", narrow, "there is no rule for whatever ICMP comes here"),
+        ("template t : i64 -> i64 => tee $q $q i64-add", "", "$q is not one of them"),
+        ("template t($a: i64) : -> => i64(1) set $a", "", "the template is given $a to read"),
+        ("template t(set $a: i64) : -> => nothing", "", "the head says that this sets $a, and it does not"),
+        ("rule ATOMIC-LOAD(p) when bytes == 3 => place(3) load-word(1, 0, at)", "", "reaches memory at an offset"),
+        (load.replace("at)", "0)"), expanded, "nothing here uses `at`"),
+        ("rule ATOMIC-LOAD(p) when bytes == 3 => address(p) i64-atomic-load(3, 0)", "", "ask for shared"),
+    ]
+
+    def one(number: int) -> str:
+        added, removed, diagnostic = cases[number]
+        home = work / f"stack-rules-{number}"
+        home.mkdir()
+        (home / "Coil.toml").write_text(
+            '[package]\nname = "stack-rules"\nsource-roots = ["."]\n'
+            f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, home.resolve()))} }}\n'
+            '[modules]\n"boundary.lower" = "rules.lower"\n')
+        (home / "rules.lower").write_text((source.replace(removed, "") if removed else source) + added + "\n")
+        (home / "check.coil").write_text('(module boundary.check)\n(import "boundary.lower" :as rules)\n')
+        result = subprocess.run([coil, "check", str(home / "check.coil")], cwd=home,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if diagnostic is None:
+            return "" if result.returncode == 0 else f"right rules were refused:\n{added}{result.stdout[-3000:]}"
+        if result.returncode == 0 or diagnostic not in result.stdout:
+            return f"{added or 'a rule less'} was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}"
+        return ""
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        wrong = [text for text in pool.map(one, range(len(cases))) if text]
+    if wrong:
+        fail("\n".join(wrong))
+    print(f"ok   stack rules: {len(cases) - 2} rules that are wrong for an operand stack are refused where they are written")
+
+
 def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> None:
     """Compile and execute public clients before and after extending the same project."""
     sdk = project / "out" / "cir-sdk"
@@ -635,6 +707,7 @@ def main() -> int:
     check_translate_boundary(coil, work)
     check_nodes_boundary(coil, work)
     check_machine_boundary(coil, work)
+    check_stack_rules(coil, work)
     check_simulator(coil)
 
     pool = ThreadPoolExecutor(max(1, args.jobs))
