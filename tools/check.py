@@ -250,8 +250,8 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
 
 
 def check_split() -> None:
-    # explorer/ is an application beside the backend, not a part of it, and examples/ are programs it compiles.
-    allowed = {"lang", "rt", "adapter", "jit", "tests", "explorer", "examples"}
+    # explorer/ and llvmc/ are applications/libraries beside the backend, not a part of it, and examples/ are programs it compiles.
+    allowed = {"lang", "rt", "adapter", "jit", "llvmc", "tests", "explorer", "examples"}
     # Worktrees, dependency checkouts and generated projects can each
     # contain their own complete source tree. Check this package only.
     skip = {".git", ".coil", ".worktrees", "out"}
@@ -664,9 +664,9 @@ def check_stack_rules(coil: str, work: Path) -> None:
         ("template t : i64 -> i64 => tee $q $q i64-add", "", "$q is not one of them"),
         ("template t($a: i64) : -> => i64(1) set $a", "", "the template is given $a to read"),
         ("template t(set $a: i64) : -> => nothing", "", "the head says that this sets $a, and it does not"),
-        ("rule ATOMIC-LOAD(p) when bytes == 3 => place(3) load-word(1, 0, at)", "", "reaches memory at an offset"),
+        ("rule ATOMIC-LOAD(p): I64 when bytes == 3 => place(3) load-word(1, 0, at)", "", "reaches memory at an offset"),
         (load.replace("at)", "0)"), expanded, "nothing here uses `at`"),
-        ("rule ATOMIC-LOAD(p) when bytes == 3 => address(p) i64-atomic-load(3, 0)", "", "ask for shared"),
+        ("rule ATOMIC-LOAD(p): I64 when bytes == 3 => address(p) i64-atomic-load(3, 0)", "", "ask for shared"),
     ]
 
     refused = refusals(coil, work, "stack-rules", source, cases)

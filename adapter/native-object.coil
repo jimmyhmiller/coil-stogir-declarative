@@ -185,7 +185,12 @@
   (set! (.sse41 fp) (target/enabled? features "sse4.1" (.sse41 fp))))
 
 (defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (arch String)] (-> void)
-  (let [opts (.options (.target m)) features (.features opts)]
+  (let [opts (.options (.target m)) features (.features opts)
+        apple-arm (and (= arch "aarch64") (= (.abi (.target m)) "darwinpcs"))]
+    (when (= arch "aarch64")
+      (set! (.arm-crc ta) (target/enabled? features "crc" apple-arm))
+      (set! (.arm-dot ta) (target/enabled? features "dotprod" apple-arm))
+      (set! (.arm-sha3 ta) (target/enabled? features "sha3" apple-arm)))
     (for [s (.symbols m)]
       (let [b (cast u8 (cond (= (.binding s) mod/LOCAL) asm/BIND-LOCAL
                             (= (.binding s) mod/WEAK) asm/BIND-WEAK :else asm/BIND-GLOBAL))
@@ -205,55 +210,117 @@
                     (asm/reloc! ta sec off (cast u32 (.target r)) (pointer-kind m) (.addend r)))))
               (asm/sym-def! ta id asm/SEC-TEXT 0 0)))))
     (let [memory (memory-routines m)]
-      (if (>= (.level opts) 2)
+      (if (and (>= (.level opts) 1) (not (target/arm4? arch)))
           ;; Whole-module optimizing path: enables interprocedural inlining, effect/alias summaries,
-          ;; constant propagation from immutable data, and multi-threaded wave compilation.
+          ;; constant propagation from immutable data, dead LOCAL elimination, and multi-threaded waves.
           (let [a (.a m)
+                nsyms (len (.symbols m))
                 (mut opt-mod) (native/module-create arch)
                 mp (cast (ptr native/Module) (mut opt-mod))
                 (mut copied) (ArrayList::new [(ptr cir/Func)] a)
-                (mut defined-fns) (ArrayList::new [u32] a)]
+                (mut defined-fns) (ArrayList::new [u32] a)
+                (mut root-fn) (ArrayList::new [bool] a)
+                (mut visited) (ArrayList::new [bool] a)
+                (mut wave) (ArrayList::new [u32] a)
+                (mut next-wave) (ArrayList::new [u32] a)
+                (mut refs) (ArrayList::new [u32] a)]
             (defer (do (native/module-free! mp)
                        (for [cf copied] (cir/func-free! cf))))
+            (extend-zeroed! (mut root-fn) nsyms)
+            (extend-zeroed! (mut visited) nsyms)
             (native/module-size! mp (.size opts))
             (when (.light opts) (native/module-light! mp))
-            (for [i (range 0 (len (.symbols m)))]
+            (when (.nothing-at-zero m) (native/module-nothing-at-zero! mp))
+            ;; Compute exact reachability roots: non-LOCAL functions, functions referenced by data/TLS,
+            ;; and targets of non-LOCAL aliases.
+            (for [i (range 0 nsyms)]
               (let [s (mod/symbol m i)]
-                (when (and (= (.kind s) mod/DATA) (not (.imported s)) (not (.tls s))
-                           (not (.writable s)) (> (len (.bytes s)) 0))
-                  (let [bytes (.bytes s) refs (.references s)]
-                    (if (= (len refs) 0)
-                        (let [dst (native/module-immutable! mp (cast u32 i) (len bytes))]
-                          (extend! dst (data bytes) (len bytes)))
-                        (let [(mut addrs) (ArrayList::new [i64] a)
-                              (mut targets) (ArrayList::new [i64] a)
-                              (mut plus) (ArrayList::new [i64] a)]
-                          (for [r refs]
-                            (push! (mut addrs) (.offset r))
-                            (push! (mut targets) (.target r))
-                            (push! (mut plus) (.addend r)))
-                          (native/module-constant! mp (cast u32 i) (data bytes) (len bytes)
-                                                   (data (slice addrs)) (data (slice targets)) (data (slice plus)) (len refs) false)))))))
-            (for [i (range 0 (len (.symbols m)))]
+                (cond
+                  (and (= (.kind s) mod/FUNCTION) (not (.imported s)) (!= (.binding s) mod/LOCAL))
+                    (set! (mut root-fn) i true)
+                  (= (.kind s) mod/DATA)
+                    (for [r (.references s)]
+                      (let [t (mod/target-id m (.target r))]
+                        (when (and (>= t 0) (< t nsyms))
+                          (let [ts (mod/symbol m t)]
+                            (when (and (= (.kind ts) mod/FUNCTION) (not (.imported ts)))
+                              (set! (mut root-fn) t true))))))
+                  (and (= (.kind s) mod/ALIAS) (!= (.binding s) mod/LOCAL))
+                    (let [t (mod/target-id m i)]
+                      (when (and (>= t 0) (< t nsyms))
+                        (let [ts (mod/symbol m t)]
+                          (when (and (= (.kind ts) mod/FUNCTION) (not (.imported ts)))
+                            (set! (mut root-fn) t true)))))
+                  :else (do))))
+            (for [i (range 0 nsyms)]
               (let [s (mod/symbol m i)]
-                (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
-                  (let [copy (adapt? m s)
-                        fp (box! a cir/Func (if copy (zeroed cir/Func) (load (.body s))))]
-                    (when copy
-                      (cir/copy-finished! fp (.body s))
-                      (adapt! m s fp)
-                      (push! (mut copied) fp))
-                    (configure-func! fp s (get memory i) features)
-                    (let [inl (.inline s)
-                          never (= inl "noinline")
-                          always (= inl "alwaysinline")
-                          priv (= (.binding s) mod/LOCAL)]
-                      (native/module-add! mp fp (cast u32 i) never always priv)
-                      (when (= inl "inlinehint") (native/module-hint! mp (cast u32 i) true false)))
-                    (push! (mut defined-fns) (cast u32 i))))))
+                (when (and (= (.kind s) mod/DATA) (not (.imported s)) (not (.tls s)))
+                  (when (and (> (.alignment s) 0) (!= (.binding s) mod/WEAK))
+                    (native/module-aligned! mp (cast u32 i) (.alignment s)))
+                  (when (and (not (.writable s)) (> (len (.bytes s)) 0))
+                    (let [bytes (.bytes s) drefs (.references s)]
+                      (if (= (len drefs) 0)
+                          (let [dst (native/module-immutable! mp (cast u32 i) (len bytes))]
+                            (extend! dst (data bytes) (len bytes)))
+                          (let [(mut addrs) (ArrayList::new [i64] a)
+                                (mut targets) (ArrayList::new [i64] a)
+                                (mut plus) (ArrayList::new [i64] a)]
+                            (for [r drefs]
+                              (push! (mut addrs) (.offset r))
+                              (push! (mut targets) (.target r))
+                              (push! (mut plus) (.addend r)))
+                            (native/module-constant! mp (cast u32 i) (data bytes) (len bytes)
+                                                     (data (slice addrs)) (data (slice targets)) (data (slice plus)) (len drefs) false))))))))
+            (for [i (range 0 nsyms)]
+              (let [s (mod/symbol m i)]
+                (when (= (.kind s) mod/FUNCTION)
+                  (when (or (!= (.sole s) 0) (!= (.unwritten s) 0) (!= (.lets-go s) 0) (!= (.forgets s) 0))
+                    (native/module-promises! mp (cast u32 i) (.sole s) (.unwritten s) (.lets-go s) (.forgets s)))
+                  (when (!= (.present s) 0)
+                    (native/module-present! mp (cast u32 i) (.present s)))
+                  (cond (.readnone s) (native/module-gives! mp (cast u32 i))
+                        (.readonly s) (native/module-reads! mp (cast u32 i))
+                        :else (do))
+                  (unless (.imported s)
+                    (let [copy (adapt? m s)
+                          fp (box! a cir/Func (if copy (zeroed cir/Func) (load (.body s))))]
+                      (when copy
+                        (cir/copy-finished! fp (.body s))
+                        (adapt! m s fp)
+                        (push! (mut copied) fp))
+                      (configure-func! fp s (get memory i) features)
+                      (let [inl (.inline s)
+                            never (= inl "noinline")
+                            always (= inl "alwaysinline")
+                            priv (and (= (.binding s) mod/LOCAL) (not (get root-fn i)))]
+                        (native/module-add! mp fp (cast u32 i) never always priv)
+                        (when (= inl "inlinehint") (native/module-hint! mp (cast u32 i) true false)))
+                      (push! (mut defined-fns) (cast u32 i))
+                      (when (get root-fn i)
+                        (set! (mut visited) i true)
+                        (push! (mut wave) (cast u32 i))))))))
             (let [threads (if (< (.threads opts) 1) 1 (.threads opts))]
-              (native/compile-module! mp ta (cast i32 (.level opts)) threads))
-            (for [sym-id defined-fns] (native/place! mp ta sym-id)))
+              (while (> (len wave) 0)
+                (native/compile-wave! mp ta (cast i32 (.level opts)) threads (slice wave))
+                (clear! (mut next-wave))
+                (for [sym-id wave]
+                  (clear! (mut refs))
+                  (native/references! mp sym-id (mut refs))
+                  (for [r refs]
+                    (let [ri (cast i64 r)]
+                      (when (and (>= ri 0) (< ri nsyms))
+                        (let [t (mod/target-id m ri)]
+                          (when (and (>= t 0) (< t nsyms) (not (get visited t)))
+                            (let [ts (mod/symbol m t)]
+                              (when (and (= (.kind ts) mod/FUNCTION) (not (.imported ts)))
+                                (set! (mut visited) t true)
+                                (push! (mut next-wave) (cast u32 t))))))))))
+                (clear! (mut wave))
+                (for [nw next-wave] (push! (mut wave) nw))))
+            (for [sym-id defined-fns]
+              (if (get visited (cast i64 sym-id))
+                  (native/place! mp ta sym-id)
+                  (set! (.sect (asm/sym-at ta sym-id)) -1))))
           ;; Fast direct path (-O0 / -O1): compiles each function straight from CIR.
           (let [work (native/work-create arch)]
             (defer (native/work-free! work))
@@ -271,8 +338,10 @@
     (for [i (range 0 (len (.symbols m)))]
       (when (= (.kind (mod/symbol m i)) mod/ALIAS)
         (let [s (asm/sym-at ta (cast u32 (mod/target-id m i)))]
-          (asm/sym-def! ta (cast u32 i) (.sect s) (.off s) (.size s))
-          (set! (.other-code (asm/sym-at ta (cast u32 i))) (.other-code s)))))))
+          (if (>= (.sect s) 0)
+              (do (asm/sym-def! ta (cast u32 i) (.sect s) (.off s) (.size s))
+                  (set! (.other-code (asm/sym-at ta (cast u32 i))) (.other-code s)))
+              (set! (.sect (asm/sym-at ta (cast u32 i))) -1)))))))
 
 (defn region [(ta (ptr asm/Asm)) (k i64)] (-> image/Region)
   (let [sec (asm/sect-at ta k) b (.data sec)]
@@ -323,11 +392,16 @@
               from-input (< k (len (.symbols m)))
               old (if from-input -1 (mod/lookup m (.name entry)))]
           ; The assembler can request a C helper that was also in the input.
-          (if (>= old 0)
-              (push! (mut mapping) old)
+          ; Omitted dead LOCAL functions and LOCAL aliases to them have sect < 0 and are not imported/TLS.
+          (cond (>= old 0)
+                  (push! (mut mapping) (get mapping old))
+                (and from-input (< sect 0) (not (.imported (mod/symbol m k))) (not (.tls (mod/symbol m k))))
+                  (push! (mut mapping) -1)
+                :else
               (let [name (if (= (.name entry) "") (format a ".L.stogir.{}" k) (.name entry))
-                    tls (and from-input (.tls (mod/symbol m k)))]
-                (push! (mut mapping) (len (.names im)))
+                    tls (and from-input (.tls (mod/symbol m k)))
+                    im-id (len (.names im))]
+                (push! (mut mapping) im-id)
                 (push! (mut (.names im)) name)
                 (push! (mut (.defined im)) (if (< sect 0) -1 (+ (.off entry) (get bases sect))))
                 (push! (mut (.in-data im)) (> sect asm/SEC-TEXT))
@@ -337,15 +411,17 @@
                 (push! (mut (.in-thread im)) tls)
                 (push! (mut (.variable im)) -1)
                 (push! (mut sizes) (if tls (len (.bytes (mod/symbol m k))) (.size entry)))
-                (when (and tls (not (.imported (mod/symbol m k))))
-                  (let [s (mod/symbol m k)
-                        base (image/add-thread-data! (mut im) k (.bytes s) (.alignment s))]
-                    (image/add-thread-variable! (mut im) k k)
-                    (for [r (.references s)]
-                      (image/add-thread-pointer! (mut im) (+ base (.offset r)) (.target r))
-                      (push! (mut thread-addends) (.addend r)))))
                 (push! (mut bindings) (cond from-input (.binding (mod/symbol m k))
                                             (= (.name entry) "") mod/LOCAL :else mod/GLOBAL))))))
+      (for [k (range 0 (len (.symbols m)))]
+        (let [s (mod/symbol m k)]
+          (when (and (.tls s) (not (.imported s)))
+            (let [im-id (get mapping k)
+                  base (image/add-thread-data! (mut im) im-id (.bytes s) (.alignment s))]
+              (image/add-thread-variable! (mut im) im-id im-id)
+              (for [r (.references s)]
+                (image/add-thread-pointer! (mut im) (+ base (.offset r)) (get mapping (.target r)))
+                (push! (mut thread-addends) (.addend r)))))))
       (let [(mut carrier-cache) (ArrayList::new [i64] a)]
         (for [_ (range 0 32)] (push! (mut carrier-cache) -2))
         (for [r (.relocs ta)]

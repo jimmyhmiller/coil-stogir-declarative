@@ -9,11 +9,13 @@
 #include <string.h>
 
 #include <llvm-c/Analysis.h>
+#include <llvm-c/BitReader.h>
 #include <llvm-c/BitWriter.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/DebugInfo.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/ExecutionEngine.h>
+#include <llvm-c/IRReader.h>
 #include <llvm-c/LLJIT.h>
 #include <llvm-c/Linker.h>
 #include <llvm-c/Orc.h>
@@ -442,6 +444,95 @@ static void test_aot_object_emission(const char *obj_path) {
     printf("  [PASS] AOT Object Emission (%s)\n", obj_path);
 }
 
+static void test_ir_parser(void) {
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef orig = build_test_module(ctx);
+
+    char *ir_text = LLVMPrintModuleToString(orig);
+    assert(ir_text != NULL && strlen(ir_text) > 100);
+    LLVMDisposeModule(orig);
+
+    /* Parse with LLVMParseIRInContext2 (caller retains MemBuf ownership) */
+    LLVMMemoryBufferRef mb2 = LLVMCreateMemoryBufferWithMemoryRangeCopy(ir_text, strlen(ir_text), "rt2.ll");
+    LLVMModuleRef mod2 = NULL;
+    char *err = NULL;
+    if (LLVMParseIRInContext2(ctx, mb2, &mod2, &err) != 0) {
+        fprintf(stderr, "LLVMParseIRInContext2 failed: %s\n", err ? err : "(null)");
+        abort();
+    }
+    assert(mod2 != NULL);
+    LLVMDisposeMemoryBuffer(mb2);
+    LLVMDisposeModule(mod2);
+
+    /* Parse with LLVMParseIRInContext (consumes MemBuf) and execute via MCJIT */
+    LLVMMemoryBufferRef mb = LLVMCreateMemoryBufferWithMemoryRangeCopy(ir_text, strlen(ir_text), "rt.ll");
+    LLVMDisposeMessage(ir_text);
+    LLVMModuleRef mod = NULL;
+    if (LLVMParseIRInContext(ctx, mb, &mod, &err) != 0) {
+        fprintf(stderr, "LLVMParseIRInContext failed: %s\n", err ? err : "(null)");
+        abort();
+    }
+    assert(mod != NULL);
+
+    LLVMExecutionEngineRef ee = NULL;
+    struct LLVMMCJITCompilerOptions opts;
+    LLVMInitializeMCJITCompilerOptions(&opts, sizeof(opts));
+    opts.OptLevel = 1;
+    assert(LLVMCreateMCJITCompilerForModule(&ee, mod, &opts, sizeof(opts), &err) == 0);
+    LLVMValueRef cb_fn = LLVMGetNamedFunction(mod, "host_callback");
+    if (cb_fn) LLVMAddGlobalMapping(ee, cb_fn, (void *)host_callback);
+
+    typedef int64_t (*fn_i64_i64_i64)(int64_t, int64_t);
+    typedef int64_t (*fn_i64_i64)(int64_t);
+    typedef int32_t (*fn_i32_i32)(int32_t);
+    fn_i64_i64_i64 arith = (fn_i64_i64_i64)LLVMGetFunctionAddress(ee, "arith_test");
+    fn_i64_i64 fib = (fn_i64_i64)LLVMGetFunctionAddress(ee, "fib_iter");
+    fn_i32_i32 sw = (fn_i32_i32)LLVMGetFunctionAddress(ee, "switch_test");
+    assert(arith && fib && sw);
+    assert(arith(10, 7) == (10 + 7 * 3 - (10 ^ 7)));
+    assert(fib(10) == 55);
+    assert(sw(20) == 222);
+    assert(sw(99) == -1);
+    LLVMDisposeExecutionEngine(ee);
+
+    /* Binary LLVM bitcode (.bc): define i64 @bc_add(i64 %0, i64 %1) { add; ret } */
+    static const unsigned char valid_bc[96] = {
+        0x42, 0x43, 0xc0, 0xde, 0x21, 0x0c, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0b, 0x02, 0x21, 0x11,
+        0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x0b, 0x02, 0x61, 0x47, 0x00, 0x0a, 0xab, 0x08,
+        0x00, 0x00, 0x00, 0x00, 0x43, 0x22, 0xc0, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x20, 0x0c, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x0b, 0x82, 0x60, 0xc2,
+        0x20, 0x04, 0xc0, 0x94, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5d, 0x0c, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0x0b, 0x0c, 0x71, 0x18, 0x87, 0x5f, 0x08, 0x07, 0x72, 0x20, 0x07, 0x00,
+    };
+    LLVMMemoryBufferRef mb_bc = LLVMCreateMemoryBufferWithMemoryRangeCopy((const char *)valid_bc, sizeof(valid_bc), "ok.bc");
+    LLVMModuleRef mod_bc = NULL;
+    assert(LLVMParseBitcodeInContext2(ctx, mb_bc, &mod_bc) == 0 && mod_bc != NULL);
+    LLVMExecutionEngineRef ee_bc = NULL;
+    assert(LLVMCreateMCJITCompilerForModule(&ee_bc, mod_bc, NULL, 0, &err) == 0);
+    fn_i64_i64_i64 bc_add = (fn_i64_i64_i64)LLVMGetFunctionAddress(ee_bc, "bc_add");
+    assert(bc_add != NULL && bc_add(19, 23) == 42);
+    LLVMDisposeExecutionEngine(ee_bc);
+
+    /* Also verify LLVMParseIRInContext2 auto-detects binary bitcode */
+    LLVMModuleRef mod_bc2 = NULL;
+    char *bc_err = NULL;
+    assert(LLVMParseIRInContext2(ctx, mb_bc, &mod_bc2, &bc_err) == 0 && mod_bc2 != NULL);
+    LLVMDisposeModule(mod_bc2);
+    LLVMDisposeMemoryBuffer(mb_bc);
+
+    /* Invalid bitcode header returns an error */
+    const unsigned char bad_bc[4] = { 'N', 'O', 'P', 'E' };
+    LLVMMemoryBufferRef mb_bad = LLVMCreateMemoryBufferWithMemoryRangeCopy((const char *)bad_bc, 4, "bad.bc");
+    LLVMModuleRef mod_bad = NULL;
+    assert(LLVMParseBitcodeInContext(ctx, mb_bad, &mod_bad, &bc_err) != 0);
+    assert(bc_err != NULL && strlen(bc_err) > 0);
+    LLVMDisposeMessage(bc_err);
+    LLVMDisposeMemoryBuffer(mb_bad);
+
+    LLVMContextDispose(ctx);
+    printf("  [PASS] IRReader + BitReader (textual .ll & binary .bc -> MCJIT)\n");
+}
+
 int main(int argc, char **argv) {
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
@@ -452,6 +543,7 @@ int main(int argc, char **argv) {
     test_types_and_datalayout();
     test_mcjit();
     test_orc_lljit();
+    test_ir_parser();
     if (argc > 1) {
         test_aot_object_emission(argv[1]);
     }

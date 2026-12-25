@@ -1718,21 +1718,33 @@ fn reduce(h: Block) {
   let test = back.in(0)
   if not (test is IF) { return }
   let cond = test.in(1)
-  # To stay: `counter < bound` on the true side, or `bound <= counter` on the false.
+  # To stay: `counter < bound` (or `!=`) on the true side, or `bound <= counter` (or `==`) on the false.
   var next: Node = none
   var bound: Node = none
+  var eq-test = false
   if (cond is LT or cond is ULT) and back is TRUE {
     next = cond.in(0)
     bound = cond.in(1)
   } else if (cond is LE or cond is ULE) and back is FALSE {
     next = cond.in(1)
     bound = cond.in(0)
+  } else if (cond is NE and back is TRUE) or (cond is EQ and back is FALSE) {
+    eq-test = true
+    if cond.in(0) is ADD and cond.in(0).in(1) is CONST and cond.in(0).in(1).payload == word(1) {
+      next = cond.in(0)
+      bound = cond.in(1)
+    } else if cond.in(1) is ADD and cond.in(1).in(1) is CONST and cond.in(1).in(1).payload == word(1) {
+      next = cond.in(1)
+      bound = cond.in(0)
+    } else { return }
   } else { return }
   if not (next is ADD) or next.bits != 64 { return }
   let counter = if next.in(1) is CONST and next.in(1).payload == word(1) then next.in(0) else none
   if counter == none or not (counter is BLOCK-PARAM) or counter.in(0) != l or counter.arg(1) != next { return }
   let before = counter.arg(0)
-  if not below?(before, bound, cond is LT or cond is LE, l) { return }
+  let ok-below = if eq-test then (below?(before, bound, true, l) or below?(before, bound, false, l))
+                 else below?(before, bound, cond is LT or cond is LE, l)
+  if not ok-below { return }
   mark-members(h)
   if not steady?(bound) or not ahead?(bound, h) { return }
   # The counter after its step is read only by the block parameter and the test.
@@ -2329,9 +2341,79 @@ fn finish() {
 fn skipped?() -> Bool = skipped > 0
 fn expanded?() -> Bool = extra-work > 0
 
+# Strength-reduce `base + (counter * stride)` (and `base + ((counter * stride) << sh)`)
+# into a stepped pointer when the counter itself stays alive or `stride` is a loop-invariant
+# register or non-address-scaled constant.
+fn step-mul-addresses(h: Block) {
+  let l = h.head
+  if l.arity != 2 or h.touched or not one-way-in?(h) { return }
+  mark-members(h)
+  var made = 0
+  for p in block-params(l) {
+    if made < 4 and p.ways == 2 and p.bits == 64 and not p.float {
+      let next = p.arg(1)
+      if next is ADD and next.bits == 64 and next.in(0) == p and next.in(1) is CONST and next.in(1).payload == word(1) {
+        let before = p.arg(0)
+        var muls: [Node] = []
+        for u in users(p) {
+          if not u.dead and u is MUL and u.bits == 64 {
+            let other = if u.in(0) == p then u.in(1) else u.in(0)
+            let is-scaled-pow2 = other is CONST and (other.payload == word(1) or other.payload == word(2) or
+                                 other.payload == word(4) or other.payload == word(8))
+            if not is-scaled-pow2 and steady?(other) and ahead?(other, h) { muls.push(u) }
+          }
+        }
+        for m in muls {
+          if made < 4 and not m.dead {
+            let stride = if m.in(0) == p then m.in(1) else m.in(0)
+            # Either `base + m` directly, or `base + (m << sh)` with sh <= 4.
+            var scaled = m
+            var sh = 0
+            if m.uses == 1 {
+              let only = first u in users(m): not u.dead
+              if only != none and only is SHL and only.in(0) == m and only.in(1) is CONST and only.in(1).payload <= word(4) {
+                scaled = only
+                sh = int(only.in(1).payload)
+              }
+            }
+            var addrs: [Node] = []
+            for a in users(scaled) {
+              if not a.dead and a is ADD and a.bits == 64 and a.in(0) != a.in(1) {
+                let b = if a.in(0) == scaled then a.in(1) else a.in(0)
+                if steady?(b) and ahead?(b, h) and (any r in users(a): r is LOAD or r is STORE) { addrs.push(a) }
+              }
+            }
+            for a in addrs {
+              if made < 4 and not a.dead {
+                let b = if a.in(0) == scaled then a.in(1) else a.in(0)
+                let byte-step = if sh == 0 then stride else ir.shl!(mut graph, ir.T-PTR, stride, ir.make-const!(mut graph, ir.T-PTR, word(sh)))
+                let start = if before is CONST and before.payload == word(0) then b
+                            else ir.add!(mut graph, ir.T-PTR, b, ir.mul!(mut graph, ir.T-PTR, before, byte-step))
+                let moving = ir.block-param!(mut graph, ir.T-PTR, l)
+                grow-nodes()
+                let onward = ir.add!(mut graph, ir.T-PTR, moving, byte-step)
+                pass-arg(moving, 0, start)
+                pass-arg(moving, 1, onward)
+                replace-uses(a, moving)
+                made = made + 1
+                reduced = reduced + 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 # How much was changed: blocks must be found again after any of it.
 fn step-addresses(h: Block) {
-  if counter-wanted?(h) { counters-kept = counters-kept + 1 } else { reduce(h) }
+  if counter-wanted?(h) { counters-kept = counters-kept + 1 }
+  else {
+    let was = reduced
+    reduce(h)
+    if reduced == was { step-mul-addresses(h) }
+  }
 }
 
 fn round() -> Int {
@@ -2642,13 +2724,13 @@ fn vector-streams(p: Node) {
   }
   let left = ir.sub!(mut graph, p.type, bound, start)
   let zero = ir.make-const!(mut graph, p.type, word(0))
-  let dec = ir.make-const!(mut graph, p.type, word(0) - next.in(1).payload)
+  let by = next.in(1).payload
+  let dec = ir.make-const!(mut graph, p.type, word(0) - by)
   grow-nodes()
   drop(scaled)
-  is-changed(p)
-  is-changed(next)
   pass-arg(p, 0, left)
   set-input(next, 1, dec)
+  say-counted(p, next, start, by, left)
   set-input(test, k, zero)
 }
 
@@ -2676,6 +2758,38 @@ fn less-at-first?(h: Block, start: Node, bound: Node, signed: Bool) -> Bool {
     b = b.idom
   }
   false
+}
+
+# What `a`, an odd number, is to be multiplied by to give 1: each step makes twice as many low bits right, from 3 on.
+fn undone(a: Word) -> Word {
+  var x = a
+  for _ in 0..5 { x = x * (word(2) - a * x) }
+  x
+}
+
+# Whether `q` starts from a number, `from`, and is as much more each round, in 64 bits.
+fn counts-from?(q: Node, from: Node) -> Bool =
+  from is CONST and q.bits == 64 and not q.float and q.ways == 2 and q.arg(1) is ADD and q.arg(1).in(0) == q and
+    q.arg(1).in(1) is CONST and (q.arg(1).in(1).payload & word(65535)) != word(0)
+
+# Counter `p` of a loop started from the number `start` and was `by` more each round, and `next` came after it. It is
+# something else from here on, which starts from `left`: but as long as `q`, which counts too, is somewhere, how
+# many rounds have gone is known, and so is what `p` was. (There are not 2^48 rounds.)
+fn say-counted(p: Node, next: Node, start: Node, by: Word, left: Node) {
+  let q = if counts-from?(p, left) then p else first x in block-params(p.in(0)): x != p and counts-from?(x, x.arg(0))
+  if not (start is CONST) or q == none {
+    is-changed(p)
+    is-changed(next)
+    return
+  }
+  let from = if q == p then left.payload else q.arg(0).payload
+  let step = q.arg(1).in(1).payload
+  var down = 0
+  while not has-bit(step, down) { down = down + 1 }
+  # The rounds so far are what it has gone by its step, which is an odd number and some twos.
+  let times = undone(word(int(step) >> down))
+  is-counted-by(p, q, from, times, down, by, start.payload)
+  is-counted-by(next, q.arg(1), from + step, times, down, by, start.payload + by)
 }
 
 # A counter nobody reads but to ask whether to go round again counts down to nothing: what
@@ -2727,11 +2841,10 @@ fn count-down(p: Node) {
   let zero = ir.make-const!(mut graph, p.type, word(0))
   let asked = if back is TRUE then ir.ne!(mut graph, next, zero) else ir.eq!(mut graph, next, zero)
   grow-nodes()
-  # (Neither is the counter any longer, for whoever asks where that is.)
-  is-changed(p)
-  is-changed(next)
   pass-arg(p, 0, left)
   set-input(next, 1, down)
+  # (Neither is the counter any longer, for whoever asks where that is.)
+  say-counted(p, next, start, by, left)
   set-input(back.in(0), 1, asked)
   drop(test)
 }

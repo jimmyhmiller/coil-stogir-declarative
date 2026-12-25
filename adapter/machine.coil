@@ -546,6 +546,9 @@
 ;;; writes no memory, always comes back, and tells nobody that it was called.
 (defn module-gives! [(m (ptr Module)) (symbol u32)] (-> void) (module-routine! m symbol graph/GIVES))
 
+;;; The function `symbol` names only reads memory and never writes it.
+(defn module-reads! [(m (ptr Module)) (symbol u32)] (-> void) (module-routine! m symbol graph/READS))
+
 ;;; The same, but that it may set errno.
 (defn module-repeats! [(m (ptr Module)) (symbol u32)] (-> void) (module-routine! m symbol graph/REPEATS))
 
@@ -933,6 +936,7 @@
         (push! (mut (.kinds (.said (.g s))))
                (cond (or (= o ir/TRUE) (= o ir/FALSE) (= o ir/CASE) (= o ir/DEFAULT)) said/WAY
                      (= o ir/CONST) said/CONSTANT
+                     (= o ir/PARAM) said/PARAMETER
                      :else said/OTHER)))
       (set! (.retell (.said (.g s))) (primitive/cast (ptr i8) (fnptr-of ir/retell))))
     (said/say! (mut (.said (.g s))) (.c s)
@@ -1010,7 +1014,9 @@
                     (let [align (.imm2 x)
                           size (* (/ (+ (.imm x) (- align 1)) align) align)]
                       (if (<= align 16)
-                          (ir/slot! (mut (.g s)) (cast u64 (if (and (> align 8) (< (.imm x) 16)) 16 (.imm x))))
+                          (let [made (ir/slot! (mut (.g s)) (cast u64 (if (and (> align 8) (< (.imm x) 16)) 16 (.imm x))))]
+                            (graph/keeps! (mut (.g s)) made align)
+                            made)
                           (align-object! (mut s) (ir/slot! (mut (.g s)) (cast u64 (+ size align))) align)))
                   :else (fail f "a value is used before the instruction that makes it"))]
           (set! (mut (.node s)) (i64-of v) made)
@@ -1807,6 +1813,93 @@
     (for [i (range 0 3)] (graph/set-input! (mut (.g s)) call (+ i 2) (value (mut s) (cir/operand f x (cast u32 i)))))
     (set! (.c s) call)))
 
+;;; Pack two 64-bit words into a 128-bit vector for 16-byte atomics.
+(defn pack-words [(s (mut Adapter)) (lo i32) (hi i32)] (-> i32)
+  (ir/vpack64! (mut (.g s))
+               (ir/bitcast! (mut (.g s)) ir/T-F64 lo)
+               (ir/bitcast! (mut (.g s)) ir/T-F64 hi)))
+
+;;; 16-byte atomic load, store, compare-and-swap, and read-modify-write via CAS16 / ATOMIC-STORE16.
+(defn shared16! [(s (mut Adapter)) (v u32) (op i64) (lacks u64) (at i32)] (-> void)
+  (let [f (.f s) x (cir/val f v) c (.c s)]
+    (cond
+      (= op cop/OP-ATOMIC-LOAD)
+        (let [z (ir/const! (mut (.g s)) ir/T-V128 0)
+              was (ir/cas16! (mut (.g s)) lacks c at z z)
+              lo (ir/bitcast! (mut (.g s)) W (ir/vlow64! (mut (.g s)) was))
+              hi (ir/bitcast! (mut (.g s)) W (ir/vhigh64! (mut (.g s)) was))]
+          (set! (.c s) was)
+          (define-wide! (mut s) v lo hi))
+      (= op cop/OP-ATOMIC-STORE)
+        (let [what (cir/operand f x 1)
+              val (pack-words (mut s) (value (mut s) what) (value-high (mut s) what))]
+          (set! (.c s) (ir/atomic-store! (mut (.g s)) lacks c at val))
+          (certify! (mut s) v (.c s)))
+      (= op cop/OP-CMPXCHG)
+        (let [eop (cir/operand f x 1)
+              nop (cir/operand f x 2)
+              exp (pack-words (mut s) (value (mut s) eop) (value-high (mut s) eop))
+              new (pack-words (mut s) (value (mut s) nop) (value-high (mut s) nop))
+              was (ir/cas16! (mut (.g s)) lacks c at exp new)
+              lo (ir/bitcast! (mut (.g s)) W (ir/vlow64! (mut (.g s)) was))
+              hi (ir/bitcast! (mut (.g s)) W (ir/vhigh64! (mut (.g s)) was))]
+          (set! (.c s) was)
+          (define-wide! (mut s) v lo hi))
+      :else
+        ;; 16-byte ATOMIC-RMW lowered as a lock-free loop around CAS16.
+        (let [how (cop/unpack-atomic-rmw-how (.imm x))
+              vop (cir/operand f x 1)
+              vl (value (mut s) vop)
+              vh (value-high (mut s) vop)
+              z (ir/const! (mut (.g s)) ir/T-V128 0)
+              first (ir/cas16! (mut (.g s)) (: 7 u64) c at z z)
+              loop (ir/loop! (mut (.g s)) 2)
+              old (ir/block-param! (mut (.g s)) ir/T-V128 loop)
+              ol (ir/bitcast! (mut (.g s)) W (ir/vlow64! (mut (.g s)) old))
+              oh (ir/bitcast! (mut (.g s)) W (ir/vhigh64! (mut (.g s)) old))
+              (mut nl) ol
+              (mut nh) oh]
+          (cond
+            (= how cop/ENUM-RMW-ADD)
+              (let [low (ir/add! (mut (.g s)) W ol vl)]
+                (set! nl low)
+                (set! nh (ir/add! (mut (.g s)) W (ir/add! (mut (.g s)) W oh vh) (carry (mut s) low ol))))
+            (= how cop/ENUM-RMW-SUB)
+              (do (set! nl (ir/sub! (mut (.g s)) W ol vl))
+                  (set! nh (ir/sub! (mut (.g s)) W (ir/sub! (mut (.g s)) W oh vh) (zext-bool (mut s) (ir/ult! (mut (.g s)) ol vl)))))
+            (= how cop/ENUM-RMW-AND)
+              (do (set! nl (ir/and! (mut (.g s)) W ol vl)) (set! nh (ir/and! (mut (.g s)) W oh vh)))
+            (= how cop/ENUM-RMW-OR)
+              (do (set! nl (ir/or! (mut (.g s)) W ol vl)) (set! nh (ir/or! (mut (.g s)) W oh vh)))
+            (= how cop/ENUM-RMW-XOR)
+              (do (set! nl (ir/xor! (mut (.g s)) W ol vl)) (set! nh (ir/xor! (mut (.g s)) W oh vh)))
+            (= how cop/ENUM-RMW-EXCHANGE)
+              (do (set! nl vl) (set! nh vh))
+            :else
+              (let [signed (or (= how cop/ENUM-RMW-SMAX) (= how cop/ENUM-RMW-SMIN))
+                    take-max (or (= how cop/ENUM-RMW-SMAX) (= how cop/ENUM-RMW-UMAX))
+                    lt (either (mut s)
+                               (if signed (ir/lt! (mut (.g s)) oh vh) (ir/ult! (mut (.g s)) oh vh))
+                               (both (mut s) (ir/eq! (mut (.g s)) oh vh) (ir/ult! (mut (.g s)) ol vl)))
+                    pick-v (if take-max lt (negated (mut s) lt))]
+                (set! nl (ir/cond! (mut (.g s)) W pick-v vl ol))
+                (set! nh (ir/cond! (mut (.g s)) W pick-v vh oh))))
+          (let [next (pack-words (mut s) nl nh)
+                tried (ir/cas16! (mut (.g s)) lacks loop at old next)
+                tl (ir/bitcast! (mut (.g s)) W (ir/vlow64! (mut (.g s)) tried))
+                th (ir/bitcast! (mut (.g s)) W (ir/vhigh64! (mut (.g s)) tried))
+                same (ir/eq! (mut (.g s))
+                             (ir/or! (mut (.g s)) W (ir/xor! (mut (.g s)) W tl ol) (ir/xor! (mut (.g s)) W th oh))
+                             (word (mut s) 0))
+                done (ir/if! (mut (.g s)) tried same)
+                out (ir/true! (mut (.g s)) done)]
+            (graph/set-input! (mut (.g s)) loop 0 first)
+            (graph/set-input! (mut (.g s)) loop 1 (ir/false! (mut (.g s)) done))
+            (graph/pass-arg! (mut (.g s)) loop 0 0 first)
+            (graph/pass-arg! (mut (.g s)) loop 1 0 tried)
+            (set! (.c s) out)
+            (define-wide! (mut s) v tl th))))))
+
 ;;; Something done to memory other threads share, on `bytes` bytes of it: the
 ;;; operands cut to that width, and what was there carried up with zeros.
 (defn shared! [(s (mut Adapter)) (v u32)] (-> void)
@@ -1814,45 +1907,47 @@
         x (cir/val f v)
         op (cast i64 (.op x))
         bytes (.imm2 x)
-        type (narrow-type (mut s) bytes false)
         at (value (mut s) (cir/operand f x 0))
         rmw (= op cop/OP-ATOMIC-RMW)
         lacks (cast u64 (if rmw (cop/unpack-atomic-rmw-lacks (.imm x)) (.imm x)))
         c (.c s)]
-    (cond
-      (= op cop/OP-ATOMIC-LOAD)
-        (let [read (ir/atomic-load! (mut (.g s)) type lacks c at)]
-          (set! (.c s) read)
-          (define! (mut s) v (if (= bytes 8) read (ir/zext! (mut (.g s)) W read))))
-      (= op cop/OP-ATOMIC-STORE)
-        (let [what (value (mut s) (cir/operand f x 1))]
-          (set! (.c s) (ir/atomic-store! (mut (.g s)) lacks c at (if (= bytes 8) what (ir/trunc! (mut (.g s)) type what))))
-          (certify! (mut s) v (.c s)))
-      (= op cop/OP-CMPXCHG)
-        (let [expected (value (mut s) (cir/operand f x 1))
-              new (value (mut s) (cir/operand f x 2))
-              was (ir/cas! (mut (.g s)) type lacks c at
-                           (if (= bytes 8) expected (ir/trunc! (mut (.g s)) type expected))
-                           (if (= bytes 8) new (ir/trunc! (mut (.g s)) type new)))]
-          (set! (.c s) was)
-          (define! (mut s) v (if (= bytes 8) was (ir/zext! (mut (.g s)) W was))))
-      :else
-        (let [wide (value (mut s) (cir/operand f x 1))
-              what (if (= bytes 8) wide (ir/trunc! (mut (.g s)) type wide))
-              how (cop/unpack-atomic-rmw-how (.imm x))
-              was (cond (= how cop/ENUM-RMW-ADD) (ir/fetch-add! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-SUB) (ir/fetch-sub! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-AND) (ir/fetch-and! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-OR) (ir/fetch-or! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-XOR) (ir/fetch-xor! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-EXCHANGE) (ir/swap! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-SMAX) (ir/fetch-smax! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-SMIN) (ir/fetch-smin! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-UMAX) (ir/fetch-umax! (mut (.g s)) type lacks c at what)
-                        (= how cop/ENUM-RMW-UMIN) (ir/fetch-umin! (mut (.g s)) type lacks c at what)
-                        :else (fail f "unknown atomic update operation"))]
-          (set! (.c s) was)
-          (define! (mut s) v (if (= bytes 8) was (ir/zext! (mut (.g s)) W was)))))))
+    (if (= bytes 16)
+        (shared16! (mut s) v op lacks at)
+        (let [type (narrow-type (mut s) bytes false)]
+          (cond
+            (= op cop/OP-ATOMIC-LOAD)
+              (let [read (ir/atomic-load! (mut (.g s)) type lacks c at)]
+                (set! (.c s) read)
+                (define! (mut s) v (if (= bytes 8) read (ir/zext! (mut (.g s)) W read))))
+            (= op cop/OP-ATOMIC-STORE)
+              (let [what (value (mut s) (cir/operand f x 1))]
+                (set! (.c s) (ir/atomic-store! (mut (.g s)) lacks c at (if (= bytes 8) what (ir/trunc! (mut (.g s)) type what))))
+                (certify! (mut s) v (.c s)))
+            (= op cop/OP-CMPXCHG)
+              (let [expected (value (mut s) (cir/operand f x 1))
+                    new (value (mut s) (cir/operand f x 2))
+                    was (ir/cas! (mut (.g s)) type lacks c at
+                                 (if (= bytes 8) expected (ir/trunc! (mut (.g s)) type expected))
+                                 (if (= bytes 8) new (ir/trunc! (mut (.g s)) type new)))]
+                (set! (.c s) was)
+                (define! (mut s) v (if (= bytes 8) was (ir/zext! (mut (.g s)) W was))))
+            :else
+              (let [wide (value (mut s) (cir/operand f x 1))
+                    what (if (= bytes 8) wide (ir/trunc! (mut (.g s)) type wide))
+                    how (cop/unpack-atomic-rmw-how (.imm x))
+                    was (cond (= how cop/ENUM-RMW-ADD) (ir/fetch-add! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-SUB) (ir/fetch-sub! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-AND) (ir/fetch-and! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-OR) (ir/fetch-or! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-XOR) (ir/fetch-xor! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-EXCHANGE) (ir/swap! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-SMAX) (ir/fetch-smax! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-SMIN) (ir/fetch-smin! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-UMAX) (ir/fetch-umax! (mut (.g s)) type lacks c at what)
+                              (= how cop/ENUM-RMW-UMIN) (ir/fetch-umin! (mut (.g s)) type lacks c at what)
+                              :else (fail f "unknown atomic update operation"))]
+                (set! (.c s) was)
+                (define! (mut s) v (if (= bytes 8) was (ir/zext! (mut (.g s)) W was)))))))))
 
 ;; ---------------------------------------------------------------- one instruction
 
@@ -1931,6 +2026,8 @@
     (cond
       (= op cop/OP-CALL) (call-there! (mut s) v)
       (= op cop/OP-STORE) (write! (mut s) v)
+      (or (= op cop/OP-ATOMIC-RMW) (= op cop/OP-CMPXCHG) (= op cop/OP-ATOMIC-LOAD) (= op cop/OP-ATOMIC-STORE))
+        (shared! (mut s) v)
       (and (= ty cop/T-I128) (!= op cop/OP-CALLRES)) (wide! (mut s) v)
       (= op cop/OP-LOAD) (read! (mut s) v)
       ; Integer operations.
@@ -2000,7 +2097,12 @@
         (define-truth! (mut s) v (overflow (mut s) op (value (mut s) a) (value (mut s) b) (.imm x) (!= (.imm2 x) 0)))
       (= op cop/OP-TLSADDR) (define! (mut s) v (ir/tlsaddr! (mut (.g s)) (cast u64 (.imm x))))
       (= op cop/OP-THREAD-POINTER) (define! (mut s) v (ir/thread-pointer! (mut (.g s))))
-      (= op cop/OP-GUARDADDR) (define! (mut s) v (ir/guardaddr! (mut (.g s))))
+      (= op cop/OP-GUARDADDR)
+        (do ; Objects are made where they are first used, unless their order is asked for.
+            (when (= (.imm x) 1)
+              (for [o (range 1 (cast i64 (cir/value-count f)))]
+                (when (= (cast i64 (.op (cir/val f (cast u32 o)))) cop/OP-ALLOCA) (do (value (mut s) (cast u32 o)) (do)))))
+            (define! (mut s) v (ir/guardaddr! (mut (.g s)) (cast u64 (.imm x)))))
       (or (= op cop/OP-FSLOAD) (= op cop/OP-GSLOAD))
         (let [addr (value (mut s) a)
               read (if (= op cop/OP-FSLOAD)
@@ -2134,6 +2236,10 @@
       (= op cop/OP-CAUGHT)
         (let [given (value (mut s) a) call (graph/input (.g s) given 0)]
           (define! (mut s) v (ir/result! (mut (.g s)) W (cast u64 graph/EXCEPTION) call)))
+      (= op cops/SELECTOR)
+        (let [given (value (mut s) a) call (graph/input (.g s) given 0)
+              raw (ir/result! (mut (.g s)) W (cast u64 graph/SELECTOR) call)]
+          (define! (mut s) v (ir/sext! (mut (.g s)) W (ir/trunc! (mut (.g s)) ir/T-I32 raw))))
       ; Addresses and memory.
       (= op cop/OP-PTRADD)
         (let [scaled (if (= (.imm x) 0)
@@ -3204,8 +3310,10 @@
                       (set! (.small limits) SMALL)
                       (set! (.growth limits) GROWTH))
                     (adapter f ta (graph-for a level) a module limits))]
-    ; -O0 and -O1 compile straight from CIR (compile-quick!), never from a graph.
-    (when (< (cast i64 level) 2) (fail f "a graph was built to be compiled below -O2"))
+    ; -O0 compiles straight from CIR (compile-quick!), never from a graph.
+    ; -O1 uses the light optimization plan (early-light / late-light).
+    (when (< (cast i64 level) 1) (fail f "a graph was built to be compiled at -O0"))
+    (when (= (cast i64 level) 1) (set! (.light (.settings s)) true))
     (set! (.literals (.g s)) (.literals settings))
     ; Each call of a function whose call returns twice keeps a frame of its
     ; own, for that return to come back to: none goes round a loop instead.
@@ -3337,7 +3445,7 @@
 ;;; with another; only nodes with no inputs are.
 (defn graph-for [(a (dyn Allocator)) (level i32)] (-> graph/Graph)
   (let [(mut g) (graph/create a)]
-    (when (< (cast i64 level) 2) (set! (.sharing g) graph/SHARE-LEAVES))
+    (when (< (cast i64 level) 1) (set! (.sharing g) graph/SHARE-LEAVES))
     g))
 
 ;;; A thread compiling individual functions keeps its output buffers and a
@@ -3411,9 +3519,8 @@
 
 ;;; The address of `symbol` is a multiple of `bytes`, here and wherever it is linked (a
 ;;; function compiled here is put at one): a
-;;; load or store of no more than that many may hold the low bits of it. Whoever writes
-;;; the object then has to know that, of relocation `asm/R-PAGEOFF12`, its instruction may
-;;; be one of these, besides an addition: for ELF each has a relocation of its own.
+;;; load or store of no more than that many may hold the low bits of it, using
+;;; `asm/R-LOW8`, `asm/R-LOW16`, `asm/R-LOW32`, or `asm/R-LOW64` according to access width.
 (defn module-aligned! [(m (ptr Module)) (symbol u32) (bytes i64)] (-> void)
   (set! (.literals (.settings m)) (field m literals))
   (aligned-in! (field m literals) symbol bytes))
@@ -3556,7 +3663,7 @@
 (defn compile-one! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (debug bool) (work (ptr Work))] (-> void)
   (compile-one-in! f ta symbol level debug work asm/SEC-TEXT (aligned-to (field work literals) symbol)))
 (defn compile-one-in! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (debug bool) (work (ptr Work)) (text i64) (align i64)] (-> void)
-  (if (< (cast i64 level) 2)
+  (if (< (cast i64 level) 1)
       (compile-quick-as! work f ta (i64-of symbol) debug)
       (compile-using! (primitive/cast (ptr Module) 0) (.settings work) f ta symbol level -1 debug
                       (field work out) (optimized! work) (field work arena)))
@@ -3957,8 +4064,9 @@
 ;;; With `finishing`, what is needed anyhow is compiled as well.
 (defn prepare! [(m (ptr Module)) (ta (ptr asm/Asm)) (level i32) (threads i64) (everything bool) (finishing bool)] (-> void)
   (know-memory! m ta)
-  ; -O0 and -O1 compile each function straight from CIR, on its own.
-  (unless (or (.prepared m) (< (cast i64 level) 2))
+  ; -O0 compiles each function straight from CIR, on its own.
+  ; -O1 runs the light plan; -O2 and above run the default plan (or light if requested).
+  (unless (or (.prepared m) (< (cast i64 level) 1))
     (set! (.prepared m) true)
     (for [i (range 0 (len (.kept m)))] (in/kept-free! (elem (mut (.kept m)) i)))
     (unless (.counted m) (module-count! m))

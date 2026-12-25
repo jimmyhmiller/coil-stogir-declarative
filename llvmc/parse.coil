@@ -1,0 +1,1185 @@
+;;; Textual LLVM IR parser for LLVMParseIRInContext / LLVMParseIRInContext2.
+;;; Parses modules produced by LLVMPrintModuleToString and standard LLVM textual IR
+;;; (.ll) directly into native-backend.llvmc.ir Module structures.
+(module native-backend.llvmc.parse)
+(import "coil.alloc" :use [Allocator box! malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.string" :as str :use [StringBuilder format format!])
+(import "native-backend.llvmc.enums" :as e)
+(import "native-backend.llvmc.ir" :as ir
+  :use [BasicBlock Builder Context Module Type Value])
+(import "native-backend.llvmc.datalayout" :as dl)
+(import "native-backend.llvmc.api_core" :as core)
+(import "native-backend.llvmc.api_builder" :as bld)
+
+(defstruct PendingPhi
+  [(phi (ptr Value))
+   (val-name String)
+   (val-ty (ptr Type))
+   (bb-name String)])
+
+(defstruct Parser
+  [(ctx (ptr Context))
+   (mod (ptr Module))
+   (a (dyn Allocator))
+   (src String)
+   (pos i64)
+   (err String)
+   (structs (HashMap String (ptr Type)))
+   (globals (HashMap String (ptr Value)))
+   (locals (HashMap String (ptr Value)))
+   (blocks (HashMap String (ptr BasicBlock)))
+   (pending-phis (ArrayList PendingPhi))
+   (next-anon i64)])
+
+(defn make-parser [(c (ptr Context)) (src String)] (-> Parser)
+  (let [a (.a c)
+        m (core/llvm-module-create-in-ctx (str/to-cstr a "parsed") c)]
+    (Parser :ctx c :mod m :a a :src src :pos 0 :err ""
+            :structs (HashMap::new [String (ptr Type)] a)
+            :globals (HashMap::new [String (ptr Value)] a)
+            :locals (HashMap::new [String (ptr Value)] a)
+            :blocks (HashMap::new [String (ptr BasicBlock)] a)
+            :pending-phis (ArrayList::new [PendingPhi] a)
+            :next-anon 0)))
+
+(defn fail! [(ps (ptr Parser)) (msg String)] (-> void)
+  (when (= (.err ps) "")
+    (set! (.err ps) msg)))
+
+(defn eof? [(ps (ptr Parser))] (-> bool)
+  (>= (.pos ps) (len (.src ps))))
+
+(defn peek [(ps (ptr Parser))] (-> u8)
+  (if (< (.pos ps) (len (.src ps))) (byte-at (.src ps) (.pos ps)) (: 0 u8)))
+
+(defn peek-at [(ps (ptr Parser)) (off i64)] (-> u8)
+  (let [i (+ (.pos ps) off)]
+    (if (and (>= i 0) (< i (len (.src ps)))) (byte-at (.src ps) i) (: 0 u8))))
+
+(defn is-space? [(b u8)] (-> bool)
+  (or (= b 32) (= b 9) (= b 10) (= b 13)))
+
+(defn is-digit? [(b u8)] (-> bool)
+  (and (>= b #\0) (<= b #\9)))
+
+(defn is-hex? [(b u8)] (-> bool)
+  (or (is-digit? b) (and (>= b #\a) (<= b #\f)) (and (>= b #\A) (<= b #\F))))
+
+(defn hex-val [(b u8)] (-> i64)
+  (cond (and (>= b #\0) (<= b #\9)) (cast i64 (- b #\0))
+        (and (>= b #\a) (<= b #\f)) (+ 10 (cast i64 (- b #\a)))
+        (and (>= b #\A) (<= b #\F)) (+ 10 (cast i64 (- b #\A)))
+        :else 0))
+
+(defn is-ident-ch? [(b u8)] (-> bool)
+  (or (and (>= b #\a) (<= b #\z)) (and (>= b #\A) (<= b #\Z))
+      (is-digit? b) (= b #\_) (= b #\.) (= b #\$) (= b #\-) (= b #\+)))
+
+(defn skip-ws! [(ps (ptr Parser))] (-> void)
+  (let [n (len (.src ps))]
+    (while (< (.pos ps) n)
+      (let [b (byte-at (.src ps) (.pos ps))]
+        (cond
+          (is-space? b) (set! (.pos ps) (+ (.pos ps) 1))
+          (= b #\;)
+            (while (and (< (.pos ps) n) (!= (byte-at (.src ps) (.pos ps)) 10))
+              (set! (.pos ps) (+ (.pos ps) 1)))
+          :else (break))))))
+
+(defn skip-line! [(ps (ptr Parser))] (-> void)
+  (let [n (len (.src ps))]
+    (while (and (< (.pos ps) n) (!= (byte-at (.src ps) (.pos ps)) 10))
+      (set! (.pos ps) (+ (.pos ps) 1)))
+    (when (< (.pos ps) n) (set! (.pos ps) (+ (.pos ps) 1)))))
+
+(defn consume-ch! [(ps (ptr Parser)) (ch u8)] (-> bool)
+  (skip-ws! ps)
+  (if (and (not (eof? ps)) (= (peek ps) ch))
+      (do (set! (.pos ps) (+ (.pos ps) 1)) true)
+      false))
+
+(defn expect-ch! [(ps (ptr Parser)) (ch u8)] (-> bool)
+  (if (consume-ch! ps ch) true
+      (do (fail! ps (format (.a ps) "expected char '{}' at offset {}" (cast i64 ch) (.pos ps))) false)))
+
+(defn parse-quoted-string! [(ps (ptr Parser))] (-> String)
+  (skip-ws! ps)
+  (if (not (consume-ch! ps #\")) ""
+      (let [(mut sb) (StringBuilder::new (.a ps))
+            n (len (.src ps))]
+        (while (< (.pos ps) n)
+          (let [b (byte-at (.src ps) (.pos ps))]
+            (set! (.pos ps) (+ (.pos ps) 1))
+            (cond
+              (= b #\") (break)
+              (and (= b #\\) (< (+ (.pos ps) 1) n))
+                (let [h1 (byte-at (.src ps) (.pos ps))
+                      h2 (byte-at (.src ps) (+ (.pos ps) 1))]
+                  (if (and (is-hex? h1) (is-hex? h2))
+                      (do (push! (mut sb) (cast u8 (+ (* (hex-val h1) 16) (hex-val h2))))
+                          (set! (.pos ps) (+ (.pos ps) 2)))
+                      (do (push! (mut sb) h1)
+                          (set! (.pos ps) (+ (.pos ps) 1)))))
+              :else (push! (mut sb) b))))
+        (finish! (mut sb)))))
+
+(defn parse-word! [(ps (ptr Parser))] (-> String)
+  (skip-ws! ps)
+  (let [start (.pos ps) n (len (.src ps))]
+    (while (and (< (.pos ps) n) (is-ident-ch? (byte-at (.src ps) (.pos ps))))
+      (set! (.pos ps) (+ (.pos ps) 1)))
+    (sub (.src ps) start (.pos ps))))
+
+(defn peek-word [(ps (ptr Parser))] (-> String)
+  (let [saved (.pos ps) w (parse-word! ps)]
+    (set! (.pos ps) saved)
+    w))
+
+(defn consume-word! [(ps (ptr Parser)) (want String)] (-> bool)
+  (let [saved (.pos ps) w (parse-word! ps)]
+    (if (= w want) true (do (set! (.pos ps) saved) false))))
+
+;;; Parse `@name` or `%name` (returns name without prefix, handling quoted names).
+(defn parse-sigil-name! [(ps (ptr Parser)) (sigil u8)] (-> String)
+  (skip-ws! ps)
+  (if (not (and (not (eof? ps)) (= (peek ps) sigil))) ""
+      (do (set! (.pos ps) (+ (.pos ps) 1))
+          (if (and (not (eof? ps)) (= (peek ps) #\"))
+              (parse-quoted-string! ps)
+              (let [start (.pos ps) n (len (.src ps))]
+                (while (and (< (.pos ps) n) (is-ident-ch? (byte-at (.src ps) (.pos ps))))
+                  (set! (.pos ps) (+ (.pos ps) 1)))
+                (sub (.src ps) start (.pos ps)))))))
+
+(defn skip-balanced! [(ps (ptr Parser)) (open u8) (close u8)] (-> void)
+  (skip-ws! ps)
+  (when (consume-ch! ps open)
+    (let [(mut depth) 1 n (len (.src ps))]
+      (while (and (< (.pos ps) n) (> depth 0))
+        (let [b (byte-at (.src ps) (.pos ps))]
+          (set! (.pos ps) (+ (.pos ps) 1))
+          (cond (= b #\") (do (while (and (< (.pos ps) n) (!= (byte-at (.src ps) (.pos ps)) #\"))
+                                (when (= (byte-at (.src ps) (.pos ps)) #\\) (set! (.pos ps) (+ (.pos ps) 1)))
+                                (when (< (.pos ps) n) (set! (.pos ps) (+ (.pos ps) 1))))
+                              (when (< (.pos ps) n) (set! (.pos ps) (+ (.pos ps) 1))))
+                (= b open) (set! depth (+ depth 1))
+                (= b close) (set! depth (- depth 1))
+                :else (do)))))))
+
+(defn parse-u64-word [(s String)] (-> u64)
+  (let [n (len s)]
+    (cond
+      (= n 0) (: 0 u64)
+      (and (>= n 2) (= (byte-at s 0) #\0) (or (= (byte-at s 1) #\x) (= (byte-at s 1) #\X)))
+        (let [(mut acc) (: 0 u64)]
+          (for [i (range 2 n)]
+            (let [b (byte-at s i)]
+              (when (is-hex? b)
+                (set! acc (| (<< acc (: 4 u64)) (cast u64 (hex-val b)))))))
+          acc)
+      :else
+        (let [neg (= (byte-at s 0) #\-)
+              start (if (or neg (= (byte-at s 0) #\+)) 1 0)
+              (mut acc) (: 0 u64)]
+          (for [i (range start n)]
+            (let [b (byte-at s i)]
+              (when (is-digit? b)
+                (set! acc (p/iadd (p/imul acc (: 10 u64)) (cast u64 (- b #\0)))))))
+          (if neg (p/isub (: 0 u64) acc) acc)))))
+
+(defn parse-f64-word [(s String)] (-> f64)
+  (let [n (len s)]
+    (cond
+      (= n 0) 0.0
+      ;; LLVM hex float format: 0x<16 hex digits> (IEEE-754 double bits)
+      (and (>= n 2) (= (byte-at s 0) #\0) (or (= (byte-at s 1) #\x) (= (byte-at s 1) #\X)))
+        (ir/bits-to-f64 (parse-u64-word s))
+      ;; Decimal float parser: [+-]digits[.digits][e[+-]digits]
+      :else
+        (let [(mut i) 0
+              neg (and (< i n) (= (byte-at s i) #\-))]
+          (when (and (< i n) (or (= (byte-at s i) #\-) (= (byte-at s i) #\+))) (set! i (+ i 1)))
+          (let [(mut val) 0.0
+                (mut frac) 0.0
+                (mut fdiv) 1.0
+                (mut exp) 0
+                (mut eneg) false]
+            (while (and (< i n) (is-digit? (byte-at s i)))
+              (set! val (+ (* val 10.0) (cast f64 (- (byte-at s i) #\0))))
+              (set! i (+ i 1)))
+            (when (and (< i n) (= (byte-at s i) #\.))
+              (set! i (+ i 1))
+              (while (and (< i n) (is-digit? (byte-at s i)))
+                (set! frac (+ (* frac 10.0) (cast f64 (- (byte-at s i) #\0))))
+                (set! fdiv (* fdiv 10.0))
+                (set! i (+ i 1))))
+            (set! val (+ val (/ frac fdiv)))
+            (when (and (< i n) (or (= (byte-at s i) #\e) (= (byte-at s i) #\E)))
+              (set! i (+ i 1))
+              (when (and (< i n) (or (= (byte-at s i) #\-) (= (byte-at s i) #\+)))
+                (set! eneg (= (byte-at s i) #\-))
+                (set! i (+ i 1)))
+              (while (and (< i n) (is-digit? (byte-at s i)))
+                (set! exp (+ (* exp 10) (cast i64 (- (byte-at s i) #\0))))
+                (set! i (+ i 1)))
+              (let [(mut p10) 1.0]
+                (for [_ (range 0 exp)] (set! p10 (* p10 10.0)))
+                (set! val (if eneg (/ val p10) (* val p10)))))
+            (if neg (- 0.0 val) val))))))
+
+;;; Skip parameter / function attributes that appear in type/call/define positions.
+(defn is-param-attr? [(w String)] (-> bool)
+  (or (= w "zeroext") (= w "signext") (= w "inreg") (= w "byval") (= w "byref")
+      (= w "preallocated") (= w "inalloca") (= w "sret") (= w "elementtype")
+      (= w "align") (= w "noalias") (= w "nocapture") (= w "nofree") (= w "nest")
+      (= w "returned") (= w "nonnull") (= w "dereferenceable") (= w "dereferenceable_or_null")
+      (= w "swiftself") (= w "swiftasync") (= w "swifterror") (= w "immarg")
+      (= w "noundef") (= w "nofpclass") (= w "alignstack") (= w "allocalign")
+      (= w "allocptr") (= w "readnone") (= w "readonly") (= w "writeonly") (= w "writable")
+      (= w "dead_on_unwind") (= w "dead_on_return") (= w "range") (= w "captures") (= w "initializes")))
+
+(defn is-fn-attr? [(w String)] (-> bool)
+  (or (= w "nounwind") (= w "readonly") (= w "readnone") (= w "writeonly") (= w "argmemonly")
+      (= w "inaccessiblememonly") (= w "inaccessiblemem_or_argmemonly") (= w "willreturn")
+      (= w "nosync") (= w "nofree") (= w "norecurse") (= w "noinline") (= w "alwaysinline")
+      (= w "inlinehint") (= w "optnone") (= w "optsize") (= w "minsize") (= w "noreturn")
+      (= w "cold") (= w "hot") (= w "convergent") (= w "speculatable") (= w "ssp")
+      (= w "sspstrong") (= w "sspreq") (= w "uwtable") (= w "memory") (= w "mustprogress")
+      (= w "null_pointer_is_valid") (= w "noprofile") (= w "strictfp") (= w "naked")
+      (= w "dso_local") (= w "dso_preemptable") (= w "unnamed_addr") (= w "local_unnamed_addr")
+      (= w "hidden") (= w "protected") (= w "default") (= w "dllimport") (= w "dllexport")
+      (= w "alignstack") (= w "allocsize") (= w "vscale_range") (= w "section") (= w "comdat")
+      (= w "align") (= w "gc") (= w "prefix") (= w "prologue") (= w "personality")))
+
+(defn skip-param-attrs! [(ps (ptr Parser))] (-> void)
+  (while true
+    (skip-ws! ps)
+    (when (eof? ps) (break))
+    (let [saved (.pos ps) w (parse-word! ps)]
+      (cond
+        (is-param-attr? w)
+          (do (skip-ws! ps)
+              (when (= (peek ps) #\() (skip-balanced! ps #\( #\)))
+              (when (= w "align") (parse-word! ps)))
+        :else (do (set! (.pos ps) saved) (break))))))
+
+(defn skip-fn-attrs! [(ps (ptr Parser))] (-> void)
+  (while true
+    (skip-ws! ps)
+    (when (eof? ps) (break))
+    (let [b (peek ps)]
+      (cond
+        (= b #\#) (do (set! (.pos ps) (+ (.pos ps) 1)) (parse-word! ps))
+        (= b #\") (do (parse-quoted-string! ps)
+                      (when (consume-ch! ps #\=) (parse-quoted-string! ps)))
+        :else
+          (let [saved (.pos ps) w (parse-word! ps)]
+            (cond
+              (is-fn-attr? w)
+                (do (skip-ws! ps)
+                    (when (= (peek ps) #\() (skip-balanced! ps #\( #\)))
+                    (when (or (= w "section") (= w "gc")) (parse-quoted-string! ps))
+                    (when (= w "align") (parse-word! ps))
+                    (when (= w "comdat") (when (= (peek ps) #\() (skip-balanced! ps #\( #\)))))
+              :else (do (set! (.pos ps) saved) (break))))))))
+
+(defn parse-linkage! [(ps (ptr Parser))] (-> i32)
+  (let [saved (.pos ps) w (parse-word! ps)]
+    (cond (= w "private") e/LINK-PRIVATE
+          (= w "internal") e/LINK-INTERNAL
+          (= w "available_externally") e/LINK-AVAILABLE-EXTERNALLY
+          (= w "linkonce") e/LINK-LINKONCE-ANY
+          (= w "linkonce_odr") e/LINK-LINKONCE-ODR
+          (= w "weak") e/LINK-WEAK-ANY
+          (= w "weak_odr") e/LINK-WEAK-ODR
+          (= w "common") e/LINK-COMMON
+          (= w "appending") e/LINK-APPENDING
+          (= w "extern_weak") e/LINK-EXTERNAL-WEAK
+          (= w "external") e/LINK-EXTERNAL
+          :else (do (set! (.pos ps) saved) e/LINK-EXTERNAL))))
+
+(defn skip-cc! [(ps (ptr Parser))] (-> u32)
+  (let [saved (.pos ps) w (parse-word! ps)]
+    (cond (= w "ccc") (: 0 u32)
+          (= w "fastcc") (: 8 u32)
+          (= w "coldcc") (: 9 u32)
+          (= w "tailcc") (: 18 u32)
+          (= w "preserve_mostcc") (: 14 u32)
+          (= w "preserve_allcc") (: 15 u32)
+          (= w "swifttailcc") (: 21 u32)
+          (= w "cc") (cast u32 (parse-u64-word (parse-word! ps)))
+          :else (do (set! (.pos ps) saved) (: 0 u32)))))
+
+;;; Forward-declare recursive type parser via coil mutual recursion.
+(defn parse-type! [(ps (ptr Parser))] (-> (ptr Type))
+  (skip-ws! ps)
+  (let [c (.ctx ps) a (.a ps) b (peek ps)]
+    (cond
+      (= b #\%)
+        (let [name (parse-sigil-name! ps #\%)]
+          (let [st (match (get (.structs ps) name)
+                     (Some [v] v)
+                     (None [] (let [nt (ir/struct-create-named c name)]
+                                (insert! (mut (.structs ps)) name nt)
+                                nt)))]
+            (parse-type-suffix! ps st)))
+      (= b #\{)
+        (do (set! (.pos ps) (+ (.pos ps) 1))
+            (let [(mut fields) (ArrayList::new [(ptr Type)] a)]
+              (unless (consume-ch! ps #\})
+                (while true
+                  (push! (mut fields) (parse-type! ps))
+                  (unless (consume-ch! ps #\,) (break)))
+                (expect-ch! ps #\}))
+              (let [st (ir/struct-type c (data (slice fields)) (cast u32 (len fields)) false)]
+                (parse-type-suffix! ps st))))
+      (= b #\<)
+        (do (set! (.pos ps) (+ (.pos ps) 1))
+            (skip-ws! ps)
+            (if (consume-ch! ps #\{)
+                ;; Packed struct <{ ... }>
+                (let [(mut fields) (ArrayList::new [(ptr Type)] a)]
+                  (unless (consume-ch! ps #\})
+                    (while true
+                      (push! (mut fields) (parse-type! ps))
+                      (unless (consume-ch! ps #\,) (break)))
+                    (expect-ch! ps #\}))
+                  (expect-ch! ps #\>)
+                  (let [st (ir/struct-type c (data (slice fields)) (cast u32 (len fields)) true)]
+                    (parse-type-suffix! ps st)))
+                ;; Vector <N x T> or <vscale x N x T>
+                (let [scalable (consume-word! ps "vscale")]
+                  (when scalable (consume-word! ps "x"))
+                  (let [cnt (cast u32 (parse-u64-word (parse-word! ps)))]
+                    (consume-word! ps "x")
+                    (let [el (parse-type! ps)]
+                      (expect-ch! ps #\>)
+                      (parse-type-suffix! ps (ir/vector-type el cnt scalable)))))))
+      (= b #\[)
+        (do (set! (.pos ps) (+ (.pos ps) 1))
+            (let [cnt (parse-u64-word (parse-word! ps))]
+              (consume-word! ps "x")
+              (let [el (parse-type! ps)]
+                (expect-ch! ps #\])
+                (parse-type-suffix! ps (ir/array-type el cnt)))))
+      :else
+        (let [w (parse-word! ps)
+              base (cond
+                     (= w "void") (.void-ty c)
+                     (= w "half") (.half-ty c)
+                     (= w "bfloat") (.bfloat-ty c)
+                     (= w "float") (.float-ty c)
+                     (= w "double") (.double-ty c)
+                     (= w "x86_fp80") (.x86-fp80-ty c)
+                     (= w "fp128") (.fp128-ty c)
+                     (= w "ppc_fp128") (.ppc-fp128-ty c)
+                     (= w "label") (.label-ty c)
+                     (= w "metadata") (.metadata-ty c)
+                     (= w "token") (.token-ty c)
+                     (= w "ptr")
+                       (if (consume-word! ps "addrspace")
+                           (do (expect-ch! ps #\()
+                               (let [as-num (cast u32 (parse-u64-word (parse-word! ps)))]
+                                 (expect-ch! ps #\))
+                                 (ir/ptr-type c as-num)))
+                           (ir/ptr-type c (: 0 u32)))
+                     (and (> (len w) 1) (= (byte-at w 0) #\i) (is-digit? (byte-at w 1)))
+                       (ir/int-type c (cast u32 (parse-u64-word (sub w 1 (len w)))))
+                     :else (do (fail! ps (format a "unknown type '{}' at offset {}" w (.pos ps))) (.void-ty c)))]
+          (parse-type-suffix! ps base)))))
+
+(defn parse-type-suffix! [(ps (ptr Parser)) (base (ptr Type))] (-> (ptr Type))
+  (let [(mut ty) base c (.ctx ps) a (.a ps)]
+    (while true
+      (skip-ws! ps)
+      (cond
+        (consume-ch! ps #\*) (set! ty (ir/typed-ptr-type ty (: 0 u32)))
+        (= (peek ps) #\()
+          ;; Function type: ret (p0, p1, ...)
+          (do (set! (.pos ps) (+ (.pos ps) 1))
+              (let [(mut params) (ArrayList::new [(ptr Type)] a)
+                    (mut is-va) false]
+                (unless (consume-ch! ps #\))
+                  (while true
+                    (skip-ws! ps)
+                    (if (and (= (peek ps) #\.) (= (peek-at ps 1) #\.) (= (peek-at ps 2) #\.))
+                        (do (set! (.pos ps) (+ (.pos ps) 3)) (set! is-va true))
+                        (do (skip-param-attrs! ps)
+                            (let [pt (parse-type! ps)]
+                              (skip-param-attrs! ps)
+                              ;; Skip optional param name if present
+                              (when (= (peek ps) #\%) (parse-sigil-name! ps #\%))
+                              (push! (mut params) pt))))
+                    (unless (consume-ch! ps #\,) (break)))
+                  (expect-ch! ps #\)))
+                (set! ty (ir/fn-type ty (data (slice params)) (cast u32 (len params)) is-va))))
+        :else (break)))
+    ty))
+
+(defn get-or-create-bb! [(ps (ptr Parser)) (fn-val (ptr Value)) (name String)] (-> (ptr BasicBlock))
+  (match (get (.blocks ps) name)
+    (Some [v] v)
+    (None [] (let [bb (ir/new-basic-block (.ctx ps) name)]
+               (insert! (mut (.blocks ps)) name bb)
+               bb))))
+
+(defn skip-gep-flags! [(ps (ptr Parser))] (-> bool)
+  (let [(mut inb) false]
+    (while true
+      (let [saved (.pos ps) w (parse-word! ps)]
+        (cond (= w "inbounds") (set! inb true)
+              (or (= w "nuw") (= w "nusw")) (do)
+              :else (do (set! (.pos ps) saved) (break)))))
+    inb))
+
+(defn bump-anon! [(ps (ptr Parser)) (name String)] (-> void)
+  (when (> (len name) 0)
+    (let [(mut all-d) true]
+      (for [i (range 0 (len name))]
+        (unless (is-digit? (byte-at name i)) (set! all-d false)))
+      (when all-d
+        (let [v (+ (cast i64 (parse-u64-word name)) 1)]
+          (when (> v (.next-anon ps)) (set! (.next-anon ps) v)))))))
+
+(defn lookup-fn-or-fwd! [(ps (ptr Parser)) (name String) (ft (ptr Type))] (-> (ptr Value))
+  (match (get (.globals ps) name)
+    (Some [v]
+      (if (= (.kind v) e/VK-FUNCTION) v
+          (let [nf (core/llvm-add-function (.mod ps) (str/to-cstr (.a ps) name) ft)]
+            (insert! (mut (.globals ps)) name nf) nf)))
+    (None []
+      (let [nf (core/llvm-add-function (.mod ps) (str/to-cstr (.a ps) name) ft)]
+        (insert! (mut (.globals ps)) name nf) nf))))
+
+(defn lookup-global-or-fwd! [(ps (ptr Parser)) (name String) (ty (ptr Type))] (-> (ptr Value))
+  (match (get (.globals ps) name)
+    (Some [v] v)
+    (None []
+      ;; Create forward placeholder global/function declaration
+      (let [g (core/llvm-add-global (.mod ps) ty (str/to-cstr (.a ps) name))]
+        (insert! (mut (.globals ps)) name g)
+        g))))
+
+(defn parse-value! [(ps (ptr Parser)) (ty (ptr Type))] (-> (ptr Value))
+  (skip-ws! ps)
+  (let [c (.ctx ps) a (.a ps) b (peek ps)]
+    (cond
+      (= b #\@)
+        (let [name (parse-sigil-name! ps #\@)]
+          (lookup-global-or-fwd! ps name ty))
+      (= b #\%)
+        (let [name (parse-sigil-name! ps #\%)]
+          (match (get (.locals ps) name)
+            (Some [v] v)
+            (None [] (ir/const-undef ty))))
+      (and (= b #\c) (= (peek-at ps 1) #\"))
+        (do (set! (.pos ps) (+ (.pos ps) 1))
+            (let [s (parse-quoted-string! ps)]
+              (ir/const-string c (str/to-cstr a s) (cast u32 (len s)) true)))
+      (= b #\[)
+        (do (set! (.pos ps) (+ (.pos ps) 1))
+            (let [(mut elems) (ArrayList::new [(ptr Value)] a)]
+              (unless (consume-ch! ps #\])
+                (while true
+                  (let [et (parse-type! ps) ev (parse-value! ps et)]
+                    (push! (mut elems) ev))
+                  (unless (consume-ch! ps #\,) (break)))
+                (expect-ch! ps #\]))
+              (core/llvm-const-array2 (.elem ty) (data (slice elems)) (cast u64 (len elems)))))
+      (= b #\{)
+        (do (set! (.pos ps) (+ (.pos ps) 1))
+            (let [(mut elems) (ArrayList::new [(ptr Value)] a)]
+              (unless (consume-ch! ps #\})
+                (while true
+                  (let [et (parse-type! ps) ev (parse-value! ps et)]
+                    (push! (mut elems) ev))
+                  (unless (consume-ch! ps #\,) (break)))
+                (expect-ch! ps #\}))
+              (if (!= (.name ty) "")
+                  (core/llvm-const-named-struct ty (data (slice elems)) (cast u32 (len elems)))
+                  (core/llvm-const-struct-in-ctx c (data (slice elems)) (cast u32 (len elems)) (: 0 i32)))))
+      (= b #\<)
+        (do (set! (.pos ps) (+ (.pos ps) 1))
+            (skip-ws! ps)
+            (if (consume-ch! ps #\{)
+                (let [(mut elems) (ArrayList::new [(ptr Value)] a)]
+                  (unless (consume-ch! ps #\})
+                    (while true
+                      (let [et (parse-type! ps) ev (parse-value! ps et)]
+                        (push! (mut elems) ev))
+                      (unless (consume-ch! ps #\,) (break)))
+                    (expect-ch! ps #\}))
+                  (expect-ch! ps #\>)
+                  (core/llvm-const-struct-in-ctx c (data (slice elems)) (cast u32 (len elems)) (: 1 i32)))
+                (let [(mut elems) (ArrayList::new [(ptr Value)] a)]
+                  (unless (consume-ch! ps #\>)
+                    (while true
+                      (let [et (parse-type! ps) ev (parse-value! ps et)]
+                        (push! (mut elems) ev))
+                      (unless (consume-ch! ps #\,) (break)))
+                    (expect-ch! ps #\>))
+                  (core/llvm-const-vector (data (slice elems)) (cast u32 (len elems))))))
+      :else
+        (let [w (parse-word! ps)]
+          (cond
+            (= w "zeroinitializer") (ir/const-null ty)
+            (= w "null") (ir/const-null ty)
+            (= w "undef") (ir/const-undef ty)
+            (= w "poison") (ir/const-poison ty)
+            (= w "true") (ir/const-int ty (: 1 u64) false)
+            (= w "false") (ir/const-int ty (: 0 u64) false)
+            (= w "splat")
+              (do (expect-ch! ps #\()
+                  (let [et (parse-type! ps) ev (parse-value! ps et)]
+                    (expect-ch! ps #\))
+                    (let [n (cast i64 (.count ty)) (mut elems) (ArrayList::new [(ptr Value)] a)]
+                      (for [_ (range 0 n)] (push! (mut elems) ev))
+                      (core/llvm-const-vector (data (slice elems)) (cast u32 n)))))
+            (or (= w "bitcast") (= w "ptrtoint") (= w "inttoptr") (= w "addrspacecast"))
+              (do (expect-ch! ps #\()
+                  (let [st (parse-type! ps) sv (parse-value! ps st)]
+                    (consume-word! ps "to")
+                    (let [dt (parse-type! ps)]
+                      (expect-ch! ps #\))
+                      (cond (= w "bitcast") (core/llvm-const-bitcast sv dt)
+                            (= w "ptrtoint") (core/llvm-const-ptrtoint sv dt)
+                            (= w "inttoptr") (core/llvm-const-inttoptr sv dt)
+                            :else (core/llvm-const-bitcast sv dt)))))
+            (= w "getelementptr")
+              (let [inb (skip-gep-flags! ps)]
+                (expect-ch! ps #\()
+                (let [t1 (parse-type! ps)]
+                  (let [(mut src-ty) t1
+                        (mut base) (p/cast (ptr Value) 0)]
+                    (if (consume-ch! ps #\,)
+                        (let [pt (parse-type! ps)]
+                          (set! base (parse-value! ps pt)))
+                        (do (set! base (parse-value! ps t1))
+                            (let [gt (ir/val-global-type base)]
+                              (set! src-ty (if (!= (p/cast u64 gt) 0) gt (ir/int-type c (: 8 u32)))))))
+                    (let [(mut idxs) (ArrayList::new [(ptr Value)] a)]
+                      (while (consume-ch! ps #\,)
+                        (let [it (parse-type! ps) iv (parse-value! ps it)]
+                          (push! (mut idxs) iv)))
+                      (expect-ch! ps #\))
+                      (if inb
+                          (core/llvm-const-inbounds-gep2 src-ty base (data (slice idxs)) (cast u32 (len idxs)))
+                          (core/llvm-const-gep2 src-ty base (data (slice idxs)) (cast u32 (len idxs))))))))
+            (or (= (.kind ty) e/TK-FLOAT) (= (.kind ty) e/TK-DOUBLE) (= (.kind ty) e/TK-HALF) (= (.kind ty) e/TK-BFLOAT))
+              (ir/const-fp ty (parse-f64-word w))
+            :else
+              (ir/const-int ty (parse-u64-word w) false))))))
+
+(defn skip-trailing-md! [(ps (ptr Parser))] (-> void)
+  (while true
+    (let [saved (.pos ps)]
+      (if (consume-ch! ps #\,)
+          (do (skip-ws! ps)
+              (if (= (peek ps) #\!)
+                  (do (set! (.pos ps) (+ (.pos ps) 1))
+                      (parse-word! ps)
+                      (skip-ws! ps)
+                      (when (= (peek ps) #\!) (set! (.pos ps) (+ (.pos ps) 1)) (parse-word! ps))
+                      (when (= (peek ps) #\{) (skip-balanced! ps #\{ #\})))
+                  (do (set! (.pos ps) saved) (break))))
+          (break)))))
+
+(defn skip-fmf! [(ps (ptr Parser))] (-> void)
+  (while true
+    (let [saved (.pos ps) w (parse-word! ps)]
+      (unless (or (= w "fast") (= w "nnan") (= w "ninf") (= w "nsz") (= w "arcp")
+                  (= w "contract") (= w "afn") (= w "reassoc"))
+        (set! (.pos ps) saved)
+        (break)))))
+
+(defn skip-int-flags! [(ps (ptr Parser))] (-> void)
+  (while true
+    (let [saved (.pos ps) w (parse-word! ps)]
+      (unless (or (= w "nsw") (= w "nuw") (= w "exact") (= w "disjoint") (= w "nneg"))
+        (set! (.pos ps) saved)
+        (break)))))
+
+(defn parse-ordering! [(ps (ptr Parser))] (-> i32)
+  (let [saved (.pos ps) w (parse-word! ps)]
+    (cond (= w "unordered") e/ORD-UNORDERED
+          (= w "monotonic") e/ORD-MONOTONIC
+          (= w "acquire") e/ORD-ACQUIRE
+          (= w "release") e/ORD-RELEASE
+          (= w "acq_rel") e/ORD-ACQ-REL
+          (= w "seq_cst") e/ORD-SEQ-CST
+          :else (do (set! (.pos ps) saved) e/ORD-NOT-ATOMIC))))
+
+(defn parse-icmp-pred [(w String)] (-> i32)
+  (cond (= w "eq") e/ICMP-EQ (= w "ne") e/ICMP-NE
+        (= w "ugt") e/ICMP-UGT (= w "uge") e/ICMP-UGE
+        (= w "ult") e/ICMP-ULT (= w "ule") e/ICMP-ULE
+        (= w "sgt") e/ICMP-SGT (= w "sge") e/ICMP-SGE
+        (= w "slt") e/ICMP-SLT (= w "sle") e/ICMP-SLE
+        :else e/ICMP-EQ))
+
+(defn parse-fcmp-pred [(w String)] (-> i32)
+  (cond (= w "false") e/FCMP-FALSE (= w "oeq") e/FCMP-OEQ
+        (= w "ogt") e/FCMP-OGT (= w "oge") e/FCMP-OGE
+        (= w "olt") e/FCMP-OLT (= w "ole") e/FCMP-OLE
+        (= w "one") e/FCMP-ONE (= w "ord") e/FCMP-ORD
+        (= w "uno") e/FCMP-UNO (= w "ueq") e/FCMP-UEQ
+        (= w "ugt") e/FCMP-UGT (= w "uge") e/FCMP-UGE
+        (= w "ult") e/FCMP-ULT (= w "ule") e/FCMP-ULE
+        (= w "une") e/FCMP-UNE (= w "true") e/FCMP-TRUE
+        :else e/FCMP-OEQ))
+
+(defn parse-rmw-op [(w String)] (-> i32)
+  (cond (= w "xchg") e/RMW-XCHG (= w "add") e/RMW-ADD (= w "sub") e/RMW-SUB
+        (= w "and") e/RMW-AND (= w "nand") e/RMW-NAND (= w "or") e/RMW-OR
+        (= w "xor") e/RMW-XOR (= w "max") e/RMW-MAX (= w "min") e/RMW-MIN
+        (= w "umax") e/RMW-UMAX (= w "umin") e/RMW-UMIN :else e/RMW-XCHG))
+
+(defn parse-instruction! [(ps (ptr Parser)) (b (ptr Builder)) (fn-val (ptr Value))] (-> void)
+  (skip-ws! ps)
+  (unless (or (eof? ps) (= (peek ps) #\}))
+    (let [c (.ctx ps) a (.a ps)
+          (mut res-name) ""
+          (mut has-res) false]
+    (when (= (peek ps) #\%)
+      (let [saved (.pos ps)
+            nm (parse-sigil-name! ps #\%)]
+        (if (consume-ch! ps #\=)
+            (do (set! res-name nm) (set! has-res true))
+            (set! (.pos ps) saved))))
+    (let [(mut opw) (parse-word! ps)
+          nm-c (str/to-cstr a res-name)
+          (mut inst) (p/cast (ptr Value) 0)]
+      ;; Optional tail call prefix
+      (when (or (= opw "tail") (= opw "musttail") (= opw "notail"))
+        (set! opw (parse-word! ps)))
+      (cond
+        (= opw "ret")
+          (if (consume-word! ps "void")
+              (set! inst (bld/llvm-build-ret-void b))
+              (let [rt (parse-type! ps) rv (parse-value! ps rt)]
+                (set! inst (bld/llvm-build-ret b rv))))
+        (= opw "br")
+          (if (consume-word! ps "label")
+              (let [bn (parse-sigil-name! ps #\%)]
+                (set! inst (bld/llvm-build-br b (get-or-create-bb! ps fn-val bn))))
+              (let [ct (parse-type! ps) cv (parse-value! ps ct)]
+                (expect-ch! ps #\,) (consume-word! ps "label")
+                (let [tname (parse-sigil-name! ps #\%)]
+                  (expect-ch! ps #\,) (consume-word! ps "label")
+                  (let [fname (parse-sigil-name! ps #\%)]
+                    (set! inst (bld/llvm-build-condbr b cv (get-or-create-bb! ps fn-val tname)
+                                                       (get-or-create-bb! ps fn-val fname)))))))
+        (= opw "switch")
+          (let [vt (parse-type! ps) vv (parse-value! ps vt)]
+            (expect-ch! ps #\,) (consume-word! ps "label")
+            (let [dname (parse-sigil-name! ps #\%)
+                  sw (bld/llvm-build-switch b vv (get-or-create-bb! ps fn-val dname) (: 4 u32))]
+              (expect-ch! ps #\[)
+              (while (not (consume-ch! ps #\]))
+                (let [ct (parse-type! ps) cv (parse-value! ps ct)]
+                  (expect-ch! ps #\,) (consume-word! ps "label")
+                  (let [cname (parse-sigil-name! ps #\%)]
+                    (core/llvm-add-case sw cv (get-or-create-bb! ps fn-val cname)))))
+              (set! inst sw)))
+        (= opw "unreachable")
+          (set! inst (bld/llvm-build-unreachable b))
+        (or (= opw "add") (= opw "sub") (= opw "mul") (= opw "udiv") (= opw "sdiv")
+            (= opw "urem") (= opw "srem") (= opw "shl") (= opw "lshr") (= opw "ashr")
+            (= opw "and") (= opw "or") (= opw "xor"))
+          (do (skip-int-flags! ps)
+              (let [ty (parse-type! ps) lhs (parse-value! ps ty)]
+                (expect-ch! ps #\,)
+                (let [rhs (parse-value! ps ty)]
+                  (set! inst (cond (= opw "add") (bld/llvm-build-add b lhs rhs nm-c)
+                                   (= opw "sub") (bld/llvm-build-sub b lhs rhs nm-c)
+                                   (= opw "mul") (bld/llvm-build-mul b lhs rhs nm-c)
+                                   (= opw "udiv") (bld/llvm-build-udiv b lhs rhs nm-c)
+                                   (= opw "sdiv") (bld/llvm-build-sdiv b lhs rhs nm-c)
+                                   (= opw "urem") (bld/llvm-build-urem b lhs rhs nm-c)
+                                   (= opw "srem") (bld/llvm-build-srem b lhs rhs nm-c)
+                                   (= opw "shl") (bld/llvm-build-shl b lhs rhs nm-c)
+                                   (= opw "lshr") (bld/llvm-build-lshr b lhs rhs nm-c)
+                                   (= opw "ashr") (bld/llvm-build-ashr b lhs rhs nm-c)
+                                   (= opw "and") (bld/llvm-build-and b lhs rhs nm-c)
+                                   (= opw "or") (bld/llvm-build-or b lhs rhs nm-c)
+                                   :else (bld/llvm-build-xor b lhs rhs nm-c))))))
+        (= opw "fneg")
+          (do (skip-fmf! ps)
+              (let [ty (parse-type! ps) v (parse-value! ps ty)]
+                (set! inst (bld/llvm-build-fneg b v nm-c))))
+        (or (= opw "fadd") (= opw "fsub") (= opw "fmul") (= opw "fdiv") (= opw "frem"))
+          (do (skip-fmf! ps)
+              (let [ty (parse-type! ps) lhs (parse-value! ps ty)]
+                (expect-ch! ps #\,)
+                (let [rhs (parse-value! ps ty)]
+                  (set! inst (cond (= opw "fadd") (bld/llvm-build-fadd b lhs rhs nm-c)
+                                   (= opw "fsub") (bld/llvm-build-fsub b lhs rhs nm-c)
+                                   (= opw "fmul") (bld/llvm-build-fmul b lhs rhs nm-c)
+                                   (= opw "fdiv") (bld/llvm-build-fdiv b lhs rhs nm-c)
+                                   :else (bld/llvm-build-frem b lhs rhs nm-c))))))
+        (or (= opw "trunc") (= opw "zext") (= opw "sext") (= opw "fptoui") (= opw "fptosi")
+            (= opw "uitofp") (= opw "sitofp") (= opw "fptrunc") (= opw "fpext")
+            (= opw "ptrtoint") (= opw "inttoptr") (= opw "bitcast") (= opw "addrspacecast"))
+          (do (skip-int-flags! ps)
+              (let [st (parse-type! ps) sv (parse-value! ps st)]
+                (consume-word! ps "to")
+                (let [dt (parse-type! ps)
+                      opc (cond (= opw "trunc") e/OP-TRUNC (= opw "zext") e/OP-ZEXT
+                                (= opw "sext") e/OP-SEXT (= opw "fptoui") e/OP-FPTOUI
+                                (= opw "fptosi") e/OP-FPTOSI (= opw "uitofp") e/OP-UITOFP
+                                (= opw "sitofp") e/OP-SITOFP (= opw "fptrunc") e/OP-FPTRUNC
+                                (= opw "fpext") e/OP-FPEXT (= opw "ptrtoint") e/OP-PTRTOINT
+                                (= opw "inttoptr") e/OP-INTTOPTR (= opw "bitcast") e/OP-BITCAST
+                                :else e/OP-ADDRSPACECAST)]
+                  (set! inst (bld/llvm-build-cast b (cast i32 opc) sv dt nm-c)))))
+        (= opw "icmp")
+          (do (consume-word! ps "samesign")
+              (let [pred (parse-icmp-pred (parse-word! ps))
+                    ty (parse-type! ps) lhs (parse-value! ps ty)]
+                (expect-ch! ps #\,)
+                (let [rhs (parse-value! ps ty)]
+                  (set! inst (bld/llvm-build-icmp b pred lhs rhs nm-c)))))
+        (= opw "fcmp")
+          (do (skip-fmf! ps)
+              (let [pred (parse-fcmp-pred (parse-word! ps))
+                    ty (parse-type! ps) lhs (parse-value! ps ty)]
+                (expect-ch! ps #\,)
+                (let [rhs (parse-value! ps ty)]
+                  (set! inst (bld/llvm-build-fcmp b pred lhs rhs nm-c)))))
+        (= opw "select")
+          (do (skip-fmf! ps)
+              (let [ct (parse-type! ps) cv (parse-value! ps ct)]
+                (expect-ch! ps #\,)
+                (let [tt (parse-type! ps) tv (parse-value! ps tt)]
+                  (expect-ch! ps #\,)
+                  (let [ft (parse-type! ps) fv (parse-value! ps ft)]
+                    (set! inst (bld/llvm-build-select b cv tv fv nm-c))))))
+        (= opw "alloca")
+          (let [ty (parse-type! ps)
+                (mut cnt) (p/cast (ptr Value) 0)
+                (mut al) (: 0 u32)]
+            (while true
+              (let [saved (.pos ps)]
+                (if (consume-ch! ps #\,)
+                    (cond
+                      (consume-word! ps "align") (set! al (cast u32 (parse-u64-word (parse-word! ps))))
+                      (consume-word! ps "addrspace") (skip-balanced! ps #\( #\))
+                      :else (do (skip-ws! ps)
+                                (if (= (peek ps) #\!)
+                                    (do (set! (.pos ps) saved) (break))
+                                    (let [ct (parse-type! ps)] (set! cnt (parse-value! ps ct))))))
+                    (break))))
+            (set! inst (if (= (p/cast u64 cnt) 0)
+                           (bld/llvm-build-alloca b ty nm-c)
+                           (bld/llvm-build-array-alloca b ty cnt nm-c)))
+            (when (> al (: 0 u32)) (core/llvm-set-alignment inst al)))
+        (= opw "load")
+          (let [is-atomic (consume-word! ps "atomic")
+                is-vol (consume-word! ps "volatile")
+                is-atomic2 (or is-atomic (consume-word! ps "atomic"))
+                ty (parse-type! ps)]
+            (expect-ch! ps #\,)
+            (let [pt (parse-type! ps) pv (parse-value! ps pt)]
+              (when (consume-word! ps "syncscope") (skip-balanced! ps #\( #\)))
+              (let [ord (parse-ordering! ps)
+                    (mut al) (: 0 u32)]
+                (let [saved (.pos ps)]
+                  (if (and (consume-ch! ps #\,) (consume-word! ps "align"))
+                      (set! al (cast u32 (parse-u64-word (parse-word! ps))))
+                      (set! (.pos ps) saved)))
+                (set! inst (bld/llvm-build-load2 b ty pv nm-c))
+                (when is-vol (core/llvm-set-volatile inst (: 1 i32)))
+                (when (and is-atomic2 (!= ord e/ORD-NOT-ATOMIC)) (core/llvm-set-ordering inst ord))
+                (when (> al (: 0 u32)) (core/llvm-set-alignment inst al)))))
+        (= opw "store")
+          (let [is-atomic (consume-word! ps "atomic")
+                is-vol (consume-word! ps "volatile")
+                is-atomic2 (or is-atomic (consume-word! ps "atomic"))
+                vt (parse-type! ps) vv (parse-value! ps vt)]
+            (expect-ch! ps #\,)
+            (let [pt (parse-type! ps) pv (parse-value! ps pt)]
+              (when (consume-word! ps "syncscope") (skip-balanced! ps #\( #\)))
+              (let [ord (parse-ordering! ps)
+                    (mut al) (: 0 u32)]
+                (let [saved (.pos ps)]
+                  (if (and (consume-ch! ps #\,) (consume-word! ps "align"))
+                      (set! al (cast u32 (parse-u64-word (parse-word! ps))))
+                      (set! (.pos ps) saved)))
+                (set! inst (bld/llvm-build-store b vv pv))
+                (when is-vol (core/llvm-set-volatile inst (: 1 i32)))
+                (when (and is-atomic2 (!= ord e/ORD-NOT-ATOMIC)) (core/llvm-set-ordering inst ord))
+                (when (> al (: 0 u32)) (core/llvm-set-alignment inst al)))))
+        (= opw "getelementptr")
+          (let [inb (skip-gep-flags! ps)
+                src-ty (parse-type! ps)]
+            (expect-ch! ps #\,)
+            (let [pt (parse-type! ps) pv (parse-value! ps pt)
+                  (mut idxs) (ArrayList::new [(ptr Value)] a)]
+              (while true
+                (let [saved (.pos ps)]
+                  (if (consume-ch! ps #\,)
+                      (do (skip-ws! ps)
+                          (if (= (peek ps) #\!)
+                              (do (set! (.pos ps) saved) (break))
+                              (let [it (parse-type! ps) iv (parse-value! ps it)]
+                                (push! (mut idxs) iv))))
+                      (break))))
+              (set! inst (if inb
+                             (bld/llvm-build-inbounds-gep2 b src-ty pv (data (slice idxs)) (cast u32 (len idxs)) nm-c)
+                             (bld/llvm-build-gep2 b src-ty pv (data (slice idxs)) (cast u32 (len idxs)) nm-c)))))
+        (= opw "phi")
+          (let [ty (parse-type! ps)
+                phi (bld/llvm-build-phi b ty nm-c)]
+            (while true
+              (expect-ch! ps #\[)
+              (skip-ws! ps)
+              (let [saved (.pos ps)]
+                (if (= (peek ps) #\%)
+                    ;; Defer local SSA value lookup until all instructions in the function are parsed!
+                    (let [vn (parse-sigil-name! ps #\%)]
+                      (expect-ch! ps #\,)
+                      (let [bn (parse-sigil-name! ps #\%)]
+                        (expect-ch! ps #\])
+                        (push! (mut (.pending-phis ps))
+                               (PendingPhi :phi phi :val-name vn :val-ty ty :bb-name bn))))
+                    (let [vv (parse-value! ps ty)]
+                      (expect-ch! ps #\,)
+                      (let [bn (parse-sigil-name! ps #\%)
+                            bb (get-or-create-bb! ps fn-val bn)
+                            (mut vs) (ArrayList::new [(ptr Value)] a)
+                            (mut bbs) (ArrayList::new [(ptr BasicBlock)] a)]
+                        (expect-ch! ps #\])
+                        (push! (mut vs) vv) (push! (mut bbs) bb)
+                        (core/llvm-add-incoming phi (data (slice vs)) (data (slice bbs)) (: 1 u32))))))
+              (unless (consume-ch! ps #\,) (break)))
+            (set! inst phi))
+        (= opw "extractvalue")
+          (let [at (parse-type! ps) av (parse-value! ps at)]
+            (expect-ch! ps #\,)
+            (let [idx (cast u32 (parse-u64-word (parse-word! ps)))]
+              (set! inst (bld/llvm-build-extract-value b av idx nm-c))
+              (while true
+                (let [saved (.pos ps)]
+                  (if (consume-ch! ps #\,)
+                      (if (= (peek ps) #\!) (do (set! (.pos ps) saved) (break))
+                          (set! inst (bld/llvm-build-extract-value b inst (cast u32 (parse-u64-word (parse-word! ps))) nm-c)))
+                      (break))))))
+        (= opw "insertvalue")
+          (let [at (parse-type! ps) av (parse-value! ps at)]
+            (expect-ch! ps #\,)
+            (let [et (parse-type! ps) ev (parse-value! ps et)]
+              (expect-ch! ps #\,)
+              (let [idx (cast u32 (parse-u64-word (parse-word! ps)))]
+                (set! inst (bld/llvm-build-insert-value b av ev idx nm-c)))))
+        (= opw "extractelement")
+          (let [vt (parse-type! ps) vv (parse-value! ps vt)]
+            (expect-ch! ps #\,)
+            (let [it (parse-type! ps) iv (parse-value! ps it)]
+              (set! inst (bld/llvm-build-extract-element b vv iv nm-c))))
+        (= opw "insertelement")
+          (let [vt (parse-type! ps) vv (parse-value! ps vt)]
+            (expect-ch! ps #\,)
+            (let [et (parse-type! ps) ev (parse-value! ps et)]
+              (expect-ch! ps #\,)
+              (let [it (parse-type! ps) iv (parse-value! ps it)]
+                (set! inst (bld/llvm-build-insert-element b vv ev iv nm-c)))))
+        (= opw "shufflevector")
+          (let [vt1 (parse-type! ps) v1 (parse-value! ps vt1)]
+            (expect-ch! ps #\,)
+            (let [vt2 (parse-type! ps) v2 (parse-value! ps vt2)]
+              (expect-ch! ps #\,)
+              (let [mt (parse-type! ps) mv (parse-value! ps mt)]
+                (set! inst (bld/llvm-build-shuffle-vector b v1 v2 mv nm-c)))))
+        (= opw "fence")
+          (do (when (consume-word! ps "syncscope") (skip-balanced! ps #\( #\)))
+              (let [ord (parse-ordering! ps)]
+                (set! inst (bld/llvm-build-fence b ord (: 0 i32) nm-c))))
+        (= opw "atomicrmw")
+          (let [is-vol (consume-word! ps "volatile")
+                rop (parse-rmw-op (parse-word! ps))
+                pt (parse-type! ps) pv (parse-value! ps pt)]
+            (expect-ch! ps #\,)
+            (let [vt (parse-type! ps) vv (parse-value! ps vt)]
+              (when (consume-word! ps "syncscope") (skip-balanced! ps #\( #\)))
+              (let [ord (parse-ordering! ps)]
+                (set! inst (bld/llvm-build-atomic-rmw b rop pv vv ord (: 0 i32)))
+                (when is-vol (core/llvm-set-volatile inst (: 1 i32))))))
+        (= opw "cmpxchg")
+          (let [_wk (consume-word! ps "weak")
+                is-vol (consume-word! ps "volatile")
+                pt (parse-type! ps) pv (parse-value! ps pt)]
+            (expect-ch! ps #\,)
+            (let [et (parse-type! ps) ev (parse-value! ps et)]
+              (expect-ch! ps #\,)
+              (let [nt (parse-type! ps) nv (parse-value! ps nt)]
+                (when (consume-word! ps "syncscope") (skip-balanced! ps #\( #\)))
+                (let [sord (parse-ordering! ps) ford (parse-ordering! ps)]
+                  (set! inst (bld/llvm-build-atomic-cmpxchg b pv ev nv sord ford (: 0 i32)))
+                  (when is-vol (core/llvm-set-volatile inst (: 1 i32)))))))
+        (= opw "call")
+          (do (skip-fmf! ps)
+              (skip-cc! ps)
+              (skip-param-attrs! ps)
+              (let [ret-or-ft (parse-type! ps)]
+                (skip-ws! ps)
+                (let [direct-fn (= (peek ps) #\@)
+                      fn-name (if direct-fn (parse-sigil-name! ps #\@) "")
+                      indir-callee (if direct-fn (p/cast (ptr Value) 0)
+                                       (parse-value! ps (if (= (.kind ret-or-ft) e/TK-FUNCTION) (ir/ptr-type c (: 0 u32)) ret-or-ft)))
+                      (mut arg-tys) (ArrayList::new [(ptr Type)] a)
+                      (mut args) (ArrayList::new [(ptr Value)] a)]
+                  (expect-ch! ps #\()
+                  (unless (consume-ch! ps #\))
+                    (while true
+                      (skip-param-attrs! ps)
+                      (let [at (parse-type! ps)]
+                        (skip-param-attrs! ps)
+                        (let [av (parse-value! ps at)]
+                          (push! (mut arg-tys) at)
+                          (push! (mut args) av)))
+                      (unless (consume-ch! ps #\,) (break)))
+                    (expect-ch! ps #\)))
+                  (skip-fn-attrs! ps)
+                  (let [ft-guess (if (= (.kind ret-or-ft) e/TK-FUNCTION) ret-or-ft
+                                     (ir/fn-type ret-or-ft (data (slice arg-tys)) (cast u32 (len arg-tys)) false))
+                        callee (if direct-fn (lookup-fn-or-fwd! ps fn-name ft-guess) indir-callee)
+                        ft (cond (= (.kind ret-or-ft) e/TK-FUNCTION) ret-or-ft
+                                 (and (= (.kind callee) e/VK-FUNCTION) (!= (p/cast u64 (ir/val-global-type callee)) 0))
+                                   (ir/val-global-type callee)
+                                 :else ft-guess)]
+                    (set! inst (bld/llvm-build-call2 b ft callee (data (slice args)) (cast u32 (len args)) nm-c))))))
+        :else (do (fail! ps (format a "unsupported IR instruction '{}'" opw)) (skip-line! ps)))
+      (skip-trailing-md! ps)
+      (when (and (!= (p/cast u64 inst) 0) has-res)
+        (bump-anon! ps res-name)
+        (insert! (mut (.locals ps)) res-name inst))
+      (when (and (!= (p/cast u64 inst) 0) (not has-res) (!= (.kind (.ty inst)) e/TK-VOID))
+        (let [an (format a "{}" (.next-anon ps))]
+          (set! (.next-anon ps) (+ (.next-anon ps) 1))
+          (insert! (mut (.locals ps)) an inst)))))))
+
+(defn parse-function! [(ps (ptr Parser)) (is-def bool)] (-> void)
+  (let [c (.ctx ps) a (.a ps)
+        link (parse-linkage! ps)]
+    (skip-fn-attrs! ps)
+    (let [cc (skip-cc! ps)]
+      (skip-param-attrs! ps)
+      (let [ret-ty (parse-type! ps)
+            fname (parse-sigil-name! ps #\@)
+            (mut ptypes) (ArrayList::new [(ptr Type)] a)
+            (mut pnames) (ArrayList::new [String] a)
+            (mut is-va) false]
+        (expect-ch! ps #\()
+        (unless (consume-ch! ps #\))
+          (while true
+            (skip-ws! ps)
+            (if (and (= (peek ps) #\.) (= (peek-at ps 1) #\.) (= (peek-at ps 2) #\.))
+                (do (set! (.pos ps) (+ (.pos ps) 3)) (set! is-va true))
+                (do (skip-param-attrs! ps)
+                    (let [pt (parse-type! ps)]
+                      (skip-param-attrs! ps)
+                      (let [pn (if (= (peek ps) #\%) (parse-sigil-name! ps #\%) "")]
+                        (push! (mut ptypes) pt)
+                        (push! (mut pnames) pn)))))
+            (unless (consume-ch! ps #\,) (break)))
+          (expect-ch! ps #\)))
+        (skip-fn-attrs! ps)
+        (let [ft (ir/fn-type ret-ty (data (slice ptypes)) (cast u32 (len ptypes)) is-va)
+              fn-val (match (get (.globals ps) fname)
+                       (Some [ex]
+                         (if (= (.kind ex) e/VK-FUNCTION) ex
+                             (let [nf (core/llvm-add-function (.mod ps) (str/to-cstr a fname) ft)]
+                               (insert! (mut (.globals ps)) fname nf) nf)))
+                       (None []
+                         (let [nf (core/llvm-add-function (.mod ps) (str/to-cstr a fname) ft)]
+                           (insert! (mut (.globals ps)) fname nf) nf)))]
+          (core/llvm-set-linkage fn-val link)
+          (when (!= cc (: 0 u32)) (core/llvm-set-fn-call-conv fn-val cc))
+          (when is-def
+            (expect-ch! ps #\{)
+            (clear! (mut (.locals ps)))
+            (clear! (mut (.blocks ps)))
+            (clear! (mut (.pending-phis ps)))
+            (set! (.next-anon ps) 0)
+            ;; Register parameters
+            (for [i (range 0 (len pnames))]
+              (let [pv (core/llvm-get-param fn-val (cast u32 i))
+                    pn (get pnames i)
+                    key (if (= pn "")
+                            (let [an (format a "{}" (.next-anon ps))]
+                              (set! (.next-anon ps) (+ (.next-anon ps) 1)) an)
+                            pn)]
+                (when (!= pn "")
+                  (bump-anon! ps pn)
+                  (ir/set-value-name! pv pn))
+                (insert! (mut (.locals ps)) key pv)))
+            (let [b (bld/llvm-create-builder-in-ctx c)
+                  (mut cur-bb) (p/cast (ptr BasicBlock) 0)]
+              (while (and (= (.err ps) "") (not (eof? ps)))
+                (skip-ws! ps)
+                (when (consume-ch! ps #\}) (break))
+                ;; Check for basic block label: `name:`
+                (let [saved (.pos ps)
+                      (mut is-lbl) false
+                      (mut lbl-name) ""]
+                  (if (= (peek ps) #\")
+                      (let [qs (parse-quoted-string! ps)]
+                        (when (and (not (eof? ps)) (= (peek ps) #\:))
+                          (set! (.pos ps) (+ (.pos ps) 1))
+                          (set! is-lbl true) (set! lbl-name qs)))
+                      (let [w (parse-word! ps)]
+                        (when (and (> (len w) 0) (not (eof? ps)) (= (peek ps) #\:))
+                          (set! (.pos ps) (+ (.pos ps) 1))
+                          (set! is-lbl true) (set! lbl-name w))))
+                  (if is-lbl
+                      (let [bb (get-or-create-bb! ps fn-val lbl-name)]
+                        (bump-anon! ps lbl-name)
+                        (when (= (p/cast u64 (.parent bb)) 0)
+                          (ir/append-bb-to-fn! fn-val bb))
+                        (set! cur-bb bb)
+                        (bld/llvm-position-at-end b bb))
+                      (do (set! (.pos ps) saved)
+                          (when (= (p/cast u64 cur-bb) 0)
+                            (let [an (format a "{}" (.next-anon ps))]
+                              (set! (.next-anon ps) (+ (.next-anon ps) 1))
+                              (let [bb (get-or-create-bb! ps fn-val an)]
+                                (ir/append-bb-to-fn! fn-val bb)
+                                (set! cur-bb bb)
+                                (bld/llvm-position-at-end b bb))))
+                          (parse-instruction! ps b fn-val)))))
+              ;; Resolve deferred PHI incoming edges
+              (for [pp (.pending-phis ps)]
+                (let [vv (match (get (.locals ps) (.val-name pp))
+                           (Some [v] v)
+                           (None [] (ir/const-undef (.val-ty pp))))
+                      bb (get-or-create-bb! ps fn-val (.bb-name pp))
+                      (mut vs) (ArrayList::new [(ptr Value)] a)
+                      (mut bbs) (ArrayList::new [(ptr BasicBlock)] a)]
+                  (push! (mut vs) vv) (push! (mut bbs) bb)
+                  (core/llvm-add-incoming (.phi pp) (data (slice vs)) (data (slice bbs)) (: 1 u32))))
+              (bld/llvm-dispose-builder b))))))))
+
+(defn parse-global! [(ps (ptr Parser)) (gname String)] (-> void)
+  (let [a (.a ps)
+        link (parse-linkage! ps)
+        (mut is-const) false
+        (mut is-tls) false
+        (mut al) (: 0 u32)]
+    (while true
+      (let [saved (.pos ps) w (parse-word! ps)]
+        (cond (= w "global") (break)
+              (= w "constant") (do (set! is-const true) (break))
+              (= w "thread_local")
+                (do (set! is-tls true)
+                    (skip-ws! ps) (when (= (peek ps) #\() (skip-balanced! ps #\( #\))))
+              (or (= w "dso_local") (= w "dso_preemptable") (= w "unnamed_addr")
+                  (= w "local_unnamed_addr") (= w "hidden") (= w "protected")
+                  (= w "default") (= w "external") (= w "externally_initialized"))
+                (do)
+              (= w "addrspace") (skip-balanced! ps #\( #\))
+              :else (do (set! (.pos ps) saved) (break)))))
+    (let [ty (parse-type! ps)
+          g (match (get (.globals ps) gname)
+              (Some [ex]
+                (set! (.global-value-type (ir/ensure-ext! ex)) ty) ex)
+              (None []
+                (let [ng (core/llvm-add-global (.mod ps) ty (str/to-cstr a gname))]
+                  (insert! (mut (.globals ps)) gname ng) ng)))]
+      (core/llvm-set-linkage g link)
+      (when is-const (core/llvm-set-global-const g (: 1 i32)))
+      (when is-tls (core/llvm-set-thread-local g (: 1 i32)))
+      ;; Optional initializer (note: `@sym` is an initializer unless followed by `=`)
+      (skip-ws! ps)
+      (unless (or (eof? ps) (= (peek ps) #\,) (= (peek ps) #\;)
+                  (= (peek ps) #\%) (= (peek ps) #\!))
+        (let [saved (.pos ps)
+              next-global (if (= (peek ps) #\@)
+                              (do (parse-sigil-name! ps #\@)
+                                  (skip-ws! ps)
+                                  (let [is-eq (= (peek ps) #\=)]
+                                    (set! (.pos ps) saved)
+                                    is-eq))
+                              false)
+              w (peek-word ps)]
+          (unless (or next-global (= w "define") (= w "declare") (= w "target") (= w "source_filename") (= w "attributes"))
+            (let [init (parse-value! ps ty)]
+              (core/llvm-set-initializer g init)))))
+      (while (consume-ch! ps #\,)
+        (let [w (parse-word! ps)]
+          (cond (= w "align") (set! al (cast u32 (parse-u64-word (parse-word! ps))))
+                (= w "section") (parse-quoted-string! ps)
+                (= w "comdat") (when (= (peek ps) #\() (skip-balanced! ps #\( #\)))
+                :else (do (when (= (peek ps) #\!) (set! (.pos ps) (+ (.pos ps) 1)) (parse-word! ps))
+                          (when (= (peek ps) #\{) (skip-balanced! ps #\{ #\}))))))
+      (when (> al (: 0 u32)) (core/llvm-set-alignment g al)))))
+
+(defn parse-module-text! [(c (ptr Context)) (src String) (out-m (ptr (ptr Module))) (out-msg (ptr (ptr i8)))] (-> i32)
+  ;; Reject raw LLVM bitcode cleanly with a descriptive error
+  (if (and (>= (len src) 4)
+           (or (and (= (byte-at src 0) #\B) (= (byte-at src 1) #\C) (= (byte-at src 2) (: 0xC0 u8)) (= (byte-at src 3) (: 0xDE u8)))
+               (and (= (byte-at src 0) (: 0xDE u8)) (= (byte-at src 1) (: 0xC0 u8)) (= (byte-at src 2) (: 0x17 u8)) (= (byte-at src 3) (: 0x0B u8)))))
+      (do (when (!= (p/cast u64 out-msg) 0)
+            (p/store! out-msg (ir/alloc-cstr "LLVM binary bitcode parsing is not supported; pass textual LLVM IR (.ll)")))
+          (: 1 i32))
+      (let [(mut st) (make-parser c src)
+            ps (p/cast (ptr Parser) (mut st))]
+        (while (and (= (.err ps) "") (not (eof? ps)))
+          (skip-ws! ps)
+          (when (eof? ps) (break))
+          (let [b (peek ps)]
+            (cond
+              (= b #\%)
+                (let [name (parse-sigil-name! ps #\%)]
+                  (expect-ch! ps #\=)
+                  (consume-word! ps "type")
+                  (let [st-ty (match (get (.structs ps) name)
+                                (Some [v] v)
+                                (None [] (let [nt (ir/struct-create-named c name)]
+                                           (insert! (mut (.structs ps)) name nt) nt)))]
+                    (skip-ws! ps)
+                    (if (consume-word! ps "opaque")
+                        (do)
+                        (let [packed (consume-ch! ps #\<)]
+                          (expect-ch! ps #\{)
+                          (let [(mut fields) (ArrayList::new [(ptr Type)] (.a ps))]
+                            (unless (consume-ch! ps #\})
+                              (while true
+                                (push! (mut fields) (parse-type! ps))
+                                (unless (consume-ch! ps #\,) (break)))
+                              (expect-ch! ps #\}))
+                            (when packed (expect-ch! ps #\>))
+                            (ir/struct-set-body! st-ty (data (slice fields)) (cast u32 (len fields)) packed))))))
+              (= b #\@)
+                (let [gname (parse-sigil-name! ps #\@)]
+                  (expect-ch! ps #\=)
+                  (parse-global! ps gname))
+              (= b #\!)
+                (skip-line! ps)
+              :else
+                (let [w (parse-word! ps)]
+                  (cond
+                    (= w "source_filename")
+                      (do (expect-ch! ps #\=)
+                          (let [sf (parse-quoted-string! ps)]
+                            (core/llvm-set-source-file (.mod ps) (str/to-cstr (.a ps) sf) (cast usize (len sf)))))
+                    (= w "target")
+                      (let [what (parse-word! ps)]
+                        (expect-ch! ps #\=)
+                        (let [val (parse-quoted-string! ps)]
+                          (cond (= what "datalayout") (core/llvm-set-data-layout (.mod ps) (str/to-cstr (.a ps) val))
+                                (= what "triple") (core/llvm-set-target (.mod ps) (str/to-cstr (.a ps) val))
+                                :else (do))))
+                    (= w "define") (parse-function! ps true)
+                    (= w "declare") (parse-function! ps false)
+                    (= w "attributes") (skip-line! ps)
+                    (= w "module") (skip-line! ps)
+                    (= w "") (set! (.pos ps) (+ (.pos ps) 1))
+                    :else (skip-line! ps))))))
+        (if (!= (.err ps) "")
+            (do (when (!= (p/cast u64 out-msg) 0) (p/store! out-msg (ir/alloc-cstr (.err ps))))
+                (: 1 i32))
+            (do (when (!= (p/cast u64 out-m) 0) (p/store! out-m (.mod ps)))
+                (: 0 i32))))))

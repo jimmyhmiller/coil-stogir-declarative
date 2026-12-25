@@ -163,6 +163,14 @@ fn wrap(p: Node) {
   pass-arg(low, 0, start)
   pass-arg(low, 1, next)
   if after { replace-uses(back, again)  drop(back) }
+  var truncs: [Node] = []
+  for u in users(sum) { if not u.dead and u is TRUNC and u.bits == width { truncs.push(u) } }
+  for u in truncs {
+    let rep = if u.type == next.type then next else ir.bitcast!(mut graph, u.type, next)
+    grow-nodes()
+    replace-uses(u, rep)
+    if not u.dead { drop(u) }
+  }
   replace-uses(p, value)
   drop(p)
   wrapped = wrapped + 1
@@ -172,6 +180,176 @@ fn wrap-counters() {
   wrapped = 0
   if debugging or not cfg.on?(11) { return }
   for p in Node { if p is BLOCK-PARAM and not p.dead { wrap(p) } }
+}
+
+# In the light plan (-O1), a 32-bit loop counter arrives as a 64-bit block parameter
+# whose backedge widens a 32-bit result (SEXT/ZEXT) every round. Keep the parameter
+# itself in 32 bits when its entry value already fits in that signed/unsigned range.
+fn fits-word32?(x: Node, signed: Bool) -> Bool {
+  if signed {
+    if x is SEXT and x.in(0).bits <= 32 { return true }
+    if x is ZEXT and x.in(0).bits <= 31 { return true }
+    if x is CONST {
+      let v = int(x.payload)
+      return v >= -2147483648 and v <= 2147483647
+    }
+    return false
+  }
+  if x is ZEXT and x.in(0).bits <= 32 { return true }
+  x is CONST and x.payload <= word(4294967295)
+}
+
+fn narrow-counter-light(p: Node) {
+  if p.ways != 2 or not (p.in(0) is LOOP) or p.bits != 64 or p.float { return }
+  let back = p.arg(1)
+  if not (back is SEXT or back is ZEXT) { return }
+  let inner = back.in(0)
+  if inner.bits != 32 or inner.float or inner is TRUNC { return }
+  let signed = back is SEXT
+  let start = p.arg(0)
+  if not fits-word32?(start, signed) { return }
+  from(p)
+  let low = ir.block-param!(mut graph, inner.type, p.in(0))
+  let s0 = ir.trunc!(mut graph, inner.type, start)
+  let whole = if signed then ir.sext!(mut graph, p.type, low) else ir.zext!(mut graph, p.type, low)
+  from(none)
+  grow-nodes()
+  pass-arg(low, 0, s0)
+  pass-arg(low, 1, inner)
+  replace-uses(p, whole)
+  drop(p)
+  wrapped = wrapped + 1
+}
+
+fn narrow-light() {
+  wrapped = 0
+  if debugging or not cfg.on?(11) { return }
+  for p in Node {
+    if p is BLOCK-PARAM and not p.dead {
+      wrap(p)
+      if not p.dead { narrow-counter-light(p) }
+    }
+  }
+}
+
+fn unwrap-bc(x: Node) -> Node = if x is BITCAST then x.in(0) else x
+
+fn same-half?(x: Node, target: Node) -> Bool =
+  x == target or ((x is BITCAST or x is TRUNC) and x.bits == 32 and x.in(0) == target)
+
+# Walk back up a straight control chain (no joins) to a branch guard `TRUE`/`FALSE`.
+fn latch-guard(ctrl: Node) -> Node {
+  var c = ctrl
+  for _ in 0..16 {
+    if c == none { return none }
+    if (c is TRUE or c is FALSE) and c.in(0) is IF { return c }
+    if not cfg.chain?(c) { return none }
+    c = c.in(0)
+  }
+  none
+}
+
+# Whether `cond` (taken when `stays-true`) proves `next < limit` in 32-bit signed or unsigned arithmetic.
+fn proves-below?(cond: Node, stays-true: Bool, next: Node, signed: Bool) -> Bool {
+  if cond == none or cond.arity < 2 { return false }
+  if signed {
+    if stays-true and cond is LT and cond.in(0).bits == 32 and same-half?(cond.in(0), next) { return true }
+    if not stays-true and cond is LE and cond.in(1).bits == 32 and same-half?(cond.in(1), next) { return true }
+    return false
+  }
+  if stays-true and cond is ULT and cond.in(0).bits == 32 and same-half?(cond.in(0), next) { return true }
+  not stays-true and cond is ULE and cond.in(1).bits == 32 and same-half?(cond.in(1), next)
+}
+
+fn start-below-max?(start: Node, l: Node, signed: Bool) -> Bool {
+  if start is CONST {
+    if signed {
+      let s = int(start.payload << word(32)) >> 32
+      return s < 2147483647
+    }
+    return (start.payload & word(4294967295)) < word(4294967295)
+  }
+  let g = latch-guard(l.in(0))
+  g != none and proves-below?(g.in(0).in(1), g is TRUE, start, signed)
+}
+
+fn has-ext64?(x: Node, signed: Bool) -> Bool {
+  for u in users(x) {
+    if not u.dead {
+      if (if signed then u is SEXT else u is ZEXT) and u.bits == 64 { return true }
+      if (u is BITCAST or u is TRUNC) and u.bits == 32 {
+        for uu in users(u) {
+          if not uu.dead and (if signed then uu is SEXT else uu is ZEXT) and uu.bits == 64 { return true }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn replace-ext64(x: Node, signed: Bool, wide: Node) {
+  var list: [Node] = []
+  for u in users(x) {
+    if not u.dead {
+      if (if signed then u is SEXT else u is ZEXT) and u.bits == 64 { list.push(u) }
+      else if (u is BITCAST or u is TRUNC) and u.bits == 32 {
+        for uu in users(u) {
+          if not uu.dead and (if signed then uu is SEXT else uu is ZEXT) and uu.bits == 64 { list.push(uu) }
+        }
+      }
+    }
+  }
+  for u in list {
+    let rep = if u.type == wide.type then wide else ir.bitcast!(mut graph, u.type, wide)
+    grow-nodes()
+    replace-uses(u, rep)
+    if not u.dead { drop(u) }
+  }
+}
+
+# Widen a 32-bit +1 loop counter to 64 bits when the loop latch proves it cannot wrap
+# 32 bits and the loop widens it (SEXT/ZEXT to 64) each round (e.g. array indexing).
+fn widen-counter-light(p: Node) {
+  if p.ways != 2 or not (p.in(0) is LOOP) or p.bits != 32 or p.float { return }
+  let l = p.in(0)
+  if l.arity != 2 { return }
+  let next = p.arg(1)
+  if not (next is ADD) or next.bits != 32 or not same-half?(next.in(0), p) or
+     not (next.in(1) is CONST) or next.in(1).payload != word(1) { return }
+  let want-s = has-ext64?(p, true) or has-ext64?(next, true)
+  let want-u = has-ext64?(p, false) or has-ext64?(next, false)
+  if not want-s and not want-u { return }
+  let g = latch-guard(l.in(1))
+  if g == none { return }
+  let cond = g.in(0).in(1)
+  let stays-true = g is TRUE
+  let use-signed = want-s and start-below-max?(p.arg(0), l, true) and proves-below?(cond, stays-true, next, true)
+  let use-unsigned = not use-signed and want-u and start-below-max?(p.arg(0), l, false) and proves-below?(cond, stays-true, next, false)
+  if not use-signed and not use-unsigned { return }
+  let wty = id(if use-signed then int(ir.T-I64) else int(ir.T-U64))
+  from(p)
+  let wide = ir.block-param!(mut graph, wty, l)
+  let w0 = if use-signed then ir.sext!(mut graph, wty, p.arg(0)) else ir.zext!(mut graph, wty, p.arg(0))
+  let w1 = ir.add!(mut graph, wty, wide, ir.make-const!(mut graph, wty, word(1)))
+  let plow = ir.trunc!(mut graph, p.type, wide)
+  let nlow = ir.trunc!(mut graph, next.type, w1)
+  from(none)
+  grow-nodes()
+  pass-arg(wide, 0, w0)
+  pass-arg(wide, 1, w1)
+  replace-ext64(p, use-signed, wide)
+  replace-ext64(next, use-signed, w1)
+  replace-uses(next, nlow)
+  replace-uses(p, plow)
+  if not next.dead { drop(next) }
+  if not p.dead { drop(p) }
+  wrapped = wrapped + 1
+}
+
+fn widen-light() {
+  wrapped = 0
+  if debugging or not cfg.on?(11) { return }
+  for p in Node { if p is BLOCK-PARAM and not p.dead { widen-counter-light(p) } }
 }
 
 fn halve(n: Node, told: Bool) {
