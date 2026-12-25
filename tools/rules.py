@@ -8,6 +8,7 @@
     tools/rules.py hidden FILE…                     rules nothing gets to, for one before them takes all they are for
     tools/rules.py shared [FILE…]                   what the machines' files say that is true of any machine
     tools/rules.py loose [FILE.rewrite…]            conditions without which a rule is as right as with them
+    tools/rules.py derived [FILE.rewrite…]          rules without which the others come to the same
 
 A rule is one at the margin of a file: a list (`rule [Op in …]`) is one, as it is written once.
 """
@@ -924,6 +925,20 @@ ONLY = """(module native-backend.rt.without)
 """
 
 
+def watched_copy(name: str, without: str) -> Path:
+    """This project once more, where what WITHOUT says decides which rules are in force."""
+    home = HOME / name
+    shutil.rmtree(home, ignore_errors=True)
+    shutil.copytree(ROOT, home, ignore=shutil.ignore_patterns("out", ".git", ".worktrees", "build"))
+    text = home / "lang/text.coil"
+    was = text.read_text()
+    if was.count("(const WATCHED false)") != 1:
+        sys.exit("rules: lang/text.coil has no WATCHED to turn on")
+    text.write_text(was.replace("(const WATCHED false)", "(const WATCHED true)"))
+    (home / "rt/without.coil").write_text(without)
+    return home
+
+
 def loose_check(names: list[str]) -> str:
     """A program that checks each rule of the files `names` alone, as if there were no other: a rule is named by its line."""
     imports = "\n".join(f'(import "native-backend.backend.{n}.rewrite" :as {n})' for n in names)
@@ -960,15 +975,7 @@ def loose_check(names: list[str]) -> str:
 def loose(paths: list[Path], jobs: int) -> None:
     """Conditions a rule is as right without: each rule once more for each, without it, and checked alone."""
     paths = paths or sorted((ROOT / "backend").glob("*.rewrite"))
-    home = HOME / "loose"
-    shutil.rmtree(home, ignore_errors=True)
-    shutil.copytree(ROOT, home, ignore=shutil.ignore_patterns("out", ".git", ".worktrees", "build"))
-    text = home / "lang/text.coil"
-    was = text.read_text()
-    if was.count("(const WATCHED false)") != 1:
-        sys.exit("rules: lang/text.coil has no WATCHED to turn on")
-    text.write_text(was.replace("(const WATCHED false)", "(const WATCHED true)"))
-    (home / "rt/without.coil").write_text(ONLY)
+    home = watched_copy("loose", ONLY)
     asked: dict[tuple[str, int], tuple[Rule, str]] = {}
     kept = 0
     for path in paths:
@@ -1034,9 +1041,134 @@ def loose(paths: list[Path], jobs: int) -> None:
         print(f"  not told: {asked[k][0]}: {asked[k][1]}: {wrong[k][:100]}")
 
 
+# ---- rules that follow from the others
+
+ALL_BUT = ONLY.replace("The one rule that is in force.", "The one rule that is not in force.").replace("(= key (get only))", "(!= key (get only))")
+
+
+def derived_check(paths: list[Path]) -> str:
+    """A program that makes examples of each rule, and simplifies them all the way with it and without."""
+    names = [p.stem for p in paths]
+    imports = "\n".join(f'(import "native-backend.backend.{n}.rewrite" :as {n})' for n in names)
+    solve = {p.stem: "(facts/solve (mut cx))" if re.search(r"^facts ", p.read_text(), re.M) else "" for p in paths}
+    each = "\n".join(f"""  (when (= file "{n}")
+    (when (= which 0) (println "{{}}" {n}/RULES))
+    (when (> which 0)
+      (let [i which line (line-of ({n}/rule-name i)) rule (+ {key(Path(n + ".rewrite"), 0)} line)
+            (mut seen) 0 (mut same) 0]
+        (for [seed (range 1 40000)]
+          (when (< seen 60)
+            (set without/only 0)
+            (let [(mut rnd) ({n}/first-roll (primitive/imul (cast u64 seed) (: 0x9E3779B97F4A7C15 u64)))
+                  trial ({n}/trial! (mut cx) (mut rnd) i)]
+              (unless (.buildable trial) (set! seen 1000))
+              (when (and (!= (.root trial) 0) (= (line-of ({n}/rule-name (.fired trial))) line))
+                (let [with (let [end (rooted! (mut cx) (.root trial))] {solve[n]} ({n}/run (mut cx)) (written! (mut cx) end))]
+                  (set without/only rule)
+                  (let [(mut again) ({n}/first-roll (primitive/imul (cast u64 seed) (: 0x9E3779B97F4A7C15 u64)))
+                        _ ({n}/trial! (mut cx) (mut again) i)   ; (the same graph: the root is where it was)
+                        less (let [end (rooted! (mut cx) (.root trial))] {solve[n]} ({n}/run (mut cx)) (written! (mut cx) end))]
+                    (set! seen (+ seen 1))
+                    (when (= less with) (set! same (+ same 1)))
+                    (when (and shown (!= less with) (= seen (+ same 1))) (eprintln "{n} {{}}\n  with    {{}}\n  without {{}}" ({n}/rule-name i) with less))))))))
+        (println "{n} {{}} {{}} {{}} {{}}" line ({n}/rule-name i) same (if (= seen 1000) 0 seen)))))""" for n in names)
+    return f"""(module tests.derived)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.rt.without" :as without)
+(import "native-backend.target" :as target)
+(import "native-backend.backend.nodes.ir" :as ir)
+(import "native-backend.backend.optimizer.unit" :as st)
+(import "native-backend.backend.facts.flow" :as facts)
+(target/machine-import "native-backend.targets.{{}}.{{}}.lower" :as opt)
+{imports}
+(defn number [(argv (ptr (ptr i8))) (i i64)] (-> i64)
+  (match (parse-int (str/from-cstr (primitive/load (primitive/index argv i)))) (Some [v] v) (None [] (panic "usage: check FILE RULE [shown]"))))
+(defn line-of [(name String)] (-> i64)
+  (match (parse-int (sub name 1 5)) (Some [v] v) (None [] (panic "no line in {{}}" name))))
+;;; ROOT is what the function returns.
+(defn rooted! [(cx (mut (st/State opt/Here))) (root i32)] (-> i32)
+  (let [start (ir/start! (mut (.g cx))) end (ir/return! (mut (.g cx)) start 1)]
+    (graph/set-input! (mut (.g cx)) end 1 root)
+    (st/begin! (mut cx))
+    ; (Another graph than the last, all of which is still to be looked at.)
+    (set! (.rested cx) 0)
+    end))
+;;; What value N is, written out: its operation, type and number, and its inputs.
+(defn write! [(cx (mut (st/State opt/Here))) (n i32) (o (mut str/StringBuilder))] (-> void)
+  (let [g (.g cx)]
+    (str/format! (mut o) "{{}}:{{}}:{{}}" (graph/op g n) (graph/ty g n) (graph/payload g n))
+    (when (> (graph/arity g n) 0)
+      (push-str! (mut o) "(")
+      (for [k (range 0 (graph/arity g n))]
+        (when (> k 0) (push-str! (mut o) " "))
+        (write! (mut cx) (graph/input g n k) (mut o)))
+      (push-str! (mut o) ")"))))
+(defn written! [(cx (mut (st/State opt/Here))) (end i32)] (-> String)
+  (let [(mut o) (str/StringBuilder::new (malloc-allocator))]
+    (write! (mut cx) (graph/input (.g cx) end 1) (mut o))
+    (finish! (mut o))))
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [file (str/from-cstr (primitive/load (primitive/index argv 1))) which (number argv 2) shown (> argc 3)
+        (mut cx) (st/create (opt/Here) (graph/create (malloc-allocator)) (malloc-allocator))]
+{each}
+  0))
+"""
+
+
+def derived(paths: list[Path], jobs: int) -> None:
+    """Rules without which the rules of the same file come to the same expression, on every example of them. (An
+    example has few values around it: what a rule is for may be what other rules see before they are done.)"""
+    paths = paths or sorted((ROOT / "backend").glob("*.rewrite"))
+    home = watched_copy("derived", ALL_BUT)
+    for path in paths:
+        lines = path.read_text().split("\n")
+        for r in read(path):
+            if r.kind == "rule":
+                lines[r.line - 1] = re.sub(r"^rule\s*[\w-]*", f"rule L{r.line:04}", lines[r.line - 1])
+        (home / "backend" / path.name).write_text("\n".join(lines))
+    (home / "tests/derived.coil").write_text(derived_check(paths))
+    ran = subprocess.run(["coil", "build", "derived.coil", "--release", "-o", str(home / "check")], cwd=home / "tests",
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if ran.returncode:
+        sys.exit("rules: the check was not built:\n" + ran.stdout[-3000:])
+    def one(which: tuple[str, int]) -> tuple[str, str | None]:
+        try:
+            ran = subprocess.run([home / "check", which[0], str(which[1])], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return "", f"{which[0]} rule {which[1]}: takes too long without it"
+        if ran.returncode and "rewriting does not end" not in ran.stderr + ran.stdout:
+            sys.exit("rules: the check stopped:\n" + (ran.stdout + ran.stderr)[-2000:])
+        return ran.stdout if ran.returncode == 0 else "", None if ran.returncode == 0 else f"{which[0]} rule {which[1]}"
+    count = {p.stem: int(subprocess.run([home / "check", p.stem, "0"], capture_output=True, text=True, check=True).stdout) for p in paths}
+    with ThreadPoolExecutor(jobs) as pool:
+        done = list(pool.map(one, [(n, i) for n in count for i in range(1, count[n] + 1)]))
+    cases = defaultdict(list)
+    for line in "\n".join(said for said, _ in done).split("\n"):
+        if line:
+            name, at, case, *counts = line.split()
+            cases[name, int(at)].append((case, *map(int, counts)))
+    of = {(p.stem, r.line): r for p in paths for r in read(p) if r.kind == "rule"}
+    never = sorted(k for k, c in cases.items() if not any(seen for _, _, seen in c))
+    whole = sorted(k for k, c in cases.items() if k not in never and all(same == seen for _, same, seen in c))
+    print(f"{len(cases)} rules; without {len(whole)} of them every example comes to the same; {len(never)} never applied")
+    for k in whole:
+        print(f"  {of[k]}: {sum(c[2] for c in cases[k])} examples: {of[k].text[:200]}")
+    some = [(k, c) for k, all_of in sorted(cases.items()) if k not in whole for c in all_of if len(all_of) > 1 and c[2] and c[1] == c[2]]
+    print(f"{len(some)} cases of a list likewise")
+    for k, c in some:
+        print(f"  {of[k]}: {of[k].words[1]}{c[0][5:]}: {c[2]} examples")
+    endless = [e for _, e in done if e]
+    print(f"{len(endless)} without which the others go on for ever: {', '.join(endless)}")
+    if never:
+        print("never applied: " + ", ".join(str(of[k]) for k in never))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["build", "needed", "missing", "twice", "hidden", "shared", "loose"])
+    parser.add_argument("what", choices=["build", "needed", "missing", "twice", "hidden", "shared", "loose", "derived"])
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--client", type=Path, help="stogir-c's sources")
     parser.add_argument("--catalogue", type=Path, help="where the programs are", default=ROOT / "out")
@@ -1062,6 +1194,8 @@ def main() -> int:
         shared([f.resolve() for f in a.files], a.show)
     elif a.what == "loose":
         loose([f.resolve() for f in a.files], a.jobs)
+    elif a.what == "derived":
+        derived([f.resolve() for f in a.files], a.jobs)
     elif a.what == "missing":
         if not a.cc:
             parser.error("missing needs --cc")
