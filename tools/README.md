@@ -25,7 +25,12 @@ after `python3 scripts/dev.py build candidate` (they use
   read `.select` files.) `twice` finds rules that are another over again, and
   those that could be one with a list; `hidden` the rules nothing gets to, for
   one before them takes all they are for; `build` and `needed` what is made
-  without each rule; `missing` where clang needs less.
+  without each rule; `missing` where clang needs less. `loose` leaves
+  each condition of the shared rules out in turn and says which rules are still
+  right without it, and `derived` each rule, and says which the others come to
+  the same without (both under two minutes). Neither is proof: how numbers have
+  to do with one another, and values less than zero, their random examples hardly
+  show. Compile programs both ways before taking anything out.
 - `disasm.py [a64|x64]` — disassemble the `code:` line a fuzzer seed prints.
 - The sweep against LLVM over the corpus, demos, stdlib suites and examples is
   `scripts/tests/stogir-x86-sweep.py`.

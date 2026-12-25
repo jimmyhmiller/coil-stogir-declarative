@@ -1120,7 +1120,8 @@ def derived_check(paths: list[Path]) -> str:
 
 def derived(paths: list[Path], jobs: int) -> None:
     """Rules without which the rules of the same file come to the same expression, on every example of them. (An
-    example has few values around it: what a rule is for may be what other rules see before they are done.)"""
+    example has few values around it: what a rule is for may be what other rules see before they are done. And what is known of a value
+    is only ever that it is small, not that it is a small number less than zero: compile programs without the rule too.)"""
     paths = paths or sorted((ROOT / "backend").glob("*.rewrite"))
     home = watched_copy("derived", ALL_BUT)
     for path in paths:
