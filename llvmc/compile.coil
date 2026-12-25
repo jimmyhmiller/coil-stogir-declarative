@@ -1,0 +1,506 @@
+;;; AOT compilation (TargetMachine -> native object via Stogir) and in-process
+;;; native JIT execution (ExecutionEngine / MCJIT / ORC LLJIT via rt/jit.coil).
+(module native-backend.llvmc.compile)
+(import "coil.alloc" :as alloc :use [Allocator box! malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.os" :as os)
+(import "coil.primitive" :as p)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.string" :as str :use [format])
+(import "native.asm" :as asm)
+(import "native.buf" :as buf)
+(import "native.cir" :as cir)
+(import "native-backend.cir" :as native)
+(import "native-backend.module" :as mod)
+(import "native-backend.native-object" :as natobj)
+(import "native-backend.output" :as output)
+(import "native-backend.output-target" :as otarget)
+(import "native-backend.rt.image" :as image)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.rt.scratch" :as scratch)
+(import "native-backend.target" :as target)
+(target/machine-import "native-backend.{}.target" :as isa)
+(import "native-backend.llvmc.enums" :as e)
+(import "native-backend.llvmc.ir" :as ir :use [MemoryBuffer Module TargetData Type Value])
+(import "native-backend.llvmc.datalayout" :as dl)
+(import "native-backend.llvmc.lower" :as lower)
+(import "native-backend.llvmc.print" :as irprint)
+
+(extern native-backend.llvmc.compile.c-dlsym :as "dlsym" :cc (cc/NativeCc::C) [(ptr u8) (ptr i8)] (-> (ptr u8)))
+(extern native-backend.llvmc.compile.c-dlopen :as "dlopen" :cc (cc/NativeCc::C) [(ptr i8) i32] (-> (ptr u8)))
+
+(defn rtld-default [] (-> (ptr u8))
+  ;; macOS RTLD_DEFAULT = (void*)-2; Linux RTLD_DEFAULT = (void*)0
+  (os/os-pick (p/cast (ptr u8) 0) (p/cast (ptr u8) (: 18446744073709551614 u64)) (p/cast (ptr u8) 0)))
+
+(defn lookup-process-symbol [(name String)] (-> u64)
+  (block :done
+    (let [clean (if (and (> (len name) 0) (= (byte-at name 0) (: 1 u8))) (sub name 1 (len name)) name)
+          c1 (ir/alloc-cstr clean)
+          p1 (native-backend.llvmc.compile.c-dlsym (rtld-default) c1)]
+      (ir/free-cstr c1)
+      (when (!= (p/cast u64 p1) 0) (return-from :done (p/cast u64 p1)))
+      ;; On macOS, callers may pass mangled names with a leading '_'
+      (when (and (> (len clean) 1) (= (byte-at clean 0) #\_))
+        (let [c2 (ir/alloc-cstr (sub clean 1 (len clean)))
+              p2 (native-backend.llvmc.compile.c-dlsym (rtld-default) c2)]
+          (ir/free-cstr c2)
+          (when (!= (p/cast u64 p2) 0) (return-from :done (p/cast u64 p2)))))
+      (: 0 u64))))
+
+(defn load-library-permanent [(filename (ptr i8))] (-> bool)
+  (if (= (p/cast u64 filename) 0) true
+      (!= (p/cast u64 (native-backend.llvmc.compile.c-dlopen filename (: 1 i32))) 0)))
+
+;;; ---- Target & TargetMachine ----
+
+(defstruct TargetInfo
+  [(name String)
+   (name-c (ptr i8))
+   (desc String)
+   (desc-c (ptr i8))
+   (has-jit bool)
+   (next (ptr TargetInfo))])
+
+(defstruct TargetMachineOptions
+  [(cpu String)
+   (features String)
+   (abi String)
+   (opt-level i32)
+   (reloc-mode i32)
+   (code-model i32)])
+
+(defstruct TargetMachine
+  [(target (ptr TargetInfo))
+   (triple String)
+   (cpu String)
+   (features String)
+   (opt-level i32)
+   (reloc-mode i32)
+   (code-model i32)
+   (td (ptr TargetData))
+   (verbose-asm bool)])
+
+(defn init-targets! [] (-> (ptr TargetInfo))
+  (let [slot (p/alloc-static (ptr TargetInfo)) fast (p/load slot)]
+    (if (!= (p/cast u64 fast) 0) fast
+        (do (ir/global-lock!)
+            (let [cur (p/load slot)]
+              (if (!= (p/cast u64 cur) 0)
+                  (do (ir/global-unlock!) cur)
+                  (let [a (malloc-allocator)
+                        t-a64 (box! a TargetInfo (zeroed TargetInfo))
+                        t-x64 (box! a TargetInfo (zeroed TargetInfo))
+                        t-rv64 (box! a TargetInfo (zeroed TargetInfo))
+                        t-wasm32 (box! a TargetInfo (zeroed TargetInfo))
+                        t-wasm64 (box! a TargetInfo (zeroed TargetInfo))]
+                    (set! (.name t-a64) "aarch64") (set! (.name-c t-a64) (ir/alloc-cstr "aarch64"))
+                    (set! (.desc t-a64) "AArch64 (little endian)") (set! (.desc-c t-a64) (ir/alloc-cstr "AArch64 (little endian)"))
+                    (set! (.has-jit t-a64) true) (set! (.next t-a64) t-x64)
+                    (set! (.name t-x64) "x86-64") (set! (.name-c t-x64) (ir/alloc-cstr "x86-64"))
+                    (set! (.desc t-x64) "64-bit X86: EM64T and AMD64") (set! (.desc-c t-x64) (ir/alloc-cstr "64-bit X86: EM64T and AMD64"))
+                    (set! (.has-jit t-x64) true) (set! (.next t-x64) t-rv64)
+                    (set! (.name t-rv64) "riscv64") (set! (.name-c t-rv64) (ir/alloc-cstr "riscv64"))
+                    (set! (.desc t-rv64) "64-bit RISC-V") (set! (.desc-c t-rv64) (ir/alloc-cstr "64-bit RISC-V"))
+                    (set! (.has-jit t-rv64) false) (set! (.next t-rv64) t-wasm32)
+                    (set! (.name t-wasm32) "wasm32") (set! (.name-c t-wasm32) (ir/alloc-cstr "wasm32"))
+                    (set! (.desc t-wasm32) "WebAssembly 32-bit") (set! (.desc-c t-wasm32) (ir/alloc-cstr "WebAssembly 32-bit"))
+                    (set! (.has-jit t-wasm32) false) (set! (.next t-wasm32) t-wasm64)
+                    (set! (.name t-wasm64) "wasm64") (set! (.name-c t-wasm64) (ir/alloc-cstr "wasm64"))
+                    (set! (.desc t-wasm64) "WebAssembly 64-bit") (set! (.desc-c t-wasm64) (ir/alloc-cstr "WebAssembly 64-bit"))
+                    (set! (.has-jit t-wasm64) false) (set! (.next t-wasm64) (p/cast (ptr TargetInfo) 0))
+                    (p/store! slot t-a64)
+                    (ir/global-unlock!)
+                    t-a64)))))))
+
+(defn lookup-target-by-name [(name String)] (-> (ptr TargetInfo))
+  (block :done
+    (let [(mut t) (init-targets!)]
+      (while (!= (p/cast u64 t) 0)
+        (when (or (= (.name t) name)
+                  (and (= (.name t) "aarch64") (= name "arm64"))
+                  (and (= (.name t) "x86-64") (or (= name "x86_64") (= name "amd64") (= name "x86"))))
+          (return-from :done t))
+        (set! t (.next t))))
+    (p/cast (ptr TargetInfo) 0)))
+
+(defn lookup-target-by-triple [(triple String)] (-> (ptr TargetInfo))
+  (let [arch (otarget/arch-of (if (= triple "") (ir/host-triple) triple))]
+    (let [found (lookup-target-by-name arch)]
+      (if (!= (p/cast u64 found) 0) found (init-targets!)))))
+
+(defn normalize-triple [(triple String)] (-> String)
+  (let [s (if (= triple "") (ir/host-triple) triple)]
+    (cond (or (= s "arm64-apple-darwin") (starts-with? s "arm64-apple-darwin"))
+            "arm64-apple-macosx14.0.0"
+          (or (= s "aarch64-apple-darwin") (starts-with? s "aarch64-apple-darwin"))
+            "arm64-apple-macosx14.0.0"
+          (= s "aarch64-apple-macos") "arm64-apple-macosx14.0.0"
+          :else s)))
+
+(defn make-output-options [(tm (ptr TargetMachine)) (m (ptr Module))] (-> otarget/Options)
+  (let [raw-triple (cond (and (!= (p/cast u64 tm) 0) (!= (.triple tm) "")) (.triple tm)
+                         (!= (.triple m) "") (.triple m)
+                         :else (ir/host-triple))
+        triple (normalize-triple raw-triple)
+        (mut opts) (otarget/options triple)
+        tm-opt (if (!= (p/cast u64 tm) 0) (.opt-level tm) 0)
+        mod-opt (.opt-level m)
+        eff-opt (if (> mod-opt tm-opt) mod-opt tm-opt)]
+    (set! (.level opts) (cast i64 (cond (<= eff-opt 0) 0 (= eff-opt 1) 1 :else 2)))
+    (set! (.size opts) (cast i64 (.opt-size m)))
+    (when (!= (p/cast u64 tm) 0)
+      (when (!= (otarget/backend-for opts) "native")
+        (when (!= (.cpu tm) "") (set! (.cpu opts) (.cpu tm)))
+        (when (!= (.features tm) "") (set! (.features opts) (.features tm)))
+        (cond (= (.reloc-mode tm) e/RELOC-PIC) (set! (.relocation opts) "pic")
+              (= (.reloc-mode tm) e/RELOC-STATIC) (set! (.relocation opts) "static")
+              :else (set! (.relocation opts) "default"))))
+    opts))
+
+(defn free-stogir-funcs! [(sm (ptr mod/Module))] (-> void)
+  (for [s (.symbols sm)]
+    (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)) (!= (p/cast u64 (.body s)) 0))
+      (cir/func-free! (.body s)))))
+
+(defn emit-object-bytes [(tm (ptr TargetMachine)) (m (ptr Module))] (-> (Result (ArrayList u8) String))
+  (block :done
+    (let [arena (scratch/open) a (scratch/allocator arena) opts (make-output-options tm m)]
+      (defer (scratch/close! arena))
+      (match (output/resolve a opts)
+        (Err [reason] (return-from :done (Err (String::copy (malloc-allocator) (cast (slice u8) reason)))))
+        (Ok [resolved]
+          (match (lower/lower-module a m resolved)
+            (Err [reason] (return-from :done (Err (String::copy (malloc-allocator) (cast (slice u8) reason)))))
+            (Ok [sm]
+              (defer (free-stogir-funcs! sm))
+              (match (if (and (= (.backend resolved) "native") (= (.level opts) 0))
+                         (natobj/write sm)
+                         (output/compile sm))
+                (Err [reason] (return-from :done (Err (String::copy (malloc-allocator) (cast (slice u8) reason)))))
+                (Ok [bytes]
+                  (let [(mut out) (ArrayList::new [u8] (malloc-allocator))]
+                    (extend! (mut out) (data bytes) (len bytes))
+                    (return-from :done (Ok out))))))))))))
+
+(defn emit-to-memory-buffer [(tm (ptr TargetMachine)) (m (ptr Module)) (file-type i32)] (-> (Result (ptr MemoryBuffer) String))
+  (block :done
+    (if (= file-type e/FT-ASSEMBLY)
+        ;; Assembly output: emit LLVM IR text if assembly was explicitly asked
+        (let [txt (irprint/print-module (malloc-allocator) m)
+              n (len txt)
+              buf (ir/alloc-cstr txt)
+              mb (box! (malloc-allocator) MemoryBuffer (zeroed MemoryBuffer))]
+          (set! (.data mb) (p/cast (ptr u8) buf))
+          (set! (.size mb) n)
+          (set! (.owns-data mb) true)
+          (return-from :done (Ok mb)))
+        (match (emit-object-bytes tm m)
+          (Err [reason] (return-from :done (Err reason)))
+          (Ok [bytes]
+            (let [n (len bytes)
+                  raw (ir/raw-malloc (cast usize (+ n 1)))
+                  mb (box! (malloc-allocator) MemoryBuffer (zeroed MemoryBuffer))]
+              (for [i (range 0 n)] (p/store! (p/index raw i) (get bytes i)))
+              (p/store! (p/index raw n) (: 0 u8))
+              (let [(mut b) bytes] (free! (mut b)))
+              (set! (.data mb) raw)
+              (set! (.size mb) n)
+              (set! (.owns-data mb) true)
+              (return-from :done (Ok mb))))))))
+
+(defn emit-to-file [(tm (ptr TargetMachine)) (m (ptr Module)) (filename String) (file-type i32)] (-> String)
+  (if (= file-type e/FT-ASSEMBLY)
+      (match (emit-to-memory-buffer tm m file-type)
+        (Err [reason] reason)
+        (Ok [mb]
+          (let [res (fs/write-file-bytes (malloc-allocator) filename (slice::new (.data mb) (.size mb)))]
+            (when (.owns-data mb) (ir/free-cstr (p/cast (ptr i8) (.data mb))))
+            (alloc/destroy [MemoryBuffer] (malloc-allocator) mb)
+            (match res (Ok [_] "") (Err [_] "failed to write output file")))))
+      (let [arena (scratch/open) a (scratch/allocator arena) opts (make-output-options tm m)]
+        (defer (scratch/close! arena))
+        (match (output/resolve a opts)
+          (Err [reason] (String::copy (malloc-allocator) (cast (slice u8) reason)))
+          (Ok [resolved]
+            (match (lower/lower-module a m resolved)
+              (Err [reason] (String::copy (malloc-allocator) (cast (slice u8) reason)))
+              (Ok [sm]
+                (defer (free-stogir-funcs! sm))
+                (match (if (and (= (.backend resolved) "native") (= (.level opts) 0))
+                           (natobj/write sm)
+                           (output/compile sm))
+                  (Err [reason] (String::copy (malloc-allocator) (cast (slice u8) reason)))
+                  (Ok [bytes]
+                    (match (fs/write-file-bytes a filename bytes)
+                      (Ok [_] "")
+                      (Err [_] "failed to write output file")))))))))))
+
+;;; ---- Native In-Process JIT Engine (MCJIT + ORC LLJIT) ----
+
+(defstruct GenericValue
+  [(kind i32)         ; 0=int, 1=ptr, 2=f32, 3=f64
+   (bitwidth u32)
+   (int-val u64)
+   (ptr-val (ptr u8))
+   (fp-val f64)])
+
+(defstruct LoadedUnit
+  [(loaded jit/Loaded)
+   (mod (ptr Module))])
+
+(defstruct ExecutionEngine
+  [(opt-level i32)
+   (td (ptr TargetData))
+   (tm (ptr TargetMachine))
+   (modules (ArrayList (ptr Module)))
+   (compiled (HashMap u64 bool))
+   (units (ArrayList LoadedUnit))
+   (symbols (HashMap String u64))
+   (global-map (HashMap u64 u64))   ; LLVMValueRef -> host address
+   (last-error String)])
+
+(defn create-execution-engine [(m (ptr Module)) (opt-level i32)] (-> (ptr ExecutionEngine))
+  (let [a (malloc-allocator) ee (box! a ExecutionEngine (zeroed ExecutionEngine))
+        triple (ir/host-triple)
+        tinfo (lookup-target-by-triple triple)
+        tm (box! a TargetMachine (zeroed TargetMachine))]
+    (set! (.target tm) tinfo)
+    (set! (.triple tm) (String::copy a (cast (slice u8) triple)))
+    (set! (.opt-level tm) opt-level)
+    (set! (.td tm) (dl/default-target-data))
+    (set! (.opt-level ee) opt-level)
+    (set! (.td ee) (.td tm))
+    (set! (.tm ee) tm)
+    (set! (.modules ee) (ArrayList::new [(ptr Module)] a))
+    (set! (.compiled ee) (HashMap::new [u64 bool] a))
+    (set! (.units ee) (ArrayList::new [LoadedUnit] a))
+    (set! (.symbols ee) (HashMap::new [String u64] a))
+    (set! (.global-map ee) (HashMap::new [u64 u64] a))
+    (when (!= (p/cast u64 m) 0) (push! (mut (.modules ee)) m))
+    ee))
+
+(defn ee-resolve-sym [(ee (ptr ExecutionEngine)) (name String)] (-> u64)
+  (block :done
+    (match (get (.symbols ee) name)
+      (Some [addr] (when (!= addr (: 0 u64)) (return-from :done addr)))
+      (None [] (do)))
+    (let [proc-addr (lookup-process-symbol name)]
+      (when (!= proc-addr (: 0 u64)) (return-from :done proc-addr)))
+    (: 0 u64)))
+
+(defstruct DataFixup [(offset i64) (addend i64)])
+
+;;; Compile and load a single LLVM Module into the ExecutionEngine's executable memory.
+(defn ee-compile-module! [(ee (ptr ExecutionEngine)) (m (ptr Module))] (-> String)
+  (block :done
+    (match (get (.compiled ee) (p/cast u64 m))
+      (Some [_] (return-from :done ""))
+      (None [] (do)))
+    ;; Apply any explicit LLVMAddGlobalMapping entries by name first
+    (let [(mut g) (.first-global m)]
+      (while (!= (p/cast u64 g) 0)
+        (match (get (.global-map ee) (p/cast u64 g))
+          (Some [addr] (insert! (mut (.symbols ee)) (String::copy (malloc-allocator) (cast (slice u8) (.name g))) addr))
+          (None [] (do)))
+        (set! g (.next g))))
+    (let [(mut fn-v) (.first-func m)]
+      (while (!= (p/cast u64 fn-v) 0)
+        (match (get (.global-map ee) (p/cast u64 fn-v))
+          (Some [addr] (insert! (mut (.symbols ee)) (String::copy (malloc-allocator) (cast (slice u8) (.name fn-v))) addr))
+          (None [] (do)))
+        (set! fn-v (.next fn-v))))
+    (let [arena (scratch/open) a (scratch/allocator arena)
+          heap (malloc-allocator)
+          triple (normalize-triple (ir/host-triple))
+          (mut opts) (otarget/options triple)]
+      (defer (scratch/close! arena))
+      (set! (.level opts) (cast i64 (cond (<= (.opt-level ee) 0) 0 (= (.opt-level ee) 1) 1 :else 2)))
+      (set! (.backend opts) "native")
+      (match (output/resolve a opts)
+        (Err [reason] (return-from :done (String::copy heap (cast (slice u8) reason))))
+        (Ok [resolved]
+          (match (lower/lower-module a m resolved)
+            (Err [reason] (return-from :done (String::copy heap (cast (slice u8) reason))))
+            (Ok [sm]
+              (let [arch (.arch resolved)
+                    (mut assembly) (asm/Asm::new)
+                    ta (cast (ptr asm/Asm) (mut assembly))
+                    (mut im) (image/create heap)
+                    (mut bases) (ArrayList::new [i64] a)
+                    (mut mapping) (ArrayList::new [i64] a)
+                    (mut outside) (ArrayList::new [u64] a)
+                    (mut fixups) (ArrayList::new [DataFixup] a)]
+                (defer (asm/asm-free! ta))
+                (natobj/assemble! sm ta arch)
+                ;; Pack code and ALL data sections (including SEC-CONST and SEC-DATA-CONST) into im
+                (for [k (range 0 asm/SEC-COUNT)]
+                  (let [sec (asm/sect-at ta k) b (.data sec) align (<< 1 (.align sec))]
+                    (if (= k asm/SEC-TEXT)
+                        (do (push! (mut bases) 0)
+                            (set! (.code-align im) align)
+                            (extend! (mut (.code im)) (.data b) (.len b)))
+                        (do (when (and (> (.len b) 0) (> align (.data-align im))) (set! (.data-align im) align))
+                            (while (!= (& (len (.data im)) (- align 1)) 0) (push! (mut (.data im)) (: 0 u8)))
+                            (push! (mut bases) (len (.data im)))
+                            (extend! (mut (.data im)) (.data b) (.len b))))))
+                ;; Build symbol table
+                (for [k (range 0 (.nsyms ta))]
+                  (let [entry (asm/sym-at ta (cast u32 k)) sect (.sect entry)
+                        from-input (< k (len (.symbols sm)))
+                        old (if from-input -1 (mod/lookup sm (.name entry)))]
+                    (if (>= old 0)
+                        (push! (mut mapping) old)
+                        (let [name (if (= (.name entry) "") (format heap ".L.jit.{}" k)
+                                       (String::copy heap (cast (slice u8) (.name entry))))
+                              sym-idx (len (.names im))]
+                          (push! (mut mapping) sym-idx)
+                          (push! (mut (.names im)) name)
+                          (push! (mut (.defined im)) (if (< sect 0) -1 (+ (.off entry) (get bases sect))))
+                          (push! (mut (.in-data im)) (> sect asm/SEC-TEXT))
+                          (push! (mut (.in-thread im)) false)
+                          (push! (mut (.variable im)) -1)
+                          (if (< sect 0)
+                              (let [addr (ee-resolve-sym ee name)]
+                                (push! (mut outside) addr))
+                              (push! (mut outside) (: 0 u64)))))))
+                ;; Add relocations
+                (for [r (.relocs ta)]
+                  (let [kind (cast i64 (.kind r))
+                        id (get mapping (cast i64 (.sym r)))
+                        off (+ (get bases (.sect r)) (.off r))]
+                    (if (= (.sect r) asm/SEC-TEXT)
+                        (let [op (native/carrier arch kind)]
+                          (when (< op 0)
+                            (return-from :done (format heap "JIT: unsupported text relocation {}" kind)))
+                          (push! (mut (.reloc-at im)) off)
+                          (push! (mut (.reloc-symbol im)) id)
+                          (push! (mut (.reloc-op im)) op))
+                        (when (= kind asm/R-ABS64)
+                          (image/add-pointer! (mut im) off id)
+                          (when (!= (.addend r) 0)
+                            (push! (mut fixups) (DataFixup :offset off :addend (.addend r))))))))
+                ;; Check that every referenced external symbol has a non-zero address
+                (for [i (range 0 (len (.reloc-symbol im)))]
+                  (let [s (get (.reloc-symbol im) i)]
+                    (when (and (< (get (.defined im) s) 0) (= (get outside s) (: 0 u64)))
+                      (return-from :done (format heap "JIT: undefined external symbol '{}'" (get (.names im) s))))))
+                (for [i (range 0 (len (.pointer-symbol im)))]
+                  (let [s (get (.pointer-symbol im) i)]
+                    (when (and (< (get (.defined im) s) 0) (= (get outside s) (: 0 u64)))
+                      (return-from :done (format heap "JIT: undefined external symbol '{}'" (get (.names im) s))))))
+                ;; Load into executable memory!
+                (let [(mut loaded) (jit/load-image im (slice outside) (fnptr-of isa/patch))]
+                  ;; Apply non-zero data relocation addends
+                  (for [fx fixups]
+                    (let [ptr64 (p/cast (ptr i64) (p/index (.data loaded) (.offset fx)))]
+                      (p/store! ptr64 (+ (p/load ptr64) (.addend fx)))))
+                  ;; Export all defined symbols into the ExecutionEngine's symbol table
+                  (for [s (range 0 (len (.defined (.im loaded))))]
+                    (when (>= (get (.defined (.im loaded)) s) 0)
+                      (let [addr (p/cast u64 (jit/address-of loaded s))
+                            nm (get (.names (.im loaded)) s)]
+                        (when (!= nm "")
+                          (insert! (mut (.symbols ee)) (String::copy heap (cast (slice u8) nm)) addr)))))
+                  (jit/let-go-of-written! (mut loaded))
+                  (push! (mut (.units ee)) (LoadedUnit :loaded loaded :mod m))
+                  (insert! (mut (.compiled ee)) (p/cast u64 m) true)
+                  (return-from :done ""))))))))))
+
+(defn ee-finalize-all! [(ee (ptr ExecutionEngine))] (-> String)
+  (block :done
+    (for [m (.modules ee)]
+      (let [err (ee-compile-module! ee m)]
+        (when (!= err "")
+          (set! (.last-error ee) err)
+          (return-from :done err))))
+    ""))
+
+(defn ee-lookup [(ee (ptr ExecutionEngine)) (name String)] (-> u64)
+  (ee-finalize-all! ee)
+  (match (get (.symbols ee) name)
+    (Some [addr] addr)
+    (None [] (lookup-process-symbol name))))
+
+(defn ee-dispose! [(ee (ptr ExecutionEngine))] (-> void)
+  (when (!= (p/cast u64 ee) 0)
+    (for [i (range 0 (len (.units ee)))]
+      (jit/unload-whole! (field (elem (mut (.units ee)) i) loaded)))
+    (dl/dispose-target-data! (.td ee))
+    (alloc/destroy [TargetMachine] (malloc-allocator) (.tm ee))
+    (alloc/destroy [ExecutionEngine] (malloc-allocator) ee)))
+
+;;; ---- GenericValue Invocation (LLVMRunFunction) ----
+
+(defn gv-as-u64 [(gv (ptr GenericValue))] (-> u64)
+  (if (= (p/cast u64 gv) 0) (: 0 u64)
+      (cond (= (.kind gv) 1) (p/cast u64 (.ptr-val gv))
+            :else (.int-val gv))))
+
+(defn gv-as-f64 [(gv (ptr GenericValue))] (-> f64)
+  (if (= (p/cast u64 gv) 0) 0.0 (.fp-val gv)))
+
+(defn run-function [(ee (ptr ExecutionEngine)) (fn-val (ptr Value))
+                    (nargs u32) (args (ptr (ptr GenericValue)))] (-> (ptr GenericValue))
+  (block :done
+    (let [addr (ee-lookup ee (.name fn-val))
+          fn-ptr (p/cast (ptr u8) addr)
+          ft (ir/val-global-type fn-val)
+          ret-ty (.ret ft)
+          rk (.kind ret-ty)
+          res (box! (malloc-allocator) GenericValue (zeroed GenericValue))
+          n (cast i64 nargs)
+          (mut all-fp) (> n 0)]
+      (when (= addr (: 0 u64)) (return-from :done res))
+      (for [i (range 0 n)]
+        (let [gv (p/load (p/index args i))]
+          (when (and (!= (.kind gv) 2) (!= (.kind gv) 3)) (set! all-fp false))))
+      (cond
+        ;; Double return
+        (= rk e/TK-DOUBLE)
+          (let [r (cond
+                    (= n 0) (let [f (p/cast (fnptr (cc/NativeCc::C) [] f64) fn-ptr)] (f))
+                    (and all-fp (= n 1)) (let [f (p/cast (fnptr (cc/NativeCc::C) [f64] f64) fn-ptr)] (f (gv-as-f64 (p/load (p/index args 0)))))
+                    (and all-fp (= n 2)) (let [f (p/cast (fnptr (cc/NativeCc::C) [f64 f64] f64) fn-ptr)] (f (gv-as-f64 (p/load (p/index args 0))) (gv-as-f64 (p/load (p/index args 1)))))
+                    (and all-fp (= n 3)) (let [f (p/cast (fnptr (cc/NativeCc::C) [f64 f64 f64] f64) fn-ptr)] (f (gv-as-f64 (p/load (p/index args 0))) (gv-as-f64 (p/load (p/index args 1))) (gv-as-f64 (p/load (p/index args 2)))))
+                    (= n 1) (let [f (p/cast (fnptr (cc/NativeCc::C) [u64] f64) fn-ptr)] (f (gv-as-u64 (p/load (p/index args 0)))))
+                    (= n 2) (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64] f64) fn-ptr)] (f (gv-as-u64 (p/load (p/index args 0))) (gv-as-u64 (p/load (p/index args 1)))))
+                    :else 0.0)]
+            (set! (.kind res) 3) (set! (.fp-val res) r))
+        ;; Float return
+        (= rk e/TK-FLOAT)
+          (let [r (cond
+                    (= n 0) (let [f (p/cast (fnptr (cc/NativeCc::C) [] f32) fn-ptr)] (f))
+                    (and all-fp (= n 1)) (let [f (p/cast (fnptr (cc/NativeCc::C) [f32] f32) fn-ptr)] (f (cast f32 (gv-as-f64 (p/load (p/index args 0))))))
+                    (and all-fp (= n 2)) (let [f (p/cast (fnptr (cc/NativeCc::C) [f32 f32] f32) fn-ptr)] (f (cast f32 (gv-as-f64 (p/load (p/index args 0)))) (cast f32 (gv-as-f64 (p/load (p/index args 1))))))
+                    (= n 1) (let [f (p/cast (fnptr (cc/NativeCc::C) [u64] f32) fn-ptr)] (f (gv-as-u64 (p/load (p/index args 0)))))
+                    :else (cast f32 0.0))]
+            (set! (.kind res) 2) (set! (.fp-val res) (cast f64 r)))
+        ;; Void / integer / pointer return
+        :else
+          (let [a0 (if (> n 0) (gv-as-u64 (p/load (p/index args 0))) (: 0 u64))
+                a1 (if (> n 1) (gv-as-u64 (p/load (p/index args 1))) (: 0 u64))
+                a2 (if (> n 2) (gv-as-u64 (p/load (p/index args 2))) (: 0 u64))
+                a3 (if (> n 3) (gv-as-u64 (p/load (p/index args 3))) (: 0 u64))
+                a4 (if (> n 4) (gv-as-u64 (p/load (p/index args 4))) (: 0 u64))
+                a5 (if (> n 5) (gv-as-u64 (p/load (p/index args 5))) (: 0 u64))
+                r (cond
+                    (= n 0) (let [f (p/cast (fnptr (cc/NativeCc::C) [] u64) fn-ptr)] (f))
+                    (and all-fp (= n 1)) (let [f (p/cast (fnptr (cc/NativeCc::C) [f64] u64) fn-ptr)] (f (gv-as-f64 (p/load (p/index args 0)))))
+                    (and all-fp (= n 2)) (let [f (p/cast (fnptr (cc/NativeCc::C) [f64 f64] u64) fn-ptr)] (f (gv-as-f64 (p/load (p/index args 0))) (gv-as-f64 (p/load (p/index args 1)))))
+                    (= n 1) (let [f (p/cast (fnptr (cc/NativeCc::C) [u64] u64) fn-ptr)] (f a0))
+                    (= n 2) (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64] u64) fn-ptr)] (f a0 a1))
+                    (= n 3) (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64] u64) fn-ptr)] (f a0 a1 a2))
+                    (= n 4) (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64] u64) fn-ptr)] (f a0 a1 a2 a3))
+                    (= n 5) (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64 u64] u64) fn-ptr)] (f a0 a1 a2 a3 a4))
+                    :else (let [f (p/cast (fnptr (cc/NativeCc::C) [u64 u64 u64 u64 u64 u64] u64) fn-ptr)] (f a0 a1 a2 a3 a4 a5)))]
+            (cond (= rk e/TK-POINTER) (do (set! (.kind res) 1) (set! (.ptr-val res) (p/cast (ptr u8) r)))
+                  (= rk e/TK-INTEGER)
+                    (do (set! (.kind res) 0)
+                        (set! (.bitwidth res) (.bitwidth ret-ty))
+                        (set! (.int-val res) (ir/mask-bits r (.bitwidth ret-ty))))
+                  :else (do (set! (.kind res) 0) (set! (.int-val res) r)))))
+      res)))

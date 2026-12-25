@@ -1,0 +1,1203 @@
+;;; In-memory LLVM IR model for the Coil LLVM-C implementation.
+;;; Every opaque LLVM-C handle (LLVMContextRef, LLVMModuleRef, LLVMTypeRef,
+;;; LLVMValueRef, LLVMBasicBlockRef, LLVMBuilderRef, ...) is a direct pointer
+;;; to a struct defined here.
+(module native-backend.llvmc.ir)
+(import "coil.alloc" :as alloc :use [Allocator box! malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.atomic" :as atomic)
+(import "coil.cc" :as cc)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.os" :as os)
+(import "coil.primitive" :as p)
+(import "coil.scratch" :use [ScratchArena])
+(import "coil.string" :as str :use [StringBuilder format format!])
+(import "native-backend.llvmc.enums" :as e)
+
+(extern native-backend.llvmc.ir.c-malloc :as "malloc" :cc (cc/NativeCc::C) [usize] (-> (ptr u8)))
+(extern native-backend.llvmc.ir.c-free :as "free" :cc (cc/NativeCc::C) [(ptr u8)] (-> void))
+
+(defn raw-malloc [(n usize)] (-> (ptr u8)) (native-backend.llvmc.ir.c-malloc n))
+
+;;; Allocate a NUL-terminated C string via libc malloc so LLVMDisposeMessage
+;;; (which calls free) works identically to real LLVM.
+(defn alloc-cstr [(s String)] (-> (ptr i8))
+  (let [n (len s) buf (native-backend.llvmc.ir.c-malloc (cast usize (+ n 1)))]
+    (for [i (range 0 n)] (p/store! (p/index buf i) (byte-at s i)))
+    (p/store! (p/index buf n) (: 0 u8))
+    (p/cast (ptr i8) buf)))
+
+(defn free-cstr [(s (ptr i8))] (-> void)
+  (when (!= (p/cast u64 s) 0) (native-backend.llvmc.ir.c-free (p/cast (ptr u8) s))))
+
+(defn from-cstr-len-view [(s (ptr i8)) (n i64)] (-> String)
+  (if (or (= (p/cast u64 s) 0) (<= n 0)) ""
+      (cast String (slice::new (p/cast (ptr u8) s) n))))
+
+(defn from-cstr-view [(s (ptr i8))] (-> String)
+  (if (or (= (p/cast u64 s) 0) (= (p/load s) (: 0 i8))) ""
+      (let [n (str/length-of-cstr s)]
+        (cast String (slice::new (p/cast (ptr u8) s) n)))))
+
+(defn from-cstr-copy [(a (dyn Allocator)) (s (ptr i8))] (-> String)
+  (if (or (= (p/cast u64 s) 0) (= (p/load s) (: 0 i8))) ""
+      (let [n (str/length-of-cstr s)]
+        (if (= n 0) "" (String::copy a (slice::new (p/cast (ptr u8) s) n))))))
+
+(defn from-cstr-len-copy [(a (dyn Allocator)) (s (ptr i8)) (n i64)] (-> String)
+  (if (or (= (p/cast u64 s) 0) (<= n 0)) ""
+      (String::copy a (slice::new (p/cast (ptr u8) s) n))))
+
+(defn host-triple [] (-> String)
+  (os/os-pick "x86_64-unknown-linux-gnu" "arm64-apple-macosx14.0.0" "x86_64-pc-windows-msvc"))
+
+(defn host-datalayout [] (-> String)
+  (os/os-pick
+    "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+    "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
+    "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"))
+
+(defn f64-to-bits [(v f64)] (-> u64)
+  (let [slot (p/alloc-stack f64)]
+    (p/store! slot v)
+    (p/load (p/cast (ptr u64) slot))))
+
+(defn bits-to-f64 [(b u64)] (-> f64)
+  (let [slot (p/alloc-stack u64)]
+    (p/store! slot b)
+    (p/load (p/cast (ptr f64) slot))))
+
+(defn f32-to-bits [(v f32)] (-> u32)
+  (let [slot (p/alloc-stack f32)]
+    (p/store! slot v)
+    (p/load (p/cast (ptr u32) slot))))
+
+(defn bits-to-f32 [(b u32)] (-> f32)
+  (let [slot (p/alloc-stack u32)]
+    (p/store! slot b)
+    (p/load (p/cast (ptr f32) slot))))
+
+;;; ---- Core Structs ----
+
+(defstruct Type
+  [(ctx (ptr Context))
+   (kind i32)
+   (bitwidth u32)
+   (addrspace u32)
+   (elem (ptr Type))            ; array/vector element or legacy typed pointer pointee
+   (count u64)                  ; array length or vector element count
+   (packed bool)
+   (opaque bool)
+   (is-vararg bool)
+   (name String)
+   (name-c (ptr i8))
+   (ret (ptr Type))
+   (params (ArrayList (ptr Type)))
+   (fields (ArrayList (ptr Type)))
+   (next-intern (ptr Type))
+   (cached-size-key u64)
+   (cached-abi-size u64)
+   (cached-align-key u64)
+   (cached-abi-align u32)])
+
+(defstruct Attribute
+  [(kind i32)                   ; 0 = enum, 1 = string, 2 = type
+   (enum-id u32)
+   (int-val u64)
+   (type-val (ptr Type))
+   (str-kind String)
+   (str-kind-c (ptr i8))
+   (str-val String)
+   (str-val-c (ptr i8))])
+
+(defstruct AttrSlot
+  [(idx u32)
+   (attr (ptr Attribute))])
+
+(defstruct Metadata
+  [(ctx (ptr Context))
+   (kind i32)                   ; 0=string, 1=node, 2=value, 3=DI
+   (di-tag u32)
+   (text String)
+   (text-c (ptr i8))
+   (val (ptr Value))
+   (ops (ArrayList (ptr Metadata)))
+   (line u32)
+   (col u32)
+   (scope (ptr Metadata))
+   (inlined-at (ptr Metadata))
+   (name String)
+   (dir String)
+   (size-bits u64)
+   (align-bits u32)
+   (offset-bits u64)
+   (encoding u32)
+   (flags u32)
+   (distinct bool)])
+
+(defstruct NamedMDNode
+  [(name String)
+   (name-c (ptr i8))
+   (operands (ArrayList (ptr Metadata)))])
+
+(defstruct ModuleFlag
+  [(behavior i32)
+   (key String)
+   (key-c (ptr i8))
+   (val (ptr Metadata))])
+
+(defstruct Comdat
+  [(name String)
+   (name-c (ptr i8))
+   (selection i32)])
+
+(defstruct MDAttachment
+  [(kind u32)
+   (md (ptr Metadata))])
+
+(defstruct SwitchCase
+  [(on-val (ptr Value))
+   (dest (ptr BasicBlock))])
+
+(defstruct Use
+  [(user (ptr Value))
+   (op-idx i64)
+   (val (ptr Value))
+   (prev (ptr Use))
+   (next (ptr Use))])
+
+(defstruct ValueExt
+  [(mod (ptr Module))
+   (extra-ops (ArrayList (ptr Value)))
+   (extra-uses (ArrayList (ptr Use)))
+   (int-hi u64)
+   (data (ArrayList u8))
+   (elems (ArrayList (ptr Value)))
+   (indices (ArrayList u32))
+   (phi-blocks (ArrayList (ptr BasicBlock)))
+   (switch-default (ptr BasicBlock))
+   (switch-cases (ArrayList SwitchCase))
+   (clauses (ArrayList (ptr Value)))
+   (is-filter (ArrayList bool))
+   (ordering i32)
+   (fail-ordering i32)
+   (rmw-op i32)
+   (gep-flags u32)
+   (fast-math u32)
+   (tail-kind i32)
+   (call-conv u32)
+   (linkage i32)
+   (visibility i32)
+   (dll-storage i32)
+   (unnamed-addr i32)
+   (tls-mode i32)
+   (section String)
+   (section-c (ptr i8))
+   (comdat (ptr Comdat))
+   (initializer (ptr Value))
+   (aliasee (ptr Value))
+   (global-value-type (ptr Type))
+   (first-bb (ptr BasicBlock))
+   (last-bb (ptr BasicBlock))
+   (bb-count i64)
+   (params (ArrayList (ptr Value)))
+   (attrs (ArrayList AttrSlot))
+   (personality-fn (ptr Value))
+   (gc-name String)
+   (gc-name-c (ptr i8))
+   (intrinsic-id u32)
+   (asm-str String)
+   (asm-constraints String)
+   (asm-side-effects bool)
+   (asm-align-stack bool)
+   (asm-dialect i32)
+   (md-val (ptr Metadata))
+   (debug-loc (ptr Metadata))
+   (md-attachments (ArrayList MDAttachment))])
+
+;;; Compact Value (~216 bytes, down from ~840 bytes).
+;;; Cache line 0 (bytes 0..63) holds 100% of fields touched by verify, dead-inst pass, and lowering.
+(defstruct Value
+  [(next (ptr Value))
+   (prev (ptr Value))
+   (first-use (ptr Use))
+   (ty (ptr Type))
+   (parent-bb (ptr BasicBlock))
+   (ctx (ptr Context))
+   (kind i32)
+   (opcode i32)
+   (cir-val u32)
+   (lower-gen u32)
+   ;; Hot payload + inline 3-operand storage (0 ArrayList allocs for 95% of instructions)
+   (aux-type (ptr Type))        ; GEP source element type, Alloca allocated type, Call function type
+   (ext (ptr ValueExt))         ; lazily allocated cold fields
+   (int-lo u64)
+   (fp-val f64)
+   (bb-ref (ptr BasicBlock))    ; for BasicBlock-as-Value or BlockAddress
+   (op0 (ptr Value))
+   (op1 (ptr Value))
+   (op2 (ptr Value))
+   (u0 (ptr Use))
+   (u1 (ptr Use))
+   (u2 (ptr Use))
+   (parent-fn (ptr Value))
+   (name-c (ptr i8))
+   (name String)
+   (predicate i32)
+   (align u32)
+   (op-len u32)
+   (param-idx u32)
+   (is-volatile bool)
+   (inbounds bool)
+   (nuw bool)
+   (nsw bool)
+   (exact bool)
+   (nneg bool)
+   (disjoint bool)
+   (is-weak bool)
+   (single-thread bool)
+   (is-const bool)
+   (is-extern-init bool)
+   (is-cleanup bool)])
+
+(defstruct BasicBlock
+  [(ctx (ptr Context))
+   (parent (ptr Value))
+   (name String)
+   (name-c (ptr i8))
+   (label-val (ptr Value))
+   (first-inst (ptr Value))
+   (last-inst (ptr Value))
+   (prev (ptr BasicBlock))
+   (next (ptr BasicBlock))
+   (rpo-gen u32)
+   (cir-bb u32)])
+
+(defstruct TargetData
+  [(layout-str String)
+   (layout-c (ptr i8))
+   (layout-key u64)
+   (little-endian bool)
+   (ptr-size u32)
+   (ptr-align u32)
+   (stack-align u32)
+   (i1-align u32)
+   (i8-align u32)
+   (i16-align u32)
+   (i32-align u32)
+   (i64-align u32)
+   (i128-align u32)
+   (f32-align u32)
+   (f64-align u32)
+   (f80-align u32)
+   (f128-align u32)
+   (agg-align u32)
+   (mangling u8)
+   (owned bool)])
+
+(defstruct Module
+  [(ctx (ptr Context))
+   (id String)
+   (id-c (ptr i8))
+   (source-file String)
+   (source-file-c (ptr i8))
+   (triple String)
+   (triple-c (ptr i8))
+   (data-layout-str String)
+   (data-layout-c (ptr i8))
+   (target-data (ptr TargetData))
+   (inline-asm String)
+   (inline-asm-c (ptr i8))
+   (first-global (ptr Value))
+   (last-global (ptr Value))
+   (first-func (ptr Value))
+   (last-func (ptr Value))
+   (first-alias (ptr Value))
+   (last-alias (ptr Value))
+   (globals-by-name (HashMap String (ptr Value)))
+   (funcs-by-name (HashMap String (ptr Value)))
+   (aliases-by-name (HashMap String (ptr Value)))
+   (named-mds (ArrayList (ptr NamedMDNode)))
+   (module-flags (ArrayList ModuleFlag))
+   (comdats (HashMap String (ptr Comdat)))
+   (opt-level i32)
+   (opt-size i32)
+   (disposed bool)])
+
+(defstruct Builder
+  [(ctx (ptr Context))
+   (cur-bb (ptr BasicBlock))
+   (insert-before (ptr Value))  ; null = append at end of cur-bb
+   (debug-loc (ptr Metadata))
+   (fast-math u32)])
+
+(defstruct Context
+  [(arena (ptr ScratchArena))
+   (a (dyn Allocator))
+   (void-ty (ptr Type))
+   (half-ty (ptr Type))
+   (bfloat-ty (ptr Type))
+   (float-ty (ptr Type))
+   (double-ty (ptr Type))
+   (x86-fp80-ty (ptr Type))
+   (fp128-ty (ptr Type))
+   (ppc-fp128-ty (ptr Type))
+   (label-ty (ptr Type))
+   (metadata-ty (ptr Type))
+   (token-ty (ptr Type))
+   (i1-ty (ptr Type))
+   (i8-ty (ptr Type))
+   (i16-ty (ptr Type))
+   (i32-ty (ptr Type))
+   (i64-ty (ptr Type))
+   (i128-ty (ptr Type))
+   (ptr0-ty (ptr Type))
+   (empty-cstr (ptr i8))
+   (const-i1-0 (ptr Value))
+   (const-i1-1 (ptr Value))
+   (const-i8-0 (ptr Value))
+   (const-i32-0 (ptr Value))
+   (const-i32-1 (ptr Value))
+   (const-i64-0 (ptr Value))
+   (const-i64-1 (ptr Value))
+   (const-ptr0-null (ptr Value))
+   (enum-attrs (ArrayList (ptr Attribute)))
+   (int-types (HashMap u32 (ptr Type)))
+   (ptr-types (HashMap u32 (ptr Type)))
+   (typed-ptrs (ArrayList (ptr Type)))
+   (fn-buckets (HashMap u64 (ptr Type)))
+   (array-buckets (HashMap u64 (ptr Type)))
+   (vector-buckets (HashMap u64 (ptr Type)))
+   (struct-buckets (HashMap u64 (ptr Type)))
+   (named-structs (HashMap String (ptr Type)))
+   (md-kinds (HashMap String u32))
+   (next-md-kind u32)
+   (discard-value-names bool)
+   (diag-handler (ptr u8))
+   (diag-ctx (ptr u8))
+   (lower-gen u32)
+   (is-global bool)])
+
+(defstruct MemoryBuffer
+  [(data (ptr u8))
+   (size i64)
+   (name String)
+   (owns-data bool)])
+
+(defstruct ErrorObj
+  [(msg String)])
+
+(defstruct DIBuilder
+  [(mod (ptr Module))
+   (ctx (ptr Context))])
+
+(defstruct PassManager
+  [(mod (ptr Module))
+   (is-function bool)
+   (opt-level i32)])
+
+(defstruct PassBuilderOptions
+  [(verify-each bool)
+   (debug-logging bool)
+   (loop-interleaving bool)
+   (loop-vectorization bool)
+   (slp-vectorization bool)
+   (loop-unrolling bool)
+   (forget-scev bool)
+   (merge-functions bool)
+   (inliner-threshold i32)])
+
+;;; ---- Context Lifecycle & Singleton ----
+
+(defn global-lock-cell [] (-> (ptr i64))
+  (p/alloc-static i64))
+
+(defn global-lock! [] (-> void)
+  (let [cell (global-lock-cell)]
+    (while (!= (atomic/cas cell 0 1) 0) (do))))
+
+(defn global-unlock! [] (-> void)
+  (atomic/store (global-lock-cell) 0))
+
+(defn global-ctx-slot [] (-> (ptr (ptr Context)))
+  (p/alloc-static (ptr Context)))
+
+(defn new-type [(c (ptr Context)) (kind i32)] (-> (ptr Type))
+  (let [a (.a c) t (box! a Type (zeroed Type))]
+    (set! (.ctx t) c)
+    (set! (.kind t) kind)
+    (set! (.params t) (ArrayList::new [(ptr Type)] a))
+    (set! (.fields t) (ArrayList::new [(ptr Type)] a))
+    t))
+
+(defn new-init-int-type [(c (ptr Context)) (bw u32)] (-> (ptr Type))
+  (let [t (new-type c e/TK-INTEGER)]
+    (set! (.bitwidth t) bw)
+    (insert! (mut (.int-types c)) bw t)
+    t))
+
+(defn context-create [] (-> (ptr Context))
+  (let [heap (malloc-allocator)
+        arena (box! heap ScratchArena (zeroed ScratchArena))
+        _ (ScratchArena::init-with-capacity arena heap 65536)
+        a (allocator arena)
+        c (box! a Context (zeroed Context))]
+    (set! (.arena c) arena)
+    (set! (.a c) a)
+    (set! (.empty-cstr c) (str/to-cstr a ""))
+    (set! (.enum-attrs c) (ArrayList::new [(ptr Attribute)] a))
+    (for [_ (range 0 96)] (push! (mut (.enum-attrs c)) (p/cast (ptr Attribute) 0)))
+    (set! (.int-types c) (HashMap::new [u32 (ptr Type)] a))
+    (set! (.ptr-types c) (HashMap::new [u32 (ptr Type)] a))
+    (set! (.typed-ptrs c) (ArrayList::new [(ptr Type)] a))
+    (set! (.fn-buckets c) (HashMap::new [u64 (ptr Type)] a))
+    (set! (.array-buckets c) (HashMap::new [u64 (ptr Type)] a))
+    (set! (.vector-buckets c) (HashMap::new [u64 (ptr Type)] a))
+    (set! (.struct-buckets c) (HashMap::new [u64 (ptr Type)] a))
+    (set! (.named-structs c) (HashMap::new [String (ptr Type)] a))
+    (set! (.md-kinds c) (HashMap::new [String u32] a))
+    (set! (.void-ty c) (new-type c e/TK-VOID))
+    (set! (.half-ty c) (new-type c e/TK-HALF))
+    (set! (.bfloat-ty c) (new-type c e/TK-BFLOAT))
+    (set! (.float-ty c) (new-type c e/TK-FLOAT))
+    (set! (.double-ty c) (new-type c e/TK-DOUBLE))
+    (set! (.x86-fp80-ty c) (new-type c e/TK-X86-FP80))
+    (set! (.fp128-ty c) (new-type c e/TK-FP128))
+    (set! (.ppc-fp128-ty c) (new-type c e/TK-PPC-FP128))
+    (set! (.label-ty c) (new-type c e/TK-LABEL))
+    (set! (.metadata-ty c) (new-type c e/TK-METADATA))
+    (set! (.token-ty c) (new-type c e/TK-TOKEN))
+    (set! (.i1-ty c) (new-init-int-type c (: 1 u32)))
+    (set! (.i8-ty c) (new-init-int-type c (: 8 u32)))
+    (set! (.i16-ty c) (new-init-int-type c (: 16 u32)))
+    (set! (.i32-ty c) (new-init-int-type c (: 32 u32)))
+    (set! (.i64-ty c) (new-init-int-type c (: 64 u32)))
+    (set! (.i128-ty c) (new-init-int-type c (: 128 u32)))
+    (let [p0 (new-type c e/TK-POINTER)]
+      (set! (.addrspace p0) (: 0 u32))
+      (insert! (mut (.ptr-types c)) (: 0 u32) p0)
+      (set! (.ptr0-ty c) p0))
+    ;; Standard LLVM metadata kind IDs (0=dbg, 1=tbaa, 2=prof, 3=fpmath, 4=range, 5=tbaa.struct, ...)
+    (insert! (mut (.md-kinds c)) "dbg" (: 0 u32))
+    (insert! (mut (.md-kinds c)) "tbaa" (: 1 u32))
+    (insert! (mut (.md-kinds c)) "prof" (: 2 u32))
+    (insert! (mut (.md-kinds c)) "fpmath" (: 3 u32))
+    (insert! (mut (.md-kinds c)) "range" (: 4 u32))
+    (insert! (mut (.md-kinds c)) "tbaa.struct" (: 5 u32))
+    (insert! (mut (.md-kinds c)) "invariant.load" (: 6 u32))
+    (insert! (mut (.md-kinds c)) "alias.scope" (: 7 u32))
+    (insert! (mut (.md-kinds c)) "noalias" (: 8 u32))
+    (insert! (mut (.md-kinds c)) "nontemporal" (: 9 u32))
+    (insert! (mut (.md-kinds c)) "mem.parallel_loop_access" (: 10 u32))
+    (insert! (mut (.md-kinds c)) "nonnull" (: 11 u32))
+    (insert! (mut (.md-kinds c)) "dereferenceable" (: 12 u32))
+    (insert! (mut (.md-kinds c)) "dereferenceable_or_null" (: 13 u32))
+    (insert! (mut (.md-kinds c)) "make.implicit" (: 14 u32))
+    (insert! (mut (.md-kinds c)) "unpredictable" (: 15 u32))
+    (insert! (mut (.md-kinds c)) "invariant.group" (: 16 u32))
+    (insert! (mut (.md-kinds c)) "align" (: 17 u32))
+    (insert! (mut (.md-kinds c)) "llvm.loop" (: 18 u32))
+    (set! (.next-md-kind c) (: 19 u32))
+    c))
+
+(defn global-context [] (-> (ptr Context))
+  (let [slot (global-ctx-slot) fast (p/load slot)]
+    (if (!= (p/cast u64 fast) 0) fast
+        (do (global-lock!)
+            (let [cur (p/load slot)]
+              (if (!= (p/cast u64 cur) 0)
+                  (do (global-unlock!) cur)
+                  (let [c (context-create)]
+                    (set! (.is-global c) true)
+                    (p/store! slot c)
+                    (global-unlock!)
+                    c)))))))
+
+(defn context-dispose! [(c (ptr Context))] (-> void)
+  (when (and (!= (p/cast u64 c) 0) (not (.is-global c)))
+    (let [arena (.arena c)]
+      (ScratchArena::close! arena)
+      (alloc/destroy [ScratchArena] (malloc-allocator) arena))))
+
+(defn md-kind-id [(c (ptr Context)) (name String)] (-> u32)
+  (match (get (.md-kinds c) name)
+    (Some [id] id)
+    (None []
+      (let [id (.next-md-kind c) owned (String::copy (.a c) (cast (slice u8) name))]
+        (set! (.next-md-kind c) (+ id (: 1 u32)))
+        (insert! (mut (.md-kinds c)) owned id)
+        id))))
+
+;;; ---- Type Constructors ----
+
+(defn int-type [(c (ptr Context)) (bits u32)] (-> (ptr Type))
+  (cond
+    (= bits (: 64 u32)) (.i64-ty c)
+    (= bits (: 32 u32)) (.i32-ty c)
+    (= bits (: 8 u32))  (.i8-ty c)
+    (= bits (: 1 u32))  (.i1-ty c)
+    (= bits (: 16 u32)) (.i16-ty c)
+    (= bits (: 128 u32)) (.i128-ty c)
+    :else
+      (match (get (.int-types c) bits)
+        (Some [t] t)
+        (None []
+          (let [t (new-type c e/TK-INTEGER)]
+            (set! (.bitwidth t) bits)
+            (insert! (mut (.int-types c)) bits t)
+            t)))))
+
+(defn ptr-type [(c (ptr Context)) (addrspace u32)] (-> (ptr Type))
+  (if (= addrspace (: 0 u32))
+      (.ptr0-ty c)
+      (match (get (.ptr-types c) addrspace)
+        (Some [t] t)
+        (None []
+          (let [t (new-type c e/TK-POINTER)]
+            (set! (.addrspace t) addrspace)
+            (insert! (mut (.ptr-types c)) addrspace t)
+            t)))))
+
+(defn typed-ptr-type [(elem (ptr Type)) (addrspace u32)] (-> (ptr Type))
+  (if (= (p/cast u64 elem) 0)
+      (ptr-type (global-context) addrspace)
+      (ptr-type (.ctx elem) addrspace)))
+
+(defn mix-u64 [(h u64) (v u64)] (-> u64)
+  (* (^ h v) (: 1099511628211 u64)))
+
+(defn fn-type [(ret (ptr Type)) (params (ptr (ptr Type))) (n u32) (is-vararg bool)] (-> (ptr Type))
+  (block :done
+    (let [c (.ctx ret) n64 (cast i64 n)
+          (mut h) (mix-u64 (: 14695981039346656037 u64) (p/cast u64 ret))]
+      (set! h (mix-u64 h (if is-vararg (: 1 u64) (: 0 u64))))
+      (set! h (mix-u64 h (cast u64 n)))
+      (for [i (range 0 n64)]
+        (set! h (mix-u64 h (p/cast u64 (p/load (p/index params i))))))
+      (let [(mut cur) (match (get (.fn-buckets c) h) (Some [b] b) (None [] (p/cast (ptr Type) 0)))]
+        (while (!= (p/cast u64 cur) 0)
+          (when (and (= (p/cast u64 (.ret cur)) (p/cast u64 ret))
+                     (= (.is-vararg cur) is-vararg)
+                     (= (len (.params cur)) n64))
+            (let [(mut same) true]
+              (for [i (range 0 n64)]
+                (when (!= (p/cast u64 (get (.params cur) i)) (p/cast u64 (p/load (p/index params i))))
+                  (set! same false) (break)))
+              (when same (return-from :done cur))))
+          (set! cur (.next-intern cur))))
+      (let [t (new-type c e/TK-FUNCTION)
+            head (match (get (.fn-buckets c) h) (Some [b] b) (None [] (p/cast (ptr Type) 0)))]
+        (set! (.ret t) ret)
+        (set! (.is-vararg t) is-vararg)
+        (for [i (range 0 n64)]
+          (push! (mut (.params t)) (p/load (p/index params i))))
+        (set! (.next-intern t) head)
+        (insert! (mut (.fn-buckets c)) h t)
+        t))))
+
+(defn struct-type [(c (ptr Context)) (elems (ptr (ptr Type))) (n u32) (packed bool)] (-> (ptr Type))
+  (block :done
+    (let [n64 (cast i64 n)
+          (mut h) (mix-u64 (: 14695981039346656037 u64) (if packed (: 1 u64) (: 0 u64)))]
+      (set! h (mix-u64 h (cast u64 n)))
+      (for [i (range 0 n64)]
+        (set! h (mix-u64 h (p/cast u64 (p/load (p/index elems i))))))
+      (let [(mut cur) (match (get (.struct-buckets c) h) (Some [b] b) (None [] (p/cast (ptr Type) 0)))]
+        (while (!= (p/cast u64 cur) 0)
+          (when (and (= (.packed cur) packed) (= (len (.fields cur)) n64))
+            (let [(mut same) true]
+              (for [i (range 0 n64)]
+                (when (!= (p/cast u64 (get (.fields cur) i)) (p/cast u64 (p/load (p/index elems i))))
+                  (set! same false) (break)))
+              (when same (return-from :done cur))))
+          (set! cur (.next-intern cur))))
+      (let [t (new-type c e/TK-STRUCT)
+            head (match (get (.struct-buckets c) h) (Some [b] b) (None [] (p/cast (ptr Type) 0)))]
+        (set! (.packed t) packed)
+        (set! (.opaque t) false)
+        (for [i (range 0 n64)]
+          (push! (mut (.fields t)) (p/load (p/index elems i))))
+        (set! (.next-intern t) head)
+        (insert! (mut (.struct-buckets c)) h t)
+        t))))
+
+(defn struct-create-named [(c (ptr Context)) (name String)] (-> (ptr Type))
+  (let [t (new-type c e/TK-STRUCT) a (.a c)
+        owned (String::copy a (cast (slice u8) name))]
+    (set! (.opaque t) true)
+    (set! (.name t) owned)
+    (set! (.name-c t) (if (= owned "") (.empty-cstr c) (str/to-cstr a owned)))
+    (when (!= owned "") (insert! (mut (.named-structs c)) owned t))
+    t))
+
+(defn struct-set-body! [(t (ptr Type)) (elems (ptr (ptr Type))) (n u32) (packed bool)] (-> void)
+  (clear! (mut (.fields t)))
+  (set! (.packed t) packed)
+  (set! (.opaque t) false)
+  (set! (.cached-size-key t) (: 0 u64))
+  (set! (.cached-align-key t) (: 0 u64))
+  (for [i (range 0 (cast i64 n))]
+    (push! (mut (.fields t)) (p/load (p/index elems i)))))
+
+(defn array-type [(elem (ptr Type)) (count u64)] (-> (ptr Type))
+  (block :done
+    (let [c (.ctx elem)
+          h (mix-u64 (mix-u64 (: 14695981039346656037 u64) (p/cast u64 elem)) count)]
+      (let [(mut cur) (match (get (.array-buckets c) h) (Some [b] b) (None [] (p/cast (ptr Type) 0)))]
+        (while (!= (p/cast u64 cur) 0)
+          (when (and (= (.count cur) count) (= (p/cast u64 (.elem cur)) (p/cast u64 elem)))
+            (return-from :done cur))
+          (set! cur (.next-intern cur))))
+      (let [t (new-type c e/TK-ARRAY)
+            head (match (get (.array-buckets c) h) (Some [b] b) (None [] (p/cast (ptr Type) 0)))]
+        (set! (.elem t) elem)
+        (set! (.count t) count)
+        (set! (.next-intern t) head)
+        (insert! (mut (.array-buckets c)) h t)
+        t))))
+
+(defn vector-type [(elem (ptr Type)) (count u32) (scalable bool)] (-> (ptr Type))
+  (block :done
+    (let [c (.ctx elem) k (cast i32 (if scalable e/TK-SCALABLE-VECTOR e/TK-VECTOR))
+          h (mix-u64 (mix-u64 (mix-u64 (: 14695981039346656037 u64) (p/cast u64 elem)) (cast u64 count)) (cast u64 k))]
+      (let [(mut cur) (match (get (.vector-buckets c) h) (Some [b] b) (None [] (p/cast (ptr Type) 0)))]
+        (while (!= (p/cast u64 cur) 0)
+          (when (and (= (.kind cur) k) (= (.count cur) (cast u64 count))
+                     (= (p/cast u64 (.elem cur)) (p/cast u64 elem)))
+            (return-from :done cur))
+          (set! cur (.next-intern cur))))
+      (let [t (new-type c k)
+            head (match (get (.vector-buckets c) h) (Some [b] b) (None [] (p/cast (ptr Type) 0)))]
+        (set! (.elem t) elem)
+        (set! (.count t) (cast u64 count))
+        (set! (.next-intern t) head)
+        (insert! (mut (.vector-buckets c)) h t)
+        t))))
+
+(defn types-equal? [(a (ptr Type)) (b (ptr Type))] (-> bool)
+  (block :done
+    (when (= (p/cast u64 a) (p/cast u64 b)) (return-from :done true))
+    (when (or (= (p/cast u64 a) 0) (= (p/cast u64 b) 0)) (return-from :done false))
+    (when (!= (.kind a) (.kind b)) (return-from :done false))
+    (let [k (.kind a)]
+      (cond (= k e/TK-INTEGER) (= (.bitwidth a) (.bitwidth b))
+            (= k e/TK-POINTER) (= (.addrspace a) (.addrspace b))
+            (or (= k e/TK-ARRAY) (= k e/TK-VECTOR) (= k e/TK-SCALABLE-VECTOR))
+              (and (= (.count a) (.count b)) (types-equal? (.elem a) (.elem b)))
+            (= k e/TK-STRUCT)
+              (if (or (!= (.name a) "") (!= (.name b) "")) false
+                  (if (or (!= (.packed a) (.packed b)) (!= (len (.fields a)) (len (.fields b)))) false
+                      (do (for [i (range 0 (len (.fields a)))]
+                            (unless (types-equal? (get (.fields a) i) (get (.fields b) i))
+                              (return-from :done false)))
+                          true)))
+            (= k e/TK-FUNCTION)
+              (if (or (!= (.is-vararg a) (.is-vararg b))
+                      (!= (len (.params a)) (len (.params b)))
+                      (not (types-equal? (.ret a) (.ret b))))
+                  false
+                  (do (for [i (range 0 (len (.params a)))]
+                        (unless (types-equal? (get (.params a) i) (get (.params b) i))
+                          (return-from :done false)))
+                      true))
+            :else true))))
+
+;;; ---- Value & Use Helpers ----
+
+(defn ensure-ext! [(v (ptr Value))] (-> (ptr ValueExt))
+  (let [cur (.ext v)]
+    (if (!= (p/cast u64 cur) 0) cur
+        (let [c (.ctx v) a (.a c) ex (box! a ValueExt (zeroed ValueExt)) empty (.empty-cstr c)]
+          (set! (.extra-ops ex) (ArrayList::new [(ptr Value)] a))
+          (set! (.extra-uses ex) (ArrayList::new [(ptr Use)] a))
+          (set! (.data ex) (ArrayList::new [u8] a))
+          (set! (.elems ex) (ArrayList::new [(ptr Value)] a))
+          (set! (.indices ex) (ArrayList::new [u32] a))
+          (set! (.phi-blocks ex) (ArrayList::new [(ptr BasicBlock)] a))
+          (set! (.switch-cases ex) (ArrayList::new [SwitchCase] a))
+          (set! (.clauses ex) (ArrayList::new [(ptr Value)] a))
+          (set! (.is-filter ex) (ArrayList::new [bool] a))
+          (set! (.params ex) (ArrayList::new [(ptr Value)] a))
+          (set! (.attrs ex) (ArrayList::new [AttrSlot] a))
+          (set! (.md-attachments ex) (ArrayList::new [MDAttachment] a))
+          (set! (.section-c ex) empty)
+          (set! (.gc-name-c ex) empty)
+          (set! (.ext v) ex)
+          ex))))
+
+(defn val-mod [(v (ptr Value))] (-> (ptr Module))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr Module) 0) (.mod ex))))
+(defn val-int-hi [(v (ptr Value))] (-> u64)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 u64) (.int-hi ex))))
+(defn val-ordering [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.ordering ex))))
+(defn val-fail-ordering [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.fail-ordering ex))))
+(defn val-rmw-op [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.rmw-op ex))))
+(defn val-gep-flags [(v (ptr Value))] (-> u32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 u32) (.gep-flags ex))))
+(defn val-fast-math [(v (ptr Value))] (-> u32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 u32) (.fast-math ex))))
+(defn val-tail-kind [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.tail-kind ex))))
+(defn val-call-conv [(v (ptr Value))] (-> u32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 u32) (.call-conv ex))))
+(defn val-linkage [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.linkage ex))))
+(defn val-visibility [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.visibility ex))))
+(defn val-dll-storage [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.dll-storage ex))))
+(defn val-unnamed-addr [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.unnamed-addr ex))))
+(defn val-tls-mode [(v (ptr Value))] (-> i32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 i32) (.tls-mode ex))))
+(defn val-section [(v (ptr Value))] (-> String)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) "" (.section ex))))
+(defn val-section-c [(v (ptr Value))] (-> (ptr i8))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (.empty-cstr (.ctx v)) (.section-c ex))))
+(defn val-comdat [(v (ptr Value))] (-> (ptr Comdat))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr Comdat) 0) (.comdat ex))))
+(defn val-init [(v (ptr Value))] (-> (ptr Value))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr Value) 0) (.initializer ex))))
+(defn val-aliasee [(v (ptr Value))] (-> (ptr Value))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr Value) 0) (.aliasee ex))))
+(defn val-global-type [(v (ptr Value))] (-> (ptr Type))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr Type) 0) (.global-value-type ex))))
+(defn val-first-bb [(v (ptr Value))] (-> (ptr BasicBlock))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr BasicBlock) 0) (.first-bb ex))))
+(defn val-last-bb [(v (ptr Value))] (-> (ptr BasicBlock))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr BasicBlock) 0) (.last-bb ex))))
+(defn val-bb-count [(v (ptr Value))] (-> i64)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) 0 (.bb-count ex))))
+(defn val-personality [(v (ptr Value))] (-> (ptr Value))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr Value) 0) (.personality-fn ex))))
+(defn val-gc-name-c [(v (ptr Value))] (-> (ptr i8))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (.empty-cstr (.ctx v)) (.gc-name-c ex))))
+(defn val-intrinsic-id [(v (ptr Value))] (-> u32)
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (: 0 u32) (.intrinsic-id ex))))
+(defn val-md [(v (ptr Value))] (-> (ptr Metadata))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr Metadata) 0) (.md-val ex))))
+(defn val-debug-loc [(v (ptr Value))] (-> (ptr Metadata))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr Metadata) 0) (.debug-loc ex))))
+(defn val-switch-default [(v (ptr Value))] (-> (ptr BasicBlock))
+  (let [ex (.ext v)] (if (= (p/cast u64 ex) 0) (p/cast (ptr BasicBlock) 0) (.switch-default ex))))
+
+(defn op-count [(v (ptr Value))] (-> i64)
+  (cast i64 (.op-len v)))
+
+(defn op-at [(v (ptr Value)) (idx i64)] (-> (ptr Value))
+  (cond (= idx 0) (.op0 v)
+        (= idx 1) (.op1 v)
+        (= idx 2) (.op2 v)
+        :else (let [ex (.ext v)]
+                (if (= (p/cast u64 ex) 0) (p/cast (ptr Value) 0)
+                    (get (.extra-ops ex) (- idx 3))))))
+
+(defn new-value [(c (ptr Context)) (kind i32) (ty (ptr Type))] (-> (ptr Value))
+  (let [v (box! (.a c) Value (zeroed Value))]
+    (set! (.ctx v) c)
+    (set! (.kind v) kind)
+    (set! (.ty v) ty)
+    (set! (.name-c v) (.empty-cstr c))
+    v))
+
+(defn set-value-name! [(v (ptr Value)) (name String)] (-> void)
+  (when (!= (p/cast u64 v) 0)
+    (if (= name "")
+        (do (set! (.name v) "")
+            (set! (.name-c v) (.empty-cstr (.ctx v))))
+        (let [a (.a (.ctx v)) owned (String::copy a (cast (slice u8) name))]
+          (set! (.name v) owned)
+          (set! (.name-c v) (str/to-cstr a owned))))))
+
+(defn set-value-name-owned! [(v (ptr Value)) (owned String)] (-> void)
+  (when (!= (p/cast u64 v) 0)
+    (if (= owned "")
+        (do (set! (.name v) "")
+            (set! (.name-c v) (.empty-cstr (.ctx v))))
+        (do (set! (.name v) owned)
+            (set! (.name-c v) (str/to-cstr (.a (.ctx v)) owned))))))
+
+(defn is-leaf-literal? [(v (ptr Value))] (-> bool)
+  (let [k (.kind v)]
+    (or (= k e/VK-CONSTANT-INT) (= k e/VK-CONSTANT-FP) (= k e/VK-CONSTANT-POINTER-NULL)
+        (= k e/VK-UNDEF) (= k e/VK-POISON) (= k e/VK-CONSTANT-TOKEN-NONE))))
+
+(defn record-use-ret! [(val (ptr Value)) (user (ptr Value)) (op-idx i64)] (-> (ptr Use))
+  (if (or (= (p/cast u64 val) 0) (= (p/cast u64 user) 0) (is-leaf-literal? val))
+      (p/cast (ptr Use) 0)
+      (let [u (box! (.a (.ctx user)) Use (zeroed Use))
+            head (.first-use val)]
+        (set! (.user u) user)
+        (set! (.op-idx u) op-idx)
+        (set! (.val u) val)
+        (set! (.prev u) (p/cast (ptr Use) 0))
+        (set! (.next u) head)
+        (when (!= (p/cast u64 head) 0) (set! (.prev head) u))
+        (set! (.first-use val) u)
+        u)))
+
+(defn record-use! [(val (ptr Value)) (user (ptr Value)) (op-idx i64)] (-> void)
+  (record-use-ret! val user op-idx)
+  (do))
+
+(defn unlink-use! [(u (ptr Use))] (-> void)
+  (when (!= (p/cast u64 u) 0)
+    (let [val (.val u) prev (.prev u) nxt (.next u)]
+      (when (!= (p/cast u64 val) 0)
+        (if (= (p/cast u64 prev) 0)
+            (set! (.first-use val) nxt)
+            (set! (.next prev) nxt))
+        (when (!= (p/cast u64 nxt) 0) (set! (.prev nxt) prev)))
+      (set! (.val u) (p/cast (ptr Value) 0))
+      (set! (.prev u) (p/cast (ptr Use) 0))
+      (set! (.next u) (p/cast (ptr Use) 0)))))
+
+(defn remove-use! [(val (ptr Value)) (user (ptr Value)) (op-idx i64)] (-> void)
+  (when (and (!= (p/cast u64 val) 0) (!= (p/cast u64 user) 0) (not (is-leaf-literal? val)))
+    (let [(mut u) (.first-use val)]
+      (while (!= (p/cast u64 u) 0)
+        (let [nxt (.next u)]
+          (when (and (= (p/cast u64 (.user u)) (p/cast u64 user)) (= (.op-idx u) op-idx))
+            (unlink-use! u))
+          (set! u nxt))))))
+
+(defn drop-uses! [(user (ptr Value))] (-> void)
+  (when (!= (p/cast u64 user) 0)
+    (let [n (cast i64 (.op-len user))]
+      (when (>= n 1) (unlink-use! (.u0 user)))
+      (when (>= n 2) (unlink-use! (.u1 user)))
+      (when (>= n 3) (unlink-use! (.u2 user)))
+      (let [ex (.ext user)]
+        (when (!= (p/cast u64 ex) 0)
+          (for [i (range 0 (len (.extra-uses ex)))]
+            (unlink-use! (get (.extra-uses ex) i)))
+          (for [i (range 0 (len (.elems ex)))]
+            (remove-use! (get (.elems ex) i) user (- -10 i)))
+          (when (!= (p/cast u64 (.initializer ex)) 0)
+            (remove-use! (.initializer ex) user -1))
+          (when (!= (p/cast u64 (.aliasee ex)) 0)
+            (remove-use! (.aliasee ex) user -2)))))))
+
+(defn add-operand! [(user (ptr Value)) (val (ptr Value))] (-> void)
+  (let [idx (cast i64 (.op-len user))
+        u (record-use-ret! val user idx)]
+    (set! (.op-len user) (+ (.op-len user) (: 1 u32)))
+    (cond
+      (= idx 0) (do (set! (.op0 user) val) (set! (.u0 user) u))
+      (= idx 1) (do (set! (.op1 user) val) (set! (.u1 user) u))
+      (= idx 2) (do (set! (.op2 user) val) (set! (.u2 user) u))
+      :else (let [ex (ensure-ext! user)]
+              (push! (mut (.extra-ops ex)) val)
+              (push! (mut (.extra-uses ex)) u)))))
+
+(defn set-operand! [(user (ptr Value)) (idx i64) (val (ptr Value))] (-> void)
+  (when (and (>= idx 0) (< idx (cast i64 (.op-len user))))
+    (cond
+      (= idx 0)
+        (do (unlink-use! (.u0 user))
+            (set! (.op0 user) val)
+            (set! (.u0 user) (record-use-ret! val user 0)))
+      (= idx 1)
+        (do (unlink-use! (.u1 user))
+            (set! (.op1 user) val)
+            (set! (.u1 user) (record-use-ret! val user 1)))
+      (= idx 2)
+        (do (unlink-use! (.u2 user))
+            (set! (.op2 user) val)
+            (set! (.u2 user) (record-use-ret! val user 2)))
+      :else
+        (let [ex (.ext user) ei (- idx 3)]
+          (when (!= (p/cast u64 ex) 0)
+            (unlink-use! (get (.extra-uses ex) ei))
+            (set! (mut (.extra-ops ex)) ei val)
+            (set! (mut (.extra-uses ex)) ei (record-use-ret! val user idx)))))))
+
+(defn replace-all-uses! [(old-v (ptr Value)) (new-v (ptr Value))] (-> void)
+  (when (and (!= (p/cast u64 old-v) 0) (!= (p/cast u64 old-v) (p/cast u64 new-v)))
+    (let [(mut u) (.first-use old-v)]
+      (set! (.first-use old-v) (p/cast (ptr Use) 0))
+      (while (!= (p/cast u64 u) 0)
+        (let [user (.user u) idx (.op-idx u) nxt (.next u)]
+          (set! (.val u) (p/cast (ptr Value) 0))
+          (set! (.prev u) (p/cast (ptr Use) 0))
+          (set! (.next u) (p/cast (ptr Use) 0))
+          (when (!= (p/cast u64 user) 0)
+            (cond
+              (and (>= idx 0) (< idx (cast i64 (.op-len user)))
+                   (= (p/cast u64 (op-at user idx)) (p/cast u64 old-v)))
+                (let [nu (record-use-ret! new-v user idx)]
+                  (cond (= idx 0) (do (set! (.op0 user) new-v) (set! (.u0 user) nu))
+                        (= idx 1) (do (set! (.op1 user) new-v) (set! (.u1 user) nu))
+                        (= idx 2) (do (set! (.op2 user) new-v) (set! (.u2 user) nu))
+                        :else (let [ex (.ext user) ei (- idx 3)]
+                                (set! (mut (.extra-ops ex)) ei new-v)
+                                (set! (mut (.extra-uses ex)) ei nu))))
+              (= idx -1)
+                (let [ex (.ext user)]
+                  (when (and (!= (p/cast u64 ex) 0) (= (p/cast u64 (.initializer ex)) (p/cast u64 old-v)))
+                    (set! (.initializer ex) new-v)
+                    (record-use! new-v user -1)))
+              (= idx -2)
+                (let [ex (.ext user)]
+                  (when (and (!= (p/cast u64 ex) 0) (= (p/cast u64 (.aliasee ex)) (p/cast u64 old-v)))
+                    (set! (.aliasee ex) new-v)
+                    (record-use! new-v user -2)))
+              (<= idx -10)
+                (let [ex (.ext user) ei (- (- 0 idx) 10)]
+                  (when (and (!= (p/cast u64 ex) 0) (>= ei 0) (< ei (len (.elems ex)))
+                             (= (p/cast u64 (get (.elems ex) ei)) (p/cast u64 old-v)))
+                    (set! (mut (.elems ex)) ei new-v)
+                    (record-use! new-v user idx)))))
+          (set! u nxt))))))
+
+;;; ---- BasicBlock Helpers ----
+
+(defn new-basic-block [(c (ptr Context)) (name String)] (-> (ptr BasicBlock))
+  (let [a (.a c) bb (box! a BasicBlock (zeroed BasicBlock))
+        lbl (new-value c e/VK-BASIC-BLOCK (.label-ty c))]
+    (set! (.ctx bb) c)
+    (if (= name "")
+        (do (set! (.name bb) "")
+            (set! (.name-c bb) (.empty-cstr c)))
+        (let [owned (String::copy a (cast (slice u8) name))
+              owned-c (str/to-cstr a owned)]
+          (set! (.name bb) owned)
+          (set! (.name-c bb) owned-c)
+          (set! (.name lbl) owned)
+          (set! (.name-c lbl) owned-c)))
+    (set! (.bb-ref lbl) bb)
+    (set! (.label-val bb) lbl)
+    bb))
+
+(defn append-bb-to-fn! [(fn-val (ptr Value)) (bb (ptr BasicBlock))] (-> void)
+  (let [ex (ensure-ext! fn-val)]
+    (set! (.parent bb) fn-val)
+    (set! (.prev bb) (.last-bb ex))
+    (set! (.next bb) (p/cast (ptr BasicBlock) 0))
+    (if (= (p/cast u64 (.last-bb ex)) 0)
+        (set! (.first-bb ex) bb)
+        (set! (.next (.last-bb ex)) bb))
+    (set! (.last-bb ex) bb)
+    (set! (.bb-count ex) (+ (.bb-count ex) 1))))
+
+(defn insert-bb-before! [(target (ptr BasicBlock)) (bb (ptr BasicBlock))] (-> void)
+  (let [fn-val (.parent target) ex (ensure-ext! fn-val) prev (.prev target)]
+    (set! (.parent bb) fn-val)
+    (set! (.prev bb) prev)
+    (set! (.next bb) target)
+    (set! (.prev target) bb)
+    (if (= (p/cast u64 prev) 0)
+        (set! (.first-bb ex) bb)
+        (set! (.next prev) bb))
+    (set! (.bb-count ex) (+ (.bb-count ex) 1))))
+
+(defn unlink-bb! [(bb (ptr BasicBlock))] (-> void)
+  (let [fn-val (.parent bb)]
+    (when (!= (p/cast u64 fn-val) 0)
+      (let [ex (ensure-ext! fn-val) prev (.prev bb) nxt (.next bb)]
+        (if (= (p/cast u64 prev) 0) (set! (.first-bb ex) nxt) (set! (.next prev) nxt))
+        (if (= (p/cast u64 nxt) 0) (set! (.last-bb ex) prev) (set! (.prev nxt) prev))
+        (set! (.bb-count ex) (- (.bb-count ex) 1))
+        (set! (.parent bb) (p/cast (ptr Value) 0))
+        (set! (.prev bb) (p/cast (ptr BasicBlock) 0))
+        (set! (.next bb) (p/cast (ptr BasicBlock) 0))))))
+
+(defn insert-inst! [(b (ptr Builder)) (inst (ptr Value))] (-> (ptr Value))
+  (let [bb (.cur-bb b) before (.insert-before b)]
+    (when (!= (p/cast u64 (.debug-loc b)) 0)
+      (set! (.debug-loc (ensure-ext! inst)) (.debug-loc b)))
+    (when (!= (p/cast u64 bb) 0)
+      (set! (.parent-bb inst) bb)
+      (set! (.parent-fn inst) (.parent bb))
+      (if (= (p/cast u64 before) 0)
+          ;; Append at end of bb
+          (let [last (.last-inst bb)]
+            (set! (.prev inst) last)
+            (set! (.next inst) (p/cast (ptr Value) 0))
+            (if (= (p/cast u64 last) 0)
+                (set! (.first-inst bb) inst)
+                (set! (.next last) inst))
+            (set! (.last-inst bb) inst))
+          ;; Insert before `before`
+          (let [prev (.prev before)]
+            (set! (.prev inst) prev)
+            (set! (.next inst) before)
+            (set! (.prev before) inst)
+            (if (= (p/cast u64 prev) 0)
+                (set! (.first-inst bb) inst)
+                (set! (.next prev) inst)))))
+    inst))
+
+(defn unlink-inst! [(inst (ptr Value))] (-> void)
+  (let [bb (.parent-bb inst)]
+    (when (!= (p/cast u64 bb) 0)
+      (let [prev (.prev inst) nxt (.next inst)]
+        (if (= (p/cast u64 prev) 0) (set! (.first-inst bb) nxt) (set! (.next prev) nxt))
+        (if (= (p/cast u64 nxt) 0) (set! (.last-inst bb) prev) (set! (.prev nxt) prev))
+        (set! (.parent-bb inst) (p/cast (ptr BasicBlock) 0))
+        (set! (.parent-fn inst) (p/cast (ptr Value) 0))
+        (set! (.prev inst) (p/cast (ptr Value) 0))
+        (set! (.next inst) (p/cast (ptr Value) 0))))))
+
+(defn is-terminator-op? [(op i32)] (-> bool)
+  (cond (<= op e/OP-UNREACHABLE) (> op (: 0 i32))
+        (< op e/OP-RESUME) false
+        (>= op e/OP-UNCOND-BR) true
+        :else (or (= op e/OP-RESUME) (= op e/OP-CLEANUPRET) (= op e/OP-CATCHRET)
+                  (= op e/OP-CATCHSWITCH) (= op e/OP-CALLBR))))
+
+(defn is-constant-kind? [(k i32)] (-> bool)
+  (or (= k e/VK-FUNCTION) (= k e/VK-GLOBAL-ALIAS) (= k e/VK-GLOBAL-IFUNC)
+      (= k e/VK-GLOBAL-VARIABLE) (= k e/VK-BLOCK-ADDRESS) (= k e/VK-CONSTANT-EXPR)
+      (= k e/VK-CONSTANT-ARRAY) (= k e/VK-CONSTANT-STRUCT) (= k e/VK-CONSTANT-VECTOR)
+      (= k e/VK-UNDEF) (= k e/VK-CONSTANT-AGGREGATE-ZERO) (= k e/VK-CONSTANT-DATA-ARRAY)
+      (= k e/VK-CONSTANT-DATA-VECTOR) (= k e/VK-CONSTANT-INT) (= k e/VK-CONSTANT-BYTE)
+      (= k e/VK-CONSTANT-FP) (= k e/VK-CONSTANT-POINTER-NULL) (= k e/VK-CONSTANT-TOKEN-NONE)
+      (= k e/VK-POISON)))
+
+;;; ---- Constant Helpers ----
+
+(defn mask-bits [(v u64) (bits u32)] (-> u64)
+  (cond (>= bits (: 64 u32)) v
+        (= bits (: 0 u32)) (: 0 u64)
+        :else (& v (- (<< (: 1 u64) (cast u64 bits)) (: 1 u64)))))
+
+(defn sext-bits [(v u64) (bits u32)] (-> u64)
+  (cond (>= bits (: 64 u32)) v
+        (= bits (: 0 u32)) (: 0 u64)
+        :else (let [shift (- 64 (cast i64 bits))]
+                (p/cast u64 (>> (<< (p/cast i64 v) shift) shift)))))
+
+(defn const-int [(ty (ptr Type)) (val u64) (sign-extend bool)] (-> (ptr Value))
+  (let [c (.ctx ty) bits (.bitwidth ty)]
+    (cond
+      (and (= bits (: 64 u32)) (= val (: 0 u64)))
+        (let [cached (.const-i64-0 c)]
+          (if (!= (p/cast u64 cached) 0) cached
+              (let [v (new-value c e/VK-CONSTANT-INT ty)] (set! (.const-i64-0 c) v) v)))
+      (and (= bits (: 64 u32)) (= val (: 1 u64)))
+        (let [cached (.const-i64-1 c)]
+          (if (!= (p/cast u64 cached) 0) cached
+              (let [v (new-value c e/VK-CONSTANT-INT ty)] (set! (.int-lo v) (: 1 u64)) (set! (.const-i64-1 c) v) v)))
+      (and (= bits (: 32 u32)) (= val (: 0 u64)))
+        (let [cached (.const-i32-0 c)]
+          (if (!= (p/cast u64 cached) 0) cached
+              (let [v (new-value c e/VK-CONSTANT-INT ty)] (set! (.const-i32-0 c) v) v)))
+      (and (= bits (: 32 u32)) (= val (: 1 u64)))
+        (let [cached (.const-i32-1 c)]
+          (if (!= (p/cast u64 cached) 0) cached
+              (let [v (new-value c e/VK-CONSTANT-INT ty)] (set! (.int-lo v) (: 1 u64)) (set! (.const-i32-1 c) v) v)))
+      (and (= bits (: 8 u32)) (= val (: 0 u64)))
+        (let [cached (.const-i8-0 c)]
+          (if (!= (p/cast u64 cached) 0) cached
+              (let [v (new-value c e/VK-CONSTANT-INT ty)] (set! (.const-i8-0 c) v) v)))
+      (and (= bits (: 1 u32)) (= (& val (: 1 u64)) (: 0 u64)))
+        (let [cached (.const-i1-0 c)]
+          (if (!= (p/cast u64 cached) 0) cached
+              (let [v (new-value c e/VK-CONSTANT-INT ty)] (set! (.const-i1-0 c) v) v)))
+      (and (= bits (: 1 u32)) (= (& val (: 1 u64)) (: 1 u64)))
+        (let [cached (.const-i1-1 c)]
+          (if (!= (p/cast u64 cached) 0) cached
+              (let [v (new-value c e/VK-CONSTANT-INT ty)] (set! (.int-lo v) (: 1 u64)) (set! (.const-i1-1 c) v) v)))
+      :else
+        (let [v (new-value c e/VK-CONSTANT-INT ty)]
+          (if (<= bits (: 64 u32))
+              (set! (.int-lo v) (mask-bits val bits))
+              (do (set! (.int-lo v) val)
+                  (when (and sign-extend (< (p/cast i64 val) 0))
+                    (set! (.int-hi (ensure-ext! v)) (: 18446744073709551615 u64)))))
+          v))))
+
+(defn const-int-words [(ty (ptr Type)) (lo u64) (hi u64)] (-> (ptr Value))
+  (let [v (new-value (.ctx ty) e/VK-CONSTANT-INT ty) bits (.bitwidth ty)]
+    (if (<= bits (: 64 u32))
+        (set! (.int-lo v) (mask-bits lo bits))
+        (do (set! (.int-lo v) lo)
+            (let [h (mask-bits hi (- bits (: 64 u32)))]
+              (when (!= h (: 0 u64)) (set! (.int-hi (ensure-ext! v)) h)))))
+    v))
+
+(defn const-fp [(ty (ptr Type)) (val f64)] (-> (ptr Value))
+  (let [v (new-value (.ctx ty) e/VK-CONSTANT-FP ty)]
+    (set! (.fp-val v) val)
+    v))
+
+(defn const-null [(ty (ptr Type))] (-> (ptr Value))
+  (let [k (.kind ty) c (.ctx ty)]
+    (cond (= k e/TK-INTEGER) (const-int ty (: 0 u64) false)
+          (or (= k e/TK-FLOAT) (= k e/TK-DOUBLE) (= k e/TK-HALF) (= k e/TK-BFLOAT) (= k e/TK-FP128) (= k e/TK-X86-FP80))
+            (const-fp ty 0.0)
+          (= k e/TK-POINTER)
+            (if (= (.addrspace ty) (: 0 u32))
+                (let [cached (.const-ptr0-null c)]
+                  (if (!= (p/cast u64 cached) 0) cached
+                      (let [v (new-value c e/VK-CONSTANT-POINTER-NULL ty)] (set! (.const-ptr0-null c) v) v)))
+                (new-value c e/VK-CONSTANT-POINTER-NULL ty))
+          :else (new-value c e/VK-CONSTANT-AGGREGATE-ZERO ty))))
+
+(defn const-undef [(ty (ptr Type))] (-> (ptr Value))
+  (new-value (.ctx ty) e/VK-UNDEF ty))
+
+(defn const-poison [(ty (ptr Type))] (-> (ptr Value))
+  (new-value (.ctx ty) e/VK-POISON ty))
+
+(defn const-all-ones [(ty (ptr Type))] (-> (ptr Value))
+  (let [k (.kind ty)]
+    (cond (= k e/TK-INTEGER)
+            (if (<= (.bitwidth ty) (: 64 u32))
+                (const-int ty (: 18446744073709551615 u64) false)
+                (const-int-words ty (: 18446744073709551615 u64) (: 18446744073709551615 u64)))
+          (= k e/TK-VECTOR)
+            (let [v (new-value (.ctx ty) e/VK-CONSTANT-VECTOR ty)
+                  ex (ensure-ext! v)
+                  one (const-all-ones (.elem ty))]
+              (for [_ (range 0 (cast i64 (.count ty)))] (push! (mut (.elems ex)) one))
+              v)
+          :else (const-int ty (: 18446744073709551615 u64) false))))
+
+(defn const-string [(c (ptr Context)) (data (ptr i8)) (length u32) (dont-null-terminate bool)] (-> (ptr Value))
+  (let [n (+ (cast i64 length) (if dont-null-terminate 0 1))
+        ty (array-type (int-type c (: 8 u32)) (cast u64 n))
+        v (new-value c e/VK-CONSTANT-DATA-ARRAY ty)
+        ex (ensure-ext! v)]
+    (for [i (range 0 (cast i64 length))]
+      (push! (mut (.data ex)) (p/cast u8 (p/load (p/index data i)))))
+    (unless dont-null-terminate (push! (mut (.data ex)) (: 0 u8)))
+    v))
+
+;;; ---- Attribute Queries on Values (Functions / Calls) ----
+
+(defn has-enum-attr? [(v (ptr Value)) (idx u32) (enum-id u32)] (-> bool)
+  (block :done
+    (let [ex (.ext v)]
+      (when (!= (p/cast u64 ex) 0)
+        (for [slot (.attrs ex)]
+          (when (and (= (.idx slot) idx) (= (.kind (.attr slot)) 0) (= (.enum-id (.attr slot)) enum-id))
+            (return-from :done true)))))
+    false))
+
+(defn get-enum-attr [(v (ptr Value)) (idx u32) (enum-id u32)] (-> (ptr Attribute))
+  (block :done
+    (let [ex (.ext v)]
+      (when (!= (p/cast u64 ex) 0)
+        (for [slot (.attrs ex)]
+          (when (and (= (.idx slot) idx) (= (.kind (.attr slot)) 0) (= (.enum-id (.attr slot)) enum-id))
+            (return-from :done (.attr slot))))))
+    (p/cast (ptr Attribute) 0)))
+
+(defn get-type-attr [(v (ptr Value)) (idx u32) (enum-id u32)] (-> (ptr Type))
+  (block :done
+    (let [ex (.ext v)]
+      (when (!= (p/cast u64 ex) 0)
+        (for [slot (.attrs ex)]
+          (when (and (= (.idx slot) idx) (= (.kind (.attr slot)) 2) (= (.enum-id (.attr slot)) enum-id))
+            (return-from :done (.type-val (.attr slot)))))))
+    (p/cast (ptr Type) 0)))
+
+(defn add-attr! [(v (ptr Value)) (idx u32) (attr (ptr Attribute))] (-> void)
+  (when (and (!= (p/cast u64 v) 0) (!= (p/cast u64 attr) 0))
+    (let [ex (ensure-ext! v)]
+      (push! (mut (.attrs ex)) (AttrSlot :idx idx :attr attr)))))

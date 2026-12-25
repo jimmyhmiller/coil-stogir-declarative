@@ -1,0 +1,460 @@
+/* Comprehensive end-to-end compatibility test for Stogir's LLVM-C interface.
+ * Compiled directly against standard llvm-c headers and linked against
+ * either real LLVM or Stogir's Coil-built libLLVM.a for 1:1 parity! */
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <llvm-c/Analysis.h>
+#include <llvm-c/BitWriter.h>
+#include <llvm-c/Core.h>
+#include <llvm-c/DebugInfo.h>
+#include <llvm-c/Error.h>
+#include <llvm-c/ExecutionEngine.h>
+#include <llvm-c/LLJIT.h>
+#include <llvm-c/Linker.h>
+#include <llvm-c/Orc.h>
+#include <llvm-c/Target.h>
+#include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
+
+static int64_t host_callback(int64_t x, int64_t y) {
+    return x * 100 + y;
+}
+
+static void test_types_and_datalayout(void) {
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("types_test", ctx);
+    LLVMSetDataLayout(mod, "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32");
+    LLVMTargetDataRef td = LLVMGetModuleDataLayout(mod);
+
+    LLVMTypeRef i8 = LLVMInt8TypeInContext(ctx);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx);
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
+    LLVMTypeRef f64 = LLVMDoubleTypeInContext(ctx);
+    LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
+
+    assert(LLVMGetTypeKind(i32) == LLVMIntegerTypeKind);
+    assert(LLVMGetIntTypeWidth(i32) == 32);
+    assert(LLVMABISizeOfType(td, i8) == 1);
+    assert(LLVMABISizeOfType(td, i32) == 4);
+    assert(LLVMABISizeOfType(td, i64) == 8);
+    assert(LLVMABISizeOfType(td, f64) == 8);
+    assert(LLVMABISizeOfType(td, ptr) == 8);
+
+    /* Named struct { i8, i64, i32 } -> offsets 0, 8, 16; size 24 */
+    LLVMTypeRef st = LLVMStructCreateNamed(ctx, "MyStruct");
+    assert(LLVMIsOpaqueStruct(st) == 1);
+    LLVMTypeRef fields[3] = { i8, i64, i32 };
+    LLVMStructSetBody(st, fields, 3, 0);
+    assert(LLVMIsOpaqueStruct(st) == 0);
+    assert(LLVMCountStructElementTypes(st) == 3);
+    assert(LLVMOffsetOfElement(td, st, 0) == 0);
+    assert(LLVMOffsetOfElement(td, st, 1) == 8);
+    assert(LLVMOffsetOfElement(td, st, 2) == 16);
+    assert(LLVMABISizeOfType(td, st) == 24);
+    assert(LLVMABIAlignmentOfType(td, st) == 8);
+
+    /* Packed struct <{ i8, i64, i32 }> -> offsets 0, 1, 9; size 13 */
+    LLVMTypeRef pst = LLVMStructTypeInContext(ctx, fields, 3, 1);
+    assert(LLVMIsPackedStruct(pst) == 1);
+    assert(LLVMOffsetOfElement(td, pst, 0) == 0);
+    assert(LLVMOffsetOfElement(td, pst, 1) == 1);
+    assert(LLVMOffsetOfElement(td, pst, 2) == 9);
+    assert(LLVMABISizeOfType(td, pst) == 13);
+
+    LLVMDisposeModule(mod);
+    LLVMContextDispose(ctx);
+    printf("  [PASS] types & datalayout\n");
+}
+
+/* Build a rich module exercising arithmetic, loops/PHI, switches, floats,
+ * globals, structs, GEPs, intrinsics, indirect calls, and C library calls. */
+static LLVMModuleRef build_test_module(LLVMContextRef ctx) {
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("stogir_compat_test", ctx);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+
+    LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx);
+    LLVMTypeRef i8 = LLVMInt8TypeInContext(ctx);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx);
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
+    LLVMTypeRef f64 = LLVMDoubleTypeInContext(ctx);
+    LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
+    LLVMTypeRef void_ty = LLVMVoidTypeInContext(ctx);
+
+    /* 1. sum_i64(a, b) = a + b * 3 - (a ^ b) */
+    {
+        LLVMTypeRef ps[2] = { i64, i64 };
+        LLVMTypeRef ft = LLVMFunctionType(i64, ps, 2, 0);
+        LLVMValueRef fn = LLVMAddFunction(mod, "arith_test", ft);
+        LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+        LLVMPositionBuilderAtEnd(b, entry);
+        LLVMValueRef a = LLVMGetParam(fn, 0);
+        LLVMValueRef bv = LLVMGetParam(fn, 1);
+        LLVMValueRef m = LLVMBuildMul(b, bv, LLVMConstInt(i64, 3, 0), "m");
+        LLVMValueRef s = LLVMBuildAdd(b, a, m, "s");
+        LLVMValueRef x = LLVMBuildXor(b, a, bv, "x");
+        LLVMValueRef r = LLVMBuildSub(b, s, x, "r");
+        LLVMBuildRet(b, r);
+    }
+
+    /* 2. fib_iter(n) using PHI nodes in a loop */
+    {
+        LLVMTypeRef ps[1] = { i64 };
+        LLVMTypeRef ft = LLVMFunctionType(i64, ps, 1, 0);
+        LLVMValueRef fn = LLVMAddFunction(mod, "fib_iter", ft);
+        LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+        LLVMBasicBlockRef loop = LLVMAppendBasicBlockInContext(ctx, fn, "loop");
+        LLVMBasicBlockRef exit_bb = LLVMAppendBasicBlockInContext(ctx, fn, "exit");
+
+        LLVMPositionBuilderAtEnd(b, entry);
+        LLVMValueRef n = LLVMGetParam(fn, 0);
+        LLVMBuildBr(b, loop);
+
+        LLVMPositionBuilderAtEnd(b, loop);
+        LLVMValueRef phi_i = LLVMBuildPhi(b, i64, "i");
+        LLVMValueRef phi_a = LLVMBuildPhi(b, i64, "a");
+        LLVMValueRef phi_b = LLVMBuildPhi(b, i64, "b");
+        LLVMValueRef done = LLVMBuildICmp(b, LLVMIntSGE, phi_i, n, "done");
+        LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(ctx, fn, "body");
+        LLVMBuildCondBr(b, done, exit_bb, body);
+
+        LLVMPositionBuilderAtEnd(b, body);
+        LLVMValueRef next_i = LLVMBuildAdd(b, phi_i, LLVMConstInt(i64, 1, 0), "ni");
+        LLVMValueRef next_b = LLVMBuildAdd(b, phi_a, phi_b, "nb");
+        LLVMBuildBr(b, loop);
+
+        LLVMValueRef i_vals[2] = { LLVMConstInt(i64, 0, 0), next_i };
+        LLVMBasicBlockRef i_bbs[2] = { entry, body };
+        LLVMAddIncoming(phi_i, i_vals, i_bbs, 2);
+
+        LLVMValueRef a_vals[2] = { LLVMConstInt(i64, 0, 0), phi_b };
+        LLVMAddIncoming(phi_a, a_vals, i_bbs, 2);
+
+        LLVMValueRef b_vals[2] = { LLVMConstInt(i64, 1, 0), next_b };
+        LLVMAddIncoming(phi_b, b_vals, i_bbs, 2);
+
+        LLVMPositionBuilderAtEnd(b, exit_bb);
+        LLVMBuildRet(b, phi_a);
+    }
+
+    /* 3. switch_test(x) */
+    {
+        LLVMTypeRef ps[1] = { i32 };
+        LLVMTypeRef ft = LLVMFunctionType(i32, ps, 1, 0);
+        LLVMValueRef fn = LLVMAddFunction(mod, "switch_test", ft);
+        LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+        LLVMBasicBlockRef c0 = LLVMAppendBasicBlockInContext(ctx, fn, "c0");
+        LLVMBasicBlockRef c1 = LLVMAppendBasicBlockInContext(ctx, fn, "c1");
+        LLVMBasicBlockRef c2 = LLVMAppendBasicBlockInContext(ctx, fn, "c2");
+        LLVMBasicBlockRef def = LLVMAppendBasicBlockInContext(ctx, fn, "def");
+        LLVMBasicBlockRef join = LLVMAppendBasicBlockInContext(ctx, fn, "join");
+
+        LLVMPositionBuilderAtEnd(b, entry);
+        LLVMValueRef sw = LLVMBuildSwitch(b, LLVMGetParam(fn, 0), def, 3);
+        LLVMAddCase(sw, LLVMConstInt(i32, 10, 0), c0);
+        LLVMAddCase(sw, LLVMConstInt(i32, 20, 0), c1);
+        LLVMAddCase(sw, LLVMConstInt(i32, 30, 0), c2);
+
+        LLVMPositionBuilderAtEnd(b, c0); LLVMBuildBr(b, join);
+        LLVMPositionBuilderAtEnd(b, c1); LLVMBuildBr(b, join);
+        LLVMPositionBuilderAtEnd(b, c2); LLVMBuildBr(b, join);
+        LLVMPositionBuilderAtEnd(b, def); LLVMBuildBr(b, join);
+
+        LLVMPositionBuilderAtEnd(b, join);
+        LLVMValueRef res = LLVMBuildPhi(b, i32, "res");
+        LLVMValueRef vals[4] = { LLVMConstInt(i32, 111, 0), LLVMConstInt(i32, 222, 0),
+                                 LLVMConstInt(i32, 333, 0), LLVMConstInt(i32, -1, 1) };
+        LLVMBasicBlockRef bbs[4] = { c0, c1, c2, def };
+        LLVMAddIncoming(res, vals, bbs, 4);
+        LLVMBuildRet(b, res);
+    }
+
+    /* 4. float_test(a, b) = sqrt(a*a + b*b) */
+    {
+        LLVMTypeRef ps[2] = { f64, f64 };
+        LLVMTypeRef ft = LLVMFunctionType(f64, ps, 2, 0);
+        LLVMValueRef fn = LLVMAddFunction(mod, "hypot_test", ft);
+        LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+        LLVMPositionBuilderAtEnd(b, entry);
+        LLVMValueRef x = LLVMGetParam(fn, 0);
+        LLVMValueRef y = LLVMGetParam(fn, 1);
+        LLVMValueRef sum = LLVMBuildFAdd(b, LLVMBuildFMul(b, x, x, "x2"), LLVMBuildFMul(b, y, y, "y2"), "s");
+        unsigned sqrt_id = LLVMLookupIntrinsicID("llvm.sqrt", 9);
+        LLVMTypeRef ovs[1] = { f64 };
+        LLVMValueRef sqrt_fn = LLVMGetIntrinsicDeclaration(mod, sqrt_id, ovs, 1);
+        LLVMTypeRef sqrt_ft = LLVMIntrinsicGetType(ctx, sqrt_id, ovs, 1);
+        LLVMValueRef args[1] = { sum };
+        LLVMValueRef r = LLVMBuildCall2(b, sqrt_ft, sqrt_fn, args, 1, "r");
+        LLVMBuildRet(b, r);
+    }
+
+    /* 5. Globals + GEP + struct + pointer relocation */
+    {
+        LLVMTypeRef pair_fields[2] = { i64, i64 };
+        LLVMTypeRef pair_ty = LLVMStructTypeInContext(ctx, pair_fields, 2, 0);
+        LLVMValueRef g_pair = LLVMAddGlobal(mod, pair_ty, "g_pair");
+        LLVMValueRef init_elems[2] = { LLVMConstInt(i64, 40, 0), LLVMConstInt(i64, 2, 0) };
+        LLVMSetInitializer(g_pair, LLVMConstStructInContext(ctx, init_elems, 2, 0));
+
+        LLVMValueRef g_ptr = LLVMAddGlobal(mod, ptr, "g_pair_ptr");
+        LLVMSetInitializer(g_ptr, g_pair);
+
+        LLVMTypeRef ft = LLVMFunctionType(i64, NULL, 0, 0);
+        LLVMValueRef fn = LLVMAddFunction(mod, "global_struct_test", ft);
+        LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+        LLVMPositionBuilderAtEnd(b, entry);
+        LLVMValueRef p = LLVMBuildLoad2(b, ptr, g_ptr, "p");
+        LLVMValueRef p0 = LLVMBuildStructGEP2(b, pair_ty, p, 0, "p0");
+        LLVMValueRef p1 = LLVMBuildStructGEP2(b, pair_ty, p, 1, "p1");
+        LLVMValueRef v0 = LLVMBuildLoad2(b, i64, p0, "v0");
+        LLVMValueRef v1 = LLVMBuildLoad2(b, i64, p1, "v1");
+        LLVMBuildRet(b, LLVMBuildAdd(b, v0, v1, "sum"));
+    }
+
+    /* 6. First-class aggregates + overflow intrinsic */
+    {
+        LLVMTypeRef ps[2] = { i64, i64 };
+        LLVMTypeRef ft = LLVMFunctionType(i64, ps, 2, 0);
+        LLVMValueRef fn = LLVMAddFunction(mod, "sadd_overflow_test", ft);
+        LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+        LLVMPositionBuilderAtEnd(b, entry);
+        unsigned id = LLVMLookupIntrinsicID("llvm.sadd.with.overflow", 23);
+        LLVMTypeRef ovs[1] = { i64 };
+        LLVMValueRef intr = LLVMGetIntrinsicDeclaration(mod, id, ovs, 1);
+        LLVMTypeRef intr_ft = LLVMIntrinsicGetType(ctx, id, ovs, 1);
+        LLVMValueRef args[2] = { LLVMGetParam(fn, 0), LLVMGetParam(fn, 1) };
+        LLVMValueRef tup = LLVMBuildCall2(b, intr_ft, intr, args, 2, "tup");
+        LLVMValueRef val = LLVMBuildExtractValue(b, tup, 0, "val");
+        LLVMValueRef ov = LLVMBuildExtractValue(b, tup, 1, "ov");
+        LLVMValueRef res = LLVMBuildSelect(b, ov, LLVMConstInt(i64, -999, 1), val, "res");
+        LLVMBuildRet(b, res);
+    }
+
+    /* 7. External C callback (bound via LLVMAddGlobalMapping in JIT) + libc strlen */
+    {
+        LLVMTypeRef cb_ps[2] = { i64, i64 };
+        LLVMTypeRef cb_ft = LLVMFunctionType(i64, cb_ps, 2, 0);
+        LLVMValueRef cb_fn = LLVMAddFunction(mod, "host_callback", cb_ft);
+
+        LLVMTypeRef sl_ps[1] = { ptr };
+        LLVMTypeRef sl_ft = LLVMFunctionType(i64, sl_ps, 1, 0);
+        LLVMValueRef strlen_fn = LLVMAddFunction(mod, "strlen", sl_ft);
+
+        LLVMTypeRef ft = LLVMFunctionType(i64, cb_ps, 2, 0);
+        LLVMValueRef fn = LLVMAddFunction(mod, "extern_call_test", ft);
+        LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+        LLVMPositionBuilderAtEnd(b, entry);
+        LLVMValueRef msg = LLVMBuildGlobalStringPtr(b, "hello stogir", "msg");
+        LLVMValueRef sl_args[1] = { msg };
+        LLVMValueRef sl = LLVMBuildCall2(b, sl_ft, strlen_fn, sl_args, 1, "sl");
+        LLVMValueRef cb_args[2] = { LLVMGetParam(fn, 0), LLVMGetParam(fn, 1) };
+        LLVMValueRef cb = LLVMBuildCall2(b, cb_ft, cb_fn, cb_args, 2, "cb");
+        LLVMBuildRet(b, LLVMBuildAdd(b, sl, cb, "tot"));
+    }
+
+    /* 8. Alloca + array indexing loop */
+    {
+        LLVMTypeRef ps[1] = { i64 };
+        LLVMTypeRef ft = LLVMFunctionType(i64, ps, 1, 0);
+        LLVMValueRef fn = LLVMAddFunction(mod, "alloca_sum", ft);
+        LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+        LLVMBasicBlockRef loop = LLVMAppendBasicBlockInContext(ctx, fn, "loop");
+        LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(ctx, fn, "body");
+        LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(ctx, fn, "done");
+
+        LLVMPositionBuilderAtEnd(b, entry);
+        LLVMValueRef acc_ptr = LLVMBuildAlloca(b, i64, "acc");
+        LLVMBuildStore(b, LLVMConstInt(i64, 0, 0), acc_ptr);
+        LLVMValueRef i_ptr = LLVMBuildAlloca(b, i64, "idx");
+        LLVMBuildStore(b, LLVMConstInt(i64, 1, 0), i_ptr);
+        LLVMBuildBr(b, loop);
+
+        LLVMPositionBuilderAtEnd(b, loop);
+        LLVMValueRef cur_i = LLVMBuildLoad2(b, i64, i_ptr, "ci");
+        LLVMValueRef cmp = LLVMBuildICmp(b, LLVMIntSLE, cur_i, LLVMGetParam(fn, 0), "cmp");
+        LLVMBuildCondBr(b, cmp, body, done);
+
+        LLVMPositionBuilderAtEnd(b, body);
+        LLVMValueRef cur_acc = LLVMBuildLoad2(b, i64, acc_ptr, "ca");
+        LLVMBuildStore(b, LLVMBuildAdd(b, cur_acc, cur_i, "na"), acc_ptr);
+        LLVMBuildStore(b, LLVMBuildAdd(b, cur_i, LLVMConstInt(i64, 1, 0), "ni"), i_ptr);
+        LLVMBuildBr(b, loop);
+
+        LLVMPositionBuilderAtEnd(b, done);
+        LLVMBuildRet(b, LLVMBuildLoad2(b, i64, acc_ptr, "final"));
+    }
+
+    (void)i1; (void)i8; (void)void_ty;
+    LLVMDisposeBuilder(b);
+    return mod;
+}
+
+static void test_mcjit(void) {
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = build_test_module(ctx);
+
+    char *err = NULL;
+    assert(LLVMVerifyModule(mod, LLVMReturnStatusAction, &err) == 0);
+    LLVMDisposeMessage(err);
+
+    char *ir_str = LLVMPrintModuleToString(mod);
+    assert(ir_str != NULL && strstr(ir_str, "fib_iter") != NULL);
+    LLVMDisposeMessage(ir_str);
+
+    LLVMExecutionEngineRef ee = NULL;
+    struct LLVMMCJITCompilerOptions opts;
+    LLVMInitializeMCJITCompilerOptions(&opts, sizeof(opts));
+    opts.OptLevel = 2;
+    assert(LLVMCreateMCJITCompilerForModule(&ee, mod, &opts, sizeof(opts), &err) == 0);
+
+    LLVMValueRef cb_fn = LLVMGetNamedFunction(mod, "host_callback");
+    assert(cb_fn != NULL);
+    LLVMAddGlobalMapping(ee, cb_fn, (void *)host_callback);
+
+    typedef int64_t (*fn_i64_i64_i64)(int64_t, int64_t);
+    typedef int64_t (*fn_i64_i64)(int64_t);
+    typedef int32_t (*fn_i32_i32)(int32_t);
+    typedef double (*fn_f64_f64_f64)(double, double);
+    typedef int64_t (*fn_i64_void)(void);
+
+    fn_i64_i64_i64 arith = (fn_i64_i64_i64)LLVMGetFunctionAddress(ee, "arith_test");
+    assert(arith != NULL);
+    assert(arith(10, 7) == (10 + 7 * 3 - (10 ^ 7)));
+
+    fn_i64_i64 fib = (fn_i64_i64)LLVMGetFunctionAddress(ee, "fib_iter");
+    assert(fib != NULL);
+    assert(fib(0) == 0);
+    assert(fib(1) == 1);
+    assert(fib(10) == 55);
+    assert(fib(20) == 6765);
+
+    fn_i32_i32 sw = (fn_i32_i32)LLVMGetFunctionAddress(ee, "switch_test");
+    assert(sw(10) == 111);
+    assert(sw(20) == 222);
+    assert(sw(30) == 333);
+    assert(sw(99) == -1);
+
+    fn_f64_f64_f64 hyp = (fn_f64_f64_f64)LLVMGetFunctionAddress(ee, "hypot_test");
+    assert(fabs(hyp(3.0, 4.0) - 5.0) < 1e-9);
+
+    fn_i64_void gs = (fn_i64_void)LLVMGetFunctionAddress(ee, "global_struct_test");
+    assert(gs() == 42);
+
+    fn_i64_i64_i64 ov = (fn_i64_i64_i64)LLVMGetFunctionAddress(ee, "sadd_overflow_test");
+    assert(ov(100, 200) == 300);
+    assert(ov(INT64_MAX, 1) == -999);
+
+    fn_i64_i64_i64 ec = (fn_i64_i64_i64)LLVMGetFunctionAddress(ee, "extern_call_test");
+    assert(ec(5, 7) == 12 + 507); /* strlen("hello stogir")=12 + host_callback(5,7)=507 */
+
+    fn_i64_i64 asum = (fn_i64_i64)LLVMGetFunctionAddress(ee, "alloca_sum");
+    assert(asum(100) == 5050);
+
+    /* Also test LLVMRunFunction with GenericValues */
+    LLVMValueRef fib_val = LLVMGetNamedFunction(mod, "fib_iter");
+    LLVMGenericValueRef gv_arg = LLVMCreateGenericValueOfInt(LLVMInt64TypeInContext(ctx), 15, 0);
+    LLVMGenericValueRef gv_res = LLVMRunFunction(ee, fib_val, 1, &gv_arg);
+    assert(LLVMGenericValueToInt(gv_res, 0) == 610);
+    LLVMDisposeGenericValue(gv_arg);
+    LLVMDisposeGenericValue(gv_res);
+
+    LLVMDisposeExecutionEngine(ee);
+    LLVMContextDispose(ctx);
+    printf("  [PASS] MCJIT ExecutionEngine (arith, PHI fib, switch, float/sqrt, globals+reloc, overflow, extern+libc, alloca, RunFunction)\n");
+}
+
+static void test_orc_lljit(void) {
+    LLVMOrcLLJITRef jit = NULL;
+    LLVMErrorRef err = LLVMOrcCreateLLJIT(&jit, NULL);
+    assert(err == LLVMErrorSuccess);
+
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMOrcThreadSafeContextRef tsctx = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(ctx);
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("orc_mod", ctx);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
+    LLVMTypeRef ps[2] = { i64, i64 };
+    LLVMTypeRef ft = LLVMFunctionType(i64, ps, 2, 0);
+    LLVMValueRef fn = LLVMAddFunction(mod, "orc_mul_add", ft);
+    LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(ctx, fn, "entry");
+    LLVMPositionBuilderAtEnd(b, bb);
+    LLVMBuildRet(b, LLVMBuildAdd(b, LLVMBuildMul(b, LLVMGetParam(fn, 0), LLVMGetParam(fn, 1), "m"), LLVMConstInt(i64, 7, 0), "r"));
+    LLVMDisposeBuilder(b);
+
+    LLVMOrcThreadSafeModuleRef tsm = LLVMOrcCreateNewThreadSafeModule(mod, tsctx);
+    LLVMOrcJITDylibRef jd = LLVMOrcLLJITGetMainJITDylib(jit);
+    err = LLVMOrcLLJITAddLLVMIRModule(jit, jd, tsm);
+    assert(err == LLVMErrorSuccess);
+
+    LLVMOrcExecutorAddress addr = 0;
+    err = LLVMOrcLLJITLookup(jit, &addr, "orc_mul_add");
+    assert(err == LLVMErrorSuccess && addr != 0);
+
+    typedef int64_t (*fn_t)(int64_t, int64_t);
+    fn_t f = (fn_t)addr;
+    assert(f(6, 7) == 49);
+
+    LLVMOrcDisposeLLJIT(jit);
+    LLVMOrcDisposeThreadSafeContext(tsctx);
+    printf("  [PASS] ORC v2 LLJIT\n");
+}
+
+static void test_aot_object_emission(const char *obj_path) {
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = build_test_module(ctx);
+
+    char *triple = LLVMGetDefaultTargetTriple();
+    LLVMTargetRef target = NULL;
+    char *err = NULL;
+    assert(LLVMGetTargetFromTriple(triple, &target, &err) == 0);
+
+    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
+        target, triple, "generic", "",
+        LLVMCodeGenLevelDefault, LLVMRelocPIC, LLVMCodeModelDefault);
+    assert(tm != NULL);
+
+    /* Run new PassBuilder pipeline */
+    LLVMPassBuilderOptionsRef pb_opts = LLVMCreatePassBuilderOptions();
+    LLVMErrorRef perr = LLVMRunPasses(mod, "default<O2>", tm, pb_opts);
+    assert(perr == LLVMErrorSuccess);
+    LLVMDisposePassBuilderOptions(pb_opts);
+
+    /* Emit object file */
+    if (LLVMTargetMachineEmitToFile(tm, mod, obj_path, LLVMObjectFile, &err) != 0) {
+        fprintf(stderr, "EmitToFile failed: %s\n", err ? err : "(null)");
+        abort();
+    }
+
+    /* Also emit to memory buffer and verify non-empty */
+    LLVMMemoryBufferRef mb = NULL;
+    assert(LLVMTargetMachineEmitToMemoryBuffer(tm, mod, LLVMObjectFile, &err, &mb) == 0);
+    assert(mb != NULL && LLVMGetBufferSize(mb) > 64);
+    LLVMDisposeMemoryBuffer(mb);
+
+    LLVMDisposeTargetMachine(tm);
+    LLVMDisposeMessage(triple);
+    LLVMDisposeModule(mod);
+    LLVMContextDispose(ctx);
+    printf("  [PASS] AOT Object Emission (%s)\n", obj_path);
+}
+
+int main(int argc, char **argv) {
+    LLVMInitializeNativeTarget();
+    LLVMInitializeNativeAsmPrinter();
+    LLVMInitializeNativeAsmParser();
+    LLVMLinkInMCJIT();
+
+    printf("Running Stogir LLVM-C Compatibility Suite...\n");
+    test_types_and_datalayout();
+    test_mcjit();
+    test_orc_lljit();
+    if (argc > 1) {
+        test_aot_object_emission(argv[1]);
+    }
+    printf("ALL TESTS PASSED!\n");
+    return 0;
+}
