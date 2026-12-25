@@ -175,6 +175,33 @@ static inline void cir_shim_fix(CirBuilder *f, uint32_t offset, uint32_t kind, C
     cir_raw_fix(f, offset, kind, symbol);
 }
 
+/* Inline assembly with LLVM's templates and constraints. target is the triple
+ * it is for, or NULL for this machine. args are the inputs, in the order of
+ * the constraints, with how many bits of each are given; types are those of
+ * the outputs that are values, with how many bits of each are wanted. NULL
+ * widths or bits mean all of them. */
+typedef struct {
+    const char *target, *text, *constraints;
+    const CirValue *args;
+    const int64_t *widths;
+    size_t nargs;
+    const CirType *types;
+    const int64_t *bits;
+    size_t count;
+    bool intel, throws;
+} CirAsm;
+
+/* out gets asm.count values. If it may go to other blocks (`!i`), way gets a
+ * number to switch on: 0 for what follows it, 1 for the first of those blocks,
+ * and so on. A mistake in it is the builder's error, with the line of the text. */
+static inline void cir_asm_goto(CirBuilder *f, CirAsm it, CirValue *out, CirValue *way) {
+    cir_raw_asm(f, (CirRawAsm){(int8_t *)it.target, (int8_t *)it.text, (int8_t *)it.constraints, (CirValue *)it.args,
+                               (int64_t *)it.widths, (int64_t)it.nargs, (int64_t *)it.types, (int64_t *)it.bits,
+                               (int64_t)it.count, it.intel, it.throws}, out, way);
+}
+
+static inline void cir_asm(CirBuilder *f, CirAsm it, CirValue *out) { cir_asm_goto(f, it, out, NULL); }
+
 static inline void cir_location(CirBuilder *f, uint64_t loc, uint16_t marks) {
     cir_raw_location(f, loc, marks);
 }

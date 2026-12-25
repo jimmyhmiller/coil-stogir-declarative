@@ -118,6 +118,9 @@ COIL and run:
     them, compiled straight from CIR and by the optimizer, against that
     interpreter; that there is nothing in CIR they are not made of; and that what is said
     to fit so many bits does, at each place in the plan where that can be tried;
+  - inline-asm: assembly in functions (adapter/inline-asm.coil), run at each level, with more
+    values live across it than there are registers;
+  - assembler: every instruction of every machine's .asm file, as LLVM's assembler has it;
   - fuzz: COUNT random graphs, in chunks under a
     time limit so that code that never returns fails, a failing chunk run again
     a seed at a time to name the seeds; every transformation must have fired,
@@ -150,7 +153,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two", "guard"]
+SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two", "guard", "inline-asm"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
@@ -159,7 +162,7 @@ PARTS = {
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
     "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
-        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "guard", "link"],
+        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "guard", "link", "inline-asm", "assembler"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
         "tiers-crew", "early", "review-two"],
     "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline",
@@ -169,7 +172,7 @@ PARTS = {
 # What only the machine it runs on can answer: its own code, run, as C passes arguments there, by a compiler
 # that writes code while other threads run it; its linker; its object files. With --own these are run and no
 # others, on a Mac, of which there are few: Linux has the rest.
-OWN = {"variadic", "passing", "direct", "optimized", "tiers-crew", "far", "link", "cir-fuzz", "outputs"}
+OWN = {"variadic", "passing", "direct", "optimized", "inline-asm", "tiers-crew", "far", "link", "cir-fuzz", "outputs"}
 
 
 def fail(message: str) -> None:
@@ -759,7 +762,7 @@ def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> Non
         fail("client output changed during text round trips")
     for language in ("c", "rust"):
         run("cc", SOURCES / "tests" / "cir-clients-link.c", f"max-{language}.o", "sum.o", "choose.o",
-            "swap.o", "packed.o", "widths.o", "access.o", "-o", "linked")
+            "swap.o", "packed.o", "widths.o", "access.o", "asm.o", "-o", "linked")
         run(project / "linked")
     print("ok   CIR clients: C11, Rust, typed edges, diagnostics, text, native objects and external calls")
 
@@ -953,7 +956,7 @@ def main() -> int:
         return result.stdout
 
     if args.jobs > 1:
-        for name in ("cir-text", *SINGLES, "link", "cir-fuzz", "fuzz"):
+        for name in ("cir-text", *SINGLES, "assembler", "link", "cir-fuzz", "fuzz"):
             if checks.wants(name):
                 ahead[name, None, 1, False] = pool.submit(build_now, name, None, 1, False)
         for name in ("optimized", "cir-fuzz"):
@@ -994,6 +997,13 @@ def main() -> int:
         if name == "toy":
             out = run([build(name, backend="native", level=0)], "toy, native O0")
             print(f"ok   toy/native-O0: {out.strip().splitlines()[-1] if out.strip() else ''}")
+
+    if checks.begin("assembler"):
+        if tool := shutil.which("llvm-mc") or shutil.which("llvm-mc", path="/opt/homebrew/opt/llvm/bin"):
+            out = run([sys.executable, SOURCES / "tests" / "assembly.py", build("assembler"), Path(tool).parent], "assembler")
+            print(f"ok   assembler: {out.strip().splitlines()[-1]}")
+        else:
+            print("     assembler: NOT RUN, no llvm-mc to compare with")
 
     if checks.begin("link"):
         link = build("link")

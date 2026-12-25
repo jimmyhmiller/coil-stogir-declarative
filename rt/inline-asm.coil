@@ -1,0 +1,447 @@
+;;; Assembly a program has among its own instructions, as LLVM says it: a text with `$0` or
+;;; `${0:w}` where the operands go, and one line that says what each may be. From those, what is
+;;; known of the operands and a machine's table (lang/asm-table.coil), this makes a plan: which register
+;;; each value is in, what is written over, and the machine code. Nothing here is of any machine, or
+;;; of any function: adapter/inline-asm.coil puts a plan in one.
+;;;
+;;; The line is LLVM's: `=&{x0},=r,0,rm,*m,!i,~{x1},~{memory}`. The outputs come first, each with
+;;; `=`, and `&` if it is written before every input is read. Then the inputs: letters for what one
+;;; may be, a name in braces for that register, a number for the register of that output, `*` for
+;;; the address of what the assembly reads or writes itself, `!i` for a block it may go to. After `~` is
+;;; what else is written. `={@ccz}` is an output that is a condition the assembly leaves.
+;;;
+;;; No operand is in a register with another, but for an output that is written once every input is
+;;; read, and that only when there is no register left for it alone.
+(module native-backend.rt.inline-asm)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "native.cir-ops" :as cop)
+(import "lang.asm-table" :as as :use [Table])
+(import "native-backend.rt.assembler" :as assembler)
+
+;;; What is known of an input: a value of CIR type `ty`, whose low `bits` are what the program gives;
+;;; if it is a constant or a symbol's address, `number` is that, or what is added to the address.
+(const VALUE 0)
+(const NUMBER 1)
+(const SYMBOL 2)
+(defstruct Input [(kind i64) (ty i64) (bits i64) (number i64)])
+;;; An output that is a value: of CIR type `ty`, of which the program wants `bits`.
+(defstruct Output [(ty i64) (bits i64)])
+
+(defstruct Request
+  [(template String) (constraints String) (intel bool) (format String)   ; "elf" or "macho"
+   (inputs (slice Input)) (outputs (slice Output))])
+
+;;; Value `of` of the inputs, or of the results, is in machine register `register`. The results are
+;;; the outputs, and after them, if the assembly may go elsewhere, which way it went: 0 to what
+;;; follows it, and from 1 on to each `!i`.
+(defstruct Placed [(of i64) (register i64)])
+
+;;; The code at `at` is to have a symbol's address, by relocation `kind` of native/asm.pass: that of
+;;; input `input`, or if that is -1 of the one called `name`.
+(defstruct Reference [(at i64) (kind i64) (input i64) (name String)])
+
+(defstruct Plan
+  [(code (ArrayList u8)) (references (ArrayList Reference))
+   (inputs (ArrayList Placed)) (results (ArrayList Placed)) (written u64)
+   (ways i64)                      ; how many blocks it may go to
+   (problem String) (line i64)])   ; what is wrong with it, or "", and in which line of the text, or 0
+
+;; ---------------------------------------------------------------- the operands
+
+(const OUT 0)
+(const IN 1)
+(const WAY 2)
+(const WRITTEN 3)
+
+(defstruct Operand
+  [(role i64) (kind i64)           ; kind: as/IN-REGISTER and the others
+   (early bool) (tied i64)         ; an input: the output whose register it is in; an output: whether an input is in its
+   (condition i64)                 ; an output that is a condition: which
+   (set u64) (register i64) (named bool)   ; the registers it may be in; the one it is in; whether the program said which
+   (of i64) (ty i64) (bits i64) (number i64)])   ; which input or output, or way, and what is known of it
+(defn operand [(role i64)] (-> Operand)
+  (Operand :role role :kind as/IN-REGISTER :early false :tied -1 :condition -1 :set (: 0 u64) :register -1 :named false :of -1 :ty cop/T-I64 :bits 64 :number 0))
+
+(defstruct Planner [(a (dyn Allocator)) (table Table) (it Request) (dialect i64) (all (ArrayList Operand)) (plan Plan)])
+
+(defn wrong! [(p (mut Planner)) (what String)] (-> void)
+  (when (= (.problem (.plan p)) "") (set! (.problem (field p plan)) what)))
+(defn failed? [(p (mut Planner))] (-> bool) (!= (.problem (.plan p)) ""))
+
+(defn digit? [(c u8)] (-> bool) (and (>= c #\0) (<= c #\9)))
+(defn number-in [(text String) (from i64) (to i64)] (-> i64)
+  (let [(mut n) 0] (for [i (range from to)] (set! n (+ (* n 10) (cast i64 (- (get text i) #\0))))) n))
+;;; Where the first `c` is from `from` on, or the end.
+(defn until [(text String) (from i64) (c u8)] (-> i64)
+  (let [(mut i) from] (while (and (< i (len text)) (!= (get text i) c)) (set! i (+ i 1))) i))
+(defn one [(r i64)] (-> u64) (<< (: 1 u64) (cast u64 r)))
+(defn has? [(set u64) (r i64)] (-> bool) (!= (& set (one r)) (: 0 u64)))
+(defn alone? [(set u64)] (-> bool) (and (!= set (: 0 u64)) (= (& set (- set (: 1 u64))) (: 0 u64))))
+(defn floating? [(ty i64)] (-> bool) (or (= ty cop/T-F32) (= ty cop/T-F64) (= ty cop/T-V128)))
+;;; As registers are named: by whole widths.
+(defn rounded [(bits i64)] (-> i64) (cond (<= bits 8) 8 (<= bits 16) 16 (<= bits 32) 32 (<= bits 64) 64 :else 128))
+(const SIMD 32)   ; the first machine register that is for floating numbers
+
+(defn read-operands! [(p (mut Planner))] (-> void)
+  (let [line (.constraints (.it p)) (mut at) 0 (mut inputs) 0 (mut outputs) 0]
+    (while (and (< at (len line)) (not (failed? (mut p))))
+      (let [end (until line at #\,)]
+        (when (= end at) (wrong! (mut p) (str/format (.a p) "the constraints `{}` have an empty one" line)))
+        (unless (failed? (mut p)) (read-operand! (mut p) (sub line at end) (mut inputs) (mut outputs)))
+        (set! at (+ end 1))))
+    (unless (failed? (mut p))
+      (when (!= inputs (len (.inputs (.it p))))
+        (wrong! (mut p) (str/format (.a p) "the constraints have {} inputs, and {} are given" inputs (len (.inputs (.it p))))))
+      (when (!= outputs (len (.outputs (.it p))))
+        (wrong! (mut p) (str/format (.a p) "the constraints have {} outputs that are values, and {} are wanted" outputs (len (.outputs (.it p)))))))))
+
+(defn read-operand! [(p (mut Planner)) (said String) (inputs (mut i64)) (outputs (mut i64))] (-> void)
+  (let [n (len said) first (get said 0) (mut at) 0 (mut far) false (mut o) (operand IN)]
+    (cond (= first #\=) (do (set! (.role o) OUT) (set! at 1))
+          (= first #\~) (do (set! (.role o) WRITTEN) (set! at 1))
+          (= first #\!) (do (set! (.role o) WAY) (set! at 1))
+          :else (do))
+    ; `%` says that it may change places with the next, which nothing here asks for.
+    (while (and (< at n) (or (= (get said at) #\&) (= (get said at) #\*) (= (get said at) #\%)))
+      (cond (= (get said at) #\&) (set! (.early o) true) (= (get said at) #\*) (set! far true) :else (do))
+      (set! at (+ at 1)))
+    (when (= at n) (wrong! (mut p) (str/format (.a p) "the constraint `{}` does not say what the operand may be" said)))
+    (unless (failed? (mut p))
+      (cond
+        (= (.role o) WRITTEN) (written! (mut p) (as/lowered (.a p) (between said at)))
+        (= (.role o) WAY)
+          (do (set! (.ways (field p plan)) (+ (.ways (.plan p)) 1))
+              (set! (.of o) (.ways (.plan p)))
+              (push! (mut (.all p)) o))
+        :else
+          (do
+            (if (or far (= (.role o) IN))
+                ; What is far is given by its address, also if it is written.
+                (when (< (load inputs) (len (.inputs (.it p))))
+                  (let [x (get (.inputs (.it p)) (load inputs))]
+                    (set! (.of o) (load inputs)) (set! (.ty o) (.ty x)) (set! (.bits o) (.bits x)) (set! (.number o) (.number x))))
+                (when (< (load outputs) (len (.outputs (.it p))))
+                  (let [x (get (.outputs (.it p)) (load outputs))]
+                    (set! (.of o) (load outputs)) (set! (.ty o) (.ty x)) (set! (.bits o) (.bits x)))))
+            (if (or far (= (.role o) IN)) (set! inputs (+ (load inputs) 1)) (set! outputs (+ (load outputs) 1)))
+            (when far (set! (.role o) IN))
+            ; (If it is none of those given, what is wrong is said when all have been read.)
+            (when (>= (.of o) 0) (choose! (mut p) (mut o) said at far))
+            (push! (mut (.all p)) o))))))
+
+;;; What is in braces, or the text from there on.
+(defn between [(said String) (at i64)] (-> String)
+  (if (and (< at (len said)) (= (get said at) #\{)) (sub said (+ at 1) (until said at #\})) (sub said at (len said))))
+
+;;; `~{NAME}`: a register it writes, or something no value here is ever in.
+(defn written! [(p (mut Planner)) (name String)] (-> void)
+  (let [table (.table p) r (as/register-named table name) (mut known) false]
+    (for [k (.known table)] (when (= k name) (set! known true)))
+    (cond
+      known (do)
+      (< r 0) (wrong! (mut p) (str/format (.a p) "`{}`, said to be written, is no register or anything else that is known" name))
+      (not (has? (.writable table) r))
+        (wrong! (mut p) (str/format (.a p) "`{}` is a register that assembly cannot write here: the function is found by it, or the system has it" name))
+      :else (set! (.written (field p plan)) (| (.written (.plan p)) (one r))))))
+
+;;; What operand `o` is, of all that `said` from `at` on lets it be: a constant if it is one and may
+;;; be, then memory if it is by its address, then a register.
+(defn choose! [(p (mut Planner)) (o (mut Operand)) (said String) (first i64) (far bool)] (-> void)
+  (let [table (.table p) a (.a p) kind (if (= (.role o) IN) (.kind (get (.inputs (.it p)) (.of o))) VALUE)
+        (mut at) first (mut number) false (mut symbol) false (mut zero) false (mut memory) false (mut set) (: 0 u64)
+        (mut asked) false]
+    (while (and (< at (len said)) (not (failed? (mut p))))
+      (let [c (get said at)]
+        (cond
+          (= c #\{)
+            (let [name (as/lowered a (between said at)) r (as/register-named table name)]
+              (set! at (+ (until said at #\}) 1))
+              (if (and (starts-with? name "@cc") (= (.role o) OUT))
+                  (let [k (if (< (.flags table) 0) -1 (as/number-of table (.flags table) (sub name 3 (len name))))]
+                    (when (< k 0) (wrong! (mut p) (str/format a "`{}` is no condition of this machine" (sub name 3 (len name)))))
+                    (set! (.condition o) k)
+                    (set! set (.allocatable table)))
+                  (do
+                    (when (< r 0) (wrong! (mut p) (str/format a "`{}` is no register that a value can be in here" name)))
+                    (when (and (>= r 0) (not (has? (.writable table) r)))
+                      (wrong! (mut p) (str/format a "no operand can be in `{}`: the function is found by it, or the system has it" name)))
+                    (unless (failed? (mut p)) (set! (.named o) true) (set! set (one r))))))
+          (digit? c)
+            (let [(mut end) at]
+              (while (and (< end (len said)) (digit? (get said end))) (set! end (+ end 1)))
+              (let [k (number-in said at end)]
+                (set! at end)
+                (if (or (= (.role o) OUT) far (>= k (len (.all p))) (!= (.role (get (.all p) k)) OUT) (>= (.condition (get (.all p) k)) 0))
+                    (wrong! (mut p) (str/format a "`{}` is to be in the register of operand {}, which is no output in one" said k))
+                    (do (when (>= (.tied (get (.all p) k)) 0) (wrong! (mut p) (str/format a "two inputs are to be in the register of output {}" k)))
+                        (set! (.tied o) k)
+                        (set! (.tied (elem (mut (.all p)) k)) (len (.all p)))
+                        (set! set (.set (get (.all p) k)))))))
+          (= c #\|) (set! at (len said))   ; Of several ways to have them all, the first.
+          :else
+            ; `^Yz` is a constraint of two letters, `@3Ump` one of so many.
+            (let [long (cond (= c #\^) 2 (and (= c #\@) (< (+ at 1) (len said)) (digit? (get said (+ at 1)))) (number-in said (+ at 1) (+ at 2)) :else 1)
+                  from (+ at (cond (= c #\^) 1 (= c #\@) 2 :else 0)) to (min (len said) (+ from long)) name (sub said from to) (mut any) false]
+              (set! at (max to (+ at 1)))
+              (for [k (.constraints table)]
+                (when (= (.name k) name)
+                  (set! any true)
+                  (cond
+                    (= (.kind k) as/IN-REGISTER) (set! set (| set (.registers k)))
+                    (= (.kind k) as/IN-MEMORY) (set! memory true)
+                    (= (.kind k) as/IN-SYMBOL) (when (= kind SYMBOL) (set! symbol true))
+                    (= (.kind k) as/IN-ZERO) (when (and (= kind NUMBER) (= (.number o) 0)) (set! zero true))
+                    :else
+                      (do (set! asked true)
+                          (when (= kind NUMBER)
+                            (when (if (= (.kind k) as/IN-BITMASK) (>= (assembler/bitmask (.number o) (.low k)) 0)
+                                      (and (>= (.number o) (.low k)) (<= (.number o) (.high k))))
+                              (set! number true)))))))
+              (unless any (wrong! (mut p) (str/format a "`{}` in the constraint `{}` is not one this backend has for the machine" name said)))))))
+    (unless (failed? (mut p))
+      (set! (.set o) set)
+      (cond
+        far (if memory (do (set! (.kind o) as/IN-MEMORY) (set! (.set o) (gpr table)))
+                (wrong! (mut p) (str/format a "`{}` is given by its address, and may not be memory" said)))
+        zero (set! (.kind o) as/IN-ZERO)
+        number (set! (.kind o) as/IN-NUMBER)
+        symbol (set! (.kind o) as/IN-SYMBOL)
+        (!= set (: 0 u64)) (fits-register! (mut p) (mut o) said)
+        memory (wrong! (mut p) (str/format a "`{}` is only memory, and is to be given by its address: `*{}`" said said))
+        (and asked (= kind NUMBER)) (wrong! (mut p) (str/format a "{} is out of the range that `{}` has" (.number o) said))
+        asked (wrong! (mut p) (str/format a "the operand for `{}` is no constant" said))
+        :else (wrong! (mut p) (str/format a "nothing that the operand for `{}` is may be there" said))))))
+
+;;; Every general register that an operand may be given.
+(defn gpr [(table Table)] (-> u64) (& (.allocatable table) (: 0xffffffff u64)))
+
+;;; One register holds the value, if that has the kind of its type: all of an operand's are of one kind.
+(defn fits-register! [(p (mut Planner)) (o (mut Operand)) (said String)] (-> void)
+  (let [general (& (.set o) (: 0xffffffff u64)) simd (& (.set o) (^ (: 0xffffffff u64) (: 0xffffffffffffffff u64)))]
+    ; Of both kinds, its own.
+    (when (and (!= general (: 0 u64)) (!= simd (: 0 u64))) (set! (.set o) (if (floating? (.ty o)) simd general)))
+    (when (or (= (.ty o) cop/T-I128) (and (= (.ty o) cop/T-V128) (= (& (.set o) simd) (: 0 u64))))
+      (wrong! (mut p) (str/format (.a p) "a value of 128 bits is in no one register that `{}` lets it be in" said)))))
+
+;; ---------------------------------------------------------------- the registers
+
+;;; Each operand its register. Those the program named are first. An output that is written early, or
+;;; that an input is in, is with no other operand; then come the inputs; and what is written last
+;;; may be where an input was, if nothing else is left.
+(defn assign! [(p (mut Planner))] (-> void)
+  (let [a (.a p) written (.written (.plan p)) (mut inputs) (: 0 u64) (mut held) (: 0 u64) (mut outputs) (: 0 u64)]
+    ; `held`: what no output may be in either, the registers of addresses that it is written by.
+    (for [i (range 0 (len (.all p)))]
+      (let [o (elem (mut (.all p)) i)]
+        (when (and (in-register? (load o)) (< (.register o) 0) (or (= (.role o) OUT) (< (.tied o) 0)) (alone? (.set o)))
+          (set! (.register o) (first-of (.set o)))
+          (let [r (one (.register o)) taken (if (= (.role o) OUT) outputs inputs)]
+            (when (!= (& r written) (: 0 u64)) (wrong! (mut p) (str/format a "operand {} is in a register that is said to be written as well" i)))
+            (when (!= (& r taken) (: 0 u64)) (wrong! (mut p) (str/format a "operand {} is in the same register as another" i)))
+            (if (= (.role o) OUT) (set! outputs (| outputs r)) (set! inputs (| inputs r)))
+            (when (= (.kind o) as/IN-MEMORY) (set! held (| held r)))))))
+    (for [i (range 0 (len (.all p)))]
+      (let [o (get (.all p) i)]
+        (when (and (= (.role o) OUT) (>= (.register o) 0) (or (.early o) (>= (.tied o) 0)) (has? inputs (.register o)))
+          (wrong! (mut p) (str/format a "operand {} is written before an input in the same register is read" i)))))
+    (for [turn (range 0 3)]
+      (let [(mut more) true]
+        (while (and more (not (failed? (mut p))))
+          ; Of these, one that may be in the fewest.
+          (let [(mut k) -1]
+            (for [i (range 0 (len (.all p)))]
+              (let [o (get (.all p) i)]
+                (when (and (in-register? o) (< (.register o) 0) (= (turn-of o) turn) (< (.tied o) (if (= (.role o) OUT) (len (.all p)) 0)))
+                  (when (or (< k 0) (< (count-of (.set o)) (count-of (.set (get (.all p) k))))) (set! k i)))))
+            (if (< k 0) (set! more false)
+                (let [o (elem (mut (.all p)) k) alone (early-of (mut p))
+                      never (cond (= turn 0) (| inputs (| outputs written)) (= turn 1) (| inputs (| alone written)) :else (| held (| outputs written)))
+                      address (= (.kind o) as/IN-MEMORY)
+                      r (free-of (mut p) (.set o) (if address (| never outputs) never) (cond (= turn 1) outputs (= turn 2) inputs :else (: 0 u64)))]
+                  (if (< r 0)
+                      (wrong! (mut p) (str/format a "there is no register left for operand {}" k))
+                      (do (set! (.register o) r)
+                          (if (= (.role o) OUT) (set! outputs (| outputs (one r))) (set! inputs (| inputs (one r))))
+                          (when address (set! held (| held (one r))))))))))))
+    (for [i (range 0 (len (.all p)))]
+      (let [o (elem (mut (.all p)) i)]
+        (when (and (= (.role o) IN) (>= (.tied o) 0)) (set! (.register o) (.register (get (.all p) (.tied o)))))))))
+
+(defn in-register? [(o Operand)] (-> bool)
+  (and (or (= (.role o) OUT) (= (.role o) IN)) (or (= (.kind o) as/IN-REGISTER) (= (.kind o) as/IN-MEMORY))))
+(defn turn-of [(o Operand)] (-> i64) (cond (= (.role o) IN) 1 (or (.early o) (>= (.tied o) 0)) 0 :else 2))
+(defn first-of [(set u64)] (-> i64) (let [(mut r) 0] (while (not (has? set r)) (set! r (+ r 1))) r))
+(defn count-of [(set u64)] (-> i64) (let [(mut n) 0] (for [r (range 0 64)] (when (has? set r) (set! n (+ n 1)))) n))
+;;; The registers of outputs that no other operand may be in.
+(defn early-of [(p (mut Planner))] (-> u64)
+  (let [(mut set) (: 0 u64)]
+    (for [o (.all p)] (when (and (= (.role o) OUT) (= (turn-of o) 0) (>= (.register o) 0)) (set! set (| set (one (.register o))))))
+    set))
+;;; One of `set` that is not in `never`: rather none of `shared`, and rather one that the function
+;;; need not keep for its caller.
+(defn free-of [(p (mut Planner)) (set u64) (never u64) (shared u64)] (-> i64)
+  (let [table (.table p) free (& set (^ never (: 0xffffffffffffffff u64)))
+        own (& free (^ shared (: 0xffffffffffffffff u64))) cheap (^ (.kept table) (: 0xffffffffffffffff u64))]
+    (cond (!= (& own cheap) (: 0 u64)) (first-of (& own cheap))
+          (!= own (: 0 u64)) (first-of own)
+          (!= free (: 0 u64)) (first-of free)
+          :else -1)))
+
+;; ---------------------------------------------------------------- the text
+
+(defn add! [(b (mut str/StringBuilder)) (text String)] (-> void) (push-str! (mut b) text))
+(defn mark [(p (mut Planner)) (what String)] (-> String) (as/spelling (.table p) what (.dialect p) (.format (.it p))))
+
+;;; How a register is written for a value of `bits` when the text says `how` of it; "" if it cannot be.
+(defn register-text [(p (mut Planner)) (r i64) (how String) (bits i64)] (-> String)
+  (let [table (.table p) base (if (< r SIMD) 0 SIMD) wide (rounded bits)]
+    (block :found
+      (for [s (.styles table)]
+        (when (and (= (.modifier s) how) (= (.base s) base) (or (= (.bits s) 0) (= (.bits s) wide)))
+          (let [name (as/name-of table (.group s) (- r base))]
+            (return-from :found (if (= name "") "" (str/format (.a p) "{}{}{}" (mark (mut p) "register") name (.suffix s)))))))
+      "")))
+(defn modifier? [(p (mut Planner)) (how String)] (-> bool)
+  (let [(mut yes) false] (for [s (.styles (.table p))] (when (and (!= how "") (= (.modifier s) how)) (set! yes true))) yes))
+
+;;; One of the table's own texts, with register `r` and `other` in it.
+(defn fill! [(p (mut Planner)) (b (mut str/StringBuilder)) (what String) (r i64) (first String) (other String)] (-> void)
+  (let [text (mark (mut p) what) (mut i) 0]
+    (when (= text "") (wrong! (mut p) (str/format (.a p) "the machine's table has no text for `{}`" what)))
+    (while (< i (len text))
+      (if (= (get text i) #\{)
+          (let [end (until text i #\}) name (sub text (+ i 1) end)]
+            (add! (mut b) (cond (= name "0") first (= name "1") other :else (register-text (mut p) r name 32)))
+            (set! i (+ end 1)))
+          (do (push! (mut (.bytes b)) (get text i)) (set! i (+ i 1)))))))
+
+(defn operand-text! [(p (mut Planner)) (b (mut str/StringBuilder)) (k i64) (how String)] (-> void)
+  (if (or (< k 0) (>= k (len (.all p))))
+      (wrong! (mut p) (str/format (.a p) "the text names operand {}, and there are {}" k (len (.all p))))
+      (let [o (get (.all p) k) a (.a p) table (.table p) plain (or (= how "c") (= how "P") (= how "a"))
+            cannot (str/format a "operand {} cannot be written with the modifier `{}`" k how)]
+        (cond
+          (= (.role o) WAY) (if (or (= how "") (= how "l")) (str/format! (mut b) "{}way.{}" OWN (.of o)) (wrong! (mut p) cannot))
+          (= (.kind o) as/IN-ZERO) (add! (mut b) (register-text (mut p) (.zero table) how (.bits o)))
+          (= (.kind o) as/IN-NUMBER)
+            (cond
+              (or (= how "") plain) (do (when (= how "") (add! (mut b) (mark (mut p) "immediate"))) (str/format! (mut b) "{}" (.number o)))
+              (= how "n") (str/format! (mut b) "{}" (- 0 (.number o)))
+              ; Zero as a register is the one that always is.
+              (and (= (.number o) 0) (>= (.zero table) 0) (modifier? (mut p) how)) (add! (mut b) (register-text (mut p) (.zero table) how (.bits o)))
+              (modifier? (mut p) how) (do (add! (mut b) (mark (mut p) "immediate")) (str/format! (mut b) "{}" (.number o)))
+              :else (wrong! (mut p) cannot))
+          (= (.kind o) as/IN-SYMBOL)
+            (let [name (str/format a "{}operand.{}" OWN k)
+                  said (cond (= (.number o) 0) name (< (.number o) 0) (str/format a "{}{}" name (.number o)) :else (str/format a "{}+{}" name (.number o)))]
+              (cond
+                (and (= how "") (!= (mark (mut p) "symbol") "")) (fill! (mut p) (mut b) "symbol" 0 said "")
+                (and (= how "a") (!= (mark (mut p) "place") "")) (fill! (mut p) (mut b) "place" 0 said "")
+                (or (= how "") plain) (add! (mut b) said)
+                :else (wrong! (mut p) cannot)))
+          (or (= (.kind o) as/IN-MEMORY) (= how "a"))
+            ; How wide memory is, the instruction says.
+            (if (or (= how "") (= how "a") (modifier? (mut p) how))
+                (fill! (mut p) (mut b) "memory" (.register o) (register-text (mut p) (.register o) "" 64) "")
+                (wrong! (mut p) cannot))
+          :else
+            (let [text (register-text (mut p) (.register o) how (.bits o))]
+              (when (= text "") (wrong! (mut p) cannot))
+              (add! (mut b) text))))))
+;;; What the names begin with that are only this text's.
+(const OWN ".Lasm.")
+
+;;; `$2`, `${2:w}`, `$$`, and `$(a$|b$)`: a choice between dialects, AT&T's first.
+(defn template! [(p (mut Planner)) (b (mut str/StringBuilder))] (-> void)
+  (let [text (.template (.it p)) n (len text) wanted (if (= (.dialect p) as/INTEL) 1 0) (mut i) 0 (mut choice) -1]
+    (while (and (< i n) (not (failed? (mut p))))
+      (let [c (get text i) next (if (< (+ i 1) n) (get text (+ i 1)) (: 0 u8)) shown (or (< choice 0) (= choice wanted))]
+        (cond
+          (!= c #\$) (do (when shown (push! (mut (.bytes b)) c)) (set! i (+ i 1)))
+          (= next #\$) (do (when shown (push! (mut (.bytes b)) c)) (set! i (+ i 2)))
+          (= next #\() (do (when (>= choice 0) (wrong! (mut p) "a choice between dialects is in another")) (set! choice 0) (set! i (+ i 2)))
+          (and (= next #\|) (>= choice 0)) (do (set! choice (+ choice 1)) (set! i (+ i 2)))
+          (and (= next #\)) (>= choice 0)) (do (set! choice -1) (set! i (+ i 2)))
+          (= next #\{)
+            (let [end (until text i #\}) colon (min end (until text i #\:)) name (sub text (+ i 2) colon)
+                  how (if (< colon end) (sub text (+ colon 1) end) "") (mut number) (> (len name) 0)]
+              (for [x (bytes name)] (unless (digit? x) (set! number false)))
+              (when (>= end n) (wrong! (mut p) "`${` in the text has no end"))
+              (unless (failed? (mut p))
+                (cond
+                  number (when shown (operand-text! (mut p) (mut b) (number-in name 0 (len name)) how))
+                  ; The text is assembled by itself, so what is its own needs no more to be so.
+                  (and (= name "") (= how "uid")) (when shown (add! (mut b) "0"))
+                  (and (= name "") (= how "private")) (when shown (add! (mut b) ".L"))
+                  (and (= name "") (= how "comment")) (when shown (add! (mut b) (mark (mut p) "comment")))
+                  :else (wrong! (mut p) (str/format (.a p) "`{}` in the text is not known" (sub text i (+ end 1))))))
+              (set! i (+ end 1)))
+          (digit? next)
+            (let [(mut end) (+ i 1)]
+              (while (and (< end n) (digit? (get text end))) (set! end (+ end 1)))
+              (when shown (operand-text! (mut p) (mut b) (number-in text (+ i 1) end) ""))
+              (set! i end))
+          :else (wrong! (mut p) "`$` in the text is before no operand; the mark itself is `$$`"))))
+    (when (>= choice 0) (wrong! (mut p) "a choice between dialects has no end"))))
+
+;;; What comes after the program's own text: which way it went as a number, and its conditions as such.
+(defn after! [(p (mut Planner)) (b (mut str/StringBuilder)) (way i64)] (-> void)
+  (let [a (.a p) ways (.ways (.plan p)) end (str/format a "{}end" OWN)]
+    (when (> ways 0)
+      (for [k (range 0 (+ ways 1))]
+        (when (> k 0) (str/format! (mut b) "\n{}way.{}:" OWN k))
+        (add! (mut b) "\n") (fill! (mut p) (mut b) "way" way (register-text (mut p) way "" 64) (str/format a "{}" k))
+        (when (< k ways) (add! (mut b) "\n") (fill! (mut p) (mut b) "jump" 0 end "")))
+      (str/format! (mut b) "\n{}:" end))
+    (for [o (.all p)]
+      (when (>= (.condition o) 0)
+        (add! (mut b) "\n")
+        (fill! (mut p) (mut b) "flag" (.register o) (register-text (mut p) (.register o) "" 64) (as/name-of (.table p) (.flags (.table p)) (.condition o)))))))
+
+;; ---------------------------------------------------------------- the plan
+
+(defn encode! [(p (mut Planner)) (text String)] (-> void)
+  (let [a (.a p) macho (= (.format (.it p)) "macho") own (str/format a "{}operand." OWN) (mut s) (assembler/assembler a (.table p) (.format (.it p)))]
+    (assembler/assemble! (mut s) text (.dialect p))
+    (if (!= (.problem s) "")
+        (do (wrong! (mut p) (.problem s)) (set! (.line (field p plan)) (.line s)))
+        (do
+          (set! (.code (field p plan)) (.code s))
+          (for [x (.fixes s)]
+            ; What is added is in the high bits of a number of the format's own, else in the code.
+            (let [name (.name x) mine (starts-with? name own) kind (if (>= (.kind x) 1024) (| (.kind x) (<< (& (.plus x) 0xfffff) 12)) (.kind x))]
+              (when (and macho (not mine) (not (starts-with? name "_")))
+                (wrong! (mut p) (str/format a "`{}` is no name that a program's symbol has: those begin with `_` here" name)))
+              (unless (failed? (mut p))
+                (push! (mut (.references (field p plan)))
+                  (Reference :at (.at x) :kind kind
+                    :input (if mine (.of (get (.all p) (number-in name (len own) (len name)))) -1)
+                    :name (cond mine "" macho (sub name 1 (len name)) :else name))))))))))
+
+(defn plan! [(a (dyn Allocator)) (table Table) (it Request)] (-> Plan)
+  (let [(mut p) (Planner :a a :table table :it it :dialect (cond (> (.word table) 0) as/ANY (.intel it) as/INTEL :else as/ATT)
+                         :all (ArrayList::new [Operand] a)
+                         :plan (Plan :code (ArrayList::new [u8] a) :references (ArrayList::new [Reference] a) :inputs (ArrayList::new [Placed] a)
+                                     :results (ArrayList::new [Placed] a) :written (: 0 u64) :ways 0 :problem "" :line 0))]
+    (when (!= (.refusal table) "") (wrong! (mut p) (.refusal table)))
+    (unless (failed? (mut p)) (read-operands! (mut p)))
+    ; Which way it goes is one more output, that no label's code is before.
+    (when (and (> (.ways (.plan p)) 0) (not (failed? (mut p))))
+      (let [(mut way) (operand OUT)]
+        (set! (.set way) (gpr table))
+        (set! (.of way) (len (.outputs it)))
+        (push! (mut (.all p)) way)))
+    (unless (failed? (mut p)) (assign! (mut p)))
+    (let [(mut b) (str/StringBuilder::new a) ways (.ways (.plan p)) way (- (len (.all p)) 1)]
+      (unless (failed? (mut p))
+        (template! (mut p) (mut b))
+        (after! (mut p) (mut b) (if (> ways 0) (.register (get (.all p) way)) 0)))
+      (unless (failed? (mut p)) (encode! (mut p) (finish! (mut b)))))
+    (unless (failed? (mut p))
+      (for [o (.all p)]
+        (when (in-register? o)
+          (let [x (Placed :of (.of o) :register (.register o))]
+            (if (= (.role o) OUT) (push! (mut (.results (field p plan))) x) (push! (mut (.inputs (field p plan))) x))))))
+    (.plan p)))

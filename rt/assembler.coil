@@ -1,0 +1,724 @@
+;;; An assembler for what programs write between instructions of their own: it reads text by a
+;;; machine's table (lang/asm-table.coil) and gives its machine code, with what of it is to be told a
+;;; symbol's address. All it knows of a machine itself is how x86's addresses are written and
+;;; encoded, which is a language of its own; what is in none of the tables is a problem said, with
+;;; the line it is on, and never left out.
+;;;
+;;; Labels are the text's own: named, or numbers that `1f` and `1b` find the next and the last of.
+;;; A branch is the shortest that reaches: what comes first in the table is taken until a round
+;;; finds that it does not, and rounds are made until nothing moves.
+(module native-backend.rt.assembler)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "native.asm" :as asm)
+(import "lang.asm-table" :as as :use [Table Step Row Group])
+
+(const T-NAME 0)
+(const T-NUMBER 1)
+(const T-FLOAT 2)
+(const T-MARK 3)
+(const T-TEXT 4)
+(defstruct Tok [(kind i64) (text String) (value i64) (real f64)])
+
+;;; One line, or what is between two separators: words `from` to `to`, and after layout where it
+;;; is. `least`: the first of the table's instructions that may still be it.
+(defstruct Statement [(from i64) (to i64) (line i64) (dialect i64) (at i64) (least i64)])
+(defstruct Label [(name String) (statement i64)])
+
+;;; The word or four bytes at `at` are to have the address of `name`, with `plus` added.
+(defstruct Fix [(at i64) (kind i64) (name String) (plus i64)])
+
+(defstruct Assembler
+  [(a (dyn Allocator)) (table Table) (format String)
+   (toks (ArrayList Tok)) (statements (ArrayList Statement)) (labels (ArrayList Label))
+   (values (ArrayList Value))
+   (code (ArrayList u8)) (fixes (ArrayList Fix))
+   (now i64)            ; the statement being read,
+   (placed bool)        ; and whether where the others are is known
+   (vague i64)          ; the bits of memory that the instruction has and its text did not say, or 0
+   (problem String) (line i64)])
+
+;;; What an operand is: a number (a register's, a field's), or a symbol and what is added to it, or
+;;; memory by x86's parts, registers -1 if there are none.
+(defstruct Value
+  [(number i64) (name String) (memory bool) (base i64) (index i64) (scale i64) (near bool) (narrow bool) (segment i64)])
+(defn value [(n i64)] (-> Value)
+  (Value :number n :name "" :memory false :base -1 :index -1 :scale 1 :near false :narrow false :segment -1))
+
+(defn assembler [(a (dyn Allocator)) (table Table) (format String)] (-> Assembler)
+  (Assembler :a a :table table :format format :toks (ArrayList::new [Tok] a) :statements (ArrayList::new [Statement] a)
+             :labels (ArrayList::new [Label] a) :values (ArrayList::new [Value] a) :code (ArrayList::new [u8] a) :fixes (ArrayList::new [Fix] a)
+             :now 0 :placed false :vague 0 :problem "" :line 0))
+
+(defn wrong! [(s (mut Assembler)) (line i64) (what String)] (-> void)
+  (when (= (.problem s) "") (set! (.problem s) what) (set! (.line s) line)))
+(defn failed? [(s (mut Assembler))] (-> bool) (!= (.problem s) ""))
+
+;; ---------------------------------------------------------------- words
+
+(defn letter? [(c u8)] (-> bool) (or (and (>= c #\a) (<= c #\z)) (and (>= c #\A) (<= c #\Z)) (= c #\_) (= c #\.)))
+(defn digit? [(c u8)] (-> bool) (and (>= c #\0) (<= c #\9)))
+(defn digit-of [(c u8)] (-> i64)
+  (cond (digit? c) (cast i64 (- c #\0)) (and (>= c #\a) (<= c #\f)) (+ 10 (cast i64 (- c #\a)))
+        (and (>= c #\A) (<= c #\F)) (+ 10 (cast i64 (- c #\A))) :else 99))
+(defn there? [(text String) (i i64) (what String)] (-> bool)
+  (and (> (len what) 0) (<= (+ i (len what)) (len text)) (= (sub text i (+ i (len what))) what)))
+(defn byte-at [(text String) (i i64)] (-> u8) (if (< i (len text)) (get text i) (: 0 u8)))
+
+(defn tok! [(s (mut Assembler)) (kind i64) (text String) (value i64)] (-> void)
+  (push! (mut (.toks s)) (Tok :kind kind :text text :value value :real 0.0)))
+
+;;; A number at `i`, and the place after it. `1f` and `1b` are names: of labels.
+(defn number! [(s (mut Assembler)) (text String) (i i64) (line i64)] (-> i64)
+  (let [c (byte-at text (+ i 1)) zero (= (get text i) #\0)
+        base (cond (and zero (or (= c #\x) (= c #\X))) 16
+                   (and zero (or (= c #\b) (= c #\B)) (< (digit-of (byte-at text (+ i 2))) 2)) 2
+                   (and zero (digit? c)) 8
+                   :else 10)
+        (mut k) (if (or (= base 16) (= base 2)) (+ i 2) i) first k (mut n) (: 0 u64)]
+    (while (< (digit-of (byte-at text k)) base)
+      (set! n (p/iadd (p/imul n (cast u64 base)) (cast u64 (digit-of (get text k)))))
+      (set! k (+ k 1)))
+    (when (= k first) (wrong! (mut s) line "a number has no digits"))
+    (let [next (byte-at text k) after (byte-at text (+ k 1))]
+      (cond
+        (and (= base 10) (or (= next #\f) (= next #\b)) (not (letter? after)) (not (digit? after)))
+          (do (tok! (mut s) T-NAME (sub text i (+ k 1)) 0) (+ k 1))
+        (and (or (= base 10) (= base 8)) (= next #\.) (digit? after))
+          ; A whole number over a power of ten: both exact, so what they make is as near as can be.
+          (let [(mut whole) (p/cast i64 n) (mut under) 1.0]
+            (set! k (+ k 1))
+            (while (digit? (byte-at text k))
+              (when (> whole 900000000000000) (wrong! (mut s) line "a floating number has too many digits here"))
+              (set! under (* under 10.0))
+              (set! whole (p/iadd (p/imul whole 10) (digit-of (get text k))))
+              (set! k (+ k 1)))
+            (when (or (letter? (byte-at text k))) (wrong! (mut s) line "a floating number has no exponent here"))
+            (push! (mut (.toks s)) (Tok :kind T-FLOAT :text (sub text i k) :value 0 :real (/ (cast f64 whole) under)))
+            k)
+        (or (letter? next) (digit? next))
+          (do (wrong! (mut s) line (str/format (.a s) "`{}` is no number" (sub text i (+ k 1)))) (+ k 1))
+        :else (do (tok! (mut s) T-NUMBER (sub text i k) (p/cast i64 n)) k)))))
+
+(defn close-statement! [(s (mut Assembler)) (from i64) (line i64) (dialect (mut i64))] (-> void)
+  (let [to (len (.toks s))]
+    (when (> to from)
+      (let [first (.text (get (.toks s) from))]
+        ; How what follows is written, from here on.
+        (cond (= first ".intel_syntax") (set! dialect as/INTEL)
+              (= first ".att_syntax") (set! dialect as/ATT)
+              :else (push! (mut (.statements s)) (Statement :from from :to to :line line :dialect (load dialect) :at 0 :least 0)))))))
+
+(defn read-text! [(s (mut Assembler)) (text String) (dialect i64)] (-> void)
+  (let [n (len text) (mut way) dialect (mut i) 0 (mut line) 1 (mut from) 0 (mut start) true
+        table (.table s)
+        comment (as/spelling table "comment" as/ANY (.format s)) between (as/spelling table "separator" as/ANY (.format s))]
+    (while (and (< i n) (not (failed? (mut s))))
+      (let [c (get text i)]
+        (cond
+          (= c #\newline)
+            (do (close-statement! (mut s) from line (mut way)) (set! from (len (.toks s))) (set! i (+ i 1)) (set! line (+ line 1)) (set! start true))
+          (or (= c #\space) (= c #\tab) (= c #\return)) (set! i (+ i 1))
+          (or (there? text i comment) (there? text i "//") (and start (= c #\#)))
+            (while (and (< i n) (!= (get text i) #\newline)) (set! i (+ i 1)))
+          (there? text i "/*")
+            (do (while (and (< i n) (not (there? text i "*/"))) (when (= (get text i) #\newline) (set! line (+ line 1))) (set! i (+ i 1)))
+                (if (>= i n) (wrong! (mut s) line "a comment has no end") (set! i (+ i 2))))
+          (there? text i between)
+            (do (close-statement! (mut s) from line (mut way)) (set! from (len (.toks s))) (set! i (+ i (len between))))
+          (digit? c) (do (set! i (number! (mut s) text i line)) (set! start false))
+          (letter? c)
+            (let [(mut k) (+ i 1)]
+              (while (or (letter? (byte-at text k)) (digit? (byte-at text k)) (and (= (byte-at text k) #\$) (= (.format s) "macho"))) (set! k (+ k 1)))
+              (tok! (mut s) T-NAME (sub text i k) 0) (set! i k) (set! start false))
+          (= c #\")
+            (let [(mut k) (+ i 1)]
+              (while (and (< k n) (!= (get text k) #\") (!= (get text k) #\newline)) (set! k (+ k (if (= (get text k) #\\) 2 1))))
+              (if (>= k n) (wrong! (mut s) line "text in quotes has no end") (tok! (mut s) T-TEXT (sub text (+ i 1) k) 0))
+              (set! i (+ k 1)) (set! start false))
+          (or (there? text i "<<") (there? text i ">>")) (do (tok! (mut s) T-MARK (sub text i (+ i 2)) 0) (set! i (+ i 2)))
+          (or (< c 32) (> c 126)) (wrong! (mut s) line "a character that is in no assembly")
+          :else (do (tok! (mut s) T-MARK (sub text i (+ i 1)) 0) (set! i (+ i 1)) (set! start false)))))
+    (close-statement! (mut s) from line (mut way))))
+
+;;; Takes the labels off the front of each statement, and turns AT&T's operands about.
+(defn arrange! [(s (mut Assembler))] (-> void)
+  (for [i (range 0 (len (.statements s)))]
+    (let [it (elem (mut (.statements s)) i)]
+      (while (and (< (+ (.from it) 1) (.to it)) (mark? (mut s) (+ (.from it) 1) ":") (< (.kind (get (.toks s) (.from it))) T-FLOAT))
+        (let [name (.text (get (.toks s) (.from it))) number (= (.kind (get (.toks s) (.from it))) T-NUMBER)]
+          (when (and (not number) (>= (label-named (mut s) name) 0))
+            (wrong! (mut s) (.line it) (str/format (.a s) "the label {} is there twice" name)))
+          (push! (mut (.labels s)) (Label :name name :statement i))
+          (set! (.from it) (+ (.from it) 2))))
+      (when (and (= (.dialect it) as/ATT) (< (.from it) (.to it)) (!= (get (.text (get (.toks s) (.from it))) 0) #\.)) (turn-about! (mut s) it)))))
+
+(defn mark? [(s (mut Assembler)) (i i64) (what String)] (-> bool)
+  (let [k (get (.toks s) i)] (and (= (.kind k) T-MARK) (= (.text k) what))))
+(defn label-named [(s (mut Assembler)) (name String)] (-> i64)
+  (block :found
+    (for [i (range 0 (len (.labels s)))] (when (= (.name (get (.labels s) i)) name) (return-from :found i)))
+    -1))
+
+;;; Operands from the last to the first, as Intel has them. A word that goes before an instruction
+;;; is before its operands too.
+(defn turn-about! [(s (mut Assembler)) (it (ptr Statement))] (-> void)
+  (let [(mut first) (.from it)]
+    (while (and (< (+ first 1) (.to it)) (prefix? (mut s) first)) (set! first (+ first 1)))
+    (let [start (+ first 1) (mut cuts) (ArrayList::new [i64] (.a s)) (mut turned) (ArrayList::new [Tok] (.a s)) (mut deep) 0]
+      (push! (mut cuts) start)
+      (for [k (range start (.to it))]
+        (cond (or (mark? (mut s) k "(") (mark? (mut s) k "{")) (set! deep (+ deep 1))
+              (or (mark? (mut s) k ")") (mark? (mut s) k "}")) (set! deep (- deep 1))
+              (and (= deep 0) (mark? (mut s) k ",")) (push! (mut cuts) (+ k 1))
+              :else (do)))
+      (let [n (len cuts)]
+        (when (> n 1)
+          (for [j (range 0 n)]
+            (let [k (- (- n 1) j) from (get cuts k) to (if (= k (- n 1)) (.to it) (- (get cuts (+ k 1)) 1))]
+              (when (> j 0) (push! (mut turned) (get (.toks s) (- (get cuts 1) 1))))
+              (for [x (range from to)] (push! (mut turned) (get (.toks s) x)))))
+          (for [j (range 0 (len turned))] (set! (mut (.toks s)) (+ start j) (get turned j))))))))
+(defn prefix? [(s (mut Assembler)) (i i64)] (-> bool)
+  (let [name (as/lowered (.a s) (.text (get (.toks s) i))) (mut yes) false]
+    (for [x (.spellings (.table s))] (when (and (= (.what x) "prefix") (= (.text x) name)) (set! yes true)))
+    yes))
+
+;; ---------------------------------------------------------------- numbers and places
+
+;;; What was read, up to `next`: a number, or a symbol and a number; not `ok` if it is neither.
+(defstruct Sum [(ok bool) (next i64) (name String) (number i64)])
+(const NO-SUM (Sum :ok false :next 0 :name "" :number 0))
+
+;;; How strongly an operator holds its operands, or 0. As LLVM has it: Mach-O's as C, ELF's as GNU's
+;;; assembler, where `|` is stronger than `+`.
+(defn strength [(s (mut Assembler)) (i i64)] (-> i64)
+  (let [k (get (.toks s) i) op (.text k) c (= (.format s) "macho")]
+    (cond (!= (.kind k) T-MARK) 0
+          (or (= op "|") (= op "^") (= op "&")) (if c 1 5)
+          (or (= op "<<") (= op ">>")) (if c 2 6)
+          (or (= op "+") (= op "-")) (if c 4 4)
+          (or (= op "*") (= op "/") (= op "%")) 6
+          :else 0)))
+
+(defn sum [(s (mut Assembler)) (i i64) (to i64) (least i64)] (-> Sum)
+  (let [(mut left) (term (mut s) i to)]
+    (while (and (.ok left) (< (.next left) to) (> (strength (mut s) (.next left)) least))
+      (let [op (.text (get (.toks s) (.next left))) right (sum (mut s) (+ (.next left) 1) to (strength (mut s) (.next left)))]
+        (set! left (if (.ok right) (together (mut s) op (load left) right) NO-SUM))))
+    left))
+
+(defn together [(s (mut Assembler)) (op String) (x Sum) (y Sum)] (-> Sum)
+  (let [a (.number x) b (.number y) next (.next y)]
+    (cond
+      (and (= op "-") (!= (.name x) "") (!= (.name y) ""))
+        ; How far from one of the text's own places to another.
+        (let [one (place (mut s) (.name x)) other (place (mut s) (.name y))]
+          (if (or (< one 0) (< other 0)) NO-SUM (Sum :ok true :next next :name "" :number (- (+ (- one other) a) b))))
+      (= op "+") (if (and (!= (.name x) "") (!= (.name y) "")) NO-SUM (Sum :ok true :next next :name (if (= (.name x) "") (.name y) (.name x)) :number (p/iadd a b)))
+      (and (= op "-") (= (.name y) "")) (Sum :ok true :next next :name (.name x) :number (p/isub a b))
+      (or (!= (.name x) "") (!= (.name y) "")) NO-SUM
+      (or (and (or (= op "/") (= op "%")) (or (= b 0) (= b -1))) (and (or (= op "<<") (= op ">>")) (or (< b 0) (> b 63)))) NO-SUM
+      :else (Sum :ok true :next next :name ""
+                 :number (cond (= op "*") (p/imul a b) (= op "/") (/ a b) (= op "%") (% a b) (= op "|") (| a b) (= op "&") (& a b)
+                               (= op "^") (^ a b) (= op "<<") (<< a b) :else (>> a b))))))
+
+(defn term [(s (mut Assembler)) (i i64) (to i64)] (-> Sum)
+  (if (>= i to) NO-SUM
+      (let [k (get (.toks s) i)]
+        (cond
+          (= (.kind k) T-NUMBER) (Sum :ok true :next (+ i 1) :name "" :number (.value k))
+          (= (.kind k) T-NAME) (Sum :ok true :next (+ i 1) :name (.text k) :number 0)
+          (= (.kind k) T-TEXT) (Sum :ok true :next (+ i 1) :name (.text k) :number 0)
+          (mark? (mut s) i "(")
+            (let [in (sum (mut s) (+ i 1) to 0)]
+              (if (and (.ok in) (< (.next in) to) (mark? (mut s) (.next in) ")")) (Sum :ok true :next (+ (.next in) 1) :name (.name in) :number (.number in)) NO-SUM))
+          (or (mark? (mut s) i "-") (mark? (mut s) i "~") (mark? (mut s) i "+"))
+            (let [x (term (mut s) (+ i 1) to)]
+              (if (or (not (.ok x)) (!= (.name x) "")) NO-SUM
+                  (Sum :ok true :next (.next x) :name ""
+                       :number (cond (mark? (mut s) i "-") (p/isub 0 (.number x)) (mark? (mut s) i "~") (p/inot (.number x)) :else (.number x)))))
+          :else NO-SUM))))
+
+;;; Where in the text's code a name is, or -1 if it is none of the text's.
+(defn place [(s (mut Assembler)) (name String)] (-> i64)
+  (let [n (len name) last (if (> n 0) (get name (- n 1)) (: 0 u8)) here (.now s)
+        (mut found) -1]
+    (cond
+      ; Of a list of numbers it is where the next one is.
+      (and (= name ".") (= (get (.text (get (.toks s) (.from (get (.statements s) here)))) 0) #\.)) (set! found -2)
+      (= name ".") (set! found here)
+      (and (> n 1) (digit? (get name 0)))
+        (let [wanted (sub name 0 (- n 1))]
+          (for [x (.labels s)]
+            (when (= (.name x) wanted)
+              (if (= last #\b) (when (<= (.statement x) here) (set! found (.statement x)))
+                  (when (and (> (.statement x) here) (< found 0)) (set! found (.statement x)))))))
+      :else (let [k (label-named (mut s) name)] (when (>= k 0) (set! found (.statement (get (.labels s) k))))))
+    (cond (= found -2) (len (.code s)) (< found 0) -1 :else (.at (get (.statements s) found)))))
+
+;; ---------------------------------------------------------------- operands
+
+(defn bits-hold? [(v i64) (bits i64)] (-> bool)
+  (or (>= bits 64) (let [half (<< 1 (- bits 1))] (and (>= v (- 0 half)) (< v half)))))
+
+;;; What a logical instruction's thirteen bits (N, immr, imms) are for `v` of `bits` bits, or -1.
+(defn bitmask [(v i64) (bits i64)] (-> i64)
+  (let [all (- (<< (: 1 u64) 32) 1) x (p/cast u64 v)
+        whole (if (= bits 64) x (| (& x all) (<< (& x all) 32)))
+        (mut out) -1 (mut size) 2]
+    (when (and (= bits 32) (not (or (bits-hold? v 32) (= (& v 4294967295) v)))) (set! size 128))
+    (while (<= size 64)
+      (let [mask (if (= size 64) (p/inot (: 0 u64)) (- (<< (: 1 u64) (cast u64 size)) 1)) part (& whole mask)
+            (mut same) true (mut at) 0]
+        (while (< at 64) (when (!= (& (>> whole (cast u64 at)) mask) part) (set! same false)) (set! at (+ at size)))
+        (when (and same (!= part (: 0 u64)) (!= part mask) (< out 0))
+          ; It is a run of ones, turned to the right by so many.
+          (for [ones (range 1 size)]
+            (for [turn (range 0 size)]
+              (let [run (- (<< (: 1 u64) (cast u64 ones)) 1)
+                    turned (if (= turn 0) run (& mask (| (>> run (cast u64 turn)) (<< run (cast u64 (- size turn))))))]
+                (when (and (< out 0) (= turned part))
+                  (set! out (| (<< (if (= size 64) 1 0) 12) (| (<< turn 6) (| (& 63 (p/inot (- (* size 2) 1))) (- ones 1)))))))))))
+      (set! size (* size 2)))
+    out))
+
+;;; Which 16 bits of `v` are not zero, and those; or -1 if there are more.
+(defn wide [(v i64) (bits i64)] (-> i64)
+  (let [x (if (= bits 32) (& v 4294967295) v) (mut out) -1]
+    (when (or (= bits 64) (bits-hold? v 32) (= x v))
+      (for [k (range 0 (/ bits 16))]
+        (when (and (< out 0) (= (& x (p/inot (<< 65535 (* 16 k)))) 0)) (set! out (| (<< k 16) (& (>> x (* 16 k)) 65535))))))
+    out))
+(defn wide-not [(v i64) (bits i64)] (-> i64)
+  (if (or (= bits 64) (bits-hold? v 32) (= (& v 4294967295) v))
+      (wide (if (= bits 32) (& (p/inot v) 4294967295) (p/inot v)) bits)
+      -1))
+
+;;; The eight bits that say `v`: a sign, two bits and one more of exponent, four of fraction; or -1.
+(defn float8 [(v f64)] (-> i64)
+  (let [(mut out) -1]
+    (for [code (range 0 256)]
+      (let [e (- (^ (& (>> code 4) 7) 4) 3) (mut x) (/ (cast f64 (+ 16 (& code 15))) 16.0)]
+        (for [_ (range 0 (if (< e 0) (- 0 e) e))] (set! x (if (< e 0) (/ x 2.0) (* x 2.0))))
+        (when (= (if (!= (& code 128) 0) (- 0.0 x) x) v) (set! out code))))
+    out))
+
+;;; Whether NAME is a register where one is written without a mark: it is no symbol there.
+(defn register-here? [(s (mut Assembler)) (name String) (dialect i64)] (-> bool)
+  (and (= (len (as/spelling (.table s) "register" dialect (.format s))) 0) (>= (as/register-named (.table s) (as/lowered (.a s) name)) 0)))
+
+;;; The text of the statement from `i` on as step `k` of an instruction: the place after it, or -1.
+(defn step! [(s (mut Assembler)) (k Step) (i i64) (to i64) (dialect i64)] (-> i64)
+  (let [table (.table s) kind (.kind k) att (= dialect as/ATT)
+        before (as/spelling table "immediate" dialect (.format s))
+        marked (and (> (len before) 0) (< i to) (mark? (mut s) i before))
+        at (if marked (+ i 1) i) said (or marked (not att))]
+    (cond
+      (= kind as/WORD)
+        (cond (>= i to) -1
+              (= (as/lowered (.a s) (.text (get (.toks s) i))) (.text k)) (+ i 1)
+              (and (register-marked? (mut s) i to dialect) (= (as/lowered (.a s) (.text (get (.toks s) (+ i 1)))) (.text k))) (+ i 2)
+              :else -1)
+      (and (= kind as/SAME) (< at to) (= (.kind (get (.toks s) at)) T-FLOAT)) (if (and (= (.b k) 1) (= (.real (get (.toks s) at)) (cast f64 (.a k)))) (+ at 1) -1)
+      (= kind as/SAME) (let [x (sum (mut s) at to 0)] (if (and said (= (.b k) 0) (.ok x) (= (.name x) "") (= (.number x) (.a k))) (.next x) -1))
+      (= kind as/NAMED) (named! (mut s) k i to dialect)
+      (= kind as/FLOAT8)
+        (let [minus (and (< at to) (mark? (mut s) at "-")) j (if minus (+ at 1) at)]
+          (if (>= j to) -1
+              (let [x (get (.toks s) j) real (if (= (.kind x) T-FLOAT) (.real x) (cast f64 (.value x))) code (float8 (if minus (- 0.0 real) real))]
+                (if (or (< code 0) (not (or (= (.kind x) T-FLOAT) (= (.kind x) T-NUMBER)))) -1
+                    (do (push! (mut (.values s)) (value code)) (+ j 1))))))
+      :else
+        (let [x (sum (mut s) at to 0) n (.number x)]
+          (cond
+            (not (.ok x)) -1
+            (= kind as/SYMBOL)
+              (if (or marked (= (.name x) "") (>= (place (mut s) (.name x)) 0) (digit? (get (.name x) 0)) (register-here? (mut s) (.name x) dialect)) -1
+                  (let [(mut v) (value n)] (set! (.name v) (.name x)) (push! (mut (.values s)) v) (.next x)))
+            (= kind as/NEAR)
+              (let [there (if (= (.name x) "") -1 (place (mut s) (.name x)))
+                    by (- (+ there n) (.at (get (.statements s) (.now s)))) unit (.c k)]
+                (cond (or marked (< there 0)) -1
+                      ; Of bytes, the end of the instruction is what it counts from (bytes!).
+                      (= (.word table) 0) (do (push! (mut (.values s)) (value (+ there n))) (.next x))
+                      (not (.placed s)) (do (push! (mut (.values s)) (value 0)) (.next x))
+                      (or (!= (% by unit) 0) (not (bits-hold? (/ by unit) (.a k)))) -1
+                      :else (do (push! (mut (.values s)) (value (/ by unit))) (.next x))))
+            (or (!= (.name x) "") (not said)) -1
+            :else
+              (let [fits (and (>= n (.a k)) (<= n (.b k)) (= (% n (.c k)) 0)
+                              (or (= (.d k) 0) (!= kind as/NUMBER) (<= (+ n (.number (get (.values s) (- (.d k) 1)))) (.b k))))
+                    v (cond (= kind as/NUMBER) (if fits (/ n (.c k)) 0) (= kind as/BITMASK) (bitmask n (.a k)) (= kind as/WIDE) (wide n (.a k)) :else (wide-not n (.a k)))]
+                (if (if (= kind as/NUMBER) (not fits) (< v 0)) -1
+                    (do (push! (mut (.values s)) (value v)) (.next x)))))))))
+
+(defn register-marked? [(s (mut Assembler)) (i i64) (to i64) (dialect i64)] (-> bool)
+  (let [before (as/spelling (.table s) "register" dialect (.format s))] (and (> (len before) 0) (< (+ i 1) to) (mark? (mut s) i before))))
+
+;;; Whether an operand of the set is N.
+(defn among? [(s (mut Assembler)) (n i64) (set i64)] (-> bool)
+  (let [(mut yes) false]
+    (for [i (range 0 (len (.values s)))] (when (and (!= (& (>> set i) 1) 0) (= (.number (get (.values s) i)) n)) (set! yes true)))
+    yes))
+
+(defn named! [(s (mut Assembler)) (k Step) (i i64) (to i64) (dialect i64)] (-> i64)
+  (let [table (.table s) marked (register-marked? (mut s) i to dialect) at (if marked (+ i 1) i)
+        ; AT&T marks what a register is, and one without is a symbol of that name.
+        plain (or marked (= (len (as/spelling table "register" dialect (.format s))) 0))
+        word (if (and plain (< at to) (>= (.a k) 0) (= (.kind (get (.toks s) at)) T-NAME)) (as/lowered (.a s) (.text (get (.toks s) at))) "")
+        cut (- (len word) (len (.text k)))
+        n (if (and (> cut 0) (ends-with? word (.text k))) (as/number-of table (.a k) (sub word 0 cut)) -1)]
+    (cond
+      (and (>= n 0) (> (.c k) 0) (!= n (% (+ (.number (get (.values s) (- (.c k) 1))) 1) (<< 1 (.bits (get (.groups table) (.a k))))))) -1
+      (and (>= n 0) (!= n (.zero table)) (among? (mut s) n (.d k))) -1
+      (>= n 0) (do (push! (mut (.values s)) (value n)) (+ at 1))
+      (>= (.b k) 0) (memory! (mut s) i to dialect (.b k))
+      :else -1)))
+
+;; ---------------------------------------------------------------- x86's addresses
+
+;;; The register at `i` as a base or index: its number, 64 more if it has 32 bits, 128 for the
+;;; instruction's own place; or -1.
+(defn address-register [(s (mut Assembler)) (i i64) (to i64)] (-> i64)
+  (if (or (>= i to) (!= (.kind (get (.toks s) i)) T-NAME)) -1
+      (let [table (.table s) name (as/lowered (.a s) (.text (get (.toks s) i)))
+            n (as/number-of table (as/group-named table "R64") name) short (as/number-of table (as/group-named table "R32") name)]
+        (cond (>= n 0) n (>= short 0) (+ short 64) (= name "rip") 128 :else -1))))
+(const ITSELF 128)
+
+(defn put-base! [(v (mut Value)) (r i64)] (-> void)
+  (cond (= r ITSELF) (set! (.near v) true)
+        (< (.base v) 0) (do (set! (.base v) (& r 63)) (set! (.narrow v) (>= r 64)))
+        ; The stack pointer is no index: of two registers it is the base.
+        (and (= (& r 63) 4) (= (.scale v) 1) (< (.index v) 0)) (do (set! (.index v) (.base v)) (set! (.base v) 4))
+        :else (set! (.index v) (& r 63))))
+
+;;; A symbol's name with what `@` says after it, as one word.
+(defn with-mark! [(s (mut Assembler)) (name String) (at (mut i64)) (to i64)] (-> String)
+  (if (and (!= name "") (< (+ (load at) 1) to) (mark? (mut s) (load at) "@"))
+      (let [mark (.text (get (.toks s) (+ (load at) 1)))] (set! at (+ (load at) 2)) (str/format (.a s) "{}@{}" name mark))
+      name))
+
+(defn memory! [(s (mut Assembler)) (from i64) (to i64) (dialect i64) (bits i64)] (-> i64)
+  (block :read
+    (let [(mut v) (value 0) (mut i) from table (.table s) segments (as/group-named table "SEGMENT") att (= dialect as/ATT)]
+      (set! (.memory v) true)
+      (when (< segments 0) (return-from :read -1))
+      ; `qword ptr`
+      (let [said (if (and (not att) (< (+ i 1) to) (= (as/lowered (.a s) (.text (get (.toks s) (+ i 1)))) "ptr"))
+                     (width-said (as/lowered (.a s) (.text (get (.toks s) i)))) -1)]
+        (when (= said 0) (return-from :read -1))
+        (when (> said 0) (when (and (> bits 0) (!= said bits)) (return-from :read -1)) (set! i (+ i 2)))
+        (when (and (< said 0) (> bits 0)) (set! (.vague s) bits)))
+      ; `%fs:`
+      (let [at (if (register-marked? (mut s) i to dialect) (+ i 1) i)]
+        (when (and (< (+ at 1) to) (mark? (mut s) (+ at 1) ":"))
+          (let [n (as/number-of table segments (as/lowered (.a s) (.text (get (.toks s) at))))]
+            (when (< n 0) (return-from :read -1))
+            (set! (.segment v) n)
+            (set! i (+ at 2)))))
+      (if att
+          (let [opened (and (< i to) (mark? (mut s) i "(") (register-marked? (mut s) (+ i 1) to dialect))
+                (mut any) opened]
+            (when (register-marked? (mut s) i to dialect) (return-from :read -1))
+            (when (and (< i to) (mark? (mut s) i "$")) (return-from :read -1))
+            (unless opened
+              (let [x (sum (mut s) i to 0)]
+                (when (not (.ok x)) (return-from :read -1))
+                (set! i (.next x))
+                (set! (.number v) (.number x))
+                (set! (.name v) (with-mark! (mut s) (.name x) (mut i) to))
+                (when (and (< i to) (or (mark? (mut s) i "+") (mark? (mut s) i "-")) (!= (.name v) ""))
+                  (let [more (sum (mut s) i to 0)]
+                    (when (or (not (.ok more)) (!= (.name more) "")) (return-from :read -1))
+                    (set! (.number v) (+ (.number v) (.number more)))
+                    (set! i (.next more))))
+                (set! any true)))
+            (when (and (< i to) (mark? (mut s) i "("))
+              (set! i (+ i 1))
+              (when (register-marked? (mut s) i to dialect)
+                (let [r (address-register (mut s) (+ i 1) to)] (when (< r 0) (return-from :read -1)) (put-base! (mut v) r) (set! i (+ i 2))))
+              (when (and (< i to) (mark? (mut s) i ","))
+                (let [r (if (register-marked? (mut s) (+ i 1) to dialect) (address-register (mut s) (+ i 2) to) -1)]
+                  (when (or (< r 0) (= r ITSELF) (= (& r 63) 4)) (return-from :read -1))
+                  (when (and (>= (.base v) 0) (!= (.narrow v) (>= r 64))) (return-from :read -1))
+                  (set! (.index v) (& r 63))
+                  (set! (.narrow v) (>= r 64))
+                  (set! i (+ i 3)))
+                (when (and (< i to) (mark? (mut s) i ","))
+                  (let [x (sum (mut s) (+ i 1) to 0)] (when (or (not (.ok x)) (!= (.name x) "")) (return-from :read -1)) (set! (.scale v) (.number x)) (set! i (.next x)))))
+              (unless (and (< i to) (mark? (mut s) i ")")) (return-from :read -1))
+              (set! i (+ i 1)))
+            (unless any (return-from :read -1)))
+          (do
+            ; What is before the bracket is added to what is in it.
+            (unless (and (< i to) (mark? (mut s) i "["))
+              (let [x (sum (mut s) i to 0)]
+                (when (or (not (.ok x)) (and (= (.name x) "") (< (.segment v) 0)) (register-here? (mut s) (.name x) dialect)) (return-from :read -1))
+                (set! i (.next x)) (set! (.number v) (.number x)) (set! (.name v) (with-mark! (mut s) (.name x) (mut i) to))))
+            (when (and (< i to) (mark? (mut s) i "["))
+              (set! i (+ i 1))
+              (let [(mut minus) false (mut more) true]
+                (while more
+                  (let [r (address-register (mut s) i to)]
+                    (if (>= r 0)
+                        (let [scaled (and (< (+ i 1) to) (mark? (mut s) (+ i 1) "*"))]
+                          (when minus (return-from :read -1))
+                          (when (and (>= (.base v) 0) (!= (.narrow v) (>= r 64))) (return-from :read -1))
+                          (if scaled
+                              (let [x (term (mut s) (+ i 2) to)]
+                                (when (or (not (.ok x)) (>= (.index v) 0)) (return-from :read -1))
+                                (set! (.index v) (& r 63)) (set! (.narrow v) (>= r 64)) (set! (.scale v) (.number x)) (set! i (.next x)))
+                              (do (when (and (>= (.base v) 0) (>= (.index v) 0)) (return-from :read -1)) (put-base! (mut v) r) (set! i (+ i 1)))))
+                        (if (and (= (.kind (get (.toks s) i)) T-NUMBER) (< (+ i 2) to) (mark? (mut s) (+ i 1) "*") (>= (address-register (mut s) (+ i 2) to) 0))
+                            ; `4*rcx`
+                            (let [index (address-register (mut s) (+ i 2) to)]
+                              (when (or minus (>= (.index v) 0) (= index ITSELF)) (return-from :read -1))
+                              (when (and (>= (.base v) 0) (!= (.narrow v) (>= index 64))) (return-from :read -1))
+                              (set! (.index v) (& index 63)) (set! (.narrow v) (>= index 64)) (set! (.scale v) (.value (get (.toks s) i))) (set! i (+ i 3)))
+                            (let [x (sum (mut s) i to 4)]
+                              (when (or (not (.ok x)) (and (!= (.name x) "") (or minus (!= (.name v) "")))) (return-from :read -1))
+                              (set! (.number v) (+ (.number v) (if minus (- 0 (.number x)) (.number x))))
+                              (set! i (.next x))
+                              (when (!= (.name x) "") (set! (.name v) (with-mark! (mut s) (.name x) (mut i) to)))))))
+                  (set! more (and (< i to) (or (mark? (mut s) i "+") (mark? (mut s) i "-"))))
+                  (set! minus (and more (mark? (mut s) i "-")))
+                  (when more (set! i (+ i 1)))))
+              (unless (and (< i to) (mark? (mut s) i "]")) (return-from :read -1))
+              (set! i (+ i 1)))))
+      (unless (and (or (= (.scale v) 1) (= (.scale v) 2) (= (.scale v) 4) (= (.scale v) 8)) (!= (.index v) 4) (bits-hold? (.number v) 32)
+                   (not (and (.near v) (or (>= (.base v) 0) (>= (.index v) 0)))))
+        (return-from :read -1))
+      (push! (mut (.values s)) v)
+      i)))
+(defn width-said [(word String)] (-> i64)
+  (cond (= word "byte") 8 (= word "word") 16 (= word "dword") 32 (= word "qword") 64 (= word "xmmword") 128 (= word "tbyte") 80 (= word "ymmword") 256 :else 0))
+
+;; ---------------------------------------------------------------- instructions
+
+(defn word! [(s (mut Assembler)) (w u64)] (-> void)
+  (for [k (range 0 (/ (.word (.table s)) 8))] (push! (mut (.code s)) (cast u8 (& (>> w (cast u64 (* 8 k))) (: 255 u64))))))
+
+(defn words! [(s (mut Assembler)) (row Row)] (-> void)
+  (let [table (.table s) (mut w) (: 0 u64) (mut at) (len (.code s))]
+    (for [i (range (.code row) (.to row))]
+      (let [k (get (.steps table) i)]
+        (cond
+          (= (.kind k) as/BITS) (set! w (| (<< w (cast u64 (.b k))) (p/cast u64 (.a k))))
+          (= (.kind k) as/FIELD)
+            (let [v (+ (+ (* (.number (get (.values s) (.a k))) (.d k)) (.e k)) (if (< (.f k) 0) 0 (.number (get (.values s) (.f k)))))]
+              (set! w (| (<< w (cast u64 (.b k))) (& (p/cast u64 (>> v (.c k))) (- (<< (: 1 u64) (cast u64 (.b k))) 1)))))
+          (= (.kind k) as/THEN) (do (word! (mut s) w) (set! w (: 0 u64)) (set! at (len (.code s))))
+          :else
+            (for [v (.values s)]
+              (when (!= (.name v) "")
+                (when (or (and (< (.a k) 1024) (!= (.number v) 0)) (not (bits-hold? (.number v) 20)))
+                  (wrong! (mut s) (.line (get (.statements s) (.now s))) "this much cannot be added to a symbol's address here"))
+                (push! (mut (.fixes s)) (Fix :at at :kind (.a k) :name (.name v) :plus (.number v))))))))
+    (word! (mut s) w)))
+
+(defn put-bytes! [(s (mut Assembler)) (v i64) (n i64)] (-> void)
+  (for [k (range 0 n)] (push! (mut (.code s)) (cast u8 (& (>> v (* 8 k)) 255)))))
+
+;;; One of x86's, from its manual's way of saying it. What is before the opcode goes first, however
+;;; the row has it. False if a place is too far for it, or registers cannot be together.
+(defn bytes! [(s (mut Assembler)) (row Row)] (-> bool)
+  (let [table (.table s) first (len (.code s)) fixed (len (.fixes s))
+        (mut wide) false (mut r) 0 (mut x) 0 (mut b) 0 (mut asked) false (mut barred) false
+        (mut heads) (ArrayList::new [i64] (.a s)) (mut opcode) (ArrayList::new [i64] (.a s))
+        (mut rm) -1 (mut reg) 0 (mut tail) 0 (mut fine) true]
+    (for [i (range (.code row) (.to row))]
+      (let [k (get (.steps table) i) kind (.kind k)]
+        (cond
+          (= kind as/BYTE)
+            (if (and (= (len opcode) 0) (< (+ i 1) (.to row)) (or (= (.a k) 0x66) (= (.a k) 0xf2) (= (.a k) 0xf3))) (push! (mut heads) (.a k)) (push! (mut opcode) (.a k)))
+          (= kind as/SIZE) (cond (= (.a k) 16) (push! (mut heads) 0x66) (= (.a k) 64) (set! wide true) :else (do))
+          (= kind as/LOW)
+            (let [n (.number (get (.values s) (.b k)))]
+              (when (= (& n 48) 16) (set! asked true)) (when (= (& n 48) 32) (set! barred true))
+              (push! (mut opcode) (| (.a k) (& n 7))) (set! b (& (>> n 3) 1)))
+          (= kind as/RM)
+            (do (set! rm (.a k))
+                (let [n (if (< (.b k) 0) (.c k) (.number (get (.values s) (.b k))))]
+                  (when (= (& n 48) 16) (set! asked true)) (when (= (& n 48) 32) (set! barred true))
+                  (set! reg (& n 7)) (set! r (& (>> n 3) 1))))
+          :else (set! tail (+ tail (.b k))))))
+    (when (>= rm 0)
+      (let [m (get (.values s) rm)]
+        (if (.memory m)
+            (do (when (>= (.base m) 0) (set! b (& (>> (.base m) 3) 1))) (when (>= (.index m) 0) (set! x (& (>> (.index m) 3) 1)))
+                (when (>= (.segment m) 0) (put-bytes! (mut s) (.segment m) 1))
+                (when (.narrow m) (put-bytes! (mut s) 0x67 1)))
+            (do (when (= (& (.number m) 48) 16) (set! asked true)) (when (= (& (.number m) 48) 32) (set! barred true))
+                (set! b (& (>> (.number m) 3) 1))))))
+    (for [h heads] (put-bytes! (mut s) h 1))
+    (let [rex (| (if wide 8 0) (| (<< r 2) (| (<< x 1) b)))]
+      (when (or (> rex 0) asked) (put-bytes! (mut s) (| 0x40 rex) 1) (when barred (set! fine false))))
+    (for [o opcode] (put-bytes! (mut s) o 1))
+    (when (>= rm 0)
+      (let [m (get (.values s) rm)]
+        (if (.memory m) (address! (mut s) m reg tail) (put-bytes! (mut s) (| 0xc0 (| (<< reg 3) (& (.number m) 7))) 1))))
+    (for [i (range (.code row) (.to row))]
+      (let [k (get (.steps table) i)]
+        (when (= (.kind k) as/BYTES)
+          (let [v (get (.values s) (.a k)) end (+ (len (.code s)) (.b k)) kind (operand-kind (mut s) row (.a k))]
+            (cond
+              (!= (.name v) "")
+                (do (push! (mut (.fixes s)) (Fix :at (len (.code s)) :kind asm/R-PLT32 :name (.name v) :plus 0)) (put-bytes! (mut s) (.number v) 4))
+              (= kind as/NEAR)
+                (let [by (- (.number v) end)] (when (and (.placed s) (not (bits-hold? by (* 8 (.b k))))) (set! fine false)) (put-bytes! (mut s) by (.b k)))
+              :else (put-bytes! (mut s) (.number v) (.b k)))))))
+    (unless fine
+      (while (> (len (.code s)) first) (pop! (mut (.code s))))
+      (while (> (len (.fixes s)) fixed) (pop! (mut (.fixes s)))))
+    fine))
+
+(defn operand-kind [(s (mut Assembler)) (row Row) (n i64)] (-> i64)
+  (let [(mut seen) 0 (mut kind) -1]
+    (for [i (range (.from row) (.end row))]
+      (let [k (.kind (get (.steps (.table s)) i))]
+        (when (> k as/SAME) (when (= seen n) (set! kind k)) (set! seen (+ seen 1)))))
+    kind))
+
+;;; The byte that says how, the one for an index, and the distance: with `tail` bytes after it, from
+;;; the end of which the instruction's own place counts.
+(defn address! [(s (mut Assembler)) (m Value) (reg i64) (tail i64)] (-> void)
+  (let [there (if (= (.name m) "") -1 (place (mut s) (.name m))) (mut by) (.number m) line (.line (get (.statements s) (.now s)))
+        scale (cond (= (.scale m) 8) 3 (= (.scale m) 4) 2 (= (.scale m) 2) 1 :else 0)
+        base (.base m) fits (and (= (.name m) "") (bits-hold? by 8))
+        mode (cond (or (.near m) (< base 0)) 0 (and (= by 0) (= (.name m) "") (!= (& base 7) 5)) 0 fits 1 :else 2)
+        sib (and (not (.near m)) (or (>= (.index m) 0) (< base 0) (= (& base 7) 4)))]
+    (put-bytes! (mut s) (| (<< mode 6) (| (<< reg 3) (cond sib 4 (.near m) 5 :else (& base 7)))) 1)
+    (when sib (put-bytes! (mut s) (| (<< scale 6) (| (<< (if (>= (.index m) 0) (& (.index m) 7) 4) 3) (if (< base 0) 5 (& base 7)))) 1))
+    (cond
+      (= mode 1) (put-bytes! (mut s) by 1)
+      (and (= mode 0) (>= base 0)) (do)
+      :else
+        (let [at (len (.code s))]
+          (when (!= (.name m) "")
+            (cond
+              (and (>= there 0) (.near m)) (set! by (- (+ there by) (+ at (+ 4 tail))))
+              (>= there 0) (wrong! (mut s) line "a label's address is only known from the instruction: (%rip)")
+              :else
+                (let [cut (find-mark (.name m)) name (sub (.name m) 0 cut) mark (as/lowered (.a s) (sub (.name m) cut (len (.name m))))
+                      kind (cond (= mark "") (if (.near m) asm/R-PCREL32 asm/R-ABS32S) (= mark "@gotpcrel") asm/R-GOTPCREL32 (= mark "@plt") asm/R-PLT32
+                                 (= mark "@gottpoff") asm/R-GOTTPOFF (= mark "@tpoff") asm/R-TPOFF32 :else -1)]
+                  (when (or (< kind 0) (!= (.near m) (or (= kind asm/R-PCREL32) (= kind asm/R-GOTPCREL32) (= kind asm/R-PLT32) (= kind asm/R-GOTTPOFF))))
+                    (wrong! (mut s) line (str/format (.a s) "`{}` cannot be the address here" (.name m))))
+                  (when (.near m) (set! by (- by tail)))
+                  (push! (mut (.fixes s)) (Fix :at at :kind kind :name name :plus 0)))))
+          (put-bytes! (mut s) by 4)))))
+(defn find-mark [(name String)] (-> i64) (match (find name "@") (Some [i] i) (None [] (len name))))
+
+;;; Whether NAME says this row; AT&T's may end with a letter for how wide the operands are.
+(defn called? [(row Row) (name String) (dialect i64)] (-> bool)
+  (let [n (len (.name row))
+        letter (cond (= (.size row) 8) #\b (= (.size row) 16) #\w (= (.size row) 32) #\l (= (.size row) 64) #\q :else (: 0 u8))]
+    (cond (not (or (= (.dialect row) as/ANY) (= (.dialect row) dialect))) false
+          (= (.name row) name) true
+          (and (= dialect as/ATT) (= (.dialect row) as/ANY) (> (.size row) 0) (= (len name) (+ n 1)) (= (get name n) letter) (starts-with? name (.name row))) true
+          :else false)))
+
+;;; Whether the statement is written as ROW is, with its operands into `values`.
+(defn fits! [(s (mut Assembler)) (row Row) (it (ptr Statement))] (-> bool)
+  (let [(mut i) (+ (.from it) 1) (mut fits) true]
+    (clear! (mut (.values s)))
+    (set! (.vague s) 0)
+    (for [k (range (.from row) (.end row))]
+      (when fits
+        (set! i (step! (mut s) (get (.steps (.table s)) k) i (.to it) (.dialect it)))
+        (set! fits (>= i 0))))
+    (and fits (= i (.to it)))))
+
+;;; Whether what fits row R has memory of a width that is not said, and is as well another row with
+;;; memory of another width. The operands are row R's again after it.
+(defn other-width? [(s (mut Assembler)) (r i64) (name String) (it (ptr Statement))] (-> bool)
+  (let [rows (.rows (.table s)) bits (.vague s) (mut other) false]
+    (when (> bits 0)
+      (for [k (range (+ r 1) (len rows))]
+        (when (and (not other) (called? (get rows k) name (.dialect it)) (fits! (mut s) (get rows k) it))
+          (when (and (> (.vague s) 0) (!= (.vague s) bits)) (set! other true))))
+      (fits! (mut s) (get rows r) it))
+    other))
+
+(defn instruction! [(s (mut Assembler)) (it (ptr Statement))] (-> void)
+  (let [table (.table s) name (as/lowered (.a s) (.text (get (.toks s) (.from it)))) (mut from) (.from it)
+        (mut known) false (mut done) false (mut vague) false]
+    (when (and (prefix? (mut s) from) (< (+ from 1) (.to it)))
+      (for [row (.rows table)] (when (and (= (.name row) name) (= (.from row) (.end row))) (put-bytes! (mut s) (.a (get (.steps table) (.code row))) 1)))
+      (set! (.from it) (+ from 1))
+      (instruction! (mut s) it)
+      (set! (.from it) from)
+      (set! done true)
+      (set! known true))
+    (unless done
+      (for [r (range (.least it) (len (.rows table)))]
+        (let [row (get (.rows table) r)]
+          (when (and (not done) (called? row name (.dialect it)))
+            (set! known true)
+            (when (fits! (mut s) row it)
+              (if (other-width? (mut s) r name it) (do (set! vague true) (set! done true))
+                  (when (if (= (.word table) 0) (bytes! (mut s) row) (do (words! (mut s) row) true))
+                    (set! done true)
+                    (set! (.least it) r))))))))
+    (unless (or (and done (not vague)) (failed? (mut s)))
+      (wrong! (mut s) (.line it)
+              (cond vague (str/format (.a s) "`{}` does not say how wide its operand in memory is" name)
+                    known (str/format (.a s) "`{}` takes no such operands, or they are out of its range" name)
+                    :else (str/format (.a s) "no instruction is called `{}` in this backend's assembler" name))))))
+
+;; ---------------------------------------------------------------- directives
+
+(defn data-width [(s (mut Assembler)) (name String)] (-> i64)
+  (let [word (.word (.table s))]
+    (cond (= name ".byte") 1 (or (= name ".2byte") (= name ".short") (= name ".hword") (= name ".half") (= name ".value")) 2
+          (= name ".word") (if (= word 0) 2 4)
+          (or (= name ".4byte") (= name ".long") (= name ".int")) 4
+          (and (= name ".inst") (> word 0)) 4
+          (or (= name ".8byte") (= name ".quad") (= name ".xword") (= name ".dword")) 8 :else 0)))
+
+(defn directive! [(s (mut Assembler)) (it (ptr Statement))] (-> void)
+  (let [name (as/lowered (.a s) (.text (get (.toks s) (.from it)))) n (data-width (mut s) name) (mut ignored) false]
+    (for [x (.spellings (.table s))] (when (and (= (.what x) "ignore") (= (.text x) name)) (set! ignored true)))
+    (cond
+      ignored (do)
+      (> n 0)
+        (let [(mut i) (+ (.from it) 1) (mut more) true]
+          (while (and more (not (failed? (mut s))))
+            (let [x (sum (mut s) i (.to it) 0)]
+              (if (or (not (.ok x)) (!= (.name x) ""))
+                  (wrong! (mut s) (.line it) (str/format (.a s) "`{}` takes numbers here, and no addresses" name))
+                  (do (put-bytes! (mut s) (.number x) n)
+                      (set! i (.next x))
+                      (set! more (and (< i (.to it)) (mark? (mut s) i ",")))
+                      (when (and (not more) (< i (.to it))) (wrong! (mut s) (.line it) (str/format (.a s) "`{}` takes numbers with commas between" name)))
+                      (set! i (+ i 1)))))))
+      :else (wrong! (mut s) (.line it) (str/format (.a s) "the directive `{}` is not one that assembly inside a function can have in this backend" name)))))
+
+;; ---------------------------------------------------------------- the whole text
+
+;;; The code of TEXT into `code` and `fixes`, or what is wrong with it into `problem` and `line`.
+(defn assemble! [(s (mut Assembler)) (text String) (dialect i64)] (-> void)
+  (read-text! (mut s) text dialect)
+  ; What is after the last line, for a label there.
+  (push! (mut (.statements s)) (Statement :from 0 :to 0 :line 0 :dialect dialect :at 0 :least 0))
+  (let [last (- (len (.statements s)) 1) (mut moved) true]
+    (arrange! (mut s))
+    (while (and moved (not (failed? (mut s))))
+      (let [first (not (.placed s))]
+        (set! moved first)
+        (clear! (mut (.code s)))
+        (clear! (mut (.fixes s)))
+        (for [i (range 0 (+ last 1))]
+          (unless (failed? (mut s))
+            (let [it (elem (mut (.statements s)) i)]
+              (set! (.now s) i)
+              (when (!= (.at it) (len (.code s))) (set! moved true) (set! (.at it) (len (.code s))))
+              (when (< (.from it) (.to it))
+                (if (= (get (.text (get (.toks s) (.from it))) 0) #\.) (directive! (mut s) it) (instruction! (mut s) it))))))
+        (set! (.placed s) true)))
+    (when (and (not (failed? (mut s))) (> (.word (.table s)) 0) (!= (% (len (.code s)) (/ (.word (.table s)) 8)) 0))
+      (wrong! (mut s) (.line (get (.statements s) (max 0 (- last 1)))) "this is no whole number of instructions"))))

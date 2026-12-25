@@ -1,0 +1,372 @@
+;;; Assembly in functions (adapter/inline-asm.coil), run on the machine this is built for, at each
+;;; level: each constraint, modifier and kind of operand gives what the instructions say, and every
+;;; other value of the function, of which there are more than there are registers, is after it what it
+;;; was. Then what is wrong with some, and which line of it. (That each instruction is the
+;;; right bits, tests/assembly.py says.) Of the machines this is not built for, what is in the texts
+;;; is known, but nothing is run; with an argument, RISC-V's functions are written as CIR, and after
+;;; `;;` in it what C is to call them with and find (tools/riscv64.py).
+(module tests.inline-asm)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.string" :as str)
+(import "coil.os" :as os)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native.asm" :as asm)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.target" :as target)
+(import "native-backend.inline-asm" :as inline-asm :use [Asm Output])
+(target/machine-import "native-backend.machine-{}" :as machine)
+(import "native-backend.cir-write" :as cir-text)
+
+;;; An input: word `n` of the memory, of a type; a constant; the address of word `n`; or a symbol.
+(const WORD 0)
+(const CONSTANT 1)
+(const ADDRESS 2)
+(const NAMED 3)
+(defstruct In [(how i64) (ty i64) (bits i64) (n i64)])
+(defstruct Case
+  [(template String) (constraints String) (intel bool) (ins (ArrayList In)) (outs (ArrayList Output))
+   (given (ArrayList u64)) (want (ArrayList u64))])
+
+;;; The machine whose cases are at hand, and whether their functions are written and not run.
+(def at-hand (primitive/alloc-static String))
+(def writing (primitive/alloc-static bool))
+(const HERE (target/machine-pick a64 "a64" x64 "x64" riscv64 "riscv64"))
+(defn arch [] (-> String) (choose "aarch64" "x86_64" "riscv64"))
+(defn choose [(a String) (x String) (r String)] (-> String) (cond (= (load at-hand) "a64") a (= (load at-hand) "x64") x :else r))
+
+(def failures (primitive/alloc-static i64))
+(def tried (primitive/alloc-static i64))
+(defn wrong! [(what String)] (-> void)
+  (println "{}" what)
+  (store! failures (+ (load failures) 1)))
+
+;;; What is said of a case, a part at a time.
+(defn case [(template String) (constraints String)] (-> Case)
+  (let [a (malloc-allocator)]
+    (Case :template template :constraints constraints :intel false :ins (ArrayList::new [In] a) :outs (ArrayList::new [Output] a)
+          :given (ArrayList::new [u64] a) :want (ArrayList::new [u64] a))))
+(defn typed [(c Case) (ty i64) (bits i64) (v u64)] (-> Case)
+  (let [(mut x) c]
+    (push! (mut (.ins x)) (In :how WORD :ty ty :bits bits :n (len (.given c))))
+    (push! (mut (.given x)) v)
+    (when (= ty cop/T-V128) (push! (mut (.given x)) (+ v 1)))
+    x))
+(defn in [(c Case) (v u64)] (-> Case) (typed c cop/T-I64 64 v))
+;;; The bits of a real.
+(defn bits [(v f64)] (-> u64) (let [(mut x) v] (primitive/load (primitive/cast (ptr u64) (mut x)))))
+(defn real [(c Case) (v f64)] (-> Case) (typed c cop/T-F64 64 (bits v)))
+(defn constant [(c Case) (v i64)] (-> Case) (let [(mut x) c] (push! (mut (.ins x)) (In :how CONSTANT :ty cop/T-I64 :bits 64 :n v)) x))
+(defn narrow-constant [(c Case) (v i64) (bits i64)] (-> Case) (let [(mut x) c] (push! (mut (.ins x)) (In :how CONSTANT :ty cop/T-I64 :bits bits :n v)) x))
+(defn symbol [(c Case)] (-> Case) (let [(mut x) c] (push! (mut (.ins x)) (In :how NAMED :ty cop/T-I64 :bits 64 :n 0)) x))
+;;; A word of memory that holds V, by its address; and what it holds after.
+(defn at [(c Case) (v u64)] (-> Case)
+  (let [(mut x) c]
+    (push! (mut (.ins x)) (In :how ADDRESS :ty cop/T-I64 :bits 64 :n (len (.given c))))
+    (push! (mut (.given x)) v)
+    x))
+(defn out-as [(c Case) (ty i64) (bits i64) (v u64)] (-> Case)
+  (let [(mut x) c]
+    (push! (mut (.outs x)) (Output :ty ty :bits bits))
+    (push! (mut (.want x)) v)
+    x))
+(defn out [(c Case) (v u64)] (-> Case) (out-as c cop/T-I64 64 v))
+(defn out-real [(c Case) (v f64)] (-> Case) (out-as c cop/T-F64 64 (bits v)))
+;;; What is wanted besides: a vector's high half, which way it went, or what is at the address of input `n`.
+(defn also [(c Case) (v u64)] (-> Case) (let [(mut x) c] (push! (mut (.want x)) v) x))
+(defn intel [(c Case)] (-> Case) (let [(mut x) c] (set! (.intel x) true) x))
+
+(const OBJECTS (os/os-pick "elf" "macho" "elf"))
+(defn format [] (-> String) (if (= (load at-hand) "riscv64") "elf" OBJECTS))
+
+;; ---------------------------------------------------------------- run
+
+; The memory a function is given: what goes in, what comes out, and what was live across it.
+(const OUT 64)
+(const KEPT 128)
+(const INTS 20)
+(const REALS 20)
+
+(defn plan-of [(f (ptr cir/Func)) (c Case) (values (ArrayList u32))] (-> (Pair Asm inline-asm/Plan))
+  (let [(mut widths) (ArrayList::new [i64] (malloc-allocator))]
+    (for [x (.ins c)] (push! (mut widths) (.bits x)))
+    (let [it (Asm :arch (arch) :template (.template c) :constraints (.constraints c) :intel (.intel c) :format (format)
+                  :widths (slice widths) :outputs (slice (.outs c)) :throws false)]
+      (Pair :fst it :snd (inline-asm/plan f (malloc-allocator) it (slice values))))))
+(defstruct Pair [A B] [(fst A) (snd B)])
+
+(defn values-of [(f (ptr cir/Func)) (c Case) (p u32)] (-> (ArrayList u32))
+  (let [(mut values) (ArrayList::new [u32] (malloc-allocator))]
+    (for [x (.ins c)]
+      (push! (mut values)
+        (cond (= (.how x) CONSTANT) (cir/iconst! f (.n x))
+              (= (.how x) ADDRESS) (cir/op2! f cop/OP-ADD cop/T-I64 p (cir/iconst! f (* 8 (.n x))) 0 0)
+              (= (.how x) NAMED) (cir/sym! f 0 (.n x))
+              :else (cir/load-mem! f (.ty x) p (* 8 (.n x)) (/ (max 8 (cond (= (.ty x) cop/T-F32) 32 (= (.ty x) cop/T-V128) 128 :else 64)) 8) false))))
+    values))
+
+;;; f(p): the values the assembly is given, and others that are used after it.
+(defn function [(c Case)] (-> cir/Func)
+  (let [(mut f) (cir/Func::new) fp (primitive/cast (ptr cir/Func) (mut f)) entry (cir/new-block! fp)
+        (mut ints) (ArrayList::new [u32] (malloc-allocator)) (mut reals) (ArrayList::new [u32] (malloc-allocator))]
+    (cir/set-block! fp entry)
+    (let [p (cir/arg! fp cop/T-I64 false) values (values-of fp c p)]
+      (for [k (range 0 INTS)] (push! (mut ints) (cir/load-mem! fp cop/T-I64 p (* 8 (+ KEPT k)) 8 false)))
+      (for [k (range 0 REALS)] (push! (mut reals) (cir/load-mem! fp cop/T-F64 p (* 8 (+ KEPT INTS k)) 8 false)))
+      (let [made (plan-of fp c values) (mut none) (ArrayList::new [u32] (malloc-allocator))
+            _ (when (!= (.problem (.snd made)) "") (panic "`{}` with `{}`: {}" (.template c) (.constraints c) (.problem (.snd made))))
+            results (inline-asm/put! fp (malloc-allocator) (.snd made) (.fst made) (slice values) (slice none))
+            (mut at) OUT]
+        (for [i (range 0 (len results))]
+          (let [v (get results i) ty (cast i64 (.ty (cir/val fp v))) bytes (cond (= ty cop/T-V128) 16 (= ty cop/T-F32) 4 :else 8)]
+            (cir/store-mem! fp p v (* 8 at) bytes)
+            (set! at (+ at (if (= bytes 16) 2 1)))))
+        (for [x (.ins c)]
+          (when (= (.how x) ADDRESS)
+            (cir/store-mem! fp p (cir/load-mem! fp cop/T-I64 p (* 8 (.n x)) 8 false) (* 8 at) 8)
+            (set! at (+ at 1)))))
+      (for [k (range 0 INTS)] (cir/store-mem! fp p (cir/op1! fp cop/OP-NOT cop/T-I64 (get ints k) 0 0) (* 8 (+ KEPT k)) 8))
+      (for [k (range 0 REALS)] (cir/store-mem! fp p (cir/op1! fp cop/OP-FNEG cop/T-F64 (get reals k) 0 0) (* 8 (+ KEPT INTS k)) 8))
+      (cir/ret1! fp p))
+    (cir/finish! fp)
+    f))
+
+(defn compiled [(f (ptr cir/Func)) (level i32)] (-> machine/Compiled)
+  (let [(mut out) (machine/compiled-none)]
+    (if (= level 0)
+        (let [(mut ta) (asm/Asm::new) w (machine/work-create)]
+          (machine/compile-quick! w f (primitive/cast (ptr asm/Asm) (mut ta)) false)
+          (.out w))
+        (do (machine/compile-to! (primitive/cast (ptr machine/Module) 0) (machine/settings-read) f (primitive/cast (ptr asm/Asm) 0) 0 level -1 false (mut out))
+            out))))
+
+;;; Calls F with P, with a number in each register that a function keeps for its caller, which are
+;;; to be there after it.
+(defn call! [(f u64) (p (ptr u64))] (-> void)
+  (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr u64)] (ptr u64)) (primitive/cast (ptr i8) f)) p))
+
+(defn run! [(name String) (c Case)] (-> void)
+  (cond (load writing) (write! name c)
+        (= (load at-hand) HERE) (run-here! name c)
+        ; What it is made of is at least known.
+        :else (do (function c) (store! tried (+ (load tried) 1)))))
+
+;;; The function as text, and its row for C: X(its name, how many words it is given, how many are wanted, all of those).
+(defn write! [(name String) (c Case)] (-> void)
+  (let [(mut f) (function c)]
+    (store! tried (+ (load tried) 1))
+    (set! (.name f) (str/format (malloc-allocator) "case_{}" (load tried)))
+    (print "{}\n;;X({}, {}, {}, \"{}\"" (cir-text/native (primitive/cast (ptr cir/Func) (mut f)) false (malloc-allocator)) (.name f) (len (.given c)) (len (.want c)) name)
+    (for [x (.given c)] (print ", {}u" x))
+    (for [x (.want c)] (print ", {}u" x))
+    (println ")")))
+
+(defn run-here! [(name String) (c Case)] (-> void)
+  (for [level [(: 0 i32) (: 1 i32) (: 2 i32)]]
+    (let [(mut f) (function c) code (compiled (primitive/cast (ptr cir/Func) (mut f)) level)
+          (mut memory) (ArrayList::new [u64] (malloc-allocator)) (mut good) true]
+      (store! tried (+ (load tried) 1))
+      (for [_ (range 0 512)] (push! (mut memory) (: 0 u64)))
+      ; (On a boundary of 16 bytes, for vectors.)
+      (let [p (primitive/cast (ptr u64) (& (+ (primitive/cast u64 (elem (mut memory) 0)) 15) (: 0xfffffffffffffff0 u64)))]
+        (for [i (range 0 (len (.given c)))] (primitive/store! (primitive/index p i) (get (.given c) i)))
+        (for [k (range 0 (+ INTS REALS))] (primitive/store! (primitive/index p (+ KEPT k)) (+ (: 0x3ff0123400000000 u64) (cast u64 k))))
+        (call! (primitive/cast u64 (.base (jit/map-bytes (.code code)))) p)
+        (for [i (range 0 (len (.want c)))]
+          (let [got (primitive/load (primitive/index p (+ OUT i)))]
+            (when (!= got (get (.want c) i)) (wrong! (str/format (malloc-allocator) "{} at -O{}: result {} is {:x}, not {:x}" name level i got (get (.want c) i))))))
+        (for [k (range 0 (+ INTS REALS))]
+          (let [had (+ (: 0x3ff0123400000000 u64) (cast u64 k)) got (primitive/load (primitive/index p (+ KEPT k)))]
+            (when (!= got (^ had (if (< k INTS) (: 0xffffffffffffffff u64) (: 0x8000000000000000 u64)))) (set! good false))))
+        (unless good (wrong! (str/format (malloc-allocator) "{} at -O{}: a value that has nothing to do with it is another after it" name level)))))))
+
+;;; Texts that are wrong: on LINE, or 0 if it is not in the text, with WORDS in what is said.
+(defn refused! [(c Case) (line i64) (words String)] (-> void)
+  (let [(mut f) (cir/Func::new) fp (primitive/cast (ptr cir/Func) (mut f)) entry (cir/new-block! fp)]
+    (cir/set-block! fp entry)
+    (let [p (cir/arg! fp cop/T-I64 false) plan (.snd (plan-of fp c (values-of fp c p)))]
+      (store! tried (+ (load tried) 1))
+      (when (or (!= (.line plan) line) (not (contains? (.problem plan) words)))
+        (wrong! (str/format (malloc-allocator) "`{}` with `{}` was to be refused on line {} ({}), and is: {}: `{}`" (.template c) (.constraints c) line words (.line plan) (.problem plan)))))))
+
+;;; The names a plan has, and what is told of each.
+(defn named! [(c Case) (want String)] (-> void)
+  (let [(mut f) (cir/Func::new) fp (primitive/cast (ptr cir/Func) (mut f)) entry (cir/new-block! fp) (mut b) (str/StringBuilder::new (malloc-allocator))]
+    (cir/set-block! fp entry)
+    (let [p (cir/arg! fp cop/T-I64 false) plan (.snd (plan-of fp c (values-of fp c p)))]
+      (store! tried (+ (load tried) 1))
+      (str/format! (mut b) "{}" (.problem plan))
+      (for [r (.references plan)] (str/format! (mut b) "{}:{}:{}:{} " (.at r) (.kind r) (.input r) (.name r)))
+      (let [got (finish! (mut b))]
+        (when (!= got want) (wrong! (str/format (malloc-allocator) "`{}` refers to `{}`, not `{}`" (.template c) got want)))))))
+
+;; ---------------------------------------------------------------- what every machine has
+
+(defn everywhere [] (-> void)
+  (run! "nothing" (also (at (case "" "*m,~{memory}") 5) 5))
+  (run! "nothing, with a value through it" (out (in (case "" "=r,0") 77) 77))
+  (run! "nothing, with a real through it" (out-real (real (case "" (choose "=w,0" "=x,0" "=f,0")) 2.5) 2.5))
+  (run! "a comment" (out (in (case (choose "// $0" "# $0" "# $0") "=r,0") 78) 78))
+  (refused! (in (case "nop" "=r,r") 1) 0 "1 outputs that are values, and 0")
+  (refused! (out (case "nop" "=r,r") 1) 0 "1 inputs, and 0")
+  (refused! (case "$" "") 0 "before no operand")
+  (refused! (case "$3" "") 0 "operand 3")
+  (refused! (case "${0" "") 0 "has no end")
+  (refused! (case "nop\n\nfrob" "") 3 "`frob`")
+  (refused! (case "nop" "~{nonesuch}") 0 "`nonesuch`")
+  (refused! (in (case "nop" "m") 1) 0 "by its address")
+  (refused! (in (case "nop" "i") 1) 0 "is no constant")
+  (refused! (constant (case "nop" "I") 1000000) 0 "out of the range")
+  (refused! (in (case "nop" "0") 1) 0 "no output in one")
+  (refused! (in (case "nop" "r|") 1) 0 "")
+  (refused! (in (out (case "nop ${0:Z}" "=r,r") 1) 1) 0 "modifier `Z`"))
+
+;; ---------------------------------------------------------------- AArch64
+
+(def ALL-KEPT "~{x19},~{x20},~{x21},~{x22},~{x23},~{x24},~{x25},~{x26},~{x27},~{x28},~{d8},~{v9},~{q10},~{s11},~{v12},~{v13},~{v14},~{v15}")
+(def ALL-FREE "~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31},~{lr}")
+(defn together [(a String) (b String)] (-> String) (str/format (malloc-allocator) "{}{}" a b))
+;;; `count` of a text that has the number of each in place of `#`, with BETWEEN them.
+(defn each [(text String) (from i64) (count i64) (between String)] (-> String)
+  (let [(mut b) (str/StringBuilder::new (malloc-allocator))]
+    (for [k (range from (+ from count))]
+      (when (> k from) (push-str! (mut b) between))
+      (for [c (bytes text)] (if (= c #\@) (str/format! (mut b) "{}" k) (push! (mut (.bytes b)) c))))
+    (finish! (mut b))))
+
+(defn a64-cases [] (-> void)
+  (run! "add" (out (in (in (case "add $0, $1, $2" "=r,r,r") 40) 2) 42))
+  (run! "tied" (out (in (in (case "add $0, $0, $2" "=r,0,r") 40) 2) 42))
+  (run! "words" (out-as (typed (typed (case "add ${0:w}, ${1:w}, ${2:w}" "=r,r,r") cop/T-I64 32 0xffffffff) cop/T-I64 32 3) cop/T-I64 32 2))
+  (run! "eight bits" (out-as (in (case "mov $0, $1" "=r,r") 0x1234) cop/T-I64 8 0x34))
+  (run! "early" (out (in (in (case "mov $0, #1\nadd $0, $0, $1\nadd $0, $0, $2" "=&r,r,r") 40) 2) 43))
+  (run! "constant" (out (constant (in (case "add $0, $1, $2" "=r,r,I") 40) 12) 52))
+  (run! "constant or register" (out (constant (in (case "add $0, $1, $2" "=r,r,rI") 40) 12) 52))
+  (run! "constant in a register" (out (constant (in (case "add $0, $1, $2" "=r,r,rI") 40) 0x12345678) 0x123456a0))
+  (run! "bits" (out (constant (in (case "and $0, $1, $2" "=r,r,L") 0x12345) 0xff) 0x45))
+  (run! "a negative word" (out-as (narrow-constant (in (case "sub ${0:w}, ${1:w}, #${2:n}" "=r,r,n") 10) 0xffffffff 32) cop/T-I64 32 9))
+  (run! "zero" (out (constant (in (case "add $0, $1, ${2:x}" "=r,r,rZ") 9) 0) 9))
+  (run! "named" (out (in (in (case "add x3, x16, x17" "={x3},{x16},{x17}") 40) 2) 42))
+  (run! "named, that others are in" (out (in (in (in (case "add $0, $1, $2\nadd $0, $0, $3" "={x0},{x1},{x0},{x2}") 1) 20) 300) 321))
+  (run! "kept registers written" (out (in (case "mov $0, $1\nmov x19, #1\nmov x28, #2\nfmov d8, #1.0\nfmov d15, #1.0" (together "=r,r," ALL-KEPT)) 5) 5))
+  (run! "free registers written" (out (in (case "mov $0, $1\nmov x0, #1\nmov x16, #2\nmov x17, #3\nmov x15, #4\nmov x30, #3\nmovi v31.16b, #0\nmovi v0.16b, #0" (together "=&{x19},{x20}," ALL-FREE)) 5) 5))
+  (run! "doubles" (out-real (real (real (case "fadd ${0:d}, ${1:d}, ${2:d}" "=w,w,w") 1.5) 2.25) 3.75))
+  (run! "floats" (out-as (typed (typed (case "fadd ${0:s}, ${1:s}, ${2:s}" "=w,w,w") cop/T-F32 32 0x3fc00000) cop/T-F32 32 0x40100000) cop/T-F32 32 0x40700000))
+  (run! "vectors" (also (out-as (typed (typed (case "add $0.2d, $1.2d, $2.2d" "=w,w,x") cop/T-V128 128 100) cop/T-V128 128 5) cop/T-V128 128 105) 107))
+  (run! "a vector with itself" (also (out-as (typed (case "add $0.2d, $1.2d, $1.2d" "=w,w") cop/T-V128 128 100) cop/T-V128 128 200) 202))
+  (run! "a real in a general register" (out-real (real (case "eor $0, $1, #0x8000000000000000" "=r,r") 1.5) -1.5))
+  (run! "a float in a general register" (out-as (typed (case "eor ${0:w}, ${1:w}, #0x80000000" "=r,r") cop/T-F32 32 0x3fc00000) cop/T-F32 32 0xbfc00000))
+  (run! "a word in a vector's" (out-as (typed (case "cnt $0.8b, $1.8b\naddv ${0:b}, $0.8b" "=w,w") cop/T-I64 64 0xff0f) cop/T-I64 32 12))
+  (run! "conditions" (out-as (out-as (in (in (case "cmp $2, $3" "={@cceq},={@cclo},r,r,~{cc}") 4) 5) cop/T-I64 32 0) cop/T-I64 32 1))
+  (run! "read memory" (also (out (at (case "ldr $0, $1" "=r,*m") 55) 55) 55))
+  (run! "written memory" (also (in (at (case "str $1, $0" "=*m,r") 55) 66) 66))
+  (run! "memory both ways" (also (at (at (case "ldr x9, $1\nadd x9, x9, #1\nstr x9, $0" "=*Q,*Q,~{x9},~{memory}") 1) 7) 8))
+  (run! "again until it is so" (also (out-as (out (constant (at (case "1: ldxr $0, $2\nadd $0, $0, $3\nstxr ${1:w}, $0, $2\ncbnz ${1:w}, 1b" "=&r,=&r,=*Q,r,~{memory}") 10) 5) 15) cop/T-I64 32 0) 15))
+  (run! "goes on" (also (out (in (case "mov $0, #3\ncbz $1, ${2:l}" "=r,r,!i") 1) 3) 0))
+  (run! "goes to the first" (also (in (case "cbz $0, ${1:l}\nb $2" "r,!i,!i") 0) 1))
+  (run! "goes to the second" (also (in (case "cbz $0, ${1:l}\nb $2" "r,!i,!i") 9) 2))
+  (run! "its own names" (out (case "mov $0, #1\nb .Lon${:uid}\nmov $0, #2\n.Lon${:uid}: add $0, $0, #5" "=r") 6))
+  (run! "marks" (out (case "mov $0, #1 // costs $$2" "=r") 1))
+  (let [(mut c) (case (each "mov $@, #@" 0 14 "\n") (each "=r" 0 14 ","))] (for [k (range 0 14)] (set! c (out c (cast u64 k)))) (run! "many outputs" c))
+  (let [(mut c) (case (each "add $@, $@, #@" 0 12 "\n") (together (each "=r" 0 12 ",") (together "," (each "@" 0 12 ","))))]
+    (for [k (range 0 12)] (set! c (out (in c (cast u64 (* 100 k))) (cast u64 (* 101 k))))) (run! "many both ways" c))
+  (let [(mut c) (case (together "mov $0, #0\n" (each "add $0, $0, $@" 1 16 "\n")) (together "=&r," (each "r" 0 16 ",")))]
+    (for [k (range 0 16)] (set! c (in c (<< (: 1 u64) (cast u64 k))))) (run! "many inputs" (out c 0xffff)))
+  (named! (case "bl ${0:c}" "i,~{lr}") "the constraints have 1 inputs, and 0 are given")
+  (named! (symbol (case "bl $0" "S,~{lr}")) "0:0:0: ")
+  (named! (case (if (= (format) "macho") "nop\nbl _puts" "nop\nbl puts") "~{lr}") "4:0:-1:puts ")
+  (refused! (case "bl 1f" "") 1 "takes no such operands")
+  (refused! (case "nop" "~{x29}") 0 "cannot write here")
+  (refused! (case "nop" "~{x18}") 0 "cannot write here")
+  (refused! (in (case "nop" "{x0},~{x0}") 1) 0 "said to be written as well")
+  (refused! (in (in (case "nop" "{x0},{x0}") 1) 2) 0 "same register as another")
+  (refused! (in (out (case "nop" "=&{x0},{x0}") 1) 2) 0 "before an input")
+  (refused! (out-as (case "nop" "=r") cop/T-V128 128 0) 0 "128 bits")
+  (refused! (out (case "nop" "={@ccxx}") 0) 0 "no condition")
+  (refused! (out (case "nop" "=t") 0) 0 "`t` in the constraint")
+  (refused! (in (in (case "add $0, $1" "r,r") 1) 1) 1 "takes no such operands")
+  (let [(mut c) (case "nop" (each "r" 0 30 ","))] (for [_ (range 0 30)] (set! c (in c 0))) (refused! c 0 "no register left")))
+
+(defn x64-cases [] (-> void)
+  (run! "add" (out (in (in (case "leaq ($1,$2), $0" "=r,r,r,~{dirflag},~{fpsr},~{flags}") 40) 2) 42))
+  (run! "tied" (out (in (in (case "addq $2, $0" "=r,0,r") 40) 2) 42))
+  (run! "intel" (out (in (in (intel (case "lea $0, [$1 + $2]" "=r,r,r")) 40) 2) 42))
+  (run! "one of two dialects" (out (in (in (intel (case "$(addq $2, $0$|add $0, $2$)" "=r,0,r")) 40) 2) 42))
+  (run! "the other of two dialects" (out (in (in (case "$(addq $2, $0$|add $0, $2$)" "=r,0,r") 40) 2) 42))
+  (run! "words" (out-as (typed (typed (case "addl $2, $0" "=r,0,r") cop/T-I64 32 0xffffffff) cop/T-I64 32 3) cop/T-I64 32 2))
+  (run! "halves" (out-as (typed (typed (case "addw $2, $0" "=r,0,r") cop/T-I64 16 0xffff) cop/T-I64 16 3) cop/T-I64 16 2))
+  (run! "bytes" (out-as (typed (typed (case "addb $2, $0" "=q,0,q") cop/T-I64 8 0xff) cop/T-I64 8 3) cop/T-I64 8 2))
+  (run! "widths said" (out (in (case "movl ${1:k}, ${0:k}\nmovw ${1:w}, ${0:w}\nmovb ${1:b}, ${0:b}\naddq ${1:q}, ${0:q}" "=&r,r") 0x11) 0x22))
+  (run! "the second byte" (out-as (in (case "movb ${1:h}, ${0:b}" "=Q,Q") 0x1234) cop/T-I64 8 0x12))
+  (run! "early" (out (in (in (case "movl $$1, ${0:k}\naddq $1, $0\naddq $2, $0" "=&r,r,r") 40) 2) 43))
+  (run! "constant" (out (constant (in (case "addq $2, $0" "=r,0,i") 40) 12) 52))
+  (run! "constant by its letter" (out (constant (in (case "shlq $2, $0" "=r,0,cJ") 40) 1) 80))
+  (run! "count in a register" (out (in (in (case "shlq %cl, $0" "=r,0,{cx}") 40) 3) 320))
+  (run! "without its mark" (out (constant (in (case "leaq ${2:c}($1), $0" "=r,r,n") 40) 12) 52))
+  (run! "less" (out (constant (in (case "leaq ${2:n}($1), $0" "=r,r,n") 40) 12) 28))
+  (run! "product" (out (out (in (in (case "mulq $3" "={ax},={dx},%0,rm,~{cc}") 0x8000000000000000) 6) 0) 3))
+  (run! "cpuid" (out (in (case "movl $$0, %eax\ncpuid\nmovq $1, $0" "=&r,r,~{eax},~{ebx},~{ecx},~{edx}") 8) 8))
+  (run! "as the system is called" (out (in (in (in (case "leaq (%rdi,%r10), %rax\naddq %r8, %rax" "={rax},{rdi},{r10},{r8},~{rcx},~{r11}") 1) 20) 300) 321))
+  (run! "kept registers written" (out (in (case "movq $1, $0\nmovl $$1, %ebx\nmovl $$2, %r12d\nmovl $$3, %r15d" "=r,r,~{rbx},~{r12},~{r13},~{r14},~{r15}") 5) 5))
+  (run! "free registers written" (out (in (case "movq $1, $0\nmovl $$1, %eax\nmovl $$2, %r10d\nmovl $$3, %r11d\npxor %xmm15, %xmm15\npxor %xmm0, %xmm0"
+    "={rbx},{r12},~{rax},~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11},~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15}") 5) 5))
+  (run! "doubles" (out-real (real (real (case "addsd $2, $0" "=x,0,x") 1.5) 2.25) 3.75))
+  (run! "floats" (out-as (typed (typed (case "addss $2, $0" "=x,0,x") cop/T-F32 32 0x3fc00000) cop/T-F32 32 0x40100000) cop/T-F32 32 0x40700000))
+  (run! "a vector with itself" (also (out-as (typed (case "paddq $0, $0" "=x,0") cop/T-V128 128 100) cop/T-V128 128 200) 202))
+  (run! "a real in a general register" (out-real (real (case "btcq $$63, $0" "=r,0") 1.5) -1.5))
+  (run! "conditions" (out-as (out-as (in (in (case "cmpq $3, $2" "={@ccz},={@ccb},r,r,~{cc}") 4) 5) cop/T-I64 32 0) cop/T-I64 32 1))
+  (run! "read memory" (also (out (at (case "movq $1, $0" "=r,*m") 55) 55) 55))
+  (run! "written memory" (also (in (at (case "movq $1, $0" "=*m,r") 55) 66) 66))
+  (run! "memory by its width" (also (at (case "incl $0" "=*m,~{flags}") 0xffffffff) 0))
+  (run! "memory in intel's" (also (at (intel (case "inc dword ptr $0" "=*m,~{flags}")) 0xffffffff) 0))
+  (run! "exchanged if it is so" (also (out-as (out (in (in (at (case "lock; cmpxchgq $3, $2" "={ax},={@ccz},=*m,r,0,~{memory},~{cc}") 7) 9) 7) 7) cop/T-I64 8 1) 9))
+  (run! "goes on" (also (out (in (case "movl $$3, ${0:k}\ntestq $1, $1\njz ${2:l}" "=&r,r,!i,~{cc}") 1) 3) 0))
+  (run! "goes to the first" (also (in (case "testq $0, $0\njz ${1:l}\njmp ${2:l}" "r,!i,!i,~{cc}") 0) 1))
+  (run! "goes to the second" (also (in (case "testq $0, $0\njz ${1:l}\njmp ${2:l}" "r,!i,!i,~{cc}") 9) 2))
+  (let [(mut c) (case (each "movq $$@, $@" 0 11 "\n") (each "=r" 0 11 ","))] (for [k (range 0 11)] (set! c (out c (cast u64 k)))) (run! "many outputs" c))
+  (let [(mut c) (case (each "addq $$@, $@" 0 10 "\n") (together (each "=r" 0 10 ",") (together "," (each "@" 0 10 ","))))]
+    (for [k (range 0 10)] (set! c (out (in c (cast u64 (* 100 k))) (cast u64 (* 101 k))))) (run! "many both ways" c))
+  (named! (symbol (case "call ${0:P}" "i")) "1:7:0: ")
+  (named! (symbol (case "leaq ${0:a}, %rax" "i,~{rax}")) "3:6:0: ")
+  (named! (case (if (= (format) "macho") "nop\ncall _puts" "nop\ncall puts@PLT") "") "2:7:-1:puts ")
+  (refused! (case "nop" "~{rbp}") 0 "cannot write here")
+  (refused! (in (case "nop" "{rsp}") 1) 0 "no operand can be in")
+  (refused! (in (case "nop" "a,~{eax}") 1) 0 "said to be written as well")
+  (refused! (in (in (case "nop" "a,{al}") 1) 2) 0 "same register as another")
+  (refused! (in (case "movb ${0:h}, %al" "{rsi}") 1) 0 "modifier `h`")
+  (refused! (in (case "addl $0, %eax" "r") 1) 1 "takes no such operands"))
+
+(defn riscv64-cases [] (-> void)
+  (run! "add" (out (in (in (case "add $0, $1, $2" "=r,r,r") 40) 2) 42))
+  (run! "tied" (out (in (in (case "add $0, $0, $2" "=r,0,r") 40) 2) 42))
+  (run! "words" (out-as (typed (typed (case "addw $0, $1, $2" "=r,r,r") cop/T-I64 32 0x7fffffff) cop/T-I64 32 3) cop/T-I64 32 0x80000002))
+  (run! "early" (out (in (in (case "li $0, 1\nadd $0, $0, $1\nadd $0, $0, $2" "=&r,r,r") 40) 2) 43))
+  (run! "constant" (out (constant (in (case "addi $0, $1, $2" "=r,r,I") 40) 12) 52))
+  (run! "zero" (out (constant (in (case "add $0, $1, ${2:z}" "=r,r,rJ") 9) 0) 9))
+  (run! "named" (out (in (in (case "add a3, a7, t6" "={a3},{a7},{t6}") 40) 2) 42))
+  (run! "kept registers written" (out (in (case "mv $0, $1\nli s1, 1\nli s11, 2\nfmv.d.x fs0, zero" "=r,r,~{s1},~{s2},~{s3},~{s4},~{s5},~{s6},~{s7},~{s8},~{s9},~{s10},~{s11},~{fs0},~{fs1},~{fs11}") 5) 5))
+  (run! "free registers written" (out (in (case "mv $0, $1\nli t0, 1\nli t4, 2\nli t5, 3\nli t6, 4\nli ra, 5\nfmv.d.x ft11, zero" "={s1},{s2},~{t0},~{t1},~{t2},~{t3},~{t4},~{t5},~{t6},~{a0},~{a1},~{a7},~{ra},~{ft0},~{ft11}") 5) 5))
+  (run! "doubles" (out-real (real (real (case "fadd.d $0, $1, $2" "=f,f,f") 1.5) 2.25) 3.75))
+  (run! "floats" (out-as (typed (typed (case "fadd.s $0, $1, $2" "=f,f,f") cop/T-F32 32 0x3fc00000) cop/T-F32 32 0x40100000) cop/T-F32 32 0x40700000))
+  (run! "read memory" (also (out (at (case "ld $0, $1" "=r,*m") 55) 55) 55))
+  (run! "written memory" (also (in (at (case "sd $1, $0" "=*m,r") 55) 66) 66))
+  (run! "added at once" (also (out (in (at (case "amoadd.d.aqrl $0, $2, $1" "=r,=*A,r,~{memory}") 55) 5) 55) 60))
+  (run! "goes on" (also (out (in (case "li $0, 3\nbeqz $1, ${2:l}" "=&r,r,!i") 1) 3) 0))
+  (run! "goes to the first" (also (in (case "beqz $0, ${1:l}\nj ${2:l}" "r,!i,!i") 0) 1))
+  (run! "goes to the second" (also (in (case "beqz $0, ${1:l}\nj ${2:l}" "r,!i,!i") 9) 2))
+  (let [(mut c) (case (each "li $@, @" 0 14 "\n") (each "=r" 0 14 ","))] (for [k (range 0 14)] (set! c (out c (cast u64 k)))) (run! "many outputs" c))
+  (named! (symbol (case "call $0" "i,~{ra}")) "0:1043:0: ")
+  (refused! (case "nop" "~{gp}") 0 "cannot write here"))
+
+(defn at! [(machine String)] (-> void) (store! at-hand machine) (everywhere))
+
+(defn main [(argc i32) (_ (ptr (ptr i8)))] (-> i64)
+  (store! writing (> argc 1))
+  (unless (load writing) (at! "a64") (a64-cases) (at! "x64") (x64-cases))
+  (at! "riscv64")
+  (riscv64-cases)
+  (unless (load writing) (println "inline-asm: {} tried, {} failures" (load tried) (load failures)))
+  (if (= (load failures) 0) 0 1))

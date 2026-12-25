@@ -1,0 +1,133 @@
+;;; Assembly among a function's own instructions: what a C or Rust front end calls for an `asm`,
+;;; and what one that reads LLVM's IR does for a call of `asm`. rt/inline-asm.coil says what the
+;;; text and the constraints are and gives each operand its register; here that is put in a function
+;;; of CIR, as a call under a convention of its own (SHIMCALL), which every level of the
+;;; compiler already has. So a mistake in the assembly is known where the program has it, and no pass knows of assembly.
+;;;
+;;;   (let [p (inline-asm/plan f a asm values)]
+;;;     (if (!= (.problem p) "") (say it, at line (.line p) of the text)
+;;;         (inline-asm/put! f p asm values symbols)))
+(module native-backend.inline-asm)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.cir.ops" :as cir-ops)
+(import "lang.asm-table" :use [Table])
+(import "native-backend.target" :as target)
+(target/every-machine (import "native-backend.targets.{}.{}.asm" :as each))
+(import "native-backend.rt.inline-asm" :as rt :use [Plan Input Output Request] :reexport)
+
+;;; Whether there is a machine that triples call ARCH; and how its assembly is written.
+(defn machine? [(arch String)] (-> bool)
+  (block :found
+    (for [name target/TRIPLES] (when (= name arch) (return-from :found true)))
+    false))
+(defn table [(arch String)] (-> Table) (target/for-triple arch (each/table)))
+
+;;; What a program has written, for the machine that triples call `arch`. `widths` has, for each input, how many bits of its value the program
+;;; gives, and `outputs` what it wants of those that are values. `format`: that of the object file,
+;;; "elf" or "macho".
+(defstruct Asm
+  [(arch String) (template String) (constraints String) (intel bool) (format String)
+   (widths (slice i64)) (outputs (slice Output)) (throws bool)])
+
+;;; The plan for ASM with VALUES as its inputs, in LLVM's order: also the addresses of what is
+;;; written in memory, but nothing for a block. A constant or a symbol's address is known as such.
+(defn plan [(f (ptr cir/Func)) (a (dyn Allocator)) (it Asm) (values (slice u32))] (-> Plan)
+  (let [(mut inputs) (ArrayList::new [Input] a)]
+    (when (!= (len values) (len (.widths it))) (panic "inline assembly: {} values and {} widths" (len values) (len (.widths it))))
+    (for [i (range 0 (len values))]
+      (let [x (cir/val f (get values i)) op (cast i64 (.op x)) ty (cast i64 (.ty x)) whole (and (not (rt/floating? ty)) (!= ty cop/T-I128))]
+        (push! (mut inputs)
+          (Input :kind (cond (and (= op cop/OP-CONST) whole) rt/NUMBER (= op cop/OP-SYM) rt/SYMBOL :else rt/VALUE)
+                 :ty ty :bits (get (.widths it) i)
+                 :number (cond (= op cop/OP-CONST) (signed (.imm x) (get (.widths it) i)) (= op cop/OP-SYM) (.imm2 x) :else 0)))))
+    (rt/plan! a (table (.arch it))
+      (Request :template (.template it) :constraints (.constraints it) :intel (.intel it) :format (.format it) :inputs (slice inputs) :outputs (.outputs it)))))
+
+;;; A constant of so many bits is the number that those are with a sign.
+(defn signed [(v i64) (bits i64)] (-> i64) (if (>= bits 64) v (>> (<< v (- 64 bits)) (- 64 bits))))
+
+;;; The names the plan's code has that are none of its operands, each once: the client says the
+;;; symbols of these.
+(defn names [(p Plan) (a (dyn Allocator))] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] a)]
+    (for [r (.references p)]
+      (let [(mut had) (>= (.input r) 0)]
+        (for [n out] (when (= n (.name r)) (set! had true)))
+        (unless had (push! (mut out) (.name r)))))
+    out))
+
+;;; Puts it at the end of the current block. `symbols` are those of `names`, in that order. The
+;;; results are the outputs, each of its type, a whole number with zeros above its bits; and
+;;; last, if the assembly may go to other blocks, a number that says which: 0 is what follows, and
+;;; the client switches on it.
+(defn put! [(f (ptr cir/Func)) (a (dyn Allocator)) (p Plan) (it Asm) (values (slice u32)) (symbols (slice u32))] (-> (ArrayList u32))
+  (let [(mut args) (ArrayList::new [u32] a) (mut registers) (ArrayList::new [u32] a) (mut raw) (ArrayList::new [u32] a) (mut out) (ArrayList::new [u32] a)
+        named (names p a) count (len (.results p))]
+    (when (!= (.problem p) "") (panic "inline assembly: {}" (.problem p)))
+    (when (!= (len symbols) (len named)) (panic "inline assembly: {} names in it, and {} symbols" (len named) (len symbols)))
+    (if (= (len (.code p)) 0) (observed! f a p it values)
+      (do
+    (for [x (.inputs p)]
+      (push! (mut args) (into f (get values (.of x)) (.register x)))
+      (push! (mut registers) (cast u32 (.register x))))
+    (let [first (if (= count 0) (: 255 u32) (cast u32 (.register (get (.results p) 0))))
+          call (cir/shimcall! f (cir/none) (mut args) (mut registers) first (.written p) (slice (.code p))
+                              (if (= count 0) cop/T-VOID (held-as it (get (.results p) 0))))]
+      (for [k (range 0 count)]
+        (push! (mut raw) (if (= k 0) call (cir/shim-result! f call (held-as it (get (.results p) k)) (cast u32 (.register (get (.results p) k)))))))
+      (when (.throws it) (cir/shim-throws! f call))
+      (for [r (.references p)]
+        (cir/shim-fix! f call (cast u32 (.at r)) (cast u32 (.kind r))
+          (if (>= (.input r) 0) (cast u32 (.imm (cir/val f (get values (.input r)))))
+              (let [(mut symbol) (: 0 u32)] (for [i (range 0 (len named))] (when (= (get named i) (.name r)) (set! symbol (get symbols i)))) symbol)))))
+    ; They are in the order of the outputs, however the plan has them.
+    (for [want (range 0 count)]
+      (for [k (range 0 count)]
+        (when (= (.of (get (.results p) k)) want)
+          (push! (mut out) (from f (get raw k) (get (.results p) k) it)))))
+    out))))
+
+;;; With no code in it, it is still what the program says that it may be: it reads its inputs, what comes
+;;; out in their registers is not known to be what went in, and no access of memory passes it. An
+;;; output that no input was in is anything.
+(defn observed! [(f (ptr cir/Func)) (a (dyn Allocator)) (p Plan) (it Asm) (values (slice u32))] (-> (ArrayList u32))
+  (let [(mut seen) (ArrayList::new [u32] a) (mut out) (ArrayList::new [u32] a)]
+    (for [x (.inputs p)]
+      (let [v (into f (get values (.of x)) (.register x))] (push! (mut seen) (cir/op1! f cop/OP-OBSERVE (cast i64 (.ty (cir/val f v))) v 0 0))))
+    (cir/op0! f cop/OP-ORDER cop/T-VOID 0 0)
+    (for [want (range 0 (len (.results p)))]
+      (for [x (.results p)]
+        (when (= (.of x) want)
+          (let [held (held-as it x) (mut v) (cir/none)]
+            (for [k (range 0 (len seen))] (when (= (.register (get (.inputs p) k)) (.register x)) (set! v (get seen k))))
+            (when (= v (cir/none)) (set! v (cir/undef! f held)))
+            (when (!= (cast i64 (.ty (cir/val f v))) held) (set! v (cir/op1! f cop/OP-BITCAST held v 0 0)))
+            (push! (mut out) (from f v x it))))))
+    out))
+
+;;; The type a register of RESULT's kind has for what is in it.
+(defn held-as [(it Asm) (x rt/Placed)] (-> i64)
+  (let [ty (if (< (.of x) (len (.outputs it))) (.ty (get (.outputs it) (.of x))) cop/T-I64)]
+    (cond (< (.register x) rt/SIMD) cop/T-I64 (rt/floating? ty) ty :else cop/T-F64)))
+
+;;; Value V as what a register of that kind holds: a floating number in a general register is its
+;;; bits, and a whole number in one for floating numbers is the low end of it.
+(defn into [(f (ptr cir/Func)) (v u32) (register i64)] (-> u32)
+  (let [ty (cast i64 (.ty (cir/val f v))) general (< register rt/SIMD)
+        x (if (cir/narrow? ty) (cir/op1! f cop/OP-ZEXT cop/T-I64 v (cir-ops/type-bits ty) 0) v)]
+    (cond (and general (rt/floating? ty)) (cir/op1! f cop/OP-BITCAST cop/T-I64 x 0 0)
+          (and (not general) (not (rt/floating? ty))) (cir/op1! f cop/OP-BITCAST cop/T-F64 x 0 0)
+          :else x)))
+
+(defn from [(f (ptr cir/Func)) (v u32) (x rt/Placed) (it Asm)] (-> u32)
+  (if (>= (.of x) (len (.outputs it))) v
+      (let [o (get (.outputs it) (.of x)) held (held-as it x)]
+        (cond
+          (rt/floating? (.ty o)) (if (= held (.ty o)) v (cir/op1! f cop/OP-BITCAST (.ty o) v 0 0))
+          :else
+            (let [whole (if (= held cop/T-I64) v (cir/op1! f cop/OP-BITCAST cop/T-I64 v 0 0))]
+              ; (A condition is one bit, in a register of which only a byte may be written.)
+              (if (< (.bits o) 64) (cir/op1! f cop/OP-ZEXT cop/T-I64 whole (.bits o) 0) whole))))))

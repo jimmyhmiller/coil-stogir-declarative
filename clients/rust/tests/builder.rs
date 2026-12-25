@@ -1,5 +1,5 @@
 use cir::{
-    AddOptions, AtomicRmw, AtomicRmwOptions, Builder, CallOptions, Fixup, FunctionOptions, Icmp,
+    AddOptions, Asm, AtomicRmw, AtomicRmwOptions, Builder, CallOptions, Fixup, FunctionOptions, Icmp,
     LoadOptions, Shim, StoreOptions, SymOptions, F32, F64, I1, I128, I16, I32, I64, I8, REF, VOID,
 };
 
@@ -266,7 +266,7 @@ fn calls_with_results_flags_and_shims() -> cir::Result<()> {
     ] {
         assert!(text.contains(expected), "missing {expected} in {text}");
     }
-    error(function.compile(), "shimcall");
+    assert!(!function.compile()?.is_empty());
     let (mut g, [ptr, arg]) = Builder::new("forward", [I64, I64], I64)?;
     g.tailcall(ptr, &[arg])?;
     let function = g.finish()?;
@@ -292,6 +292,37 @@ fn same_target_is_not_a_single_edge() -> cir::Result<()> {
 fn error<T: std::fmt::Debug>(result: cir::Result<T>, why: &str) {
     let message = result.unwrap_err().to_string();
     assert!(message.contains(why), "expected {why} in {message}");
+}
+
+#[test]
+fn assembly() -> cir::Result<()> {
+    let (mut f, [x, y]) = Builder::new("sum", [I64, I64], I64)?;
+    let sum = Asm {
+        target: Some("aarch64-unknown-linux-gnu"),
+        template: "add ${0:w}, ${1:w}, ${2:w}\ncbz ${0:w}, ${3:l}",
+        constraints: "=&r,r,r,!i",
+        widths: &[32, 32],
+        outputs: &[(I64, 32)],
+        ..Default::default()
+    };
+    let (out, way) = f.asm(sum, &[x, y])?;
+    let (away, []) = f.block([])?;
+    let (on, []) = f.block([])?;
+    f.condbr(way.expect("it may go elsewhere"), away, on)?;
+    f.at(away)?;
+    f.ret(x)?;
+    f.at(on)?;
+    f.ret(out[0])?;
+    assert!(f.finish()?.to_cir().contains("shimcall -1("));
+
+    let (mut f, []) = Builder::new("wrong", [], VOID)?;
+    let wrong = Asm {
+        target: Some("x86_64-unknown-linux-gnu"),
+        template: "nop\n\nmovq %rax",
+        ..Default::default()
+    };
+    error(f.asm(wrong, &[]), "line 3");
+    Ok(())
 }
 
 #[test]
