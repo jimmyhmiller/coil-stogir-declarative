@@ -84,7 +84,7 @@ COIL and run:
     as a value, a choice and a branch;
   - shift-counts: shifts by constants as large as there are, which count modulo the width;
   - baseline: bits counted and numbers rounded on an x86-64 without LZCNT,
-    TZCNT, POPCNT and SSE4.1;
+    TZCNT, POPCNT and SSE4.1; bits counted and turned round on any, with others above them;
   - endings: what small code may not share: instructions with a branch that goes
     elsewhere, and calls whose exceptions are handled otherwise;
   - merged: records made parts of a longer one, partly over each other, in units
@@ -160,12 +160,12 @@ SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", 
 PARTS = {
     "clients": ["split", "whole", "each-rule-once", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
-    "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
+    "code": ["soft", "rules", "baseline", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
         "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "guard", "link", "inline-asm", "assembler"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
         "tiers-crew", "early", "review-two"],
-    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline",
+    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts",
         "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
     "outputs": ["outputs"],
 }
