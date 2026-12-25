@@ -44,6 +44,24 @@ with index `-1`. It applies when the backend optimizes that function.
 Code already inlined into a different function follows its caller's
 settings. Check that the selected body changed before timing a variant.
 
+## Seeing what each step did to a graph
+
+`graphs.py` compiles one function and writes a page with its graph after each
+step of the [default plan](../backend/plans.pipeline) that changed it. What the
+step added and changed is coloured, and what it removed is listed.
+
+```sh
+python3 tools/graphs.py sum tests/cir-text/sum.cir     # out/steps/sum.html
+python3 tools/graphs.py module.name program.coil       # by coil's own backend, with inlining
+```
+
+The arrow keys go from step to step, and V changes between control flow blocks
+and the nodes themselves. A value that floats is in no block before the function
+is scheduled, so the block it is shown in is an estimate. The blocks are laid out
+by the Graphviz plugin `ion-layout`, found beside this repository or by
+`ION_LAYOUT`; build it with its `scripts/build.sh`. The file's own comment has
+the other options.
+
 ## Finding what is decided badly
 
 `flip.py search` makes each of those 64 choices the other way in each benchmark

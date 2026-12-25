@@ -2,7 +2,7 @@
 ;;; compile one function for a JIT. Keep the CIR and assembler indices
 ;;; identical until all runtime symbols and jump tables have been appended.
 (module native-backend.native-object)
-(import "coil.alloc" :use [Allocator])
+(import "coil.alloc" :use [Allocator box!])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :use [format])
 (import "coil.primitive" :as primitive)
@@ -169,10 +169,23 @@
     (cond (= bytes 8) asm/R-ABS64 (= bytes 4) asm/R-ABS32
           :else (panic "native: no pointer of {} bytes" bytes))))
 
+(defn configure-func! [(fp (ptr cir/Func)) (s (ptr mod/Symbol)) (is-mem bool) (features String)] (-> void)
+  (set! (.name fp) (.name s))
+  (set! (.memory-routine fp) is-mem)
+  (set! (.pops fp) (= (.convention (.signature s)) mod/TAIL))
+  (set! (.no-lzcnt fp) (not (target/enabled? features "lzcnt" (not (.no-lzcnt fp)))))
+  (set! (.no-tzcnt fp) (not (target/enabled? features "bmi" (not (.no-tzcnt fp)))))
+  (set! (.no-popcnt fp) (not (target/enabled? features "popcnt" (not (.no-popcnt fp)))))
+  (set! (.no-rounding fp) (not (target/enabled? features "sse4.1" (not (.no-rounding fp)))))
+  (set! (.has-fma fp) (target/enabled? features "fma" (.has-fma fp)))
+  (set! (.no-updates fp) (not (target/enabled? features "lse" (not (.no-updates fp)))))
+  (set! (.avx fp) (target/enabled? features "avx" (.avx fp)))
+  (set! (.avx2 fp) (target/enabled? features "avx2" (.avx2 fp)))
+  (set! (.bmi2 fp) (target/enabled? features "bmi2" (.bmi2 fp)))
+  (set! (.sse41 fp) (target/enabled? features "sse4.1" (.sse41 fp))))
+
 (defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (arch String)] (-> void)
-  (let [work (native/work-create arch) opts (.options (.target m)) features (.features opts)]
-    (defer (native/work-free! work))
-    (native/work-size! work (.size opts))
+  (let [opts (.options (.target m)) features (.features opts)]
     (for [s (.symbols m)]
       (let [b (cast u8 (cond (= (.binding s) mod/LOCAL) asm/BIND-LOCAL
                             (= (.binding s) mod/WEAK) asm/BIND-WEAK :else asm/BIND-GLOBAL))
@@ -192,28 +205,69 @@
                     (asm/reloc! ta sec off (cast u32 (.target r)) (pointer-kind m) (.addend r)))))
               (asm/sym-def! ta id asm/SEC-TEXT 0 0)))))
     (let [memory (memory-routines m)]
-     (for [i (range 0 (len (.symbols m)))]
-      (let [s (mod/symbol m i)]
-        (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
-          ; Options apply to this emission only. Share the read-only columns.
-          (let [copy (adapt? m s) (mut f) (if copy (zeroed cir/Func) (load (.body s)))
-                fp (cast (ptr cir/Func) (mut f))]
-            (when copy (cir/copy-finished! fp (.body s)) (adapt! m s fp))
-            (set! (.name f) (.name s))
-            (set! (.memory-routine f) (get memory i))
-            (set! (.pops f) (= (.convention (.signature s)) mod/TAIL))
-            (set! (.no-lzcnt f) (not (target/enabled? features "lzcnt" (not (.no-lzcnt f)))))
-            (set! (.no-tzcnt f) (not (target/enabled? features "bmi" (not (.no-tzcnt f)))))
-            (set! (.no-popcnt f) (not (target/enabled? features "popcnt" (not (.no-popcnt f)))))
-            (set! (.no-rounding f) (not (target/enabled? features "sse4.1" (not (.no-rounding f)))))
-            (set! (.has-fma f) (target/enabled? features "fma" (.has-fma f)))
-            (set! (.no-updates f) (not (target/enabled? features "lse" (not (.no-updates f)))))
-            (set! (.avx f) (target/enabled? features "avx" (.avx f)))
-            (set! (.avx2 f) (target/enabled? features "avx2" (.avx2 f)))
-            (set! (.bmi2 f) (target/enabled? features "bmi2" (.bmi2 f)))
-            (set! (.sse41 f) (target/enabled? features "sse4.1" (.sse41 f)))
-            (native/compile! fp ta (cast u32 i) (cast i32 (.level opts)) work)
-            (when copy (cir/func-free! fp)))))))
+      (if (>= (.level opts) 2)
+          ;; Whole-module optimizing path: enables interprocedural inlining, effect/alias summaries,
+          ;; constant propagation from immutable data, and multi-threaded wave compilation.
+          (let [a (.a m)
+                (mut opt-mod) (native/module-create arch)
+                mp (cast (ptr native/Module) (mut opt-mod))
+                (mut copied) (ArrayList::new [(ptr cir/Func)] a)
+                (mut defined-fns) (ArrayList::new [u32] a)]
+            (defer (do (native/module-free! mp)
+                       (for [cf copied] (cir/func-free! cf))))
+            (native/module-size! mp (.size opts))
+            (when (.light opts) (native/module-light! mp))
+            (for [i (range 0 (len (.symbols m)))]
+              (let [s (mod/symbol m i)]
+                (when (and (= (.kind s) mod/DATA) (not (.imported s)) (not (.tls s))
+                           (not (.writable s)) (> (len (.bytes s)) 0))
+                  (let [bytes (.bytes s) refs (.references s)]
+                    (if (= (len refs) 0)
+                        (let [dst (native/module-immutable! mp (cast u32 i) (len bytes))]
+                          (extend! dst (data bytes) (len bytes)))
+                        (let [(mut addrs) (ArrayList::new [i64] a)
+                              (mut targets) (ArrayList::new [i64] a)
+                              (mut plus) (ArrayList::new [i64] a)]
+                          (for [r refs]
+                            (push! (mut addrs) (.offset r))
+                            (push! (mut targets) (.target r))
+                            (push! (mut plus) (.addend r)))
+                          (native/module-constant! mp (cast u32 i) (data bytes) (len bytes)
+                                                   (data (slice addrs)) (data (slice targets)) (data (slice plus)) (len refs) false)))))))
+            (for [i (range 0 (len (.symbols m)))]
+              (let [s (mod/symbol m i)]
+                (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
+                  (let [copy (adapt? m s)
+                        fp (box! a cir/Func (if copy (zeroed cir/Func) (load (.body s))))]
+                    (when copy
+                      (cir/copy-finished! fp (.body s))
+                      (adapt! m s fp)
+                      (push! (mut copied) fp))
+                    (configure-func! fp s (get memory i) features)
+                    (let [inl (.inline s)
+                          never (= inl "noinline")
+                          always (= inl "alwaysinline")
+                          priv (= (.binding s) mod/LOCAL)]
+                      (native/module-add! mp fp (cast u32 i) never always priv)
+                      (when (= inl "inlinehint") (native/module-hint! mp (cast u32 i) true false)))
+                    (push! (mut defined-fns) (cast u32 i))))))
+            (let [threads (if (< (.threads opts) 1) 1 (.threads opts))]
+              (native/compile-module! mp ta (cast i32 (.level opts)) threads))
+            (for [sym-id defined-fns] (native/place! mp ta sym-id)))
+          ;; Fast direct path (-O0 / -O1): compiles each function straight from CIR.
+          (let [work (native/work-create arch)]
+            (defer (native/work-free! work))
+            (native/work-size! work (.size opts))
+            (for [i (range 0 (len (.symbols m)))]
+              (let [s (mod/symbol m i)]
+                (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
+                  ; Options apply to this emission only. Share the read-only columns.
+                  (let [copy (adapt? m s) (mut f) (if copy (zeroed cir/Func) (load (.body s)))
+                        fp (cast (ptr cir/Func) (mut f))]
+                    (when copy (cir/copy-finished! fp (.body s)) (adapt! m s fp))
+                    (configure-func! fp s (get memory i) features)
+                    (native/compile! fp ta (cast u32 i) (cast i32 (.level opts)) work)
+                    (when copy (cir/func-free! fp)))))))))
     (for [i (range 0 (len (.symbols m)))]
       (when (= (.kind (mod/symbol m i)) mod/ALIAS)
         (let [s (asm/sym-at ta (cast u32 (mod/target-id m i)))]
