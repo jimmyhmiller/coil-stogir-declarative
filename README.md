@@ -183,7 +183,7 @@ are generated from the same [operation declarations](cir/cir.ops).
 | [`.ops`](cir/cir.ops) | CIR types, operations, operand and result constraints, named immediates and semantics. These declarations also drive the clients, text reader, printer and reference interpreter. |
 | [`.syntax`](cir/cir.syntax) | LangKit grammars for the flat and [S-expression](cir/scir.syntax) spellings of CIR. |
 | [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions. |
-| [`.flow`](backend/facts.flow) | Facts about values and how to derive them from inputs. Rewrite guards can use facts such as a value’s upper bound on bit width. |
+| [`.flow`](backend/facts.flow) | Facts about values and how to derive them from inputs. Rewrite guards can use facts such as a value’s upper bound on bit width. Facts can also be [of blocks and nodes](backend/block-facts.flow), found for all blocks and kept, or [solved for what is asked](backend/known-divisors.flow). |
 | [`.pass`](backend/alloc.pass) | Compiler algorithms that work over entities such as nodes and blocks. A pass declares typed columns for its data, while the language implementation handles the columns’ storage. |
 | [`.isa`](targets/a64/a64.isa) | Registers, register classes, instruction operands, and the bits or bytes that encode each instruction. For a machine with no registers, [WebAssembly](targets/wasm/wasm.isa), what each instruction takes from its stack and leaves there. |
 | [`.abi`](targets/a64/a64.abi) | Calling convention details such as argument and result registers, stack placement, and frame conventions. Or, for a machine without registers, what C's types are on its stack: [WebAssembly](targets/wasm/wasm.abi). |

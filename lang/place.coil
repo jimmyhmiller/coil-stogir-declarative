@@ -1,0 +1,546 @@
+;;; The part of the `.flow` language that is solved for what is asked (the other, lang.flow, is solved ahead for every value).
+;;;
+;;;   flow in ll.unit
+;;;   use ll.dominators as cfg
+;;;
+;;;   relation latch(p: Block, h: Block) = cfg.dominates(h, p) and (any s in p.succs: s == h)
+;;;
+;;;   # Whether some way from x comes to b without going through the head h.
+;;;   fact leads(x: Block, b: Block, h: Block) starts no
+;;;     _ = any s in x.succs: s == b or (s != h and leads(s, b, h))
+;;;
+;;;   # Whether v is the same all through the loop.
+;;;   fact same(v: Node, h: Block) starts yes
+;;;     CONST | ARG | GLOBAL     = yes
+;;;     PHI | RESULT             = outside(v.block-of, h)
+;;;     DIV(_, d) when d is ARG  = no
+;;;     _                        = all x in inputs(v): same(x, h)
+;;;
+;;; A fact with what it is of in parentheses is this kind; one file has facts of one kind only. It is yes or no, of nodes, blocks
+;;; and numbers, the first of them a node or a block. The first clause whose pattern and `when` fit says what it is; the last is `_`
+;;; alone, so something is said of everything. A pattern is of the first parameter: operations, or one with names for its operands.
+;;; What stands after `=` and `when` is an expression of the `.pass` language over the unit's columns and what the file `use`s.
+;;;
+;;; A fact may ask itself of something else, round loops too. `starts yes` is for what holds unless something says no (the most
+;;; that fits the equations), `starts no` for what holds only if something says so (the least). So that there is one such answer, a
+;;; fact may ask itself only where a yes for a no cannot turn a yes to a no: below `and`, `or`, `any`, `all` and the branches of an `if`, not
+;;; below `not`, in a comparison or a condition, nor as what another is asked of. That is checked here.
+;;; A fact may ask one above it in the file for anything: that one is solved to its end first.
+;;;
+;;; An answer is given, and kept, only when all it was found from is settled. It is kept as long as the graph is as it was (rt/graph:
+;;; as-it-is), so after a rewrite nothing found before is said again. What else a fact reads, a column that
+;;; a pass sets, does not count as a change: who sets one calls `forget()` of the file. A graph that changes while it is asked is an error.
+;;;
+;;; A `relation` never asks itself, so there is nothing to solve or keep: it is a function. It is one expression, or clauses as a
+;;; fact has them, and asks no fact but those above it.
+;;;
+;;;   relation above(c: Node, y: Node, k: Int)
+;;;     LT(a, b) = b == y and number?(a, k)
+;;;     _        = no
+;;;
+;;; Passes also keep what was so of the blocks when they were found, and change the graph as they read it. Such a fact is of one thing,
+;;; and is found for all of a list at once, by `solve-cold()`; until that is asked again it stays as it was, in a column by its name:
+;;;
+;;;   fact cold(b: Block) starts no from ends-program? over order
+;;;     _ = b.succs.len > 0 and (all s in b.succs: cold(s))
+;;;
+;;; With `from`, what that relation, above it in the file, says yes of has turned from the start; and if it says so of none of the
+;;; list, none has and nothing more is asked.
+;;;
+;;; What hangs below what, where a column says what each hangs from (itself or none, if from nothing), is a tree:
+;;;
+;;;   tree loop of h: Block by loop-parent over order when h.head is LOOP
+;;;
+;;; `number-loop()` numbers all of the list, in which each comes after what it hangs from: h and all below it are those from h.loop-first
+;;; on, h.loop-count of them, and `in-loop?(a, b)` says whether b is a or below it.
+;;;
+;;; This makes a pass of such a file: every reader of passes goes through `declarations` or `cursor` here.
+(module lang.place)
+(import "lang.kept" :use [expansion-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "lang.text" :as t)
+(import "lang.relation" :as relation)
+(import "lang.template" :as template)
+
+;;; Whether the file has facts that are asked for: `fact name(`.
+(defn asked? [(src String) (path String)] (-> bool)
+  (if (not (starts-with-word? src "flow")) false
+      (let [toks (t/lex src path)
+            (mut found) false]
+        (for [i (range 0 (- (len toks) 2))]
+          (let [tok (get toks i)]
+            (when (and (= (.col tok) 1) (or (t/tok-is? tok "fact") (t/tok-is? tok "relation") (t/tok-is? tok "tree"))
+                       (or (t/tok-is? tok "tree") (t/tok-is? (get toks (+ i 2)) "(")) (or (t/tok-is? tok "tree") (.glued (get toks (+ i 2)))))
+              (set! found true))))
+        found)))
+
+;;; Whether the first word of the file, after its comments, is `word`.
+(defn starts-with-word? [(src String) (word String)] (-> bool)
+  (let [(mut i) 0 n (len src) (mut going) true]
+    (while (and going (< i n))
+      (let [c (get src i)]
+        (cond (= c #\#) (while (and (< i n) (!= (get src i) #\newline)) (set! i (+ i 1)))
+              (or (= c #\space) (= c #\newline) (= c #\tab) (= c #\return)) (set! i (+ i 1))
+              :else (set! going false))))
+    (and (<= (+ i (len word)) n) (= (sub src i (+ i (len word))) word)
+         (or (= (+ i (len word)) n) (not (t/ident-rest? src (+ i (len word))))))))
+
+(defn cursor [(src String) (path String)] (-> t/Cur)
+  (if (asked? src path) (as-pass (t/cursor src path)) (t/cursor src path)))
+(defn declarations [(src String) (path String)] (-> t/Cur)
+  (if (asked? src path) (as-pass (t/cursor src path)) (t/pass-declarations src path)))
+
+(defstruct Param [(name String) (type String)])
+;;; `kept`: those of the facts that `forget` is of.
+(defstruct P [(c t/Cur) (out (ArrayList t/Tok)) (facts (ArrayList String)) (kept (ArrayList String)) (relations (ArrayList String)) (later (ArrayList String))])
+
+;;; `text` as tokens of the pass, each said to be where `at` is in the file.
+(defn say! [(p (mut P)) (text String) (at t/Tok)] (-> void)
+  (for [tok (t/lex text (.path (.c p)))]
+    (unless (= (.kind tok) t/T-EOF)
+      (push! (mut (.out p)) (t/Tok :kind (.kind tok) :text (.text tok) :value (.value tok) :line (.line at) :col (.col tok)
+                                   :first (.first tok) :glued (.glued tok))))))
+
+;;; A token of the file in an expression, which may go over several lines; `text` is what it is called now.
+(defn copy! [(p (mut P)) (tok t/Tok) (text String)] (-> void)
+  (push! (mut (.out p)) (t/Tok :kind (.kind tok) :text text :value (.value tok) :line (.line tok) :col (if (= (.col tok) 1) 2 (.col tok))
+                               :first false :glued (.glued tok))))
+
+;;; After or before a fact's own question, what would say more of it than that it is so.
+(defn compares? [(tok t/Tok)] (-> bool)
+  (let [(mut found) false]
+    (for [w ["==" "!=" "<" ">" "<=" ">=" "+" "-" "*" "/" "%" "&" "|" "^" "<<" ">>" "." "is"]] (when (t/tok-is? tok w) (set! found true)))
+    found))
+
+;;; Where an expression is as it is read: inside which brackets, and in each whether a fact may ask itself there.
+(defstruct Level [(barred bool) (within bool)])   ; barred: from here to the closing bracket; within: only until `then` or `:`
+
+;;; The expression up to `ends` outside brackets, or the start of the next clause or declaration, as tokens of the pass. `self` is the
+;;; fact it is of, which asks for itself by what is settled so far; "" in a condition or a relation.
+(defn expression! [(p (mut P)) (self String) (what String) (ends String)] (-> void)
+  (let [start (t/peek (mut (.c p)))
+        (mut levels) (ArrayList::new [Level] (expansion-allocator))
+        (mut calls) (ArrayList::new [i64] (expansion-allocator))   ; the brackets that are what `self` is asked of
+        (mut before) start
+        (mut any-yet) false
+        (mut going) true]
+    (push! (mut levels) (Level :barred false :within false))
+    (while going
+      (let [tok (t/peek (mut (.c p)))
+            deep (- (len levels) 1)
+            level (get levels deep)]
+        (if (or (= (.kind tok) t/T-EOF) (and (= deep 0) (t/tok-is? tok ends)) (and (= deep 0) any-yet (.first tok) (clause-starts? (mut p) tok)))
+            (set! going false)
+            (do
+              (t/advance! (mut (.c p)))
+              (cond
+                (and (= (.kind tok) t/T-IDENT) (.glued (t/peek (mut (.c p)))) (t/at? (mut (.c p)) "(")
+                     (not (and any-yet (.glued tok) (t/tok-is? before "."))) (known-fact? p (.text tok)))
+                  (if (= (.text tok) what)
+                      (do (when (= self "") (t/die (mut (.c p)) tok (t/cat2 what " asks itself: a relation never does, and a fact not in a condition, where a yes for a no may change which clause fits")))
+                          (when (or (.barred level) (.within level) (and any-yet (or (t/tok-is? before "not") (compares? before))))
+                            (t/die (mut (.c p)) tok (t/cat2 what " asks itself where a yes for a no may turn a yes to a no")))
+                          (copy! (mut p) tok (t/cat2 self "-so-far"))
+                          (push! (mut calls) (len levels)))
+                      (do (when (>= (t/index-of (.later p) (.text tok)) 0)
+                            (t/die (mut (.c p)) tok (t/cat3 what " asks a fact that comes after it: " (.text tok))))
+                          (copy! (mut p) tok (.text tok))))
+                :else
+                  (do (copy! (mut p) tok (.text tok))
+                      (cond
+                        (or (t/tok-is? tok "(") (t/tok-is? tok "["))
+                          ; What another function is asked of, what is not so, and a list say nothing of which way it turns.
+                          (push! (mut levels)
+                                 (Level :barred (or (.barred level) (.within level) (t/tok-is? tok "[") (t/tok-is? before "not")
+                                                    (and any-yet (.glued tok) (= (.kind before) t/T-IDENT)))
+                                        :within false))
+                        (or (t/tok-is? tok ")") (t/tok-is? tok "]"))
+                          (do (when (= deep 0) (t/die (mut (.c p)) tok "a bracket closes that was not opened"))
+                              (pop! (mut levels))
+                              (when (and (> (len calls) 0) (= (get calls (- (len calls) 1)) (len levels)))
+                                (pop! (mut calls))
+                                (when (compares? (t/peek (mut (.c p))))
+                                  (t/die (mut (.c p)) tok (t/cat2 what " asks itself in a comparison")))))
+                        (or (t/tok-is? tok "any") (t/tok-is? tok "all"))
+                          (set! (mut levels) deep (Level :barred (or (.barred level) (and any-yet (t/tok-is? before "not"))) :within true))
+                        (or (t/tok-is? tok "count") (t/tok-is? tok "sum") (t/tok-is? tok "first") (t/tok-is? tok "least") (t/tok-is? tok "greatest"))
+                          (when (= (.kind (t/peek (mut (.c p)))) t/T-IDENT)
+                            (set! (mut levels) deep (Level :barred true :within false)))
+                        (t/tok-is? tok "if") (set! (mut levels) deep (Level :barred (.barred level) :within true))
+                        (or (t/tok-is? tok "then") (t/tok-is? tok ":"))
+                          (set! (mut levels) deep (Level :barred (.barred level) :within false))
+                        :else (do))))
+              (set! before tok)
+              (set! any-yet true)))))
+    (unless any-yet (t/die (mut (.c p)) start "an expression is missing"))
+    (when (> (len levels) 1) (t/die (mut (.c p)) start "a bracket of this expression is not closed"))))
+
+(defn known-fact? [(p P) (name String)] (-> bool)
+  (or (>= (t/index-of (.facts p) name) 0) (>= (t/index-of (.relations p) name) 0) (>= (t/index-of (.later p) name) 0)))
+
+;;; Whether what starts a line at `tok` is a declaration or a clause: `_`, or an operation, with `=` or `when` after its pattern.
+(defn clause-starts? [(p (mut P)) (tok t/Tok)] (-> bool)
+  (cond (= (.col tok) 1) true
+        (t/tok-is? tok "_") true
+        (or (!= (.kind tok) t/T-IDENT) (not (operation? (.text tok)))) false
+        :else
+          (let [(mut k) 1 (mut deep) 0 (mut going) true]
+            (while going
+              (let [next (t/peek-at (mut (.c p)) k)]
+                (cond (or (= (.kind next) t/T-EOF) (.first next)) (set! going false)
+                      (t/tok-is? next "(") (set! deep (+ deep 1))
+                      (t/tok-is? next ")") (set! deep (- deep 1))
+                      (or (> deep 0) (t/tok-is? next "|") (operation? (.text next))) (do)
+                      :else (set! going false))
+                (when going (set! k (+ k 1)))))
+            (or (t/tok-is? (t/peek-at (mut (.c p)) k) "=") (t/tok-is? (t/peek-at (mut (.c p)) k) "when")))))
+
+;;; A node's name, as the languages write them: no small letter.
+(defn operation? [(name String)] (-> bool)
+  (let [(mut fine) (> (len name) 0)]
+    (for [i (range 0 (len name))]
+      (let [c (get name i)]
+        (when (or (and (= i 0) (not (and (>= c #\A) (<= c #\Z)))) (and (>= c #\a) (<= c #\z))) (set! fine false))))
+    fine))
+
+(defn params! [(p (mut P))] (-> (ArrayList Param))
+  (let [(mut out) (ArrayList::new [Param] (expansion-allocator))]
+    (t/expect! (mut (.c p)) "(")
+    (loop
+      (let [name (t/name! (mut (.c p)) "a parameter's name")]
+        (t/expect! (mut (.c p)) ":")
+        (push! (mut out) (Param :name name :type (t/name! (mut (.c p)) "what the parameter is"))))
+      (unless (t/accept! (mut (.c p)) ",") (break)))
+    (t/expect! (mut (.c p)) ")")
+    out))
+(defn params-text [(params (ArrayList Param))] (-> String)
+  (let [(mut o) (t/out-new)]
+    (for [i (range 0 (len params))]
+      (t/emit! (mut o) (t/cat4 (if (= i 0) "" ", ") (.name (get params i)) ": " (.type (get params i)))))
+    (t/text-of (mut o))))
+
+(defn as-pass [(c t/Cur)] (-> t/Cur)
+  (let [(mut p) (P :c c :out (ArrayList::new [t/Tok] (expansion-allocator)) :facts (ArrayList::new [String] (expansion-allocator))
+                   :kept (ArrayList::new [String] (expansion-allocator))
+                   :relations (ArrayList::new [String] (expansion-allocator)) :later (ArrayList::new [String] (expansion-allocator)))
+        toks (.toks c)]
+    (for [i (range 0 (- (len toks) 1))]
+      (let [tok (get toks i)]
+        (when (and (= (.col tok) 1) (or (t/tok-is? tok "fact") (t/tok-is? tok "relation")))
+          (push! (mut (.later p)) (.text (get toks (+ i 1)))))))
+    (let [head (t/expect! (mut (.c p)) "flow")]
+      (copy-line! (mut p) head "pass")
+      (say! (mut p) "import native-backend.rt.graph as place-graph" head))
+    (while (not (t/eof? (mut (.c p))))
+      (let [tok (t/advance! (mut (.c p)))]
+        (cond
+          (!= (.col tok) 1) (t/die (mut (.c p)) tok (t/cat2 "expected use, relation, fact or tree, found " (.text tok)))
+          (or (t/tok-is? tok "use") (t/tok-is? tok "import")) (copy-line! (mut p) tok (.text tok))
+          (t/tok-is? tok "relation") (relation! (mut p) tok)
+          (t/tok-is? tok "fact") (fact! (mut p) tok)
+          (t/tok-is? tok "tree") (tree! (mut p) tok)
+          :else (t/die (mut (.c p)) tok (t/cat2 "expected use, relation, fact or tree, found " (.text tok))))))
+    (let [(mut o) (t/out-new) end (t/peek (mut (.c p)))]
+      (t/line! (mut o) "fn forget() {")
+      (for [name (.kept p)] (t/line! (mut o) (t/cat3 "  " name "-round = 0")))
+      (t/line! (mut o) "}")
+      (say! (mut p) (t/text-of (mut o)) end)
+      (push! (mut (.out p)) end))
+    (t/Cur :toks (.out p) :pos 0 :path (.path c))))
+
+;;; The rest of the line of `tok`, as it is, after `word`.
+(defn copy-line! [(p (mut P)) (tok t/Tok) (word String)] (-> void)
+  (push! (mut (.out p)) (t/Tok :kind t/T-IDENT :text word :value 0 :line (.line tok) :col 1 :first true :glued false))
+  (while (not (or (t/eof? (mut (.c p))) (t/at-line-start? (mut (.c p)))))
+    (let [next (t/advance! (mut (.c p)))] (copy! (mut p) next (.text next)))))
+
+;;; The name after `fact` or `relation`, which from here on may be asked for.
+(defn named! [(p (mut P)) (into-facts bool)] (-> String)
+  (let [tok (t/peek (mut (.c p)))
+        name (t/name! (mut (.c p)) "a name")
+        (mut left) (ArrayList::new [String] (expansion-allocator))]
+    (when (or (>= (t/index-of (.facts p) name) 0) (>= (t/index-of (.relations p) name) 0)) (t/die (mut (.c p)) tok (t/cat2 "said twice: " name)))
+    (when (= name "forget") (t/die (mut (.c p)) tok "`forget` is what every such file has already"))
+    (for [other (.later p)] (unless (= other name) (push! (mut left) other)))
+    (set! (.later p) left)
+    (if into-facts (push! (mut (.facts p)) name) (push! (mut (.relations p)) name))
+    name))
+
+(defn relation! [(p (mut P)) (tok t/Tok)] (-> void)
+  (let [name (named! (mut p) false) params (params! (mut p))]
+    (if (t/accept! (mut (.c p)) "=")
+        (do (say! (mut p) (t/cat4 "fn " name "(" (t/cat2 (params-text params) ") -> Bool =")) tok)
+            (expression! (mut p) "" name "="))
+        (do (say! (mut p) (t/cat4 "fn " name "(" (t/cat2 (params-text params) ") -> Bool {")) tok)
+            (clauses! (mut p) tok name (.name (get params 0)) false false)
+            (say! (mut p) "  false\n}" tok)))))
+
+;;; All that is said of fact or relation `name`, the last of it of everything.
+(defn clauses! [(p (mut P)) (tok t/Tok) (name String) (of String) (asks-itself bool) (number bool)] (-> void)
+  (let [(mut closed) false]
+    (while (not (or (t/eof? (mut (.c p))) (= (.col (t/peek (mut (.c p)))) 1)))
+      (let [at (t/peek (mut (.c p)))]
+        (when closed (t/die (mut (.c p)) at "nothing comes to a clause after `_`"))
+        (set! closed (clause! (mut p) name of asks-itself number))))
+    (unless closed (t/die (mut (.c p)) tok (t/cat3 "the last clause of " name " is to be `_`, so that something is said of everything")))))
+
+(defn fact! [(p (mut P)) (tok t/Tok)] (-> void)
+  (let [name (named! (mut p) true) params (params! (mut p))
+        yes (do (t/expect! (mut (.c p)) "starts")
+                (cond (t/accept! (mut (.c p)) "yes") true
+                      (t/accept! (mut (.c p)) "no") false
+                      :else (t/die (mut (.c p)) (t/peek (mut (.c p))) "a fact starts yes or no")))]
+    (when (> (len params) 4) (t/die (mut (.c p)) tok "a fact is of four things at most"))
+    (when (or (= (.type (get params 0)) "Int") (= (.type (get params 0)) "Bool") (= (.type (get params 0)) "Word"))
+      (t/die (mut (.c p)) tok "the first thing a fact is of is a node or a block"))
+    (if (or (t/at? (mut (.c p)) "from") (t/at? (mut (.c p)) "over"))
+        (let [seeds (if (t/accept! (mut (.c p)) "from") (t/name! (mut (.c p)) "the relation it comes from") "")
+              list (do (when (and (!= seeds "") (< (t/index-of (.relations p) seeds) 0))
+                         (t/die (mut (.c p)) tok (t/cat2 "no relation above it in the file: " seeds)))
+                       (t/expect! (mut (.c p)) "over") (t/name! (mut (.c p)) "the list it is found for"))]
+          (when (!= (len params) 1) (t/die (mut (.c p)) tok "a fact found for all of a list is of one thing"))
+          (say! (mut p) (t/cat4 "fn " name "-says(" (t/cat2 (params-text params) ") -> Bool {")) tok)
+          (clauses! (mut p) tok name (.name (get params 0)) true false)
+          (say! (mut p) "  false\n}" tok)
+          (say! (mut p) (sweeps-text name (get params 0) list seeds yes) tok))
+        (do
+          (push! (mut (.kept p)) name)
+          (say! (mut p) (t/cat4 "fn " name "-says(" (t/cat2 (params-text params) ") -> Int {")) tok)
+          (clauses! (mut p) tok name (.name (get params 0)) true true)
+          (say! (mut p) "  0\n}" tok)
+          (say! (mut p) (solver-text name params yes) tok)))))
+
+(defn values [(pairs (slice relation/Column))] (-> (ArrayList relation/Column))
+  (let [(mut v) (ArrayList::new [relation/Column] (expansion-allocator))]
+    (for [pair pairs] (push! (mut v) pair))
+    v))
+
+;;; What finds a fact for all of a list and keeps it. All start with what the fact starts with, and a turn can only make another turn, so
+;;; it is found when all of the list were asked in a row and none turned. The list is gone through from its end and from its start by
+;;; turns: what one says of those before it is found going one way, of those after it going the other.
+(defn sweeps-text [(name String) (param Param) (list String) (seeds String) (yes bool)] (-> String)
+  (template/text
+"column @f@: @type@ -> Bool
+fn @f@-so-far(x: @type@) -> Bool = x.@f@
+fn @f@(x: @type@) -> Bool = x.@f@
+fn solve-@f@() {
+@begin@  var turned = true
+  var down = true
+  while turned {
+    turned = false
+    for i in 0..@list@.len {
+      let x = @list@[if down then @list@.len - 1 - i else i]
+      if x.@f@ == @start@ and @f@-says(x) != @start@ {
+        x.@f@ = not @start@
+        turned = true
+      }
+    }
+    down = not down
+  }
+}
+" (values [(relation/Column :target "f" :value name) (relation/Column :target "type" :value (.type param))
+           (relation/Column :target "list" :value list)
+           (relation/Column :target "begin" :value
+             (if (= seeds "") (t/cat4 "  for x in " list " { x." (t/cat3 name (if yes " = true" " = false") " }\n"))
+                 (t/cat4 "  var begun = false\n  for x in " list (t/cat3 " {\n    let turns = " seeds "(x)\n")
+                         (t/cat4 "    x." name (if yes " = not turns" " = turns") "\n    if turns { begun = true }\n  }\n  if not begun { return }\n"))))
+           (relation/Column :target "start" :value (if yes "true" "false"))])))
+
+;;; `tree NAME of x: TYPE by COLUMN over LIST`, and `when` which of the list are in it.
+(defn tree! [(p (mut P)) (tok t/Tok)] (-> void)
+  (let [name (t/name! (mut (.c p)) "a tree's name")
+        of (do (t/expect! (mut (.c p)) "of") (t/name! (mut (.c p)) "a name for what is in it"))
+        type (do (t/expect! (mut (.c p)) ":") (t/name! (mut (.c p)) "what is in it"))
+        parent (do (t/expect! (mut (.c p)) "by") (t/name! (mut (.c p)) "the column that says what each hangs from"))
+        list (do (t/expect! (mut (.c p)) "over") (t/name! (mut (.c p)) "the list it is of"))]
+    (say! (mut p) (t/cat4 "fn " name "-has?(" (t/cat4 of ": " type ") -> Bool =")) tok)
+    (if (t/accept! (mut (.c p)) "when") (expression! (mut p) "" name "=") (say! (mut p) " true" tok))
+    (say! (mut p) (template/text
+"column @f@-first: @type@ -> Int
+column @f@-count: @type@ -> Int
+column @f@-next: @type@ -> Int
+fn number-@f@() {
+  for x in @list@ { if @f@-has?(x) { x.@f@-count = 1 } }
+  for i in reverse 0..@list@.len {
+    let x = @list@[i]
+    if @f@-has?(x) {
+      let p = x.@parent@
+      if p != none and p != x { p.@f@-count = p.@f@-count + x.@f@-count }
+    }
+  }
+  var free = 0
+  for x in @list@ {
+    if @f@-has?(x) {
+      let p = x.@parent@
+      let within = p != none and p != x
+      let first = if within then p.@f@-next else free
+      let after = first + x.@f@-count
+      if within { p.@f@-next = after } else { free = after }
+      x.@f@-first = first
+      x.@f@-next = first + 1
+    }
+  }
+}
+fn in-@f@?(a: @type@, b: @type@) -> Bool = b.@f@-first >= a.@f@-first and b.@f@-first < a.@f@-first + a.@f@-count
+" (values [(relation/Column :target "f" :value name) (relation/Column :target "type" :value type)
+           (relation/Column :target "parent" :value parent) (relation/Column :target "list" :value list)])) tok)))
+
+;;; One clause, `PATTERN when CONDITION = EXPRESSION`. Whether it is of everything. A fact that is solved for what is asked answers a number.
+(defn clause! [(p (mut P)) (name String) (of String) (asks-itself bool) (number bool)] (-> bool)
+  (let [at (t/peek (mut (.c p)))
+        (mut closed) false
+        (mut braces) 1]
+    (if (t/accept! (mut (.c p)) "_")
+        (do (set! closed true) (say! (mut p) "  if true {" at))
+        (let [(mut test) (t/out-new) (mut binds) (t/out-new) (mut more) true (mut count) 0]
+          (while more
+            (let [op (t/peek (mut (.c p)))]
+              (unless (operation? (.text op)) (t/die (mut (.c p)) op "expected a clause: `_`, or the names of operations"))
+              (t/advance! (mut (.c p)))
+              (t/emit! (mut test) (t/cat4 (if (= count 0) "" " or ") of " is " (.text op)))
+              (set! count (+ count 1))
+              (when (and (t/at? (mut (.c p)) "(") (.glued (t/peek (mut (.c p)))))
+                (t/advance! (mut (.c p)))
+                (let [(mut i) 0]
+                  (while (not (t/accept! (mut (.c p)) ")"))
+                    (unless (t/accept! (mut (.c p)) "_")
+                      (t/line! (mut binds) (t/cat4 "    let " (t/name! (mut (.c p)) "a name for the operand") " = " (t/cat4 of ".in(" (t/int-text i) ")"))))
+                    (set! i (+ i 1))
+                    (unless (t/at? (mut (.c p)) ")") (t/expect! (mut (.c p)) ",")))))
+              (set! more (t/accept! (mut (.c p)) "|"))))
+          (let [bound (t/text-of (mut binds))]
+            (when (and (> count 1) (!= bound "")) (t/die (mut (.c p)) at "only one operation can have names for its operands"))
+            (say! (mut p) (t/cat4 "  if " (t/text-of (mut test)) " {\n" bound) at))))
+    (when (t/accept! (mut (.c p)) "when")
+      (set! closed false)
+      (set! braces 2)
+      (say! (mut p) "    if" at)
+      (expression! (mut p) "" name "=")
+      (say! (mut p) " {" at))
+    (t/expect! (mut (.c p)) "=")
+    (say! (mut p) (if number "      return if" "      return (") at)
+    ; `yes` and `no` alone, or an expression.
+    (cond (and (t/at? (mut (.c p)) "yes") (.first (t/peek-at (mut (.c p)) 1))) (do (t/advance! (mut (.c p))) (say! (mut p) " true" at))
+          (and (t/at? (mut (.c p)) "no") (.first (t/peek-at (mut (.c p)) 1))) (do (t/advance! (mut (.c p))) (say! (mut p) " false" at))
+          :else (expression! (mut p) (if asks-itself name "") name "="))
+    (say! (mut p) (if number " then 1 else 0" ")") at)
+    (for [_ (range 0 braces)] (say! (mut p) "  }" at))
+    closed))
+
+;;; What asks, solves and keeps the answers of one fact. Each question that was asked since the graph changed has a number from 1 on; those of
+;;; one first parameter are a list. A question starts with what the fact starts with, and is worked out again when one it read has turned,
+;;; which each can do once: so it ends, and with the same whatever the order. Those up to `final` are settled.
+(defn solver-text [(name String) (params (ArrayList Param)) (yes bool)] (-> String)
+  (let [(mut v) (ArrayList::new [relation/Column] (expansion-allocator))
+        (mut states) (t/out-new) (mut clears) (t/out-new) (mut same) (t/out-new) (mut pushes) (t/out-new) (mut again) (t/out-new) (mut args) (t/out-new)]
+    (for [i (range 0 (len params))]
+      (let [param (get params i) of (t/cat3 name "-of-" (t/int-text i))]
+        (t/line! (mut states) (t/cat4 "state " of ": [" (t/cat2 (.type param) "]")))
+        (t/line! (mut clears) (t/cat3 "    " of ".clear()"))
+        (when (> i 0) (t/emit! (mut same) (t/cat4 (if (= i 1) "" " and ") of "[at - 1] == " (.name param))))
+        (t/line! (mut pushes) (t/cat4 "  " of ".push(" (t/cat2 (.name param) ")")))
+        (t/emit! (mut again) (t/cat3 (if (= i 0) "" ", ") of "[at - 1]"))
+        (t/emit! (mut args) (t/cat2 (if (= i 0) "" ", ") (.name param)))))
+    (for [pair [(relation/Column :target "f" :value name)
+                (relation/Column :target "first" :value (.name (get params 0)))
+                (relation/Column :target "type" :value (.type (get params 0)))
+                (relation/Column :target "params" :value (params-text params))
+                (relation/Column :target "args" :value (t/text-of (mut args)))
+                (relation/Column :target "states" :value (t/text-of (mut states)))
+                (relation/Column :target "clears" :value (t/text-of (mut clears)))
+                (relation/Column :target "same" :value (if (= (len params) 1) "true" (t/text-of (mut same))))
+                (relation/Column :target "pushes" :value (t/text-of (mut pushes)))
+                (relation/Column :target "again" :value (t/text-of (mut again)))
+                (relation/Column :target "start" :value (if yes "1" "0"))]]
+      (push! (mut v) pair))
+    (template/text
+"column @f@-head: @type@ -> Int
+column @f@-seen: @type@ -> Int
+state @f@-rounds: Int
+state @f@-round: Int
+state @f@-graph: Int
+state @f@-final: Int
+state @f@-reading: Int
+@states@state @f@-value: [Int]
+state @f@-next: [Int]
+state @f@-waits: [Int]
+state @f@-readers: [Int]
+state @f@-reader: [Int]
+state @f@-reader-next: [Int]
+state @f@-work: [Int]
+fn @f@(@params@) -> Bool {
+  if @f@-reading != 0 { panic(\"@f@ is asked from within what it asks\") }
+  let now = place-graph.as-it-is(graph)
+  if @f@-round == 0 or @f@-graph != now {
+    @f@-rounds = @f@-rounds + 1
+    @f@-round = @f@-rounds
+    @f@-graph = now
+    @f@-final = 0
+@clears@    @f@-value.clear()
+    @f@-next.clear()
+    @f@-waits.clear()
+    @f@-readers.clear()
+    @f@-reader.clear()
+    @f@-reader-next.clear()
+    @f@-work.clear()
+  }
+  let q = @f@-question(@args@)
+  if q > @f@-final { @f@-settle() }
+  @f@-value[q - 1] == 1
+}
+fn @f@-question(@params@) -> Int {
+  if @first@.@f@-seen == @f@-round {
+    var at = @first@.@f@-head
+    while at != 0 {
+      if @same@ { return at }
+      at = @f@-next[at - 1]
+    }
+  } else {
+    @first@.@f@-seen = @f@-round
+    @first@.@f@-head = 0
+  }
+@pushes@  @f@-value.push(@start@)
+  @f@-next.push(@first@.@f@-head)
+  @f@-waits.push(1)
+  @f@-readers.push(0)
+  let q = @f@-value.len
+  @first@.@f@-head = q
+  @f@-work.push(q)
+  q
+}
+fn @f@-so-far(@params@) -> Bool {
+  let q = @f@-question(@args@)
+  if q > @f@-final and @f@-value[q - 1] == @start@ {
+    @f@-reader.push(@f@-reading)
+    @f@-reader-next.push(@f@-readers[q - 1])
+    @f@-readers[q - 1] = @f@-reader.len
+  }
+  @f@-value[q - 1] == 1
+}
+fn @f@-settle() {
+  while @f@-work.len > 0 {
+    let at = @f@-work.pop()
+    @f@-waits[at - 1] = 0
+    if @f@-value[at - 1] == @start@ {
+      @f@-reading = at
+      let says = @f@-says(@again@)
+      @f@-reading = 0
+      if says != @start@ {
+        @f@-value[at - 1] = says
+        var e = @f@-readers[at - 1]
+        while e != 0 {
+          let r = @f@-reader[e - 1]
+          if @f@-waits[r - 1] == 0 {
+            @f@-waits[r - 1] = 1
+            @f@-work.push(r)
+          }
+          e = @f@-reader-next[e - 1]
+        }
+        @f@-readers[at - 1] = 0
+      }
+    }
+  }
+  if place-graph.as-it-is(graph) != @f@-graph { panic(\"the graph changed while @f@ was asked\") }
+  @f@-final = @f@-value.len
+}
+" v)))

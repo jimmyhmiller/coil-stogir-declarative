@@ -23,6 +23,8 @@ COIL and run:
   - the split: the backend holds no Coil outside lang/ (the languages), rt/
     (the runtime their output stands on), adapter/ (from the compiler's CIR)
     and tests/, so that everything else is written in the languages;
+  - each-rule-once: no rule is another over again, and none is for what one before it takes
+    (tools/rules.py finds both);
   - machines: the backends of all the machines (targets/all.machines) compile, not only
     the host's, which is all that the tests are built of: what the passes they share say
     is there on each;
@@ -151,7 +153,7 @@ SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
 PARTS = {
-    "clients": ["split", "whole", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
+    "clients": ["split", "whole", "each-rule-once", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
     "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
@@ -561,6 +563,36 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
 
 
+def refusals(coil: str, work: Path, name: str, source: str, cases: list, beside: tuple = ()) -> int:
+    """SOURCE, a machine's rules, with each case's change: refused with what the case says, or right where it says None.
+    How many were refused."""
+    def one(number: int) -> str:
+        added, removed, diagnostic = cases[number]
+        home = work / f"{name}-{number}"
+        home.mkdir()
+        (home / "Coil.toml").write_text(
+            f'[package]\nname = "{name}"\nsource-roots = ["."]\n'
+            f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, home.resolve()))} }}\n'
+            '[modules]\n"boundary.lower" = "rules.lower"\n')
+        for file in beside:
+            shutil.copy(file, home / file.name)
+        (home / "rules.lower").write_text((source.replace(removed, "") if removed else source) + added + "\n")
+        (home / "check.coil").write_text('(module boundary.check)\n(import "boundary.lower" :as rules)\n')
+        result = subprocess.run([coil, "check", str(home / "check.coil")], cwd=home,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if diagnostic is None:
+            return "" if result.returncode == 0 else f"right rules were refused:\n{added}{result.stdout[-3000:]}"
+        if result.returncode == 0 or diagnostic not in result.stdout:
+            return f"{added or 'a rule less'} was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}"
+        return ""
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        wrong = [text for text in pool.map(one, range(len(cases))) if text]
+    if wrong:
+        fail("\n".join(wrong))
+    return sum(said is not None for _, _, said in cases)
+
+
 def check_refused_operands(exe: Path) -> None:
     """Each operand that Thumb's fields cannot hold stops the encoder, by the instruction's name."""
     reasons = ["add: operand rd is a register that its field cannot name", "ldr: operand base is a register that its field cannot name",
@@ -637,29 +669,35 @@ def check_stack_rules(coil: str, work: Path) -> None:
         ("rule ATOMIC-LOAD(p) when bytes == 3 => address(p) i64-atomic-load(3, 0)", "", "ask for shared"),
     ]
 
-    def one(number: int) -> str:
-        added, removed, diagnostic = cases[number]
-        home = work / f"stack-rules-{number}"
-        home.mkdir()
-        (home / "Coil.toml").write_text(
-            '[package]\nname = "stack-rules"\nsource-roots = ["."]\n'
-            f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, home.resolve()))} }}\n'
-            '[modules]\n"boundary.lower" = "rules.lower"\n')
-        (home / "rules.lower").write_text((source.replace(removed, "") if removed else source) + added + "\n")
-        (home / "check.coil").write_text('(module boundary.check)\n(import "boundary.lower" :as rules)\n')
-        result = subprocess.run([coil, "check", str(home / "check.coil")], cwd=home,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if diagnostic is None:
-            return "" if result.returncode == 0 else f"right rules were refused:\n{added}{result.stdout[-3000:]}"
-        if result.returncode == 0 or diagnostic not in result.stdout:
-            return f"{added or 'a rule less'} was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}"
-        return ""
+    refused = refusals(coil, work, "stack-rules", source, cases)
+    print(f"ok   stack rules: {refused} rules that are wrong for an operand stack are refused where they are written")
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        wrong = [text for text in pool.map(one, range(len(cases))) if text]
-    if wrong:
-        fail("\n".join(wrong))
-    print(f"ok   stack rules: {sum(said is not None for _, _, said in cases)} rules that are wrong for an operand stack are refused where they are written")
+
+def check_each_rule_once() -> None:
+    """No rule of any machine or of what they share is another over again, or is hidden by one before it."""
+    files = sorted([*SOURCES.glob("targets/*/*.lower"), *SOURCES.glob("backend/*.rewrite")])
+    for what in "twice", "hidden":
+        result = subprocess.run([sys.executable, str(SOURCES / "tools" / "rules.py"), what, *map(str, files)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode != 0:
+            fail(f"tools/rules.py {what}:\n{result.stdout}")
+    print(f"ok   rules: none in {len(files)} files is another over again or hidden by one before it")
+
+
+def check_parts(coil: str, work: Path) -> None:
+    """x86-64's rules with a part that is wrong: each is refused where it is written."""
+    machine = SOURCES / "targets" / "x64"
+    source = (machine / "x64.lower").read_text()
+    pair = "part two ADD(x, y) => nothing is x, y\n"
+    any_too = pair + "part two x => nothing is x, x\n"
+    cases = [
+        (pair + "part two SUB(x, y) => nothing is x", "", "every case of a part says as much"),
+        (any_too + "part two SUB(x, y) => nothing is x, y", "", "those come last"),
+        (any_too + "rule two t => move(out, t)", "", "cannot start at a part that matches anything"),
+        ("part two ADD(x, y) => nothing is $a, y", "", "a temporary first named after `is`"),
+    ]
+    refused = refusals(coil, work, "parts", source, cases, (machine / "x64.isa",))
+    print(f"ok   parts: {refused} parts of rules that are wrong are refused where they are written")
 
 
 def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> None:
@@ -845,6 +883,8 @@ def main() -> int:
     checks = Checks(args.part, args.own)
     if checks.begin("split"):
         check_split()
+    if checks.begin("each-rule-once"):
+        check_each_rule_once()
     work = Path(tempfile.mkdtemp(prefix="native-backend-tests."))
     (work / "out").mkdir()
     if args.clients_only:
@@ -866,6 +906,7 @@ def main() -> int:
         check_machine_boundary(coil, work)
     if checks.begin("stack-rules"):
         check_stack_rules(coil, work)
+        check_parts(coil, work)
     if checks.begin("simulator"):
         check_simulator(coil)
 
