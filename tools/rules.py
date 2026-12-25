@@ -216,7 +216,8 @@ def written_out(rule: Rule) -> list[tuple[str, ...]]:
         return [tuple(words)]
     end = words.index("]")
     ways: list[dict[str, str]] = [{}]
-    for one in " ".join(words[at + 1:end]).split(" ; "):
+    # (A number may have a sign, which is a word of its own.)
+    for one in re.sub(r" - (?=\d)", " -", " ".join(words[at + 1:end])).split(" ; "):
         names, rows = one.split(" in ", 1)
         ways = [{**w, **dict(zip(names.split(), row.split()))} for w in ways for row in rows.split(" , ")]
     put = lambda word, by: "-".join(by.get(piece, piece) for piece in word.split("-"))
