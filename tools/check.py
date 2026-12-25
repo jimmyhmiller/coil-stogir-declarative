@@ -1049,8 +1049,9 @@ def main() -> int:
         fired: dict[str, int] = {}
         chunks = [(start, min(CHUNK, args.count + 1 - start)) for start in range(1, args.count + 1, CHUNK)]
         # Ways through a loop are parted in one program of some thousands: that one is in the short run too.
-        if args.count < 1533:
-            chunks.append((1533, 1))
+        # (Of most, the tests are passed by before the loops are looked at: thread.pass.)
+        if args.count < 4011:
+            chunks.append((4011, 1))
 
         def chunk(part: tuple[int, int]) -> tuple[bool, str]:
             try:
