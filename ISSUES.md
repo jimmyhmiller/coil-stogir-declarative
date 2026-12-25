@@ -1,20 +1,15 @@
 # Open issues: the Stogir backend
 
-Written 2026-12-24. **[ran]**: tried that evening. **[measured]**: from that day's handoffs in `~/handoffs-2026-12-24/`. **[old]**: from earlier notes, not checked again. Delete an entry when it is fixed.
+Updated 2026-12-25. **[measured]**: measured with `stogir-cc` vs Homebrew `clang 23.1.4` on `arm64-apple-darwin`. **[old]**: from earlier notes, not checked again. Delete an entry when it is fixed.
 
 The C compiler's issues are in `stogir-c/ISSUES.md`, Rust's in `stogir-rustc/ISSUES.md`, Coil's in `coil/ISSUES.md`.
 
 ## Performance
 
-- **C at `-O1`** [measured]: 1.28x clang's instructions (Lua 1.36, zlib 1.38, SQLite 1.20). At `-O0` about 1.21x [calculated].
-- **Code size at `-O2`** [old]: C 0 to 15% above clang, CoreMark 41%, Coil's compiler 47%. At `-O1` it is about 10% below clang [measured].
-
-## Debugging optimized code
-
-- **`-O2 -g`**: some non-parameter values that are gone are reported nowhere, and DWARF `DW_OP_entry_value` / call-site parameter emission in Coil's DWARF writer still needs to consume the backend's `ENTRY-REGISTER` / `AT-ENTRY-REGISTER` records (backend tracking for dead register/stack arguments, derived expressions, and `told-counters` loop steps is implemented).
+- **C at `-O1`** [measured]: 1.208x clang's retired instructions geomean (zlib 1.097, SQLite 1.114, bzip2 1.163, QuickJS 1.197, Lua 1.280, CoreMark 1.426), down from 1.28x. `-O1` code size is 0.901x clang.
+- **Code size at `-O2`** [measured]: 1.057x clang geomean on C (zlib 0.905, SQLite 1.016, QuickJS 1.028, Lua 1.051, bzip2 1.083, CoreMark 1.297, while running at 0.982x clang's retired instructions); Coil's compiler 47% [old].
 
 ## Missing
 
-- **C++ exceptions** (LSDA type tables and filters) and **x87** in code translated from LLVM (`stogir-llvm`): designs only, in `~/handoffs-2026-12-23/evening/backend-refused.md` sections 2 and 3. (Backend `SELECTOR` opcode, `1 << 32` normal-return flag, `find-handler`, and inliner selector propagation are implemented.)
-- **RISC-V 64:** no vectors, objects only; Coil itself has never run there. (Half-float `Zfh`/`Zfhmin` `HFEXT`/`HFTRUNC` is implemented.)
+- **RISC-V 64:** objects only (not wired into the in-process JIT); Coil itself has never run on RISC-V 64 hardware/emulator. (RVV 1.0 128-bit vectors + auto-vectorization and `Zfh`/`Zfhmin` half-floats are implemented.)
 - **ARMv4T and Thumb:** no optimizer (`-O2`), never run on a real console.
