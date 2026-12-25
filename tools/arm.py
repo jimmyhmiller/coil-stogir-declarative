@@ -264,8 +264,9 @@ def variables(work):
         if not any(line.startswith(f"  {name}: ") and why in line for line in said.splitlines()):
             raise SystemExit(f"FAIL gba: want a refusal of {name} that says {why!r}, got:\n{said}")
     print("what a console has not got is said by name")
-    # A section that cartridge.ld gives no place is refused: it would be neither on the cartridge nor set.
-    (work / "odd.s").write_text('.globl main\nmain: bx lr\n.section .odd,"aw"\n .word 1\n')
+    # A section that the program uses and cartridge.ld gives no place is refused: it would be neither on the
+    # cartridge nor set. (One that nothing uses is left out by the linker.)
+    (work / "odd.s").write_text('.globl main\nmain: ldr r0, =odd\n ldr r0, [r0]\n bx lr\n.section .odd,"aw"\nodd: .word 1\n')
     run("clang", "-target", "armv4t-none-eabi", "-mcpu=arm7tdmi", "-g", "-c", work / "odd.s", "-o", work / "odd.o")
     try:
         gba.linked(work, work / "odd.gba", work / "odd.o")
