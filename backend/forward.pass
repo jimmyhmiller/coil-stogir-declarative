@@ -3,6 +3,7 @@
 pass in unit
 use cfg as cfg
 use known-divisors as known-divisors
+use simd as simd
 import target as isa
 
 column privacy: Node -> Int32        # 0 unknown, 1 frame-only, -1 escaped
@@ -16,6 +17,10 @@ state as: [Node]
 state kind: [Int]
 state origin-low: Int                # where the address last looked into (origin) is from what it is counted from:
 state origin-span: Int               # this far at least, and at most this much further
+column lane-in: Node -> Node          # of what was read out of a vector that is known to lie there: the vector,
+column lane-at: Node -> Int           # and the byte of it that is the first
+state byte-in: Node                   # the byte asked about last (trace-byte): the vector it is in, or none, and where
+state byte-at: Int
 state open: [Node]                    # the stores of the block being walked that nothing has read since
 state any-ends: Bool                  # whether anything says that what is in a frame object is wanted no more,
 state ending: [Node]                  # and the objects of which the control node in hand does
@@ -1154,6 +1159,73 @@ fn place-bits(v: Node, l: Node, mask: Word, shift: Word) -> Node {
   if count == word(0) then part else ir.shl!(mut graph, l.type, part, ir.make-const!(mut graph, l.type, count))
 }
 
+# Which byte of which vector is byte `k` of `x`: one read out of a vector where that lies in memory, or
+# taken out of it, by itself or among others.
+fn trace-byte(x: Node, k: Int, deep: Int) {
+  byte-in = none
+  byte-at = k
+  if x.type == ir.T-V128 { byte-in = x  return }
+  if deep == 0 or k >= x.bits / 8 { return }
+  if x is LOAD { if x.lane-in != none { byte-in = x.lane-in  byte-at = x.lane-at + k } }
+  else if x is VLOW64 { byte-in = x.in(0) }
+  else if x is VHIGH64 { byte-in = x.in(0)  byte-at = k + 8 }
+  else if x is VLOWF32 { byte-in = x.in(0) }
+  else if (x is BITCAST and x.in(0).bits == x.bits) or x is TRUNC or x is ZEXT { trace-byte(x.in(0), k, deep - 1) }
+  else if x is SHR and x.in(1) is CONST and x.in(1).payload < word(x.bits) and (x.in(1).payload & word(7)) == word(0) { trace-byte(x.in(0), k + int(x.in(1).payload) / 8, deep - 1) }
+  else if x is AND and x.in(1) is CONST and ((x.in(1).payload >> word(8 * k)) & word(255)) == word(255) { trace-byte(x.in(0), k, deep - 1) }
+}
+
+# What load `l` reads out of a vector that is known to lie there.
+fn note-lane(l: Node) {
+  l.lane-in = none
+  if l.bits < 8 or l.bits > 64 { return }
+  let root = base(l.in(1))
+  for i in reverse 0..at.len {
+    if as[i].type == ir.T-V128 and for-all?(i) and base(at[i]) == root {
+      let skip = offset(l.in(1)) - offset(at[i])
+      if skip >= 0 and skip <= 16 - type-bytes(l.type) {
+        l.lane-in = as[i]
+        l.lane-at = skip
+        return
+      }
+    }
+  }
+}
+
+# The vector that load `l` reads, if every byte was last written there as one of no more than two
+# others and the machine puts them in that order; else none.
+fn put-in-order(l: Node) -> Node {
+  if l.type != ir.T-V128 { return none }
+  let root = base(l.in(1))
+  picked-from = none
+  picked-then = none
+  picked.clear()
+  for k in 0..16 {
+    var i = at.len - 1
+    var skip = -1
+    while i >= 0 and skip < 0 {
+      if for-all?(i) and base(at[i]) == root and not only-read?(i) {
+        let far = offset(l.in(1)) + k - offset(at[i])
+        if far >= 0 and far < type-bytes(as[i].type) { skip = far }
+      }
+      if skip < 0 { i = i - 1 }
+    }
+    if skip < 0 { return none }
+    trace-byte(as[i], skip, 6)
+    if byte-in == none { return none }
+    if picked-from == none { picked-from = byte-in }
+    if byte-in != picked-from and picked-then == none { picked-then = byte-in }
+    if byte-in != picked-from and byte-in != picked-then { return none }
+    picked.push(if byte-in == picked-from then byte-at else 16 + byte-at)
+  }
+  if picked-then == none { picked-then = picked-from }
+  from(l)
+  let made = simd.put-picked()
+  grow-nodes()
+  from(none)
+  made
+}
+
 # In successive bitfield assignments a byte store can be followed by
 # a word read preserving just the bits written by the byte. Match the
 # sole data use of that read. Upper bits of a zero extension do not
@@ -1320,6 +1392,27 @@ fn incoming(l: Node, b: Block) -> Node {
   param
 }
 
+# Whether one more can be remembered. What was read out of a vector that is known makes room for it: it
+# can be had from there.
+fn room-for-more?() -> Bool {
+  if at.len < MOST-KNOWN() { return true }
+  let spare = first-spare()
+  if spare < 0 { return false }
+  for i in spare..(at.len - 1) {
+    at[i] = at[i + 1]
+    as[i] = as[i + 1]
+    kind[i] = kind[i + 1]
+  }
+  at.pop()
+  as.pop()
+  kind.pop()
+  true
+}
+fn first-spare() -> Int {
+  for i in 0..at.len { if as[i] is LOAD and as[i].lane-in != none and only-read?(i) { return i } }
+  -1
+}
+
 fn walk(b: Block) {
   at.clear()
   as.clear()
@@ -1380,6 +1473,7 @@ fn walk(b: Block) {
         }
       }
       if found == none and cfg.on?(50) and not debugging { found = assembled(c) }
+      if found == none and cfg.on?(50) and not debugging and isa.LITTLE-ENDIAN != 0 { found = put-in-order(c) }
       if found == none and not debugging {
         if isa.LITTLE-ENDIAN != 0 and cfg.on?(55) {
           if c.type == ir.T-V128 { projections(c) }
@@ -1391,7 +1485,8 @@ fn walk(b: Block) {
       if found != none { replace(c, found) }
       else {
         reads(c)
-        if at.len < MOST-KNOWN() {
+        note-lane(c)
+        if room-for-more?() {
           at.push(c.in(1))
           as.push(c)
           kind.push(fact(c))
@@ -1424,7 +1519,7 @@ fn walk(b: Block) {
       # What the store may have written is known no longer; what it wrote is known.
       written(c, b)
       # A store for a debugger (its payload is 2) is to a home of the function's own.
-      if (c.payload == 0 or c.payload == 2) and at.len < MOST-KNOWN() {
+      if (c.payload == 0 or c.payload == 2) and room-for-more?() {
         at.push(c.in(1))
         as.push(c.in(2))
         kind.push(fact(c))
