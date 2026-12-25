@@ -266,7 +266,12 @@ fn calls_with_results_flags_and_shims() -> cir::Result<()> {
     ] {
         assert!(text.contains(expected), "missing {expected} in {text}");
     }
-    assert!(!function.compile()?.is_empty());
+    // The code and its fix are AArch64's.
+    if cfg!(target_arch = "aarch64") {
+        assert!(!function.compile()?.is_empty());
+    } else {
+        error(function.compile(), "unsupported host object relocation");
+    }
     let (mut g, [ptr, arg]) = Builder::new("forward", [I64, I64], I64)?;
     g.tailcall(ptr, &[arg])?;
     let function = g.finish()?;
