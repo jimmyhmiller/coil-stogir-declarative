@@ -316,6 +316,9 @@
    ; And which functions its calls come to that come round to it: one of them
    ; that stands for all, itself if there are no others.
    (group (ArrayList i64))
+   ; Whether what comes round to it waits for it: it may be put in place there (may-be-copied?).
+   ; Of any other, nothing is read there, as it may be simplified meanwhile.
+   (awaited (ArrayList bool))
    (counted bool)
    (traced bool)                            ; which functions are memory routines is known (know-memory!)
    (prepared bool)
@@ -353,7 +356,7 @@
             :calls (ArrayList::new [i32] a) :outgoing (ArrayList::new [i32] a)
             :taken (ArrayList::new [bool] a) :listed (ArrayList::new [bool] a) :far (ArrayList::new [bool] a)
             :callees-at (ArrayList::new [i64] a) :callees (ArrayList::new [i64] a) :promises (ArrayList::new [u64] a) :gives (ArrayList::new [i64] a) :both (ArrayList::new [i64] a) :compiled (ArrayList::new [Compiled] a)
-            :kept (ArrayList::new [in/Kept] a) :rank (ArrayList::new [i32] a) :group (ArrayList::new [i64] a)
+            :kept (ArrayList::new [in/Kept] a) :rank (ArrayList::new [i32] a) :group (ArrayList::new [i64] a) :awaited (ArrayList::new [bool] a)
             :counted false :traced false :prepared false :preparing false :finishing false :sparing false :spending false :spent (ArrayList::new [bool] a) :again (ArrayList::new [bool] a)
             :order (ArrayList::new [u32] a) :position (ArrayList::new [i64] a)
             :reaching false :reached (ArrayList::new [i64] a) :settings (work-settings)
@@ -466,6 +469,7 @@
   (free! (mut (.kept m)))
   (free! (mut (.rank m)))
   (free! (mut (.group m)))
+  (free! (mut (.awaited m)))
   (free! (mut (.functions m)))
   (free! (mut (.spent m)))
   (free! (mut (.again m)))
@@ -3154,6 +3158,12 @@
                      (match cost (Some [price] price) (None [] 0)) enough reason))
       (= reason ""))))
 
+;;; Whether `own` waited for `to`, if it may come to call it (order-of): only then is anything
+;;; read of what is kept of `to`, so that the result is the same whatever the threads did.
+(defn done-before? [(m (ptr Module)) (own i64) (to i64)] (-> bool)
+  (and (and (< to (len (.awaited m))) (< (get (.rank m) to) (get (.rank m) own)))
+       (or (get (.awaited m) to) (!= (get (.group m) to) (get (.group m) own)))))
+
 ;;; Whether what is kept of `to` was there before `own` was begun, whatever the
 ;;; threads did: if it is among what `own` may come to call, which waited for
 ;;; that. Else a constant of many addresses gave the call. Only what is near is
@@ -3226,11 +3236,9 @@
             op (graph/op g call)]
         (when (and (or (= op ir/CALL) (= op ir/TAILCALL))
                    (= (graph/op g (graph/input g call 1)) ir/SYMBOL))
-          (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
-                k (kept-of m symbol)]
-            (when (and (!= (primitive/cast u64 k) 0) (not (replaced-otherwise? (.ta s) (cast u32 symbol)))
-                       (or (not listed)
-                           (and (< (get (.rank m) symbol) (get (.rank m) own)) (sure? m own symbol (.a s)))))
+          (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))]
+            (when (and (or (not listed) (and (done-before? m own symbol) (sure? m own symbol (.a s))))
+                       (and (!= (primitive/cast u64 (kept-of m symbol)) 0) (not (replaced-otherwise? (.ta s) (cast u32 symbol)))))
               (push! (mut calls) call))))))
     (when (> (len calls) 0)
       (let [cold (in/seldom g (.a s))
@@ -3425,7 +3433,7 @@
   (for [i (range (get (.callees-at m) (* 2 at)) (get (.callees-at m) (+ (* 2 at) 1)))]
     (let [to (get (.callees m) i)]
       (when (and (and (called-once? m to) (not (or (get (.listed m) to) (get (.far m) to))))
-                 (and (< (get (.rank m) to) (get (.rank m) at)) (.held (elem (mut (.kept m)) to))))
+                 (and (done-before? m at to) (.held (elem (mut (.kept m)) to))))
         (cond (not (names? g to)) (do (in/let-go! (elem (mut (.kept m)) to)) (spend! m to))
               (never-copied? m to true) (push! (mut stay) to)
               :else (do))))))
@@ -3918,7 +3926,74 @@
     (free! (mut stack))
     (free! (mut next))
     (give-ranks! m w)
+    (clear! (mut (.group m)))
+    (for [one (.round w)] (push! (mut (.group m)) one))
+    (close-ranks! m w)
     w))
+
+;;; How many times fewer instructions a function may come to, simplified, and still be waited for
+;;; by what it calls round to. With 1 to 8 the code is about as fast, and with 100 fewer threads
+;;; have something to do.
+(const SHRINKS 4)
+;;; Whether `to` may be put in place of a call at all, as far as that can be told from what it is
+;;; made of.
+(defn may-be-copied? [(m (ptr Module)) (to i64)] (-> bool)
+  (or (get (.always m) to)
+      (and (not (get (.never m) to))
+           (<= (len (.insts (get (.functions m) to))) (* SHRINKS (most-given m to false))))))
+
+;;; The ranks as they are used. Those of functions whose calls come round to one another begin
+;;; past all that they call besides, and there one is of a greater rank only than those it calls
+;;; that it is to wait for: in a program with a large round nearly every function would else be of
+;;; a rank of its own, and be simplified while all others wait. Which of two that call one another
+;;; comes first is as give-ranks! has it.
+(defn close-ranks! [(m (ptr Module)) (w Walk)] (-> void)
+  (let [heap (malloc-allocator)
+        n (len (.functions m))
+        (mut before) (ArrayList::new [i64] heap)    ; by symbol: the rank it had
+        (mut by-rank) (ArrayList::new [i64] heap)
+        (mut first) (ArrayList::new [i64] heap)     ; by `round`: the first of them, by that rank,
+        (mut next) (ArrayList::new [i64] heap)      ; by symbol: the one after it,
+        (mut most) (ArrayList::new [i64] heap)]     ; and by `round`: the greatest rank any has now
+    (for [i (range 0 n)]
+      (push! (mut before) (cast i64 (get (.rank m) i)))
+      (push! (mut first) -1)
+      (push! (mut next) -1)
+      (push! (mut most) 0))
+    (clear! (mut (.awaited m)))
+    (extend-zeroed! (mut (.awaited m)) n)
+    (for [at (.done w)]
+      (push! (mut by-rank) at)
+      (set! (mut (.awaited m)) at (may-be-copied? m at)))
+    (sort-by-rank! m (mut by-rank))
+    (for [back (range 0 (len by-rank))]
+      (let [at (get by-rank (- (- (len by-rank) 1) back))
+            r (get (.round w) at)]
+        (set! (mut next) at (get first r))
+        (set! (mut first) r at)))
+    (for [r (.done w)]
+      (when (= (get (.round w) r) r)
+        (let [(mut base) 0 (mut at) (get first r)]
+          (while (>= at 0)
+            (for [k (range (get (.callees-at m) (* 2 at)) (get (.callees-at m) (+ (* 2 at) 1)))]
+              (let [of (get (.round w) (get (.callees m) k))]
+                (when (!= of r) (set! base (max base (get most of))))))
+            (set! at (get next at)))
+          (set! at (get first r))
+          (while (>= at 0)
+            (let [(mut rank) (+ base 1)]
+              (for [k (range (get (.callees-at m) (* 2 at)) (get (.callees-at m) (+ (* 2 at) 1)))]
+                (let [to (get (.callees m) k)]
+                  (when (and (= (get (.round w) to) r) (and (< (get before to) (get before at)) (get (.awaited m) to)))
+                    (set! rank (max rank (+ (cast i64 (get (.rank m) to)) 1))))))
+              (set! (mut (.rank m)) at (cast i32 rank))
+              (set! (mut most) r (max (get most r) rank)))
+            (set! at (get next at))))))
+    (free! (mut before))
+    (free! (mut by-rank))
+    (free! (mut first))
+    (free! (mut next))
+    (free! (mut most))))
 
 ;;; Of functions whose calls come round to one another, one at least has a call
 ;;; of a rank no lesser than its own, which stays a call. A call of a function
@@ -4006,8 +4081,8 @@
 ;;; Which of `tasks` is to wait for which, so that what a function may put in
 ;;; place of a call is ready when the function is begun. Functions whose calls
 ;;; come round to one another go by rank, all of one before the first of the
-;;; next; and what calls one of them waits for all, as it may be given a call
-;;; of any with what it calls.
+;;; next that any may be given a copy of; and what calls one of them waits for all, as it
+;;; may be given a call of any with what it calls.
 (defn order-of [(m (ptr Module)) (w Walk) (tasks (ArrayList i64))] (-> Order)
   (let [heap (malloc-allocator)
         n (len (.functions m))
@@ -4015,8 +4090,9 @@
         (mut wanted) (ArrayList::new [bool] heap)
         (mut last) (ArrayList::new [i64] heap)      ; by symbol: the last that was made to wait for it
         (mut size) (ArrayList::new [i64] heap)      ; by `round`: how many there are,
-        (mut gates) (ArrayList::new [i64] heap)     ; what is done once all of them up to a rank are,
-        (mut rank) (ArrayList::new [i64] heap)      ; that rank, and the same of the rank before
+        (mut all) (ArrayList::new [i64] heap)       ; what is done once they all are,
+        (mut gates) (ArrayList::new [i64] heap)     ; once those awaited of the rank looked at are,
+        (mut rank) (ArrayList::new [i64] heap)      ; that rank, and the same of the last before it that has any
         (mut before) (ArrayList::new [i64] heap)
         (mut by-rank) (ArrayList::new [i64] heap)]
     (extend-zeroed! (mut wanted) n)
@@ -4024,6 +4100,7 @@
     (extend-zeroed! (mut rank) n)
     (for [_ (range 0 n)]
       (push! (mut last) -1)
+      (push! (mut all) -1)
       (push! (mut gates) -1)
       (push! (mut before) -1))
     (for [t tasks]
@@ -4036,22 +4113,27 @@
       (let [r (get (.round w) t)
             own (cast i64 (get (.rank m) t))]
         (when (!= (get rank r) own)
-          (set! (mut before) r (get gates r))
-          (set! (mut gates) r (crew/gate! (mut order)))
-          (set! (mut rank) r own)
-          (when (>= (get before r) 0) (crew/after! (mut order) (get gates r) (get before r))))
+          (when (>= (get gates r) 0) (set! (mut before) r (get gates r)))
+          (set! (mut gates) r -1)
+          (set! (mut rank) r own))
         (when (>= (get before r) 0) (crew/after! (mut order) t (get before r)))
-        (crew/after! (mut order) (get gates r) t)))
+        ; A gate that waits for nothing would never be let go of.
+        (when (get (.awaited m) t)
+          (when (< (get gates r) 0) (set! (mut gates) r (crew/gate! (mut order))))
+          (crew/after! (mut order) (get gates r) t))
+        (when (< (get all r) 0) (set! (mut all) r (crew/gate! (mut order))))
+        (crew/after! (mut order) (get all r) t)))
     (for [t tasks]
       (for [i (range (get (.callees-at m) (* 2 t)) (get (.callees-at m) (+ (* 2 t) 1)))]
         (let [to (get (.callees m) i)
               r (get (.round w) to)]
           (when (and (get wanted to) (!= r (get (.round w) t)) (!= (get last r) t))
             (set! (mut last) r t)
-            (crew/after! (mut order) t (if (> (get size r) 1) (get gates r) to))))))
+            (crew/after! (mut order) t (if (> (get size r) 1) (get all r) to))))))
     (free! (mut wanted))
     (free! (mut last))
     (free! (mut size))
+    (free! (mut all))
     (free! (mut gates))
     (free! (mut rank))
     (free! (mut before))
@@ -4104,8 +4186,6 @@
     (callees! m)
     (let [(mut w) (rank! m)
           (mut tasks) (ArrayList::new [i64] (malloc-allocator))]
-      (clear! (mut (.group m)))
-      (for [one (.round w)] (push! (mut (.group m)) one))
       (for [symbol (.order m)]
         (let [at (i64-of symbol)]
           (when (or everything (not (get (.private m) at)) (> (get (.calls m) at) 0) (get (.taken m) at))
