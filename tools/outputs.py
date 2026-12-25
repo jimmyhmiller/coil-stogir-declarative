@@ -194,7 +194,7 @@ def node(name, *args):
     return run("node", TESTS / f"output-{name}.mjs", *args)
 
 
-def text_targets(own):
+def text_targets():
     """Drive the text reader through the same target and module API."""
     exe = built("cir")
     src = TESTS / "cir-text/dispatch.cir"
@@ -216,7 +216,7 @@ def text_targets(own):
     scir = Path("access.scir")
     require(not invoke("--to", "scir", access, "-o", scir), "text file output also printed on stdout")
     require(invoke("--to", "cir", scir, "-o", "-") == access.read_bytes(), "lost memory access facts")
-    for arch in () if own else ("wasm32", "wasm64"):
+    for arch in ("wasm32", "wasm64"):
         triple = f"{arch}-unknown-unknown"
         module = f"text-{arch}.wasm"
         args = ["--target", triple, "--to", "wasm", "-O2", "--print-backend"]
@@ -1341,8 +1341,6 @@ def pieces(compiler, args):
         yield Piece(name, (), build, (compiler, name), "built")
     if args.own:
         yield Piece("fuzz", fuzzer, fuzz, (args.count, True))
-        yield Piece("cir", (), arm.build, (compiler, WORK / "built", "cir"), "built")
-        yield Piece("text-targets", ("cir",), text_targets, (True,))
         yield Piece("words", system, words, (True,))
         yield Piece("host", system, host)
         yield Piece("deployment-targets", main, deployment_targets)
@@ -1361,7 +1359,7 @@ def pieces(compiler, args):
         yield Piece("arm", tuple(arm.PROGRAMS), arm_code, (compiler,))
     if args.cross_ports:
         yield Piece("ports", (*system, "cir"), ports)
-    yield Piece("text-targets", ("cir",), text_targets, (False,))
+    yield Piece("text-targets", ("cir",), text_targets)
     if args.embedded:
         yield Piece("embedded", (*system, "text-targets", "client-targets"), embedded)
     if args.wine:
