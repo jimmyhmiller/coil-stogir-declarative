@@ -11,5 +11,5 @@ The C compiler's issues are in `stogir-c/ISSUES.md`, Rust's in `stogir-rustc/ISS
 
 ## Missing
 
-- **RISC-V 64:** objects only (not wired into the in-process JIT); Coil itself has never run on RISC-V 64 hardware/emulator. (RVV 1.0 128-bit vectors + auto-vectorization and `Zfh`/`Zfhmin` half-floats are implemented.)
+- **RISC-V 64:** objects only (not wired into the in-process JIT); Coil itself has never run on RISC-V 64 hardware/emulator. (`Zfh`/`Zfhmin` half-floats are implemented.) RVV 1.0 vectors are on branch `riscv64-vectors`, not here: they are used whatever the target has, so all optimized code dies on plain RV64GC, and at some seeds the compiler aborts. They need a choice by feature (`+v`) and `tools/riscv64.py` to pass.
 - **ARMv4T and Thumb:** no optimizer (`-O2`), never run on a real console.
