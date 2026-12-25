@@ -1384,6 +1384,20 @@ def pieces(compiler, args):
     yield Piece("optimization", ("wasm-only",), optimization)
 
 
+def chosen(every, only):
+    """All pieces, or those named in ONLY with what they need, in the order they are in."""
+    if not only:
+        return every
+    known, wanted, todo = {piece.name: piece for piece in every}, set(), list(only)
+    while todo:
+        name = todo.pop()
+        require(name in known, f"no piece is named {name}; there are {' '.join(known)}")
+        if name not in wanted:
+            wanted.add(name)
+            todo += known[name].needs
+    return [piece for piece in every if piece.name in wanted]
+
+
 def perform(piece):
     """In a process of the pool: one piece, in its directory. The seconds it took."""
     global said
@@ -1447,6 +1461,8 @@ def main():
                         help="also run the interpreter corpus via QEMU and optionally --wine (requires Zig or builtins)")
     parser.add_argument("--own", action="store_true",
                         help="only what is for the machine this runs on: its linker, its code, its versions; none of it WebAssembly")
+    parser.add_argument("--only", action="append", metavar="PIECE",
+                        help="only this piece and what it needs; may be given several times (see pieces())")
     parser.add_argument("--jobs", type=int, default=2,
                         help="how many pieces run at once (default 2); one that compiles takes up to 3.5 GiB")
     args = parser.parse_args()
@@ -1458,7 +1474,7 @@ def main():
     compiler = args.compiler.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="stogir-outputs-") as work:
         set_work(Path(work).resolve())
-        perform_all(list(pieces(compiler, args)), args.jobs)
+        perform_all(chosen(list(pieces(compiler, args)), args.only), args.jobs)
     print("outputs PASS")
 
 
