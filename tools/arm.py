@@ -7,7 +7,7 @@ PROGRAMS are in DIR already (tools/outputs.py compiles them at once, by build())
 ld.lld with ARM, and qemu-arm (Linux) and qemu-system-arm. tests/output.coil writes an object file, which
 tests/arm-object.s calls, and tests/arm-calls.coil one of functions that C calls and that call C.
 What does floating point is our own library (tools/soft.py), for clang's code too.
-A program for the Game Boy Advance (tools/gba.py) is played in mGBA, for which there is to be a libretro core.
+Two programs for the Game Boy Advance (tools/gba.py) are played in mGBA, for which there is to be a libretro core.
 """
 import argparse
 import glob
@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gba
+import gba_glim
 import gba_play
 import soft
 
@@ -237,11 +238,46 @@ def of_console(rows):
     return [[(round(r * 31 / 255), round(g * 63 / 255) >> 1, round(b * 31 / 255)) for r, g, b in row] for row in rows]
 
 
-def played(coil, work, code):
-    """A program for the Game Boy Advance, in an emulator with no window: each picture is as it should be."""
+def emulator():
     core = os.environ.get("MGBA_CORE") or next(iter(sorted(glob.glob("/usr/lib/*/libretro/mgba_libretro.so"))), None)
     if core is None or not Path(core).is_file():
         raise SystemExit(f"FAIL no emulator at {core}: mgba_libretro.so is in the package libretro-mgba, and MGBA_CORE may say where")
+    return core
+
+
+def variables(work):
+    """A cartridge's variables are what they are to be when it starts, also when memory was not zeros."""
+    run("clang", "-target", "armv4t-none-eabi", "-mcpu=arm7tdmi", "-c", TESTS / "gba-variables.s", "-o", work / "variables.o")
+    gba.linked(work, work / "variables.gba", work / "variables.o")
+    rows = gba_play.Player(emulator(), work / "variables.gba").play(10, ())
+    if of_console(rows)[0][0] != (0, 31, 0):
+        raise SystemExit(f"FAIL gba-variables: the screen is {rows[0][0]}, not green")
+    print("a cartridge's variables are set when it starts")
+    (work / "absent.s").write_text(".globl main\nmain: bl malloc\n bl pthread_create\n bl fprintf\n bl lantern\n")
+    run("clang", "-target", "armv4t-none-eabi", "-mcpu=arm7tdmi", "-c", work / "absent.s", "-o", work / "absent.o")
+    try:
+        gba.linked(work, work / "absent.gba", work / "absent.o")
+        said = "a cartridge"
+    except SystemExit as refused:
+        said = str(refused)
+    for name, why in {"malloc": "heap", "pthread_create": "threads", "fprintf": "files", "lantern": "nothing on the cartridge"}.items():
+        if not any(line.startswith(f"  {name}: ") and why in line for line in said.splitlines()):
+            raise SystemExit(f"FAIL gba: want a refusal of {name} that says {why!r}, got:\n{said}")
+    print("what a console has not got is said by name")
+    # A section that cartridge.ld gives no place is refused: it would be neither on the cartridge nor set.
+    (work / "odd.s").write_text('.globl main\nmain: bx lr\n.section .odd,"aw"\n .word 1\n')
+    run("clang", "-target", "armv4t-none-eabi", "-mcpu=arm7tdmi", "-g", "-c", work / "odd.s", "-o", work / "odd.o")
+    try:
+        gba.linked(work, work / "odd.gba", work / "odd.o")
+        raise SystemExit("FAIL gba: a section that has no place made a cartridge")
+    except SystemExit as refused:
+        if "(.odd)" not in str(refused) or ".debug" in str(refused):
+            raise SystemExit(f"FAIL gba: want a refusal of the section .odd alone, got:\n{refused}")
+
+
+def played(coil, work, code):
+    """A program for the Game Boy Advance, in an emulator with no window: each picture is as it should be."""
+    core = emulator()
     for level in (0, 1):
         size = gba.cartridge(coil, work / "cir", gba.HERE / "ball.coil", work / "ball.gba", level, TARGETS[code])
         player, seen, known = gba_play.Player(core, work / "ball.gba"), [], {}
@@ -257,6 +293,10 @@ def played(coil, work, code):
         if begun > 10 or not any(seen[begun:] == list(balls(first))[1:len(seen) - begun + 1] for first in range(max(begun - 3, 0), begun + 1)):
             raise SystemExit(f"FAIL ball.coil for {code} at -O{level}: the ball goes {seen}")
     print(f"a program for the Game Boy Advance in {code}, of {size} bytes, draws {len(HELD)} pictures as it should, with buttons held")
+    for level in (0, 1):
+        size = gba.cartridge(coil, work / "cir", gba.HERE / "glim.coil", work / "glim.gba", level, TARGETS[code])
+        took = gba_glim.played(core, work / "glim.gba")
+        print(f"Glim in {code} at -O{level}, of {size} bytes, is lost once and then won: {len(took)} cellars in {sum(took)} pictures")
 
 
 def build(coil, where, name):
@@ -279,6 +319,7 @@ def main():
                 (work / name).symlink_to((args.built / name).resolve(strict=True))
             else:
                 build(coil, work, name)
+        variables(work)
         for code, target in TARGETS.items():
             soft.library(coil, work / "cir", target, work / "soft.o")
             linked(work, code)

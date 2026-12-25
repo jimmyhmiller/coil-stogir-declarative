@@ -78,8 +78,11 @@ COIL and run:
     and adding them must leave the machine code unchanged;
   - located: where variables are said to be while a call is on, in loops and after
     paths that meet, alone and in a module, which must leave the code unchanged;
+  - retold: a value that is gone, told by the one it was made of: the steps of every
+    operation against what it gives;
   - narrow: values of 8 and 16 bits compared with constants, every comparison,
     as a value, a choice and a branch;
+  - shift-counts: shifts by constants as large as there are, which count modulo the width;
   - baseline: bits counted and numbers rounded on an x86-64 without LZCNT,
     TZCNT, POPCNT and SSE4.1;
   - endings: what small code may not share: instructions with a branch that goes
@@ -145,22 +148,26 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "narrow", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
 PARTS = {
-    "clients": ["split", "each-rule-once", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
+    "clients": ["split", "whole", "each-rule-once", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
     "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
         "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "link"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
         "tiers-crew", "early", "review-two"],
-    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "narrow", "baseline",
+    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline",
         "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
     "outputs": ["outputs"],
 }
+# What only the machine it runs on can answer: its own code, run, as C passes arguments there, by a compiler
+# that writes code while other threads run it; its linker; its object files. With --own these are run and no
+# others, on a Mac, of which there are few: Linux has the rest.
+OWN = {"variadic", "passing", "direct", "optimized", "tiers-crew", "far", "link", "cir-fuzz", "outputs"}
 
 
 def fail(message: str) -> None:
@@ -170,18 +177,21 @@ def fail(message: str) -> None:
 class Checks:
     """The checks of this run: all, or those of one part. Says when each begins and what it took."""
 
-    def __init__(self, part: str | None) -> None:
+    def __init__(self, part: str | None, own: bool) -> None:
+        self.own = own
         self.known = [name for names in PARTS.values() for name in names]
         self.part, self.asked, self.ran, self.running, self.since = part, set(), 0, "", 0.0
         if twice := {name for name in self.known if self.known.count(name) > 1}:
             fail(f"in more than one of the PARTS: {' '.join(sorted(twice))}")
+        if unknown := OWN.difference(self.known):
+            fail(f"in OWN and in none of the PARTS: {' '.join(sorted(unknown))}")
         for name in SINGLES:
             self.wants(name)
 
     def wants(self, name: str) -> bool:
         if name not in self.known:
             fail(f"the check {name} is in none of the PARTS, so no machine would run it")
-        return self.part is None or name in PARTS[self.part]
+        return (self.part is None or name in PARTS[self.part]) and (name in OWN or not self.own)
 
     def begin(self, name: str, given: bool = True) -> bool:
         """Whether to run this check now; GIVEN says whether the options ask for it."""
@@ -259,6 +269,14 @@ def check_split() -> None:
         if not declarations or declarations[0] != "library declarative":
             fail(f"native infrastructure must use the strict declarative language: {source.name}")
     print("ok   the split: no Coil outside lang/, rt/, adapter/, jit/ and tests/")
+
+
+def check_whole(coil: str, work: Path) -> None:
+    # Every file of the project as a module, those too that no program here has.
+    whole = subprocess.run([coil, "check"], cwd=SOURCES, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if whole.returncode:
+        fail(f"`coil check` without a file failed:\n{whole.stdout[-3000:]}")
+    print("ok   whole: every file of the project checks as a module")
 
 
 def check_library_boundary(coil: str, work: Path) -> None:
@@ -837,6 +855,8 @@ def main() -> int:
                         help="include the output tests and AVR and MSP430 execution")
     parser.add_argument("--riscv64", action="store_true", help="also run RISC-V code under QEMU")
     parser.add_argument("--csmith", metavar="CC", help="also compare random C programs compiled by CC, a stogir-cc built with this backend")
+    parser.add_argument("--own", action="store_true",
+                        help="run only what no other machine can answer: its own code, linker and object files")
     parser.add_argument("--part", choices=PARTS, help="run only the checks of this part")
     parser.add_argument("--parts", action="version", version=json.dumps(list(PARTS)), help="list the parts and stop")
     args = parser.parse_args()
@@ -846,6 +866,8 @@ def main() -> int:
         parser.error("--clients-only cannot be combined with --part")
     if args.clients_only and (args.clients or args.outputs or args.cross_ports or args.embedded or args.riscv64 or args.csmith):
         parser.error("--clients-only cannot be combined with --clients, --outputs, --cross-ports, --embedded, --riscv64 or --csmith")
+    if args.own and (args.clients_only or args.cross_ports or args.embedded):
+        parser.error("--own cannot be combined with --clients-only, --cross-ports or --embedded")
     if (args.cross_ports or args.embedded) and sys.platform != "linux":
         parser.error("--cross-ports and --embedded need a Linux host")
     csmith = ["--csmith", os.environ["CSMITH"]] if "CSMITH" in os.environ else []
@@ -858,7 +880,7 @@ def main() -> int:
     coil = str(Path(args.compiler).resolve())
     for variable in PROJECT_VARIABLES:
         os.environ.pop(variable, None)
-    checks = Checks(args.part)
+    checks = Checks(args.part, args.own)
     if checks.begin("split"):
         check_split()
     if checks.begin("each-rule-once"):
@@ -870,6 +892,8 @@ def main() -> int:
         check_cir_text(coil, work, None, None, True)
         shutil.rmtree(work)
         return 0
+    if checks.begin("whole"):
+        check_whole(coil, work)
     if checks.begin("library-boundary"):
         check_library_boundary(coil, work)
     if checks.begin("column-sets"):
@@ -919,7 +943,11 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             fail(f"{label} did not finish in {timeout} s")
         if result.returncode != 0:
-            fail(f"{label} exited {result.returncode}:\n{result.stdout[-3000:]}")
+            # What failed may be far before the end, and may not fail again.
+            handle, path = tempfile.mkstemp(prefix=f"native-backend-{re.sub('[^A-Za-z0-9]+', '-', label)}-", suffix=".txt")
+            with os.fdopen(handle, "w") as whole:
+                whole.write(result.stdout)
+            fail(f"{label} exited {result.returncode}, all it said is in {path}:\n{result.stdout[-3000:]}")
         return result.stdout
 
     if args.jobs > 1:
@@ -927,7 +955,7 @@ def main() -> int:
             if checks.wants(name):
                 ahead[name, None, 1, False] = pool.submit(build_now, name, None, 1, False)
         for name in ("optimized", "cir-fuzz"):
-            if checks.wants(name):
+            if checks.wants(name) and not args.own:
                 ahead[name, None, 1, True] = pool.submit(build_now, name, None, 1, True)
         if checks.wants("toy"):
             ahead["toy", "native", 0, False] = pool.submit(build_now, "toy", "native", 0, False)
@@ -954,7 +982,7 @@ def main() -> int:
             check_block_arguments(exe, out, work)
         if name == "thumb-words":
             check_refused_operands(exe)
-        if name == "optimized":
+        if name == "optimized" and not args.own:
             run([build(name, checked=True)], "optimized, checked", {"DECLARATIVE_CHECK": "1"})
             print("ok   optimized with bounds and graph checks")
             report = run([exe], "optimized timing", {"DECLARATIVE_TIMES": "1", "DECLARATIVE_THREADS": "2"})
@@ -992,21 +1020,22 @@ def main() -> int:
             if args.count < seed:
                 run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
         print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
-        print("ok   cir-fuzz, covered:", run([cir_fuzz, "covered"], "cir-fuzz covered", timeout=120).strip().splitlines()[-1])
-        # What is said to fit so many bits is tried as the programs run, at each place in the plan.
-        few = min(args.count, 500)
-        for place in range(1, 6):
-            in_parts(f"cir-fuzz, doubting at place {place}, COUNT, FIRST", cir_fuzz,
-                     [((min(CHUNK, few + 1 - start), start), 300) for start in range(1, few + 1, CHUNK)], {"DECLARATIVE_DOUBT": str(place)})
-        print(f"ok   cir-fuzz, doubting: {few} CIR programs at each of 5 places, 0 failed")
+        if not args.own:
+            print("ok   cir-fuzz, covered:", run([cir_fuzz, "covered"], "cir-fuzz covered", timeout=120).strip().splitlines()[-1])
+            # What is said to fit so many bits is tried as the programs run, at each place in the plan.
+            few = min(args.count, 500)
+            for place in range(1, 6):
+                in_parts(f"cir-fuzz, doubting at place {place}, COUNT, FIRST", cir_fuzz,
+                         [((min(CHUNK, few + 1 - start), start), 300) for start in range(1, few + 1, CHUNK)], {"DECLARATIVE_DOUBT": str(place)})
+            print(f"ok   cir-fuzz, doubting: {few} CIR programs at each of 5 places, 0 failed")
 
-        # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
-        # took a vector made already was weighed by what lies past the end of one.
-        checked = build("cir-fuzz", checked=True)
-        few = min(args.count, 1000)
-        in_parts("cir-fuzz, checked, COUNT, FIRST", checked, [((min(100, few + 1 - start), start), 300) for start in range(1, few + 1, 100)])
-        run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
-        print(f"ok   cir-fuzz, checked: {few} CIR programs, 0 failed")
+            # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
+            # took a vector made already was weighed by what lies past the end of one.
+            checked = build("cir-fuzz", checked=True)
+            few = min(args.count, 1000)
+            in_parts("cir-fuzz, checked, COUNT, FIRST", checked, [((min(100, few + 1 - start), start), 300) for start in range(1, few + 1, 100)])
+            run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
+            print(f"ok   cir-fuzz, checked: {few} CIR programs, 0 failed")
 
     if checks.begin("fuzz"):
         fuzz = build("fuzz")
@@ -1064,7 +1093,7 @@ def main() -> int:
         if result != 0:
             return result
     if checks.begin("outputs", args.outputs or args.cross_ports or args.embedded):
-        extra = ["--jobs", str(max(2, args.jobs)), *(["--cross-ports"] if args.cross_ports else [])]
+        extra = ["--jobs", str(max(2, args.jobs)), *(["--cross-ports"] if args.cross_ports else []), *(["--own"] if args.own else [])]
         if args.embedded:
             extra.append("--embedded")
         result = subprocess.call([sys.executable, str(SOURCES / "tools/outputs.py"), coil, "--count", str(args.count), *extra])

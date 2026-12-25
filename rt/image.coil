@@ -205,3 +205,100 @@
 
 (defn attribute [(values (slice i64)) (i i64)] (-> i64)
   (if (< i (len values)) (get values i) 0))
+
+;;; What a linker may leave out of an image: each function, datum and thread-local variable, from where it
+;;; starts to where the next one does. Two that start at one place (another name, a datum of no bytes) are one.
+(const CODE 0)
+(const DATA 1)
+(const BYTES 2)      ; constant bytes (CONSTANT)
+(const FROZEN 3)     ; constants with pointers in them (RELRO)
+(const THREAD 4)
+(const KINDS 5)
+;;; `start` is in the bytes of its kind, at a multiple of `align` and of what the kind's all are. Of the
+;;; places of that kind that hold an address, `relocs` from `first` on are in it.
+(defstruct Piece [(kind i64) (symbol i64) (start i64) (size i64) (align i64) (first i64) (relocs i64)])
+;;; In the order of their kinds and starts; and by symbol the piece it is in, or -1.
+(defstruct Pieces [(items (ArrayList Piece)) (of (ArrayList i64))])
+
+(defn undivided [(a (dyn Allocator))] (-> Pieces)
+  (Pieces :items (ArrayList::new [Piece] a) :of (ArrayList::new [i64] a)))
+
+(defn kind-of [(im Image) (info Metadata) (s i64)] (-> i64)
+  (let [region (attribute (.regions info) s)]
+    (cond (in-thread? im s) THREAD
+          (= region CONSTANT) BYTES
+          (= region RELRO) FROZEN
+          (get (.in-data im) s) DATA
+          :else CODE)))
+(defn bytes-of [(im Image) (info Metadata) (kind i64)] (-> (slice u8))
+  (cond (= kind CODE) (slice (.code im)) (= kind DATA) (slice (.data im)) (= kind BYTES) (.bytes (.constants info))
+        (= kind FROZEN) (.bytes (.relro info)) :else (slice (.thread-data im))))
+(defn alignment-of [(im Image) (info Metadata) (kind i64)] (-> i64)
+  (cond (= kind CODE) (.code-align im) (= kind DATA) (.data-align im) (= kind BYTES) (alignment (.constants info))
+        (= kind FROZEN) (alignment (.relro info)) :else (.thread-align im)))
+;;; Where bytes of a kind hold addresses. The code has relocations, which are no pointers.
+(defn pointers-of [(im Image) (info Metadata) (kind i64)] (-> Pointers)
+  (cond (= kind DATA) (pointers im info) (= kind FROZEN) (relro-pointers im info) (= kind THREAD) (thread-pointers im info)
+        :else (zeroed Pointers)))
+(defn addresses-of [(im Image) (info Metadata) (kind i64)] (-> (slice i64))
+  (if (= kind CODE) (slice (.reloc-at im)) (.at (pointers-of im info kind))))
+
+(defn piece-before? [(im Image) (info Metadata) (a i64) (b i64)] (-> bool)
+  (let [ka (kind-of im info a) kb (kind-of im info b) sa (get (.defined im) a) sb (get (.defined im) b)]
+    (or (< ka kb) (and (= ka kb) (or (< sa sb) (and (= sa sb) (< a b)))))))
+
+;;; `im` so divided. An address that no piece has, or that comes before one of the piece before it, stops it.
+(defn divide [(im Image) (info Metadata) (a (dyn Allocator))] (-> Pieces)
+  (let [(mut p) (undivided a)
+        n (len (.names im))
+        (mut sorted) (ArrayList::new [i64] a)
+        (mut spare) (ArrayList::new [i64] a)]
+    (for [s (range 0 n)]
+      (push! (mut (.of p)) -1)
+      (when (>= (get (.defined im) s) 0) (push! (mut sorted) s) (push! (mut spare) 0)))
+    ; Rows of 1, 2, 4… that are in order are made one of two.
+    (let [(mut row) 1 many (len sorted)]
+      (while (< row many)
+        (let [(mut from) 0]
+          (while (< from many)
+            (let [middle (min (+ from row) many) end (min (+ from (* 2 row)) many)
+                  (mut i) from (mut j) middle]
+              (for [k (range from end)]
+                (if (and (< i middle) (or (>= j end) (not (piece-before? im info (get sorted j) (get sorted i)))))
+                    (do (set! (mut spare) k (get sorted i)) (set! i (+ i 1)))
+                    (do (set! (mut spare) k (get sorted j)) (set! j (+ j 1)))))
+              (set! from end)))
+          (for [k (range 0 many)] (set! (mut sorted) k (get spare k)))
+          (set! row (* row 2)))))
+    (for [s sorted]
+      (let [kind (kind-of im info s) start (get (.defined im) s) at (len (.items p))
+            same (and (> at 0) (let [x (get (.items p) (- at 1))] (and (= (.kind x) kind) (= (.start x) start))))]
+        (unless same
+          ; It starts at a multiple of what it asked for, so how far that goes is enough.
+          (let [most (alignment-of im info kind) low (& start (- 0 start))]
+            (push! (mut (.items p)) (Piece :kind kind :symbol s :start start :size 0 :first 0 :relocs 0
+                                           :align (if (or (= start 0) (> low most)) most low)))))
+        (set! (mut (.of p)) s (- (len (.items p)) 1))))
+    (for [kind (range 0 KINDS)]
+      (let [ats (addresses-of im info kind) whole (len (bytes-of im info kind))
+            (mut covered) 0 (mut reloc) 0]
+        (for [i (range 0 (len (.items p)))]
+          (let [x (elem (mut (.items p)) i) next (+ i 1)]
+            (when (= (.kind x) kind)
+              (let [end (if (and (< next (len (.items p))) (= (.kind (get (.items p) next)) kind)) (.start (get (.items p) next)) whole)]
+                (when (!= (.start x) covered)
+                  (panic "the image has bytes before {} that no symbol starts" (get (.names im) (.symbol x))))
+                (set! (.size x) (- end (.start x)))
+                (set! (.first x) reloc)
+                (while (and (< reloc (len ats)) (< (get ats reloc) end))
+                  (when (< (get ats reloc) (.start x))
+                    (panic "the image's addresses are not in the order of what they are in, at {}" (get (.names im) (.symbol x))))
+                  (set! reloc (+ reloc 1)))
+                (set! (.relocs x) (- reloc (.first x)))
+                (set! covered end)))))
+        (when (or (!= covered whole) (!= reloc (len ats)))
+          (panic "the image has bytes or addresses that no symbol starts"))))
+    (free! (mut sorted))
+    (free! (mut spare))
+    p))
+(defn free-pieces! [(p (mut Pieces))] (-> void) (free! (mut (.items p))) (free! (mut (.of p))))

@@ -1,8 +1,9 @@
 import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";
 
-const deep = process.argv[2] === "--deep";
-for (const path of process.argv.slice(deep ? 3 : 2)) {
+const flags = process.argv.slice(2).filter(a => a.startsWith("--"));
+const deep = flags.includes("--deep"), tails = flags.includes("--tails");
+for (const path of process.argv.slice(2 + flags.length)) {
     const { instance: { exports: e } } = await WebAssembly.instantiate(readFileSync(path));
     const sp = e.__stack_pointer.value;
     const ptr = typeof sp === "bigint" ? 42n : 42;
@@ -19,6 +20,12 @@ for (const path of process.argv.slice(deep ? 3 : 2)) {
             assert.equal(e.__stack_pointer.value, sp, path);
         }
     }
+    for (const [i, of] of [v => v & 1n, v => BigInt.asIntN(8, v), v => BigInt.asUintN(16, v)].entries())
+        for (const n of [0n, 1n, 2n, ...(tails ? [1000001n] : [])])
+            for (const v of [0n, 1n, 200n, 70001n]) {
+                const got = e[`whole_${i}`](n, v);
+                assert.equal(BigInt(got) & 0xffffffffn, BigInt.asUintN(32, of(v)), `${path} whole_${i}(${n}, ${v})`);
+            }
     if (deep) {
         const x = 500n, y = -700n;
         const expected = 500000n * (x + y) + y + (y - x);

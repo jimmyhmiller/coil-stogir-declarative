@@ -5,10 +5,16 @@ MEMORY {
 }
 ENTRY(_start)
 SECTIONS {
-    .text : { KEEP(*(.header)) *(.text*) *(.rodata*) } > cartridge
-    .data : { *(.data*) } > fast AT > cartridge
-    .bss (NOLOAD) : { *(.bss*) *(COMMON) } > fast
-    /DISCARD/ : { *(.ARM.attributes) *(.comment) }
+    .text : { KEEP(*(.header)) *(.text*) *(.rodata*) *(.data.rel.ro*) } > cartridge
+    /* Variables. start.s puts there what those in .data are at first, which is in the cartridge, and zeros in .bss. */
+    .data : ALIGN(4) { data_start = .; *(.data*) . = ALIGN(4); data_end = .; } > fast AT > cartridge
+    data_kept = LOADADDR(.data);
+    .bss (NOLOAD) : ALIGN(4) { *(.bss*) *(COMMON) . = ALIGN(4); bss_end = .; } > fast
+    /* The names, which are not on the cartridge. Any other section is an error (tools/gba.py). */
+    .symtab 0 : { *(.symtab) }
+    .strtab 0 : { *(.strtab) }
+    .shstrtab 0 : { *(.shstrtab) }
+    /DISCARD/ : { *(.ARM.attributes) *(.ARM.exidx*) *(.comment) *(.note*) *(.debug*) }
 }
-ASSERT(SIZEOF(.data) == 0, "start.s does not copy data from the cartridge yet")
-ASSERT(SIZEOF(.bss) == 0, "start.s does not clear memory yet")
+/* The stack comes down from 0x03007f00 to meet them. */
+ASSERT(bss_end <= 0x03006000, "the variables take more than 24 KB, which leaves less than 8 KB for the stack")
