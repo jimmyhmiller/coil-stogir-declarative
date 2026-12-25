@@ -91,6 +91,8 @@ COIL and run:
     told of memmove, of memcpy alone and of no routine;
   - scale: quadruple the number of incoming branches or copies of one local
     and check how many more instructions compilation takes;
+  - guard: a frame's guard word lies between its objects and the saved registers, so that writing past
+    the end of an array reaches the guard first;
   - far: a function longer than its branches reach, from both compiles, and a
     call further than a call reaches;
   - loaded: images put in memory: sharing pages, beside code that runs, given
@@ -148,7 +150,7 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two", "guard"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
@@ -157,7 +159,7 @@ PARTS = {
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
     "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
-        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "link"],
+        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "guard", "link"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
         "tiers-crew", "early", "review-two"],
     "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline",
@@ -1049,8 +1051,9 @@ def main() -> int:
         fired: dict[str, int] = {}
         chunks = [(start, min(CHUNK, args.count + 1 - start)) for start in range(1, args.count + 1, CHUNK)]
         # Ways through a loop are parted in one program of some thousands: that one is in the short run too.
-        if args.count < 1533:
-            chunks.append((1533, 1))
+        # (Of most, the tests are passed by before the loops are looked at: thread.pass.)
+        if args.count < 4011:
+            chunks.append((4011, 1))
 
         def chunk(part: tuple[int, int]) -> tuple[bool, str]:
             try:
