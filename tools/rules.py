@@ -7,6 +7,7 @@
     tools/rules.py twice FILE…                      rules that are another over again, and those that could be one with a list
     tools/rules.py hidden FILE…                     rules nothing gets to, for one before them takes all they are for
     tools/rules.py shared [FILE…]                   what the machines' files say that is true of any machine
+    tools/rules.py loose [FILE.rewrite…]            conditions without which a rule is as right as with them
 
 A rule is one at the margin of a file: a list (`rule [Op in …]`) is one, as it is written once.
 """
@@ -889,9 +890,152 @@ def missing(cc: Path, machine: str, level: str, flags: list[str], show: int, typ
     shutil.rmtree(at)
 
 
+# ---- conditions that are not needed
+
+def conditions(rule: Rule) -> tuple[str, list[str], str] | None:
+    """What is before `when`, the conditions one by one, and what is after them; or None if they are not simply all asked."""
+    if rule.words.count("when") != 1:
+        return None
+    asked, depth, start, end = [], 0, None, len(rule.text)
+    for m in TOKEN.finditer(rule.text):
+        w = m[0]
+        depth += (w in "([") - (w in ")]")
+        if w == "when":
+            front, start = rule.text[:m.start()], m.end()
+        elif start is not None and depth == 0:
+            if w == "or":
+                return None
+            if w == "and":
+                asked.append(rule.text[start:m.start()].strip())
+                start = m.end()
+            if w == "=>":
+                end = m.start()
+                break
+    asked.append(rule.text[start:end].strip())
+    return front, asked, rule.text[end:]
+
+
+ONLY = """(module native-backend.rt.without)
+(import "coil.var" :use [var-static])
+;;; The one rule that is in force.
+(def only (var-static i64 0))
+(defn in-force? [(key i64)] (-> bool) (= key (get only)))
+"""
+
+
+def loose_check(names: list[str]) -> str:
+    """A program that checks each rule of the files `names` alone, as if there were no other: a rule is named by its line."""
+    imports = "\n".join(f'(import "native-backend.backend.{n}.rewrite" :as {n})' for n in names)
+    each = "\n".join(f"""  (for [i (range 1 (+ {n}/RULES 1))]
+    (when (and (= (% i of) part) (>= (+ at i) from))
+      (let [line (match (parse-int (sub ({n}/rule-name i) 1 5)) (Some [v] v) (None [] (panic "no line in {{}}" ({n}/rule-name i))))]
+        (println "at {{}} {n} {{}}" (+ at i) line)
+        (set without/only (+ {{{n}}} line))
+        (println "bad {{}}" ({n}/check-some (mut cx) 3000 i (+ {n}/RULES 1))))))
+  (set! at (+ at {n}/RULES))""" for n in names)
+    for n in names:
+        each = each.replace(f"{{{n}}}", str(key(Path(n + ".rewrite"), 0)))
+    return f"""(module tests.loose)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as prim)
+(import "coil.string" :as str)
+(import "coil.var" :use [var-static])
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.rt.without" :as without)
+(import "native-backend.target" :as target)
+(import "native-backend.backend.optimizer.unit" :as st)
+(target/machine-import "native-backend.targets.{{}}.{{}}.lower" :as opt)
+{imports}
+(defn number [(argv (ptr (ptr i8))) (i i64)] (-> i64)
+  (match (parse-int (str/from-cstr (prim/load (prim/index argv i)))) (Some [v] v) (None [] (panic "usage: loose PART OF FROM"))))
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [part (number argv 1) of (number argv 2) from (number argv 3) (mut at) 0
+        (mut cx) (st/create (opt/Here) (graph/create (malloc-allocator)) (malloc-allocator))]
+{each}
+  0))
+"""
+
+
+def loose(paths: list[Path], jobs: int) -> None:
+    """Conditions a rule is as right without: each rule once more for each, without it, and checked alone."""
+    paths = paths or sorted((ROOT / "backend").glob("*.rewrite"))
+    home = HOME / "loose"
+    shutil.rmtree(home, ignore_errors=True)
+    shutil.copytree(ROOT, home, ignore=shutil.ignore_patterns("out", ".git", ".worktrees", "build"))
+    text = home / "lang/text.coil"
+    was = text.read_text()
+    if was.count("(const WATCHED false)") != 1:
+        sys.exit("rules: lang/text.coil has no WATCHED to turn on")
+    text.write_text(was.replace("(const WATCHED false)", "(const WATCHED true)"))
+    (home / "rt/without.coil").write_text(ONLY)
+    asked: dict[tuple[str, int], tuple[Rule, str]] = {}
+    kept = 0
+    for path in paths:
+        lines = [r.text for r in read(path) if r.kind != "rule"]
+        for r in read(path):
+            parts = conditions(r) if r.kind == "rule" else None
+            if not parts:
+                continue
+            before, all_asked, after = parts
+            for i, one in enumerate(all_asked):
+                # How often something is used, or what is turned on, is no matter of being right.
+                if re.search(r"\b(uses|enabled)\(", one):
+                    kept += 1
+                    continue
+                rest = " and ".join(c for j, c in enumerate(all_asked) if j != i)
+                line = len(lines) + 1
+                named = re.sub(r"^rule\s*[\w-]*", f"rule L{line:04}", before)
+                asked[path.stem, line] = r, one
+                lines.append(f"{named.rstrip()}{' when ' + rest if rest else ''} {after}")
+        (home / "backend" / path.name).write_text("\n".join(lines) + "\n")
+    names = [p.stem for p in paths]
+    (home / "tests/loose.coil").write_text(loose_check(names))
+    ran = subprocess.run(["coil", "build", "loose.coil", "--release", "-o", str(home / "check")], cwd=home / "tests",
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if ran.returncode:
+        sys.exit("rules: the check was not built:\n" + ran.stdout[-3000:])
+
+    wrong: dict[tuple[str, int], str] = {}
+
+    def part(k: int) -> None:
+        start, here = 0, None
+        while True:
+            ran = subprocess.Popen([home / "check", str(k), str(jobs), str(start)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            # Without its condition a rule may undo what it did, for ever.
+            slow = threading.Timer(15, ran.kill)
+            slow.start()
+            for line in ran.stdout:
+                w = line.split()
+                if w[:1] == ["at"]:
+                    here, start = (w[2], int(w[3])), int(w[1]) + 1
+                    slow.cancel()
+                    slow = threading.Timer(15, ran.kill)
+                    slow.start()
+                elif here and (w[:1] == ["WRONG"] or line.startswith("  never") or line.startswith("  not checked")):
+                    wrong.setdefault(here, line.strip())
+            slow.cancel()
+            if ran.wait() == 0:
+                return
+            if here is None:
+                sys.exit("rules: the check does not run")
+            wrong.setdefault(here, "the check does not come to an end")
+
+    with ThreadPoolExecutor(jobs) as pool:
+        list(pool.map(part, range(jobs)))
+    free = [k for k in asked if k not in wrong]
+    odd = [k for k, why in wrong.items() if not why.startswith("WRONG")]
+    print(f"{len(asked)} conditions, {len(free)} of which their rules are as right without "
+          f"({len(odd)} could not be told; {kept} more ask how often something is used)")
+    for k in free:
+        r, one = asked[k]
+        print(f"  {r}: {r.words[1] if r.words[1] != '[' else ''}: {one}")
+    for k in odd:
+        print(f"  not told: {asked[k][0]}: {asked[k][1]}: {wrong[k][:100]}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["build", "needed", "missing", "twice", "hidden", "shared"])
+    parser.add_argument("what", choices=["build", "needed", "missing", "twice", "hidden", "shared", "loose"])
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--client", type=Path, help="stogir-c's sources")
     parser.add_argument("--catalogue", type=Path, help="where the programs are", default=ROOT / "out")
@@ -915,6 +1059,8 @@ def main() -> int:
         return bool(hidden([f.resolve() for f in a.files], a.show))
     elif a.what == "shared":
         shared([f.resolve() for f in a.files], a.show)
+    elif a.what == "loose":
+        loose([f.resolve() for f in a.files], a.jobs)
     elif a.what == "missing":
         if not a.cc:
             parser.error("missing needs --cc")
