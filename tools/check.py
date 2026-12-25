@@ -162,12 +162,10 @@ PARTS = {
         "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
     "outputs": ["outputs"],
 }
-# What answers alike on whatever machine it is run: of the languages, of the rules, and of code for other
-# machines. With --own these are left out, for a machine that is there for its own code, its linker and its
-# system. The others are in SINGLES and main.
-ANYWHERE = {"split", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary", "machine-boundary",
-    "stack-rules", "simulator", "machines", "rules", "arm-words", "thumb-words", "overflows", "policy",
-    "translate", "cir-interp", "dominance", "trace-machines", "sharing", "retold", "baseline"}
+# What only the machine it runs on can answer: its own code, run, as C passes arguments there, by a compiler
+# that writes code while other threads run it; its linker; its object files. With --own these are run and no
+# others, on a Mac, of which there are few: Linux has the rest.
+OWN = {"variadic", "passing", "direct", "optimized", "tiers-crew", "far", "link", "cir-fuzz", "outputs"}
 
 
 def fail(message: str) -> None:
@@ -183,15 +181,15 @@ class Checks:
         self.part, self.asked, self.ran, self.running, self.since = part, set(), 0, "", 0.0
         if twice := {name for name in self.known if self.known.count(name) > 1}:
             fail(f"in more than one of the PARTS: {' '.join(sorted(twice))}")
-        if unknown := ANYWHERE.difference(self.known):
-            fail(f"in ANYWHERE and in none of the PARTS: {' '.join(sorted(unknown))}")
+        if unknown := OWN.difference(self.known):
+            fail(f"in OWN and in none of the PARTS: {' '.join(sorted(unknown))}")
         for name in SINGLES:
             self.wants(name)
 
     def wants(self, name: str) -> bool:
         if name not in self.known:
             fail(f"the check {name} is in none of the PARTS, so no machine would run it")
-        return (self.part is None or name in PARTS[self.part]) and not (self.own and name in ANYWHERE)
+        return (self.part is None or name in PARTS[self.part]) and (name in OWN or not self.own)
 
     def begin(self, name: str, given: bool = True) -> bool:
         """Whether to run this check now; GIVEN says whether the options ask for it."""
@@ -812,7 +810,7 @@ def main() -> int:
     parser.add_argument("--riscv64", action="store_true", help="also run RISC-V code under QEMU")
     parser.add_argument("--csmith", metavar="CC", help="also compare random C programs compiled by CC, a stogir-cc built with this backend")
     parser.add_argument("--own", action="store_true",
-                        help="leave out what answers alike on any machine, and of the outputs all that is not for this one")
+                        help="run only what no other machine can answer: its own code, linker and object files")
     parser.add_argument("--part", choices=PARTS, help="run only the checks of this part")
     parser.add_argument("--parts", action="version", version=json.dumps(list(PARTS)), help="list the parts and stop")
     args = parser.parse_args()
@@ -906,7 +904,7 @@ def main() -> int:
             if checks.wants(name):
                 ahead[name, None, 1, False] = pool.submit(build_now, name, None, 1, False)
         for name in ("optimized", "cir-fuzz"):
-            if checks.wants(name):
+            if checks.wants(name) and not args.own:
                 ahead[name, None, 1, True] = pool.submit(build_now, name, None, 1, True)
         if checks.wants("toy"):
             ahead["toy", "native", 0, False] = pool.submit(build_now, "toy", "native", 0, False)
@@ -933,7 +931,7 @@ def main() -> int:
             check_block_arguments(exe, out, work)
         if name == "thumb-words":
             check_refused_operands(exe)
-        if name == "optimized":
+        if name == "optimized" and not args.own:
             run([build(name, checked=True)], "optimized, checked", {"DECLARATIVE_CHECK": "1"})
             print("ok   optimized with bounds and graph checks")
             report = run([exe], "optimized timing", {"DECLARATIVE_TIMES": "1", "DECLARATIVE_THREADS": "2"})
@@ -971,21 +969,22 @@ def main() -> int:
             if args.count < seed:
                 run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
         print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
-        print("ok   cir-fuzz, covered:", run([cir_fuzz, "covered"], "cir-fuzz covered", timeout=120).strip().splitlines()[-1])
-        # What is said to fit so many bits is tried as the programs run, at each place in the plan.
-        few = min(args.count, 500)
-        for place in range(1, 6):
-            in_parts(f"cir-fuzz, doubting at place {place}, COUNT, FIRST", cir_fuzz,
-                     [((min(CHUNK, few + 1 - start), start), 300) for start in range(1, few + 1, CHUNK)], {"DECLARATIVE_DOUBT": str(place)})
-        print(f"ok   cir-fuzz, doubting: {few} CIR programs at each of 5 places, 0 failed")
+        if not args.own:
+            print("ok   cir-fuzz, covered:", run([cir_fuzz, "covered"], "cir-fuzz covered", timeout=120).strip().splitlines()[-1])
+            # What is said to fit so many bits is tried as the programs run, at each place in the plan.
+            few = min(args.count, 500)
+            for place in range(1, 6):
+                in_parts(f"cir-fuzz, doubting at place {place}, COUNT, FIRST", cir_fuzz,
+                         [((min(CHUNK, few + 1 - start), start), 300) for start in range(1, few + 1, CHUNK)], {"DECLARATIVE_DOUBT": str(place)})
+            print(f"ok   cir-fuzz, doubting: {few} CIR programs at each of 5 places, 0 failed")
 
-        # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
-        # took a vector made already was weighed by what lies past the end of one.
-        checked = build("cir-fuzz", checked=True)
-        few = min(args.count, 1000)
-        in_parts("cir-fuzz, checked, COUNT, FIRST", checked, [((min(100, few + 1 - start), start), 300) for start in range(1, few + 1, 100)])
-        run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
-        print(f"ok   cir-fuzz, checked: {few} CIR programs, 0 failed")
+            # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
+            # took a vector made already was weighed by what lies past the end of one.
+            checked = build("cir-fuzz", checked=True)
+            few = min(args.count, 1000)
+            in_parts("cir-fuzz, checked, COUNT, FIRST", checked, [((min(100, few + 1 - start), start), 300) for start in range(1, few + 1, 100)])
+            run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
+            print(f"ok   cir-fuzz, checked: {few} CIR programs, 0 failed")
 
     if checks.begin("fuzz"):
         fuzz = build("fuzz")
