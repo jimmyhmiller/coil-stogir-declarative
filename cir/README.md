@@ -224,7 +224,8 @@ entry:
 ```
 
 Constants and arithmetic wrap modulo the type's range. The `fits` promise
-is unavailable on narrow arithmetic. Shift counts are `i64` words reduced
+is unavailable on narrow arithmetic. A quotient with `exact` 1 is said to
+leave no remainder, which makes it a shift or a product. Shift counts are `i64` words reduced
 modulo the width. Signed comparisons, signed division, signed remainder,
 arithmetic shifts and `sext` interpret the high bit as a sign. Comparisons
 produce `i64` zero or one. Both `i1` and `i64` can control `condbr` and `select`.
