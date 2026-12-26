@@ -640,6 +640,98 @@ static void test_vector_reductions(void) {
     printf("  [PASS] Vector reductions\n");
 }
 
+/* Intrinsics that do to each lane what they do to a number; lanes of constants; records of floats across a call. */
+static double weighed(double *at) { return at[0] + 10 * at[1] + 100 * at[2]; }
+typedef struct { double x, y, z; } Three;
+static Three host_three(Three v) { Three r = { weighed(&v.x), v.z, v.x }; return r; }
+static void test_lane_wise(void) {
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("lanes", ctx);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0), none = LLVMVoidTypeInContext(ctx), i1 = LLVMInt1TypeInContext(ctx);
+    LLVMTypeRef params[3] = { ptr, ptr, ptr };
+    static const char *const kinds[] = {"umin", "umax", "smin", "smax", "abs", "uadd.sat", "ctpop", "usub.sat", "sadd.sat", "ssub.sat"};
+    char name[64];
+    for (unsigned bits = 8; bits <= 64; bits *= 2) for (int k = 0; k < 10; k++) {
+        LLVMTypeRef vec = LLVMVectorType(LLVMIntTypeInContext(ctx, bits), 128 / bits), two[2] = { vec, k == 4 ? i1 : vec };
+        LLVMTypeRef fty = LLVMFunctionType(vec, two, k == 6 ? 1 : 2, 0);
+        snprintf(name, sizeof name, "llvm.%s.v%ui%u", kinds[k], 128 / bits, bits);
+        LLVMValueRef op = LLVMAddFunction(mod, name, fty);
+        snprintf(name, sizeof name, "%s_%u", kinds[k], bits);
+        LLVMValueRef f = LLVMAddFunction(mod, name, LLVMFunctionType(none, params, 3, 0));
+        LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, f, "entry"));
+        LLVMValueRef x = LLVMBuildLoad2(b, vec, LLVMGetParam(f, 1), ""), y = LLVMBuildLoad2(b, vec, LLVMGetParam(f, 2), "");
+        LLVMSetAlignment(x, 1); LLVMSetAlignment(y, 1);
+        LLVMValueRef args[2] = { x, k == 4 ? LLVMConstInt(i1, 0, 0) : y };
+        LLVMSetAlignment(LLVMBuildStore(b, LLVMBuildCall2(b, fty, op, args, k == 6 ? 1 : 2, ""), LLVMGetParam(f, 0)), 1);
+        LLVMBuildRetVoid(b);
+    }
+    /* [3 x double] in and out, to a function of C that takes a record of three. */
+    LLVMTypeRef three = LLVMArrayType2(LLVMDoubleTypeInContext(ctx), 3), tty = LLVMFunctionType(three, &three, 1, 0);
+    LLVMValueRef host = LLVMAddFunction(mod, "host_three", tty), f = LLVMAddFunction(mod, "through", LLVMFunctionType(none, params, 2, 0));
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, f, "entry"));
+    LLVMValueRef v = LLVMBuildLoad2(b, three, LLVMGetParam(f, 1), "");
+    LLVMBuildStore(b, LLVMBuildCall2(b, tty, host, &v, 1, ""), LLVMGetParam(f, 0));
+    LLVMBuildRetVoid(b);
+    /* Constants: a lane spread by a shuffle, one put in, one taken out, and those of nothing and of no number. */
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx);
+    LLVMValueRef seven = LLVMConstInt(i32, 7, 0), one = LLVMConstVector(&seven, 1), zeros = LLVMConstNull(LLVMVectorType(i32, 4));
+    LLVMValueRef all = LLVMConstShuffleVector(one, LLVMGetPoison(LLVMTypeOf(one)), zeros);
+    for (unsigned i = 0; i < 4; i++) assert(LLVMConstIntGetZExtValue(LLVMGetAggregateElement(all, i)) == 7);
+    assert(LLVMGetAggregateElement(all, 4) == NULL);
+    assert(LLVMConstIntGetZExtValue(LLVMGetAggregateElement(zeros, 3)) == 0 && LLVMIsPoison(LLVMGetAggregateElement(LLVMGetPoison(LLVMTypeOf(all)), 1)));
+    LLVMBool lost;
+    LLVMValueRef minus = LLVMBuildFNeg(b, LLVMConstReal(LLVMDoubleTypeInContext(ctx), 0.0), "");
+    assert(signbit(LLVMConstRealGetDouble(minus, &lost)));
+    LLVMExecutionEngineRef ee = NULL;
+    char *err = NULL;
+    assert(LLVMCreateExecutionEngineForModule(&ee, mod, &err) == 0);
+    LLVMAddGlobalMapping(ee, host, (void *)host_three);
+    uint64_t state = 88172645463325252ull;
+    for (unsigned bits = 8; bits <= 64; bits *= 2) for (int k = 0; k < 10; k++) {
+        snprintf(name, sizeof name, "%s_%u", kinds[k], bits);
+        void (*g)(void *, const void *, const void *) = (void (*)(void *, const void *, const void *))LLVMGetFunctionAddress(ee, name);
+        assert(g != NULL);
+        uint64_t mask = bits == 64 ? ~0ull : (1ull << bits) - 1, top = 1ull << (bits - 1);
+        for (int round = 0; round < 100; round++) {
+            uint64_t in[4], out[2];
+            for (int i = 0; i < 4; i++) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; in[i] = state; }
+            if (round == 0) in[0] = in[1] = 0x8080808080808080ull;
+            g(out, in, in + 2);
+            for (unsigned at = 0; at < 16; at += bits / 8) {
+                uint64_t x = 0, y = 0, got = 0, want;
+                memcpy(&x, (char *)in + at, bits / 8); memcpy(&y, (char *)(in + 2) + at, bits / 8); memcpy(&got, (char *)out + at, bits / 8);
+                switch (k) {
+                case 0: want = x < y ? x : y; break;
+                case 1: want = x > y ? x : y; break;
+                case 2: want = (x ^ top) < (y ^ top) ? x : y; break;
+                case 3: want = (x ^ top) > (y ^ top) ? x : y; break;
+                case 4: want = x & top ? (0 - x) & mask : x; break;
+                case 5: want = x > mask - y ? mask : x + y; break;
+                case 6: want = (uint64_t)__builtin_popcountll(x); break;
+                case 7: want = x < y ? 0 : x - y; break;
+                default: {
+                    uint64_t r = (k == 8 ? x + y : x - y) & mask;
+                    /* It is too large if its sign is not what those of the two say. */
+                    int over = k == 8 ? ((x ^ r) & (y ^ r) & top) != 0 : ((x ^ y) & (x ^ r) & top) != 0;
+                    want = over ? (x & top ? top : top - 1) : r;
+                    break;
+                }
+                }
+                assert(got == want);
+            }
+        }
+    }
+    void (*through)(double *, const double *) = (void (*)(double *, const double *))LLVMGetFunctionAddress(ee, "through");
+    double given[3] = { 1, 2, 3 }, back[3];
+    through(back, given);
+    assert(back[0] == 321 && back[1] == 3 && back[2] == 1);
+    LLVMDisposeExecutionEngine(ee);
+    LLVMDisposeBuilder(b);
+    LLVMContextDispose(ctx);
+    printf("  [PASS] Lane-wise intrinsics, lanes of constants, and records of floats across a call\n");
+}
+
 int main(int argc, char **argv) {
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
@@ -653,6 +745,7 @@ int main(int argc, char **argv) {
     test_ir_parser();
     test_vector_shifts();
     test_vector_reductions();
+    test_lane_wise();
     if (argc > 1) {
         test_aot_object_emission(argv[1]);
     }
