@@ -589,6 +589,57 @@ static void test_vector_shifts(void) {
     printf("  [PASS] Vector shifts by one number, and folding of known lanes\n");
 }
 
+/* The sum, the least and the most of a register's lanes, of each width, against a loop over them. */
+static void test_vector_reductions(void) {
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("reductions", ctx);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
+    static const char *const kinds[] = {"add", "umin", "umax", "smin", "smax"};
+    char name[64];
+    for (unsigned bits = 8; bits <= 64; bits *= 2) for (int k = 0; k < 5; k++) {
+        LLVMTypeRef el = LLVMIntTypeInContext(ctx, bits), vec = LLVMVectorType(el, 128 / bits);
+        LLVMTypeRef fty = LLVMFunctionType(el, &ptr, 1, 0), rty = LLVMFunctionType(el, &vec, 1, 0);
+        snprintf(name, sizeof name, "llvm.vector.reduce.%s.v%ui%u", kinds[k], 128 / bits, bits);
+        LLVMValueRef reduce = LLVMAddFunction(mod, name, rty);
+        snprintf(name, sizeof name, "%s_%u", kinds[k], bits);
+        LLVMValueRef f = LLVMAddFunction(mod, name, fty);
+        LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, f, "entry"));
+        LLVMValueRef x = LLVMBuildLoad2(b, vec, LLVMGetParam(f, 0), "x");
+        LLVMSetAlignment(x, 1);
+        LLVMBuildRet(b, LLVMBuildCall2(b, rty, reduce, &x, 1, "r"));
+    }
+    LLVMExecutionEngineRef ee = NULL;
+    char *err = NULL;
+    assert(LLVMCreateExecutionEngineForModule(&ee, mod, &err) == 0);
+    uint64_t state = 88172645463325252ull;
+    for (unsigned bits = 8; bits <= 64; bits *= 2) for (int k = 0; k < 5; k++) {
+        snprintf(name, sizeof name, "%s_%u", kinds[k], bits);
+        uint64_t (*f)(const void *) = (uint64_t (*)(const void *))LLVMGetFunctionAddress(ee, name);
+        assert(f != NULL);
+        uint64_t mask = bits == 64 ? ~0ull : (1ull << bits) - 1, top = 1ull << (bits - 1);
+        for (int round = 0; round < 200; round++) {
+            uint64_t in[2];
+            for (int i = 0; i < 2; i++) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; in[i] = state; }
+            uint64_t want = 0;
+            for (unsigned at = 0; at < 16; at += bits / 8) {
+                uint64_t x = 0;
+                memcpy(&x, (const char *)in + at, bits / 8);
+                /* (With its top bit flipped, a number with a sign is in the order of those without.) */
+                uint64_t flip = k >= 3 ? top : 0, a = x ^ flip, w = want ^ flip;
+                if (at == 0) want = x;
+                else if (k == 0) want = (want + x) & mask;
+                else if (k % 2 ? a < w : a > w) want = x;
+            }
+            assert((f(in) & mask) == want);
+        }
+    }
+    LLVMDisposeExecutionEngine(ee);
+    LLVMDisposeBuilder(b);
+    LLVMContextDispose(ctx);
+    printf("  [PASS] Vector reductions\n");
+}
+
 int main(int argc, char **argv) {
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
@@ -601,6 +652,7 @@ int main(int argc, char **argv) {
     test_orc_lljit();
     test_ir_parser();
     test_vector_shifts();
+    test_vector_reductions();
     if (argc > 1) {
         test_aot_object_emission(argv[1]);
     }
