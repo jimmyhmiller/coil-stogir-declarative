@@ -12,6 +12,7 @@ use lower as lower
 use said as variables
 import target as isa
 import abi as abi
+import native-backend.rt.graph as rt-graph
 
 setting trace-pc: Int                  # coverage callback, symbol plus one
 state explicit-frame: Bool              # the function asks for its frame address
@@ -19,6 +20,7 @@ state frame-at: Block                 # the first block in the code that opens t
 state openings: Int                   # how many do
 column opens: Block -> Bool           # the frame is opened as this begins,
 column framed: Block -> Bool          # and is open here: a block that opens it dominates this
+column needs-frame: Block -> Bool     # block contains a call or uses a frame slot address
 column pair-with: Node -> Node        # for the first of two loads or stores done together: the second
 column pair-second: Node -> Bool      # the second of such a two,
 column pair-first: Node -> Node       # and its first
@@ -89,10 +91,8 @@ fn half-stored?(c: Node, base: Node, at: Int, bytes: Int) -> Bool {
     if size <= 400 {
       for x in h.loop-blocks {
         if x.loop-head == h {
-          var m = cfg.follower(x.head)
-          while m != none and cfg.chain?(m) {
-            note-stored(m, base, at, bytes)
-            m = cfg.follower(m)
+          for m in x.seq {
+            if m is STORE { note-stored(m, base, at, bytes) }
           }
         }
       }
@@ -106,7 +106,9 @@ fn half-stored?(c: Node, base: Node, at: Int, bytes: Int) -> Bool {
 # may feed several indirect reads before the next index is loaded. Look
 # across those reads, never past a store or ordering constraint. The
 # second address needs only the already available first base.
-fn scaled-pair(c: Node, following: Node) {
+state pair-chain: [Node]
+
+fn scaled-pair-at(c: Node, ci: Int) {
   if c.pair-second or c.payload != 0 or not (c is LOAD or c is STORE) or among-arguments(c) != none { return }
   let value = if c is LOAD then c else c.in(2)
   if value.bits != 128 and value.bits != 32 and not (value.bits == 64 and value.float) { return }
@@ -116,10 +118,12 @@ fn scaled-pair(c: Node, following: Node) {
   let base = address-base(c.in(1))
   let at = address-offset(c.in(1))
   if base is SLOT or at < 0 - 64 * bytes or at > 63 * bytes or at % bytes != 0 { return }
-  var next = following
   let distance = if value.bits == 32 then 8 else 4
   for n in 0..distance {
-    if next == none or next.payload != 0 or
+    let ni = ci - 1 - n
+    if ni < 0 { return }
+    let next = pair-chain[ni]
+    if next.payload != 0 or
        not ((c is LOAD and next is LOAD) or (c is STORE and next is STORE)) { return }
     let other = if next is LOAD then next else next.in(2)
     if not next.pair-second and other.bits == value.bits and other.float == value.float and
@@ -136,7 +140,6 @@ fn scaled-pair(c: Node, following: Node) {
       return
     }
     if c is STORE { return }
-    next = cfg.follower(next)
   }
 }
 
@@ -145,45 +148,59 @@ fn scaled-pair(c: Node, following: Node) {
 # loads, also look past up to four unrelated plain loads (never past a store),
 # and accept adjacent offsets in either order.
 fn pair-up(b: Block) {
-  var c = cfg.follower(b.head)
-  while c != none and cfg.chain?(c) {
-    let next = cfg.follower(c)
-    if isa.SIMD-PAIRS != 0 and not debugging { scaled-pair(c, next) }
+  let h = b.head
+  var cur = b.last
+  if cur == h { return }
+  if not cfg.chain?(cur) { cur = cur.in(0) }
+  if cur == h or not cfg.chain?(cur) { return }
+  pair-chain.clear()
+  while cur != none and cur != h and cfg.chain?(cur) {
+    pair-chain.push(cur)
+    cur = cur.in(0)
+  }
+  let plen = pair-chain.len
+  if plen < 2 { return }
+  let simd-pairs = isa.SIMD-PAIRS != 0 and not debugging
+  for ci in reverse 1..plen {
+    let c = pair-chain[ci]
+    if simd-pairs { scaled-pair-at(c, ci) }
     if whole-word?(c) and not c.pair-second and c.pair-with == none {
       let base = address-base(c.in(1))
       let at = address-offset(c.in(1))
       let distance = if c is LOAD and not debugging then 4 else 1
-      var cand = next
       var done = false
       for step in 0..distance {
         if not done {
-          if cand == none or cand.payload != 0 or not ((c is LOAD and cand is LOAD) or (c is STORE and cand is STORE)) {
-            done = true
-          } else {
-            if whole-word?(cand) and not cand.pair-second and cand.pair-with == none and address-base(cand.in(1)) == base {
-              let oat = address-offset(cand.in(1))
-              if oat == at + 8 or oat == at - 8 {
-                let lo = min(at, oat)
-                let near = not guarded and mach.near?(base) and not debugging and lo >= 0 and lo + 16 <= int(base.payload) and mach.object-offset(base) - lo <= 256 and (mach.object-offset(base) - lo) % 8 == 0
-                let reached = if base is SLOT then near else lo % 8 == 0 and ((lo >= 0 and lo <= 496) or (isa.SIMD-PAIRS != 0 and lo >= 0 - 512 and lo <= 504))
-                if reached and base != c and base != cand and not half-stored?(c, base, lo, 8) {
-                  c.pair-with = cand
-                  c.pair-base = base
-                  c.pair-at = lo
-                  cand.pair-second = true
-                  cand.pair-first = c
-                  paired = paired + 1
-                  done = true
+          let ni = ci - 1 - step
+          if ni < 0 { done = true }
+          else {
+            let cand = pair-chain[ni]
+            if cand.payload != 0 or not ((c is LOAD and cand is LOAD) or (c is STORE and cand is STORE)) {
+              done = true
+            } else {
+              if whole-word?(cand) and not cand.pair-second and cand.pair-with == none and address-base(cand.in(1)) == base {
+                let oat = address-offset(cand.in(1))
+                if oat == at + 8 or oat == at - 8 {
+                  let lo = min(at, oat)
+                  let near = not guarded and mach.near?(base) and not debugging and lo >= 0 and lo + 16 <= int(base.payload) and mach.object-offset(base) - lo <= 256 and (mach.object-offset(base) - lo) % 8 == 0
+                  let reached = if base is SLOT then near else lo % 8 == 0 and ((lo >= 0 and lo <= 496) or (isa.SIMD-PAIRS != 0 and lo >= 0 - 512 and lo <= 504))
+                  if reached and base != c and base != cand and not half-stored?(c, base, lo, 8) {
+                    c.pair-with = cand
+                    c.pair-base = base
+                    c.pair-at = lo
+                    cand.pair-second = true
+                    cand.pair-first = c
+                    paired = paired + 1
+                    done = true
+                  }
                 }
               }
+              if c is STORE { done = true }
             }
-            if c is STORE { done = true }
-            cand = cfg.follower(cand)
           }
         }
       }
     }
-    c = next
   }
 }
 
@@ -213,7 +230,7 @@ fn show(a: Node) {
 
 # The record that store `n` writes a part of among the arguments of the call it is given to; else none.
 fn among-arguments(n: Node) -> Node =
-  if n is STORE and address-base(n.in(1)) is SLOT and address-base(n.in(1)).passed-at != 0 then address-base(n.in(1)) else none
+  if n is STORE and rt-graph.op-seen?(graph, ir.SLOT) and address-base(n.in(1)) is SLOT and address-base(n.in(1)).passed-at != 0 then address-base(n.in(1)) else none
 
 fn choose(n: Node) {
   if among-arguments(n) != none {
@@ -1151,27 +1168,67 @@ fn opens-well?(e: Block) -> Bool {
 
 fn never-left?(b: Block) -> Bool = b.cold and b.succs.len == 0 and b.preds.len == 1 and b.preds[0].succs.len >= 2 and not (b.last is RETURN)
 
+state has-pinned-call: Bool
+state has-tailcall: Bool
+state slot-bytes: Int
+
 fn plan-frame() {
   frame-at = none
   openings = 0
-  explicit-frame = any n in Node: (n is FRAMEADDR or n is GUARDADDR)
-  if explicit-frame or every-record or trace-pc != 0 or return-signing >= 4 { return }
-  # What calls show is stored wherever it is written, which asks for the frame.
-  if not cfg.on?(14) or (any n in Node: n is CALL and (any i in 2..n.arity: shown?(n, i))) { return }
+  explicit-frame = false
+  has-pinned-call = false
+  has-tailcall = false
+  slot-bytes = 0
+  var has-reserve = false
+  var has-shown-call = false
+  let allow = cfg.on?(14) and not every-record and trace-pc == 0 and return-signing < 4
+  for b in order {
+    b.opens = false
+    b.framed = false
+    b.needs-frame = false
+  }
+  for n in Node {
+    if n is FRAMEADDR or n is GUARDADDR { explicit-frame = true }
+    else if n is RESERVE { has-reserve = true }
+    else if n is TAILCALL { has-tailcall = true }
+    else if n is CALL {
+      if shape-pinned(int(n.payload)) { has-pinned-call = true }
+      if allow {
+        if any i in 2..n.arity: shown?(n, i) { has-shown-call = true }
+        if n.block-of != none { n.block-of.needs-frame = true }
+      }
+    } else if n is SLOT {
+      if n.uses > 0 { slot-bytes = slot-bytes + int(n.payload) }
+      if allow {
+        for e in edges(n) {
+          let u = edge-user(e)
+          if u.block-of != none { u.block-of.needs-frame = true }
+          if u is ADD {
+            for e2 in edges(u) {
+              let v = edge-user(e2)
+              if v.block-of != none { v.block-of.needs-frame = true }
+            }
+          }
+        }
+      }
+    }
+  }
+  if explicit-frame or not allow or has-reserve or has-shown-call { return }
+  let root = cfg.entry()
   var e: Block = none                  # what dominates all that needs the frame,
   var kept: Block = none               # and all of that but the blocks never left
   var alone = 0
   for b in order {
-    b.opens = false
-    b.framed = false
-    if frame-node?(b) {
-      e = cfg.join(e, b)
-      if never-left?(b) { alone = alone + 1 } else { kept = cfg.join(kept, b) }
+    if b.needs-frame {
+      if e != root { e = cfg.join(e, b) }
+      if never-left?(b) { alone = alone + 1 }
+      else {
+        kept = cfg.join(kept, b)
+        if kept == root { return }
+      }
     }
-    if any n in b.seq: n is RESERVE { return }
   }
   if e == none { return }
-  let root = cfg.entry()
   e = opening-for(e)
   if e == root {
     if alone == 0 { return }
@@ -1179,7 +1236,7 @@ fn plan-frame() {
       kept = opening-for(kept)
       if kept == root { return }
     }
-    for b in order { if never-left?(b) and frame-node?(b) and (kept == none or not cfg.dominates(kept, b)) { b.opens = true } }
+    for b in order { if never-left?(b) and b.needs-frame and (kept == none or not cfg.dominates(kept, b)) { b.opens = true } }
     if kept != none { kept.opens = true }
   } else { e.opens = true }
   var first: [Block] = []
@@ -1259,16 +1316,17 @@ fn strayed?(n: Node) -> Bool =
 fn run() {
   if avx and (any n in Node: not n.dead and n.bits == 256) { frames.keep-whole() }
   plan-frame()
-  place-large()
+  if slot-bytes >= 2048 {
+    for n in Node { if n is SLOT and n.uses > 0 and n.passed-at == 0 and n.payload > word(256) and mach.near?(n) { mach.object-offset(n) } }
+  }
   # Raw machine code and an explicit frame address can expose the
   # incoming area. With ordinary calls only the tail-call convention
   # writes there. Its stores could precede a reload of another argument.
   private-inputs = not debugging and not explicit-frame and trace-pc == 0 and
-    param-count() > min(abi.INT-ARGS, abi.FLOAT-ARGS) and
-    not (any n in Node: n is CALL and shape-pinned(int(n.payload)))
-  keep-inputs = private-inputs and not (any n in Node: n is TAILCALL)
+    param-count() > min(abi.INT-ARGS, abi.FLOAT-ARGS) and not has-pinned-call
+  keep-inputs = private-inputs and not has-tailcall
   next-vreg = Node.count
-  if cfg.on?(12) { for b in order { pair-up(b) } }
+  if cfg.on?(12) and (rt-graph.op-seen?(graph, ir.LOAD) or rt-graph.op-seen?(graph, ir.STORE)) { for b in order { pair-up(b) } }
   # A plain load with one data use and one control successor may be
   # consumed by its user. The user will still request the load's register
   # if no memory-operand rule matches. It may only fold within this block,
@@ -1284,7 +1342,7 @@ fn run() {
           # A load may be the last control on an edge to a merge. Its
           # use by the region also consumes no data register.
           if n.uses == 2 and n.pair-with == none and not n.pair-second and
-             (cfg.follower(n) != none or (any u in users(n): u is REGION or u is LOOP)) {
+             (n != b.last or cfg.follower(n) != none or (any u in users(n): u is REGION or u is LOOP)) {
             n.memory-group = group
           } else { mach.need(n) }
         } else {
@@ -1305,8 +1363,8 @@ fn run() {
     }
   }
   while worklist.len > 0 { choose(worklist.pop()) }
-  if cfg.on?(21) { for b in order { find-sum(b.last) } }
-  if isa.WHOLE-PRODUCTS != 0 and cfg.on?(21) { for b in order { find-halves(b) } }
+  if cfg.on?(21) and rt-graph.op-seen?(graph, ir.IF) { for b in order { find-sum(b.last) } }
+  if isa.WHOLE-PRODUCTS != 0 and cfg.on?(21) and rt-graph.op-seen?(graph, ir.MUL) and (rt-graph.op-seen?(graph, ir.SMULH) or rt-graph.op-seen?(graph, ir.UMULH)) { for b in order { find-halves(b) } }
   # Where a debugger stops on entering the function, the arguments it shows
   # must already be where it reads them: in their frame objects. The entry
   # block begins by putting each there; up to the last of those, what it
@@ -1348,19 +1406,24 @@ fn run() {
     for n in b.seq {
       # What it is made of was placed by where it is: in no block, that was nowhere.
       if n.block-of != b { panic("a value is computed in a block it is not in") }
-      emitting-from = if prologue or strayed?(n) then 0 else origin(n)
+      let orig = origin(n)
+      emitting-from = if prologue or orig == 0 or strayed?(n) then 0 else orig
       emitting-for = n
       emitting-exact = (n is LOAD or n is STORE) and n.payload != 0
       if n == homed { prologue = false }
-      if n is CALL { call(n) }
-      else if n is RESULT and n.in(0).throws-to != none and n.block-of != n.in(0).block-of { arrived(n) }
+      if not cfg.control?(n) {
+        if n is PARAM { if n.tile != 0 { param(n) } }
+        else if n is RESULT and n.in(0).throws-to != none and n.block-of != n.in(0).block-of { arrived(n) }
+        else if n.summed { }
+        else if n.half-with != none { product-halves(n) }
+        else if n.tile != 0 and not lower.local?(n) { lower.emit(n, n.tile, int(n)) }
+      } else if n is CALL { call(n) }
       else if n is IF and schedule.handled?(b) { lower.jump(int(n.in(0).returns-to)) }
       else if n is SWITCH { switch(n) }
       else if n is TAILCALL { tail-call(n) }
       else if n is RETURN { returns(n) }
       else if n is RESERVE { reserve(n) }
       else if n is RELEASE { release(n) }
-      else if n is PARAM { if n.tile != 0 { param(n) } }
       # Two loads are made where the first stands, for whatever reads it before
       # the second; two stores where the second stands, when both values are there.
       else if n.pair-with != none {
@@ -1386,14 +1449,12 @@ fn run() {
           else { lower.store-pair(lo-v, hi-v, lower.operand(first.pair-base), first.pair-at) }
         }
       }
-      else if among-arguments(n) != none {
+      else if n is STORE and among-arguments(n) != none {
         let at = among-arguments(n).passed-at - 1 + address-offset(n.in(1))
         let v = lower.operand(n.in(2))
         put-out(v, at, n.in(2).bits / 8, n.in(2).float)
       }
       else if n.sum != none { sum-branch(n) }
-      else if n.summed { }
-      else if n.half-with != none { product-halves(n) }
       else if n.tile != 0 and not lower.local?(n) { lower.emit(n, n.tile, int(n)) }
       if telling { n.after = Inst.count }
     }

@@ -71,6 +71,9 @@
    (records (ArrayList Record))
    (cells (ArrayList Field))
    (given (ArrayList String))   ; the cells `begin!` keeps: settings, given from outside, and tallies
+   (cfg-cols (ArrayList String))
+   (cfg-cells (ArrayList String))
+   (persist-cells (ArrayList String))
    (funcs (ArrayList Func))
    (last-named (HashMap String i64))
    (named-before (ArrayList i64))
@@ -321,17 +324,51 @@
 (defn sized? [(d Decls) (key String)] (-> bool)
   (or (= key "Node") (and (ops-mode? d) (or (= key "Value") (= key "Block")))))
 
+;;; Entities whose columns are stored densely apart and grown/cleaned lazily by `need!`.
+(defn entity-column-count [(d Decls) (key String)] (-> i64)
+  (let [(mut count) 0]
+    (for [column (.columns d)]
+      (when (= (.key column) key) (set! count (+ count 1))))
+    count))
+
+(defn lazy-entity? [(d Decls) (key String)] (-> bool)
+  (and (not (ops-mode? d))
+       (or (= key "Node")
+           (and (= key "Block") (> (entity-column-count d key) 16)))))
+
 ;;; A column kept in its entity's row: over the IR's values or blocks, or over
 ;;; an entity that has many, of one plain value each. An entity's row holds all
 ;;; such columns of it together, so that what is known of one value is in one
 ;;; place, one more of the entity is one list's growth, and starting over empties
-;;; one list per entity. The nodes' stay apart: most passes look at every node
-;;; and ask each for one thing.
-(defn row-column? [(d Decls) (key String) (type String)] (-> bool)
-  (and (not (list-type? type))
-       (if (ops-mode? d)
-           (or (= key "Value") (= key "Block"))
-           (and (!= key "Node") (> (plain-columns d key) 3)))))
+;;; one list per entity. Lazy entities (Node, Block, Vreg, Inst) stay apart so each
+;;; pass only allocates and zeroes the columns it actually touches, while hot columns
+;;; stay packed together in a compact Row.
+(defn cfg-block-row? [(d Decls) (key String) (name String) (type String)] (-> bool)
+  (and (not (list-type? type)) (= key "Block") (has-cfg-keep? d) (>= (t/index-of (.cfg-cols d) name) 0)))
+
+(defn hot-inst-row? [(key String) (name String) (type String)] (-> bool)
+  (and (not (list-type? type)) (= key "Inst")
+       (or (= name "inst-op") (= name "a0") (= name "a1") (= name "a2") (= name "a3") (= name "a4")
+           (= name "also-reads") (= name "also-writes") (= name "home") (= name "kind")
+           (= name "copy-to") (= name "copy-from") (= name "requested") (= name "gone")
+           (= name "calling") (= name "showing") (= name "over-at") (= name "offset") (= name "came-from"))))
+
+(defn hot-vreg-row? [(key String) (name String) (type String)] (-> bool)
+  (and (not (list-type? type)) (= key "Vreg")
+       (or (= name "source-node") (= name "first-piece") (= name "at-piece") (= name "slot")
+           (= name "hint") (= name "hint-rank") (= name "class") (= name "late")
+           (= name "induction") (= name "delayed") (= name "wide") (= name "across")
+           (= name "last-reg") (= name "open-from") (= name "last-touch") (= name "weight")
+           (= name "shown-hot") (= name "life") (= name "joined-to") (= name "grown"))))
+
+(defn row-column? [(d Decls) (col Column)] (-> bool)
+  (let [key (.key col) type (.type col)]
+    (and (not (list-type? type))
+         (if (ops-mode? d)
+             (or (= key "Value") (= key "Block"))
+             (or (cfg-block-row? d key (.name col) type)
+                 (and (lazy-entity? d key) (or (hot-inst-row? key (.name col) type) (hot-vreg-row? key (.name col) type)))
+                 (and (not (lazy-entity? d key)) (>= (plain-columns d key) 2)))))))
 
 (defn plain-columns [(d Decls) (key String)] (-> i64)
   (let [(mut count) 0]
@@ -354,7 +391,7 @@
 (defn has-rows? [(d Decls) (key String)] (-> bool)
   (let [(mut any) false]
     (for [column (.columns d)]
-      (when (and (= (.key column) key) (row-column? d (.key column) (.type column))) (set! any true)))
+      (when (and (= (.key column) key) (row-column? d column)) (set! any true)))
     any))
 
 ;;; How many bytes a row's field takes, for laying the widest out first.
@@ -516,12 +553,23 @@
                 (let [inside (op-set (mut c) d module uses x 3)]
                   (if (= inside "") "" (ops-other inside))))
           (= name x)
-            (if (t/accept! (mut c) "is")
+            (cond
+              (t/accept! (mut c) "is")
                 (let [other (t/accept! (mut c) "not")
                       number (ir/node-number (.spec d) (.text (t/advance! (mut c))))
                       one (ops-one (.spec d) number)]
                   (cond (= number 0) "" other (ops-other one) :else one))
-                "")
+              (and (t/accept! (mut c) ".") (t/accept! (mut c) "role") (t/accept! (mut c) "=="))
+                (let [ntok (t/advance! (mut c))]
+                  (if (= (.kind ntok) t/T-NUM)
+                      (let [want (cast i64 (.value ntok))
+                            (mut o) (t/out-new)]
+                        (t/emit! (mut o) "0")
+                        (for [nd (.nodes (.spec d))]
+                          (t/emit! (mut o) (if (= (ir/role-number (.role nd)) want) "1" "0")))
+                        (t/text-of (mut o)))
+                      ""))
+              :else "")
           :else
             (let [far (t/accept! (mut c) ".")
                   called (if far (.text (t/advance! (mut c))) name)
@@ -640,9 +688,23 @@
 
 ;;; What a pass file declares, added to `d`. Function bodies are passed over: a
 ;;; declaration starts in column 1 and a body is whatever is indented under it.
+(defn cfg-module? [(module String)] (-> bool)
+  (or (project/called? module "cfg") (project/called? module "block-facts")))
+
+(defn has-cfg-keep? [(d Decls)] (-> bool)
+  (and (not (ops-mode? d)) (lazy-entity? d "Block") (>= (t/index-of (.cfg-cells d) "built-at") 0)))
+
+(defn cfg-mask-for [(d Decls) (key String)] (-> Columns)
+  (let [cols (entity-columns d key)
+        (mut out) (column-set (len cols) false)]
+    (for [i (range 0 (len cols))]
+      (when (>= (t/index-of (.cfg-cols d) (get cols i)) 0) (add-column! (mut out) i)))
+    out))
+
 (defn scan! [(d (mut Decls)) (src String) (path String) (module String)] (-> void)
   (let [(mut c) (place/declarations src path)
-        (mut uses) (ArrayList::new [Field] (expansion-allocator))]
+        (mut uses) (ArrayList::new [Field] (expansion-allocator))
+        is-cfg (cfg-module? module)]
     (while (not (t/eof? (mut c)))
       (let [tok (t/advance! (mut c))]
         (cond
@@ -661,13 +723,16 @@
                 (when (>= (column-index d name) 0)
                   (t/die (mut c) tok (t/cat2 "column declared twice: " name)))
                 (push! (mut (.columns d))
-                       (Column :name name :key key :type (parse-type (mut c) d)))))
+                       (Column :name name :key key :type (parse-type (mut c) d)))
+                (when is-cfg (push! (mut (.cfg-cols d)) name))))
           ; A `tally` counts what a pass did across starts in one function.
           ; A new function starts with fresh settings and tallies.
-          (or (t/tok-is? tok "state") (t/tok-is? tok "setting") (t/tok-is? tok "tally"))
+          (or (t/tok-is? tok "state") (t/tok-is? tok "persist") (t/tok-is? tok "setting") (t/tok-is? tok "tally"))
             (let [name (t/name! (mut c) "a name")]
               (t/expect! (mut c) ":")
-              (unless (t/tok-is? tok "state") (push! (mut (.given d)) name))
+              (when (or (t/tok-is? tok "setting") (t/tok-is? tok "tally")) (push! (mut (.given d)) name))
+              (when (and is-cfg (t/tok-is? tok "state")) (push! (mut (.cfg-cells d)) name))
+              (when (t/tok-is? tok "persist") (push! (mut (.persist-cells d)) name))
               (push! (mut (.cells d)) (Field :name name :type (parse-type (mut c) d))))
           (t/tok-is? tok "record")
             (let [name (t/name! (mut c) "a record name")
@@ -791,6 +856,9 @@
                   :records (ArrayList::new [Record] (expansion-allocator))
                   :cells (ArrayList::new [Field] (expansion-allocator))
                   :given (ArrayList::new [String] (expansion-allocator))
+                  :cfg-cols (ArrayList::new [String] (expansion-allocator))
+                  :cfg-cells (ArrayList::new [String] (expansion-allocator))
+                  :persist-cells (ArrayList::new [String] (expansion-allocator))
                   :funcs (ArrayList::new [Func] (expansion-allocator))
                   :last-named (HashMap::new [String i64] (expansion-allocator))
                   :named-before (ArrayList::new [i64] (expansion-allocator))
@@ -871,7 +939,7 @@
                 (let [(mut one) (ArrayList::new [Field] (expansion-allocator))]
                   (push! (mut one) (Field :name "n" :type "Node"))
                   (add-func! (mut d) (Func :module name :name fact :ops "" :may "" :params one :result "Int"))
-                  (push! (mut (.columns d)) (Column :name (t/cat2 "fact-" fact) :key "Node" :type "Int"))))
+                  (push! (mut (.columns d)) (Column :name (t/cat2 "fact-" fact) :key "Node" :type "Byte"))))
               (push! (mut (.files d)) flow-file))
           :else (t/die (mut c) tok (t/cat2 "expected nodes, ops, target, abi, needs, pass, lower, rewrite or flow, found " (.text tok))))))
     (for [column (.columns d)]
@@ -903,17 +971,25 @@
 (defstruct Columns [(words (ArrayList i64))])
 (const SET-WORD 62)
 
-(defn node-columns [(d Decls)] (-> (ArrayList String))
+(defn entity-columns [(d Decls) (key String)] (-> (ArrayList String))
   (let [(mut names) (ArrayList::new [String] (expansion-allocator))]
-    (for [column (.columns d)]
-      (when (and (not (ops-mode? d)) (= (.key column) "Node")) (push! (mut names) (.name column))))
+    (when (lazy-entity? d key)
+      (for [column (.columns d)]
+        (when (and (= (.key column) key) (not (row-column? d column))) (push! (mut names) (.name column)))))
     names))
 
-;;; Every column, those over nodes before the rest.
+(defn node-columns [(d Decls)] (-> (ArrayList String)) (entity-columns d "Node"))
+
+;;; Every column: lazy entities grouped contiguously (Node, Block, Vreg), then the rest.
 (defn nodes-first [(d Decls)] (-> (ArrayList Column))
   (let [(mut out) (ArrayList::new [Column] (expansion-allocator))]
     (for [column (.columns d)] (when (= (.key column) "Node") (push! (mut out) column)))
-    (for [column (.columns d)] (unless (= (.key column) "Node") (push! (mut out) column)))
+    (for [ek ["Block" "Vreg" "Inst"]]
+      (when (lazy-entity? d ek)
+        (for [column (.columns d)] (when (and (= (.key column) ek) (not (row-column? d column))) (push! (mut out) column)))))
+    (for [column (.columns d)]
+      (unless (and (lazy-entity? d (.key column)) (not (row-column? d column)))
+        (push! (mut out) column)))
     out))
 
 (defn column-names [(d Decls)] (-> (ArrayList String))
@@ -921,13 +997,13 @@
     (for [column (nodes-first d)] (push! (mut names) (.name column)))
     names))
 
-;;; The bytes of one element of a column over nodes.
+;;; The bytes of one element of a lazy column.
 (defn node-column-bytes [(d Decls) (column Column)] (-> i64)
   (let [type (.type column)]
     (unless (or (list-type? type) (= type "Int") (= type "Word") (= type "Int32") (= type "Int8") (= type "Bool")
                 (= type "Byte") (entity? d type))
-      (println "a column over nodes holds numbers, flags, entities or lists: {} is of {}" (.name column) type)
-      (panic "a column over nodes of another type"))
+      (println "a lazy column holds numbers, flags, entities or lists: {} is of {}" (.name column) type)
+      (panic "a lazy column of another type"))
     (if (list-type? type) 12 (field-bytes d type))))
 
 (defn column-words [(count i64)] (-> i64) (/ (+ count (- SET-WORD 1)) SET-WORD))
@@ -942,12 +1018,22 @@
 (defn no-columns [] (-> Columns) (column-set 0 false))
 (defn every-column [(d Decls)] (-> Columns) (column-set (len (.columns d)) true))
 
+;;; Of a set `s` (indexed by `nodes-first`), extract a 0-based bitset for lazy entity `key`.
+(defn over-entity [(d Decls) (key String) (s Columns)] (-> Columns)
+  (let [cols (nodes-first d)
+        count (len (entity-columns d key))
+        (mut out) (column-set count false)
+        (mut k) 0]
+    (when (> count 0)
+      (for [i (range 0 (len cols))]
+        (let [col (get cols i)]
+          (when (and (= (.key col) key) (not (row-column? d col)))
+            (when (in-set? s i) (add-column! (mut out) k))
+            (set! k (+ k 1))))))
+    out))
+
 ;;; Of a set, what is over nodes: as many words as those take.
-(defn over-nodes [(d Decls) (s Columns)] (-> Columns)
-  (let [(mut words) (ArrayList::new [i64] (expansion-allocator))
-        all (column-set (len (node-columns d)) true)]
-    (for [i (range 0 (len (.words all)))] (push! (mut words) (& (get (.words all) i) (get (.words s) i))))
-    (Columns :words words)))
+(defn over-nodes [(d Decls) (s Columns)] (-> Columns) (over-entity d "Node" s))
 (defn in-set? [(s Columns) (i i64)] (-> bool) (!= (& (get (.words s) (/ i SET-WORD)) (<< 1 (% i SET-WORD))) 0))
 (defn no-columns? [(s Columns)] (-> bool)
   (let [(mut bits) 0]
@@ -962,6 +1048,23 @@
   (for [i (range 0 (len (.words other)))]
     (set! (mut (.words s)) i (| (get (.words s) i) (get (.words other) i)))))
 
+(defn copy-columns [(s Columns)] (-> Columns)
+  (let [(mut words) (ArrayList::new [i64] (expansion-allocator))]
+    (for [w (.words s)] (push! (mut words) w))
+    (Columns :words words)))
+
+(defn diff-columns [(a Columns) (b Columns)] (-> Columns)
+  (let [(mut words) (ArrayList::new [i64] (expansion-allocator))]
+    (for [i (range 0 (len (.words a)))]
+      (let [bw (if (< i (len (.words b))) (get (.words b) i) 0)]
+        (push! (mut words) (& (get (.words a) i) (^ -1 bw)))))
+    (Columns :words words)))
+
+(defn and-columns! [(a (mut Columns)) (b Columns)] (-> void)
+  (for [i (range 0 (len (.words a)))]
+    (let [bw (if (< i (len (.words b))) (get (.words b) i) 0)]
+      (set! (mut (.words a)) i (& (get (.words a) i) bw)))))
+
 ;;; Arguments to the generated need! function, one literal per word.
 (defn columns-text [(s Columns)] (-> String)
   (let [(mut o) (t/out-new)]
@@ -969,23 +1072,88 @@
     (t/text-of (mut o))))
 
 (defn gone-words [(d Decls)] (-> i64) (if (ops-mode? d) 0 (column-words (len (.columns d)))))
-(defn ready-name [(i i64)] (-> String) (t/cat2 "ready-" (t/int-text i)))
+(defn lazy-prefix [(key String)] (-> String)
+  (cond (= key "Node") "" (= key "Block") "block-" (= key "Vreg") "vreg-" :else "inst-"))
+(defn col-field [(d Decls) (c Column)] (-> String)
+  (if (and (lazy-entity? d (.key c)) (!= (.key c) "Node"))
+      (t/cat3 (lazy-prefix (.key c)) "col-" (.name c))
+      (.name c)))
+(defn col-field-by-name [(d Decls) (name String)] (-> String)
+  (col-field d (get (.columns d) (column-index d name))))
+(defn ready-name-for [(key String) (i i64)] (-> String) (t/cat3 (lazy-prefix key) "ready-" (t/int-text i)))
+(defn soiled-name-for [(key String) (i i64)] (-> String) (t/cat3 (lazy-prefix key) "soiled-" (t/int-text i)))
+(defn table-name-for [(key String)] (-> String)
+  (cond (= key "Node") "COLUMNS" (= key "Block") "BLOCK-COLUMNS" (= key "Vreg") "VREG-COLUMNS" :else "INST-COLUMNS"))
+(defn first-name-for [(key String)] (-> String)
+  (cond (= key "Node") "first-column" (= key "Block") "first-block-column" (= key "Vreg") "first-vreg-column" :else "first-inst-column"))
+(defn need-name-for [(key String)] (-> String)
+  (cond (= key "Node") "need!" (= key "Block") "need-block!" (= key "Vreg") "need-vreg!" :else "need-inst!"))
+(defn need-more-name-for [(key String)] (-> String)
+  (cond (= key "Node") "need-more!" (= key "Block") "need-more-block!" (= key "Vreg") "need-more-vreg!" :else "need-more-inst!"))
 
-;;; Which columns were written since they were last all zeros: starting over clears those, and the rest stay as they are, for the
-;;; next function too. An assignment in a pass says so of its column (`soil-text`). Of lists, and of what a flow's solver writes,
-;;; nothing is said, so they count as written whenever a step has asked for them.
-(defn soiled-name [(i i64)] (-> String) (t/cat2 "soiled-" (t/int-text i)))
-(defn tells-writes? [(column Column)] (-> bool) (not (or (list-type? (.type column)) (starts-with? (.name column) "fact-"))))
-(defn never-told [(d Decls)] (-> Columns)
-  (let [columns (nodes-first d) nodes (len (node-columns d)) (mut out) (column-set nodes false)]
-    (for [i (range 0 nodes)] (unless (tells-writes? (get columns i)) (add-column! (mut out) i)))
+(defn ready-name [(i i64)] (-> String) (ready-name-for "Node" i))
+(defn soiled-name [(i i64)] (-> String) (soiled-name-for "Node" i))
+(defn tells-writes? [(column Column)] (-> bool) (not (starts-with? (.name column) "fact-")))
+(defn entity-never-told [(d Decls) (key String)] (-> Columns)
+  (let [columns (nodes-first d) count (len (entity-columns d key)) (mut out) (column-set count false) (mut k) 0]
+    (when (> count 0)
+      (for [i (range 0 (len columns))]
+        (let [col (get columns i)]
+          (when (and (= (.key col) key) (not (row-column? d col)))
+            (unless (tells-writes? col) (add-column! (mut out) k))
+            (set! k (+ k 1))))))
     out))
+(defn fact-columns [(d Decls)] (-> Columns)
+  (let [columns (nodes-first d) count (len (entity-columns d "Node")) (mut out) (column-set count false) (mut k) 0]
+    (when (> count 0)
+      (for [i (range 0 (len columns))]
+        (let [col (get columns i)]
+          (when (= (.key col) "Node")
+            (when (starts-with? (.name col) "fact-") (add-column! (mut out) k))
+            (set! k (+ k 1))))))
+    out))
+(defn never-told [(d Decls)] (-> Columns) (entity-never-told d "Node"))
+
 ;;; Before `v` is stored in column `name`: nothing if that is what the column is full of anyway.
 (defn soil-text [(d Decls) (name String) (v String)] (-> String)
-  (let [i (t/index-of (node-columns d) name)]
-    (if (or (< i 0) (= v "0") (= v "false") (= v "(bv/int32 0)") (= v "(bv/int8 0)") (= v (default-text d (.type (get (nodes-first d) i))))) ""
-        (let [field (t/cat3 "(." (soiled-name (/ i SET-WORD)) " cx)")]
-          (cat5 "(set! " field " (| " field (t/cat3 " " (t/int-text (<< 1 (% i SET-WORD))) ")) "))))))
+  (let [idx (column-index d name)]
+    (if (< idx 0) ""
+        (let [col (get (.columns d) idx)
+              key (.key col)]
+          (if (not (lazy-entity? d key)) ""
+              (let [i (t/index-of (entity-columns d key) name)]
+                (if (or (< i 0) (= v "0") (= v "false") (= v "(bv/int32 0)") (= v "(bv/int8 0)") (= v "(cast u64 0)") (= v (default-text d (.type col)))) ""
+                    (let [field (t/cat3 "(." (soiled-name-for key (/ i SET-WORD)) " cx)")]
+                      (cat5 "(set! " field " (| " field (t/cat3 " " (t/int-text (<< 1 (% i SET-WORD))) ")) "))))))))))
+
+(defn soil-lazy-code [(d Decls) (name String) (v String)] (-> i64)
+  (let [idx (column-index d name)]
+    (if (< idx 0) -1
+        (let [col (get (.columns d) idx)
+              key (.key col)]
+          (if (not (lazy-entity? d key)) -1
+              (let [i (t/index-of (entity-columns d key) name)
+                    tag (cond (= key "Node") 0 (= key "Block") 1 (= key "Vreg") 2 :else 3)]
+                (if (or (< i 0) (= v "0") (= v "false") (= v "(bv/int32 0)") (= v "(bv/int8 0)") (= v "(cast u64 0)") (= v (default-text d (.type col)))) -1 (+ (* tag 4096) i))))))))
+
+(defn soil-list-text [(d Decls) (name String)] (-> String)
+  (let [idx (column-index d name)]
+    (if (< idx 0) ""
+        (let [col (get (.columns d) idx)
+              key (.key col)]
+          (if (not (lazy-entity? d key)) ""
+              (let [i (t/index-of (entity-columns d key) name)]
+                (if (< i 0) ""
+                    (let [field (t/cat3 "(." (soiled-name-for key (/ i SET-WORD)) " cx)")]
+                      (cat5 "(set! " field " (| " field (t/cat3 " " (t/int-text (<< 1 (% i SET-WORD))) ")) "))))))))))
+
+(defn row-key-used? [(d Decls) (used Columns) (key String)] (-> bool)
+  (let [cols (nodes-first d) (mut found) false]
+    (for [i (range 0 (len cols))]
+      (let [col (get cols i)]
+        (when (and (= (.key col) key) (row-column? d col) (in-set? used i))
+          (set! found true))))
+    found))
 
 ;;; The modules a unit's functions are in.
 (defn unit-modules [(d Decls)] (-> (ArrayList String))
@@ -993,10 +1161,10 @@
     (for [f (.funcs d)] (when (< (t/index-of names (.module f)) 0) (push! (mut names) (.module f))))
     names))
 
-;;; What the text of one function of a pass names: columns, and functions
+;;; What the text of one function of a pass names: columns, cells, and functions
 ;;; of the unit, each by its module and name. For a file of another kind it is the
 ;;; whole file's, whose function is ""; so is a call of everything in a module.
-(defstruct Named [(name String) (columns Columns) (calls (ArrayList Field))])
+(defstruct Named [(name String) (columns Columns) (cells Columns) (wcolumns Columns) (wcells Columns) (calls (ArrayList Field)) (restarts bool)])
 
 ;;; What has been read of a unit's files: each module, and where its functions are in `named`.
 (defstruct Known [(modules (ArrayList String)) (first (ArrayList i64)) (named (ArrayList Named))])
@@ -1006,7 +1174,26 @@
          :named (ArrayList::new [Named] (expansion-allocator))))
 
 (defn named-none [(d Decls) (name String)] (-> Named)
-  (Named :name name :columns (column-set (len (.columns d)) false) :calls (ArrayList::new [Field] (expansion-allocator))))
+  (Named :name name :columns (column-set (len (.columns d)) false)
+         :cells (column-set (len (.cells d)) false)
+         :wcolumns (column-set (len (.columns d)) false)
+         :wcells (column-set (len (.cells d)) false)
+         :calls (ArrayList::new [Field] (expansion-allocator))
+         :restarts false))
+
+(defn name-entity-columns! [(used (mut Columns)) (d Decls) (entity String)] (-> void)
+  (let [cols (nodes-first d)]
+    (for [i (range 0 (len cols))]
+      (when (= (.key (get cols i)) entity) (add-column! (mut used) i)))))
+
+(defn cell-names [(d Decls)] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (expansion-allocator))]
+    (for [c (.cells d)] (push! (mut out) (.name c)))
+    out))
+
+(defn name-cells! [(used (mut Columns)) (cells (ArrayList String)) (word String)] (-> void)
+  (let [i (t/index-of cells word)]
+    (when (>= i 0) (add-column! (mut used) i))))
 
 ;;; The columns that are called `word`. A fact's is named for it: fact-NAME.
 (defn name-columns! [(used (mut Columns)) (columns (ArrayList String)) (word String)] (-> void)
@@ -1051,13 +1238,14 @@
 (defn read-names! [(known (mut Known)) (d Decls) (module String) (source String) (own (ArrayList String))] (-> void)
   (let [(mut c) (place/cursor source module)
         columns (column-names d)
+        cells (cell-names d)
         modules (unit-modules d)
         kind (t/peek (mut c))
         (mut aliases) (ArrayList::new [Field] (expansion-allocator))
         (mut now) (named-none d "")]
     (cond
       (t/tok-is? kind "pass")
-        (do
+        (let [(mut after-dot) false]
           (while (not (t/eof? (mut c)))
             (let [tok (t/advance! (mut c))
                   word (.text tok)]
@@ -1071,19 +1259,35 @@
                   (do (when (!= (.name now) "") (push! (mut (.named known)) now))
                       (set! now (named-none d (t/name! (mut c) "a function name"))))
                 (= (.kind tok) t/T-IDENT)
-                  (do (name-columns! (mut (.columns now)) columns word)
-                      (when (or (>= (func-index d module word) 0) (>= (t/index-of own word) 0)) (push! (mut (.calls now)) (Field :name word :type module)))
-                      (when (t/at? (mut c) ".")
-                        (for [alias aliases]
-                          (when (= (.name alias) word)
-                            (push! (mut (.calls now)) (Field :name (.text (t/peek-at (mut c) 1)) :type (.type alias)))))))
-                :else (do))))
+                  (let [next-tok (t/peek (mut c))
+                        next-txt (.text next-tok)
+                        is-write (or (= next-txt "=")
+                                     (and (= next-txt ".") (!= (.text (t/peek-at (mut c) 1)) "len")))]
+                    (when after-dot
+                      (name-columns! (mut (.columns now)) columns word)
+                      (when is-write (name-columns! (mut (.wcolumns now)) columns word)))
+                    (when (and (= next-txt ".") (entity? d word)
+                               (or (= (.text (t/peek-at (mut c) 1)) "new") (= (.text (t/peek-at (mut c) 1)) "make")))
+                      (name-entity-columns! (mut (.wcolumns now)) d word))
+                    (when (= word "start-over") (set! (.restarts now) true))
+                    (name-cells! (mut (.cells now)) cells word)
+                    (when (or is-write (= next-txt "[")) (name-cells! (mut (.wcells now)) cells word))
+                    (when (or (>= (func-index d module word) 0) (>= (t/index-of own word) 0)) (push! (mut (.calls now)) (Field :name word :type module)))
+                    (when (= next-txt ".")
+                      (for [alias aliases]
+                        (when (= (.name alias) word)
+                          (push! (mut (.calls now)) (Field :name (.text (t/peek-at (mut c) 1)) :type (.type alias)))))))
+                :else (do))
+              (set! after-dot (t/tok-is? tok "."))))
           (when (!= (.name now) "") (push! (mut (.named known)) now)))
       (or (t/tok-is? kind "flow") (t/tok-is? kind "rewrite"))
         (do
+          (set! (.cells now) (column-set (len (.cells d)) true))
+          (set! (.wcells now) (column-set (len (.cells d)) true))
           (while (not (t/eof? (mut c)))
             (let [word (.text (t/advance! (mut c)))]
               (name-columns! (mut (.columns now)) columns word)
+              (name-columns! (mut (.wcolumns now)) columns word)
               ; `use cfg as cfg`, and in a rewrite `facts facts`.
               (when (and (or (= word "use") (= word "import") (= word "facts")) (t/at-ident? (mut c)))
                 (let [other (module-named! (mut c) modules)]
@@ -1094,6 +1298,9 @@
           (while (not (t/eof? (mut c)))
             (let [tok (t/advance! (mut c))]
               (name-columns! (mut (.columns now)) columns (.text tok))
+              (name-columns! (mut (.wcolumns now)) columns (.text tok))
+              (name-cells! (mut (.cells now)) cells (.text tok))
+              (name-cells! (mut (.wcells now)) cells (.text tok))
               (when (and (= (.col tok) 1) (= (.text tok) "emit"))
                 (let [other (module-named! (mut c) modules)]
                   (when (= other "") (t/die (mut c) tok "what the rules emit with is no module of the unit"))
@@ -1101,6 +1308,9 @@
           (push! (mut (.named known)) now))
       :else
         (do (set! (.columns now) (every-column d))
+            (set! (.wcolumns now) (every-column d))
+            (set! (.cells now) (column-set (len (.cells d)) true))
+            (set! (.wcells now) (column-set (len (.cells d)) true))
             (push! (mut (.named known)) now)))))
 
 ;;; Which columns `module`'s `function` may use, by itself or through
@@ -1129,6 +1339,98 @@
                 (add-columns! (mut used) (.columns named))
                 (for [other (.calls named)] (push! (mut todo) other))))))))
     used))
+
+(defn cells-used [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> Columns)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut used) (column-set (len (.cells d)) false)]
+    (push! (mut todo) (Field :name function :type module))
+    (while (> (len todo) 0)
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (add-columns! (mut used) (.cells named))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    used))
+
+(defn columns-written [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> Columns)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut used) (column-set (len (.columns d)) false)]
+    (push! (mut todo) (Field :name function :type module))
+    (while (> (len todo) 0)
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (add-columns! (mut used) (.wcolumns named))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    used))
+
+(defn cells-written [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> Columns)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut used) (column-set (len (.cells d)) false)]
+    (push! (mut todo) (Field :name function :type module))
+    (while (> (len todo) 0)
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (add-columns! (mut used) (.wcells named))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    used))
+
+(defn step-restarts? [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> bool)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut yes) false]
+    (push! (mut todo) (Field :name function :type module))
+    (while (and (not yes) (> (len todo) 0))
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (when (.restarts named) (set! yes true))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    yes))
 
 ;;; What a plan of steps is made from besides: each machine's own parts, for the columns they use.
 (defn homes-text [(p project/Project) (d Decls)] (-> String)
@@ -1167,13 +1469,20 @@
           (t/cat3 "(ArrayList::new [" (coil-type d (element-type type) "") "] a)")
         :else (t/cat3 "(zeroed " type ")")))
 
-(defn reset-cells! [(o (mut t/Out)) (d Decls) (given bool)] (-> void)
+(defn reset-cells-filtered! [(o (mut t/Out)) (d Decls) (given bool) (cfg-only i64)] (-> void)
+  ; cfg-only: 0 = all matching `given`; 1 = only non-cfg cells; 2 = only cfg cells
   (for [cell (.cells d)]
-    (when (= given (>= (t/index-of (.given d) (.name cell)) 0))
-      (if (list-type? (.type cell))
-          (t/line! (mut o) (t/cat3 "  (lists/empty! (mut (." (.name cell) " cx)))"))
-          (t/line! (mut o)
-                   (t/cat4 "  (set! (." (.name cell) " cx) " (t/cat2 (default-text d (.type cell)) ")")))))))
+    (when (and (= given (>= (t/index-of (.given d) (.name cell)) 0))
+               (< (t/index-of (.persist-cells d) (.name cell)) 0))
+      (let [is-cfg (>= (t/index-of (.cfg-cells d) (.name cell)) 0)]
+        (when (or (= cfg-only 0) (and (= cfg-only 1) (not is-cfg)) (and (= cfg-only 2) is-cfg))
+          (if (list-type? (.type cell))
+              (t/line! (mut o) (t/cat3 "  (lists/empty! (mut (." (.name cell) " cx)))"))
+              (t/line! (mut o)
+                       (t/cat4 "  (set! (." (.name cell) " cx) " (t/cat2 (default-text d (.type cell)) ")")))))))))
+
+(defn reset-cells! [(o (mut t/Out)) (d Decls) (given bool)] (-> void)
+  (reset-cells-filtered! (mut o) d given 0))
 
 ;;; Both releasing a state and making a private copy visit exactly its
 ;;; owned storage. The graph and allocators belong to the caller.
@@ -1185,11 +1494,78 @@
       (when (has-rows? d key)
         (t/line! (mut o) (t/cat3 act (rows-field key) " cx)))"))))
     (for [column (.columns d)]
-      (unless (row-column? d (.key column) (.type column))
-        (t/line! (mut o) (t/cat3 (if (list-type? (.type column)) keys act) (.name column) " cx)))"))))
+      (unless (row-column? d column)
+        (t/line! (mut o) (t/cat3 (if (list-type? (.type column)) keys act) (col-field d column) " cx)))"))))
     (for [cell (.cells d)]
       (when (list-type? (.type cell))
         (t/line! (mut o) (t/cat3 act (.name cell) " cx)))"))))))
+
+(defn emit-lazy-table! [(o (mut t/Out)) (d Decls) (key String)] (-> void)
+  (let [cols (entity-columns d key)]
+    (when (> (len cols) 0)
+      (let [(mut place) 0]
+        (t/emit! (mut o) (t/cat3 "(def " (table-name-for key) " ["))
+        (for [column (nodes-first d)]
+          (when (and (= (.key column) key) (not (row-column? d column)))
+            (t/emit! (mut o) (t/cat2 " " (t/int-text (+ (* 16 place) (node-column-bytes d column)))))
+            (set! place (+ place (if (list-type? (.type column)) 3 1)))))
+        (t/line! (mut o) " 0])"))
+      (t/line! (mut o) (t/cat3 "(defn " (first-name-for key) " :inline (Always) [(cx (mut State))] (-> (ptr (ArrayList u8)))"))
+      (t/line! (mut o) (t/cat3 "  (primitive/cast (ptr (ArrayList u8)) (field cx " (col-field-by-name d (get cols 0)) ")))")))))
+
+(defn emit-lazy-need! [(o (mut t/Out)) (d Decls) (key String)] (-> void)
+  (let [cols (entity-columns d key)
+        masks (column-words (len cols))
+        room-field (t/cat3 "(." (t/lower key) "-room cx)")]
+    (when (> masks 0)
+      (t/emit! (mut o) (t/cat3 "(defn " (need-name-for key) " :inline (Always) [(cx (mut State))"))
+      (for [i (range 0 masks)] (t/emit! (mut o) (t/cat3 " (mask-" (t/int-text i) " i64)")))
+      (t/line! (mut o) "] (-> void)")
+      (t/emit! (mut o) "  (when (!= (| 0")
+      (for [i (range 0 masks)] (t/emit! (mut o) (t/cat4 " (& mask-" (t/int-text i) " (^ -1 (." (t/cat2 (ready-name-for key i) " cx)))"))))
+      (t/emit! (mut o) (t/cat3 ") 0) (" (need-more-name-for key) " (mut cx)"))
+      (for [i (range 0 masks)] (t/emit! (mut o) (t/cat2 " mask-" (t/int-text i))))
+      (t/line! (mut o) ")))")
+      (t/emit! (mut o) (t/cat3 "(defn " (need-more-name-for key) " [(cx (mut State))"))
+      (for [i (range 0 masks)] (t/emit! (mut o) (t/cat3 " (mask-" (t/int-text i) " i64)")))
+      (t/line! (mut o) "] (-> void)")
+      (t/line! (mut o) (t/cat3 "  (let [n " room-field "]"))
+      (for [i (range 0 masks)]
+        (let [field (t/cat3 "(." (ready-name-for key i) " cx)") at (t/int-text i)]
+          (t/line! (mut o) (t/cat4 (t/cat4 "    (let [new (& mask-" at " (^ -1 " field) "))]"
+                                   (cat5 " (columns/room! (" (first-name-for key) " (mut cx)) " (table-name-for key) (t/cat3 " new " (t/int-text (* i SET-WORD)) " n)"))
+                                   (t/cat4 " (set! " field " (| " (t/cat2 field " new)))"))))))
+      (t/line! (mut o) "  (do)))"))))
+
+(defn emit-copy-scalars! [(o (mut t/Out)) (d Decls)] (-> void)
+  (let [masks (column-words (len (node-columns d)))
+        st-ty (if (any-machine? d) "(State M*)" "State")]
+    (t/line! (mut o) (t/cat4 "(defn copy-scalars! " (if (any-machine? d) "[M*] " "") "[(dst (ptr " (t/cat4 st-ty ")) (src (ptr " st-ty "))] (-> void)")))
+    (t/line! (mut o) "  (set! (.g dst) (.g src))")
+    (t/line! (mut o) "  (set! (.tmp dst) (.tmp src))")
+    (t/line! (mut o) "  (set! (.fired dst) (.fired src))")
+    (t/line! (mut o) "  (set! (.swept dst) (.swept src))")
+    (t/line! (mut o) "  (set! (.nodes-grown dst) (.nodes-grown src))")
+    (t/line! (mut o) "  (set! (.rested dst) (.rested src))")
+    (t/line! (mut o) "  (set! (.facts-edits dst) (.facts-edits src))")
+    (t/line! (mut o) "  (set! (.walk dst) (.walk src))")
+    (for [i (range 0 masks)]
+      (t/line! (mut o) (cat5 "  (set! (." (ready-name i) " dst) (." (ready-name i) " src))"))
+      (t/line! (mut o) (cat5 "  (set! (." (soiled-name i) " dst) (." (soiled-name i) " src))")))
+    (for [ek ["Block" "Vreg" "Inst" "Piece"]]
+      (for [i (range 0 (column-words (len (entity-columns d ek))))]
+        (t/line! (mut o) (cat5 "  (set! (." (ready-name-for ek i) " dst) (." (ready-name-for ek i) " src))"))
+        (t/line! (mut o) (cat5 "  (set! (." (soiled-name-for ek i) " dst) (." (soiled-name-for ek i) " src))"))))
+    (t/line! (mut o) "  (set! (.gone dst) (.gone src))")
+    (for [i (range 0 (gone-words d))]
+      (t/line! (mut o) (cat5 "  (set! (.gone-" (t/int-text i) " dst) (.gone-" (t/int-text i) " src))")))
+    (for [e (.entities d)]
+      (t/line! (mut o) (cat5 "  (set! (." (t/lower e) "-count dst) (." (t/lower e) "-count src))"))
+      (t/line! (mut o) (cat5 "  (set! (." (t/lower e) "-room dst) (." (t/lower e) "-room src))")))
+    (for [cell (.cells d)]
+      (unless (list-type? (.type cell))
+        (t/line! (mut o) (cat5 "  (set! (." (.name cell) " dst) (." (.name cell) " src))"))))
+    (t/line! (mut o) "  (do))")))
 
 (defn unit-text [(context Code)] (-> String)
   (let [p (project/open context)
@@ -1197,9 +1573,14 @@
         d (load-unit p path path)
         cols (node-columns d)
         masks (column-words (len cols))
+        bcols (entity-columns d "Block")
+        bmasks (column-words (len bcols))
+        vcols (entity-columns d "Vreg")
+        vmasks (column-words (len vcols))
         (mut o) (t/out-new)]
     (t/emit! (mut o) (depends-text d))
-    (t/line! (mut o) "(import \"coil.alloc\" :use [Allocator])")
+    (t/line! (mut o) "(import \"coil.alloc\" :as alloc :use [Allocator])")
+    (t/line! (mut o) "(import \"coil.scratch\" :as scratch)")
     (t/line! (mut o) "(import \"coil.arraylist\" :use [ArrayList])")
     (t/line! (mut o) "(import \"native-backend.rt.graph\" :as graph)")
     (t/line! (mut o) "(import \"native-backend.rt.lists\" :as lists)")
@@ -1223,16 +1604,19 @@
         (t/emit! (mut o) (t/cat3 "(defstruct " (row-type key) " ["))
         (for [width [8 4 1]]
           (for [column (.columns d)]
-            (when (and (= (.key column) key) (row-column? d key (.type column))
+            (when (and (= (.key column) key) (row-column? d column)
                        (= (field-bytes d (.type column)) width))
               (t/emit! (mut o) (t/cat4 "(" (.name column) " " (t/cat2 (coil-type d (.type column) "") ") "))))))
         (t/line! (mut o) "])")))
     (t/line! (mut o) (if (ops-mode? d)
                          (t/cat3 "(defstruct State " (if (any-machine? d) "[M*] [(m* M*) " "[") (t/cat3 "(f (ptr irf/" (.func-type (.ops d)) ")) (alc (dyn Allocator)) (tmp (dyn Allocator)) (fired i64) (swept bool)"))
                          ; walk, walked: the walks of `reached?` (rewrite.coil) are numbered, and mark what
-                         ; they have seen.
-                         (t/cat3 "(defstruct State " (if (any-machine? d) "[M*] [(m* M*) " "[") "(g graph/Graph) (alc (dyn Allocator)) (tmp (dyn Allocator)) (fired i64) (swept bool) (grown i64) (rested i64) (walk i32) (walked (ArrayList i32))")))
+                         ; they have seen. retry-buf holds a reusable saved state for `retry`.
+                         (t/cat3 "(defstruct State " (if (any-machine? d) "[M*] [(m* M*) " "[") "(g graph/Graph) (pool-g (ptr graph/Graph)) (alc (dyn Allocator)) (tmp (dyn Allocator)) (tmp-arena (ptr scratch/ScratchArena)) (fired i64) (swept bool) (nodes-grown i64) (rested i64) (facts-edits i64) (walk i32) (walked (ArrayList i32)) (rw-work (ArrayList i32)) (rw-avail (ArrayList u64)) (rw-now (ArrayList i32)) (rw-passed (ArrayList i32)) (rw-stack (ArrayList i32)) (rw-users (ArrayList i32)) (rw-scan-next i64) (rw-scan-end i64) (retry-buf (ptr u8))")))
     (for [i (range 0 masks)] (t/line! (mut o) (cat5 "  (" (ready-name i) " i64) (" (soiled-name i) " i64)")))
+    (for [ek ["Block" "Vreg" "Inst" "Piece"]]
+      (for [i (range 0 (column-words (len (entity-columns d ek))))]
+        (t/line! (mut o) (cat5 "  (" (ready-name-for ek i) " i64) (" (soiled-name-for ek i) " i64)"))))
     ; Which columns were let go of since starting over, and whether any was.
     (unless (ops-mode? d) (t/line! (mut o) "  (gone bool)"))
     (for [i (range 0 (gone-words d))] (t/line! (mut o) (t/cat3 "  (gone-" (t/int-text i) " i64)")))
@@ -1242,13 +1626,13 @@
     (for [key (row-keys d)]
       (when (has-rows? d key)
         (t/line! (mut o) (t/cat4 "  (" (rows-field key) " (ArrayList " (t/cat2 (row-type key) "))")))))
-    ; Those over nodes stand one after another, for grow-columns! to go by number.
+    ; Lazy entity columns stand one after another (Node, Block, Vreg) for columns/room! to go by number.
     (for [column (nodes-first d)]
-      (unless (row-column? d (.key column) (.type column))
+      (unless (row-column? d column)
         (t/line! (mut o)
                  (if (list-type? (.type column))
-                     (t/cat3 "  (" (.name column) " lists/Lists)")
-                     (t/cat4 "  (" (.name column) " (ArrayList "
+                     (t/cat3 "  (" (col-field d column) " lists/Lists)")
+                     (t/cat4 "  (" (col-field d column) " (ArrayList "
                              (t/cat2 (coil-type d (.type column) "") "))"))))))
     (for [cell (.cells d)]
       (t/line! (mut o) (t/cat4 "  (" (.name cell) " " (t/cat2 (coil-type d (.type cell) "") ")"))))
@@ -1258,8 +1642,11 @@
             (t/line! (mut o) (t/cat4 (if (any-machine? d) "  (State :m* m* " "  (State ") ":f (primitive/cast (ptr irf/" (.func-type (.ops d)) ") 0) :alc a :tmp a :fired 0 :swept true")))
         (do (t/line! (mut o) (if (any-machine? d) "(defn create [M*] [(m* M*) (g graph/Graph) (a (dyn Allocator))] (-> (State M*))" "(defn create [(g graph/Graph) (a (dyn Allocator))] (-> State)"))
             (t/line! (mut o) (if (any-machine? d) "  (State :m* m*" "  (State"))
-            (t/line! (mut o) "    :g g :alc a :tmp a :fired 0 :swept true :grown 0 :rested 0 :walk 0 :walked (ArrayList::new [i32] a)")))
+            (t/line! (mut o) "    :g g :pool-g (primitive/cast (ptr graph/Graph) 0) :alc a :tmp a :tmp-arena (primitive/cast (ptr scratch/ScratchArena) 0) :fired 0 :swept true :nodes-grown 0 :rested 0 :facts-edits -1 :walk 0 :walked (ArrayList::new [i32] a) :rw-work (ArrayList::new [i32] a) :rw-avail (ArrayList::new [u64] a) :rw-now (ArrayList::new [i32] a) :rw-passed (ArrayList::new [i32] a) :rw-stack (ArrayList::new [i32] a) :rw-users (ArrayList::new [i32] a) :rw-scan-next 0 :rw-scan-end 0 :retry-buf (primitive/cast (ptr u8) 0)")))
     (for [i (range 0 masks)] (t/line! (mut o) (cat5 "    :" (ready-name i) " 0 :" (soiled-name i) " 0")))
+    (for [ek ["Block" "Vreg" "Inst" "Piece"]]
+      (for [i (range 0 (column-words (len (entity-columns d ek))))]
+        (t/line! (mut o) (cat5 "    :" (ready-name-for ek i) " 0 :" (soiled-name-for ek i) " 0"))))
     (unless (ops-mode? d) (t/line! (mut o) "    :gone false"))
     (for [i (range 0 (gone-words d))] (t/line! (mut o) (t/cat3 "    :gone-" (t/int-text i) " 0")))
     (for [e (.entities d)]
@@ -1269,52 +1656,93 @@
       (when (has-rows? d key)
         (t/line! (mut o) (t/cat4 "    :" (rows-field key) " (ArrayList::new [" (t/cat2 (row-type key) "] a)")))))
     (for [column (.columns d)]
-      (unless (row-column? d (.key column) (.type column))
+      (unless (row-column? d column)
         (t/line! (mut o)
                  (if (list-type? (.type column))
-                     (t/cat3 "    :" (.name column) " (lists/create a)")
-                     (t/cat4 "    :" (.name column) " (ArrayList::new ["
+                     (t/cat3 "    :" (col-field d column) " (lists/create a)")
+                     (t/cat4 "    :" (col-field d column) " (ArrayList::new ["
                              (t/cat2 (coil-type d (.type column) "") "] a)"))))))
     (for [cell (.cells d)]
       (t/line! (mut o) (t/cat4 "    :" (.name cell) " " (default-text d (.type cell)))))
     (t/line! (mut o) "  ))")
     (unless (ops-mode? d)
-      (let [(mut place) 0]
-        (t/emit! (mut o) "(def COLUMNS [")
-        (for [column (nodes-first d)]
-          (when (= (.key column) "Node")
-            (t/emit! (mut o) (t/cat2 " " (t/int-text (+ (* 16 place) (node-column-bytes d column)))))
-            (set! place (+ place (if (list-type? (.type column)) 3 1)))))
-        (t/line! (mut o) " 0])"))
-      (t/line! (mut o) "(defn first-column :inline (Always) [(cx (mut State))] (-> (ptr (ArrayList u8)))")
-      (t/line! (mut o) (if (= (len cols) 0) "  (primitive/cast (ptr (ArrayList u8)) 0))"
-                           (t/cat3 "  (primitive/cast (ptr (ArrayList u8)) (field cx " (get cols 0) ")))"))))
+      (emit-lazy-table! (mut o) d "Node")
+      (when (= (len cols) 0)
+        (t/line! (mut o) "(def COLUMNS [ 0])")
+        (t/line! (mut o) "(defn first-column :inline (Always) [(cx (mut State))] (-> (ptr (ArrayList u8)))")
+        (t/line! (mut o) "  (primitive/cast (ptr (ArrayList u8)) 0))"))
+      (for [ek ["Block" "Vreg" "Inst" "Piece"]] (emit-lazy-table! (mut o) d ek))
+      (emit-copy-scalars! (mut o) d))
     ; What the passes make for themselves (`var xs: [T] = []`) from here on:
     ; from T, which outlives it, as an arena emptied after each function.
     (t/line! (mut o) "(defn use-tmp! [(cx (mut State)) (t (dyn Allocator))] (-> void) (set! (.tmp cx) t))")
     ; Giving the state back: every row list, column and list cell `create`
     ; made. The graph a state is over is whoever made it's, not the state's.
     (t/line! (mut o) "(defn release! [(cx (mut State))] (-> void)")
+    (unless (ops-mode? d)
+      (t/line! (mut o) "  (free! (mut (.rw-work cx)))")
+      (t/line! (mut o) "  (free! (mut (.rw-avail cx)))")
+      (t/line! (mut o) "  (free! (mut (.rw-now cx)))")
+      (t/line! (mut o) "  (free! (mut (.rw-passed cx)))")
+      (t/line! (mut o) "  (free! (mut (.rw-stack cx)))")
+      (t/line! (mut o) "  (free! (mut (.rw-users cx)))")
+      (t/line! (mut o) "  (when (!= (primitive/cast i64 (.pool-g cx)) 0)")
+      (t/line! (mut o) "    (graph/release! (.pool-g cx))")
+      (t/line! (mut o) "    (alloc/destroy [graph/Graph] (alloc/malloc-allocator) (.pool-g cx))")
+      (t/line! (mut o) "    (set! (.pool-g cx) (primitive/cast (ptr graph/Graph) 0)))")
+      (t/line! (mut o) "  (when (!= (primitive/cast i64 (.tmp-arena cx)) 0)")
+      (t/line! (mut o) "    (close! (.tmp-arena cx))")
+      (t/line! (mut o) "    (alloc/destroy [scratch/ScratchArena] (.alc cx) (.tmp-arena cx))")
+      (t/line! (mut o) "    (set! (.tmp-arena cx) (primitive/cast (ptr scratch/ScratchArena) 0)))")
+      (let [st-ty (if (any-machine? d) "(State M*)" "State")]
+        (t/line! (mut o) "  (when (!= (primitive/cast i64 (.retry-buf cx)) 0)")
+        (t/line! (mut o) (t/cat3 "    (let [other (primitive/cast (ptr " st-ty ") (.retry-buf cx))]"))
+        (t/line! (mut o) "      (set! (.retry-buf cx) (primitive/cast (ptr u8) 0))")
+        (t/line! (mut o) "      (release! other)")
+        (t/line! (mut o) (t/cat3 "      (alloc/destroy [" st-ty "] (.alc cx) other) (do)))"))))
     (owned-lists! (mut o) d "free!" "lists/release!")
     (t/line! (mut o) "  )")
     ; One more of an entity. Its columns grow in runs, every default being
     ; zero bits (a list column's: an empty list), so that most new ones cost a
-    ; count and a comparison.
+    ; count and a comparison. Lazy entities only grow their ready columns.
     (for [e (.entities d)]
       (t/line! (mut o) (t/cat3 "(defn " (t/lower e) "-new! :inline (Always) [(cx (mut State))] (-> i32)"))
       (t/line! (mut o) (t/cat4 "  (set! (." (t/lower e) "-count cx) (+ (." (t/cat2 (t/lower e) "-count cx) 1))")))
       (t/line! (mut o) (t/cat4 "  (when (>= (cast i64 (." (t/lower e) "-count cx)) (." (t/cat3 (t/lower e) "-room cx)) (" (t/cat2 (t/lower e) "-grow! (mut cx)))"))))
       (t/line! (mut o) (t/cat3 "  (." (t/lower e) "-count cx))"))
-      (t/line! (mut o) (t/cat3 "(defn " (t/lower e) "-grow! [(cx (mut State))] (-> void)"))
-      (t/line! (mut o) (t/cat3 "  (let [n (lists/few (." (t/lower e) "-room cx))]"))
-      (when (and (has-rows? d e) (not (sized? d e)))
-        (t/line! (mut o) (t/cat3 "  (lists/zeros-to! (mut (." (rows-field e) " cx)) n)")))
-      (for [column (.columns d)]
-        (when (and (= (.key column) e) (not (row-column? d e (.type column))))
-          (t/line! (mut o)
-                   (if (list-type? (.type column))
-                       (t/cat3 "  (lists/keys! (mut (." (.name column) " cx)) n)")
-                       (t/cat3 "  (lists/zeros-to! (mut (." (.name column) " cx)) n)")))))
+      (t/line! (mut o) (t/cat3 "(defn " (t/lower e) "-make! [(cx (mut State)) (more i64)] (-> void)"))
+      (t/line! (mut o) "  (when (> more 0)")
+      (t/line! (mut o) (cat5 "    (let [end (+ (cast i64 (." (t/lower e) "-count cx)) more)] (set! (." (t/lower e) "-count cx) (cast i32 end))"))
+      (t/line! (mut o) (cat5 "      (when (>= end (." (t/lower e) "-room cx)) (" (t/lower e) "-grow-to! (mut cx) (+ end 5)))))"))
+      (t/line! (mut o) "  (do))")
+      (let [(mut row-bytes) 0
+            (mut extra-cols) 0]
+        (for [column (.columns d)]
+          (when (= (.key column) e)
+            (if (row-column? d column)
+                (set! row-bytes (+ row-bytes (field-bytes d (.type column))))
+                (set! extra-cols (+ extra-cols 1)))))
+        (let [grow-fn (if (and (not (lazy-entity? d e)) (= extra-cols 0) (<= row-bytes 32)) "lists/few-small" "lists/few")]
+          (t/line! (mut o) (t/cat3 "(defn " (t/lower e) "-grow! [(cx (mut State))] (-> void)"))
+          (t/line! (mut o) (t/cat4 "  (" (t/lower e) "-grow-to! (mut cx) (" (t/cat4 grow-fn " (." (t/lower e) "-room cx))))")))))
+      (t/line! (mut o) (t/cat3 "(defn " (t/lower e) "-grow-to! [(cx (mut State)) (need i64)] (-> void)"))
+      (t/line! (mut o) "  (let [n need]")
+      (if (lazy-entity? d e)
+          (let [emasks (column-words (len (entity-columns d e)))]
+            (when (and (has-rows? d e) (not (sized? d e)))
+              (t/line! (mut o) (t/cat3 "  (lists/zeros-to! (mut (." (rows-field e) " cx)) n)")))
+            (for [i (range 0 emasks)]
+              (t/line! (mut o) (cat5 "  (columns/room! (" (first-name-for e) " (mut cx)) " (table-name-for e)
+                                     (t/cat3 " (." (ready-name-for e i) (t/cat4 " cx) " (t/int-text (* i SET-WORD)) " n)" ""))))))
+          (do
+            (when (and (has-rows? d e) (not (sized? d e)))
+              (t/line! (mut o) (t/cat3 "  (lists/zeros-to! (mut (." (rows-field e) " cx)) n)")))
+            (for [column (.columns d)]
+              (when (and (= (.key column) e) (not (row-column? d column)))
+                (t/line! (mut o)
+                         (if (list-type? (.type column))
+                             (t/cat3 "  (lists/keys! (mut (." (.name column) " cx)) n)")
+                             (t/cat3 "  (lists/zeros-to! (mut (." (.name column) " cx)) n)")))))))
       (t/line! (mut o) (t/cat3 "  (set! (." (t/lower e) "-room cx) n)))")))
     ; Columns over nodes follow the graph's size; over an IR's values and
     ; blocks, their numbers (from 1). Every default is all zero bits, so a
@@ -1323,12 +1751,12 @@
     ; nodes there is nothing to do.
     (unless (ops-mode? d)
       (t/line! (mut o) "(defn grow-nodes! :inline (Always) [(cx (mut State))] (-> void)")
-      (t/line! (mut o) "  (when (> (graph/size (.g cx)) (.grown cx)) (grow-columns! (mut cx))))"))
+      (t/line! (mut o) "  (when (> (graph/size (.g cx)) (.nodes-grown cx)) (grow-columns! (mut cx))))"))
     (t/line! (mut o) (if (ops-mode? d) "(defn grow-nodes! [(cx (mut State))] (-> void)" "(defn grow-columns! [(cx (mut State))] (-> void)"))
     (t/line! (mut o) (if (ops-mode? d)
                          "  (let [a (.alc cx) values (+ (view/value-count (.f cx)) 1) blocks (+ (view/block-count (.f cx)) 1)]"
-                         "  (let [a (.alc cx) size (graph/size (.g cx)) nodes (if (<= size (.grown cx)) (.grown cx) (+ size (/ size 16) 16))]"))
-    (unless (ops-mode? d) (t/line! (mut o) "  (set! (.grown cx) nodes)"))
+                         "  (let [a (.alc cx) size (graph/size (.g cx)) nodes (if (<= size (.nodes-grown cx)) (.nodes-grown cx) (+ size (/ size 16) 16))]"))
+    (unless (ops-mode? d) (t/line! (mut o) "  (set! (.nodes-grown cx) nodes)"))
     (for [key (row-keys d)]
       (when (and (has-rows? d key) (sized? d key))
         (let [n (if (= key "Value") "values" "blocks")
@@ -1340,7 +1768,7 @@
       (t/line! (mut o) (t/cat4 "  (columns/room! (first-column (mut cx)) COLUMNS (." (ready-name i) " cx) "
                                (t/cat2 (t/int-text (* i SET-WORD)) " nodes)"))))
     (for [column (.columns d)]
-      (when (and (sized? d (.key column)) (!= (.key column) "Node") (not (row-column? d (.key column) (.type column))))
+      (when (and (sized? d (.key column)) (!= (.key column) "Node") (not (row-column? d column)))
         (let [n (if (= (.key column) "Value") "values" "blocks")]
           (t/line! (mut o)
                    (if (list-type? (.type column))
@@ -1349,7 +1777,7 @@
                                ") (extend-zeroed! (mut (." (.name column)
                                (t/cat4 " cx)) (- " n " (len (." (t/cat2 (.name column) " cx)))))"))))))))
     (t/line! (mut o) "  0))")
-    ; Columns over nodes that nothing has asked for since starting over stay
+    ; Columns over lazy entities that nothing has asked for since starting over stay
     ; empty: a plan says before each step which that step may use.
     (unless (ops-mode? d)
       (t/emit! (mut o) "(defn need! :inline (Always) [(cx (mut State))")
@@ -1360,77 +1788,207 @@
       (t/emit! (mut o) ") 0) (need-more! (mut cx)")
       (for [i (range 0 masks)] (t/emit! (mut o) (t/cat2 " mask-" (t/int-text i))))
       (t/line! (mut o) ")))")
-      ; Those that are there already have room for `grown` nodes, so only the new ones are gone
-      ; through, unless the graph has more by now: many a step asks for a few of its own.
       (t/emit! (mut o) "(defn need-more! [(cx (mut State))")
       (for [i (range 0 masks)] (t/emit! (mut o) (t/cat3 " (mask-" (t/int-text i) " i64)")))
       (t/line! (mut o) "] (-> void)")
-      (t/line! (mut o) "  (let [nodes (.grown cx) grows (> (graph/size (.g cx)) nodes)]")
+      (t/line! (mut o) "  (let [nodes (.nodes-grown cx) grows (> (graph/size (.g cx)) nodes)]")
       (for [i (range 0 masks)]
         (let [field (t/cat3 "(." (ready-name i) " cx)") at (t/int-text i)]
           (t/line! (mut o) (t/cat4 (t/cat4 "    (let [new (& mask-" at " (^ -1 " field) "))]"
                                    (t/cat3 " (unless grows (columns/room! (first-column (mut cx)) COLUMNS new " (t/int-text (* i SET-WORD)) " nodes))")
                                    (t/cat4 " (set! " field " (| " (t/cat2 field " new)))"))))))
       (t/line! (mut o) "    (when grows (grow-columns! (mut cx)) (do))))")
+      (for [ek ["Block" "Vreg" "Inst" "Piece"]] (emit-lazy-need! (mut o) d ek))
       (t/line! (mut o) ";;; Start over with every column ready, for whoever calls a pass by itself.")
       (t/line! (mut o) "(defn begin! [(cx (mut State))] (-> void)")
+      (t/line! (mut o) "  (set! (.facts-edits cx) -1)")
+      (when (has-cfg-keep? d)
+        (t/line! (mut o) "  (set! (.built-at cx) -1)")
+        (t/line! (mut o) "  (set! (.built-shape cx) -1)"))
       (t/line! (mut o) "  (begin-bare! (mut cx))")
-      (t/line! (mut o) (t/cat3 "  (need! (mut cx) " (columns-text (over-nodes d (every-column d))) "))"))
+      (t/line! (mut o) (t/cat3 "  (need! (mut cx) " (columns-text (over-nodes d (every-column d))) ")"))
+      (for [ek ["Block" "Vreg" "Inst" "Piece"]]
+        (when (> (column-words (len (entity-columns d ek))) 0)
+          (t/line! (mut o) (t/cat4 "  (" (need-name-for ek) " (mut cx) " (t/cat2 (columns-text (over-entity d ek (every-column d))) ")")))))
+      (t/line! (mut o) "  (do))")
       (let-go-text! (mut o) d))
-    ; Start over: no entities, every column empty.
-    (t/line! (mut o) (if (ops-mode? d) "(defn begin! [(cx (mut State))] (-> void)"
-                         "(defn begin-bare! [(cx (mut State))] (-> void)"))
-    (t/line! (mut o) "  (let [a (.alc cx)]")
-    (unless (ops-mode? d)
-      (for [i (range 0 masks)]
-        (t/line! (mut o) (cat6 "  (columns/clean! (first-column (mut cx)) COLUMNS (." (ready-name i) " cx) (| (." (soiled-name i) " cx) "
-                                 (t/cat4 (t/int-text (get (.words (never-told d)) i)) ") " (t/int-text (* i SET-WORD)) ")")))
-        (t/line! (mut o) (t/cat3 "  (set! (." (soiled-name i) " cx) 0)"))
-        (t/line! (mut o) (t/cat3 "  (set! (." (ready-name i) " cx) 0)")))
-      (t/line! (mut o) "  (set! (.gone cx) false)")
-      (for [i (range 0 (gone-words d))] (t/line! (mut o) (t/cat3 "  (set! (.gone-" (t/int-text i) " cx) 0)")))
-      (t/line! (mut o) "  (set! (.grown cx) 0)"))
-    (t/line! (mut o) "  (set! (.swept cx) true)")
-    (for [e (.entities d)]
-      (t/line! (mut o) (t/cat3 "  (set! (." (t/lower e) "-count cx) 0)"))
-      (t/line! (mut o) (t/cat3 "  (set! (." (t/lower e) "-room cx) 1)")))
-    (for [key (row-keys d)]
-      (when (has-rows? d key)
-        (t/line! (mut o) (t/cat3 "  (lists/empty! (mut (." (rows-field key) " cx)))"))
-        ; The first of an entity is the one that is none.
-        (unless (sized? d key)
-          (t/line! (mut o) (t/cat3 "  (extend-zeroed! (mut (." (rows-field key) " cx)) 1)")))))
-    (for [column (.columns d)]
-      (cond
-        (or (= (.key column) "Node") (row-column? d (.key column) (.type column))) 0
-        (list-type? (.type column))
-          (do (t/line! (mut o) (t/cat3 "  (lists/clear! (mut (." (.name column) " cx)))"))
-              (unless (sized? d (.key column))
-                (t/line! (mut o) (t/cat3 "  (lists/add-key! (mut (." (.name column) " cx)))"))))
-        :else
-          (do (t/line! (mut o) (t/cat3 "  (lists/empty! (mut (." (.name column) " cx)))"))
-              (unless (sized? d (.key column))
-                (t/line! (mut o)
-                         (t/cat4 "  (push! (mut (." (.name column) " cx)) "
-                                 (t/cat2 (default-text d (.type column)) ")")))))))
-    ; A setting is whoever compiles's to give, once, and a tally counts across
-    ; starts: starting over leaves both.
-    (reset-cells! (mut o) d false)
-    (t/line! (mut o) (if (ops-mode? d) "  (grow-nodes! (mut cx))))" "  (do)))"))
-    ; A new graph, for a plan, may use the previous graph's storage. Nothing about
-    ; which passes fired, or which nodes they visited, carries across.
-    (unless (ops-mode? d)
-      (t/line! (mut o) "(defn begin-graph! [(cx (mut State)) (g graph/Graph) (tmp (dyn Allocator))] (-> void)")
-      (t/line! (mut o) "  (set! (.g cx) g)")
-      (t/line! (mut o) "  (set! (.tmp cx) tmp)")
-      (t/line! (mut o) "  (set! (.rested cx) 0)")
-      (t/line! (mut o) "  (set! (.fired cx) 0)")
-      (t/line! (mut o) "  (set! (.walk cx) 0)")
-      (t/line! (mut o) "  (clear! (mut (.walked cx)))")
-      (reset-cells! (mut o) d true)
-      (t/line! (mut o) (t/cat4 (large-text) " (free-columns! (mut cx)" (columns-text (column-set (len (.columns d)) false)) "))"))
-      (t/line! (mut o) "  (begin-bare! (mut cx)))")
-      (trace-text! (mut o) d))
+    ; Start over: no entities, every soiled column empty.
+    ; When CFG is still fresh (`built-at == ctrl-edits`), preserve CFG columns and Block entities.
+    (let [cfg-keep (has-cfg-keep? d)
+          cn (if cfg-keep (cfg-mask-for d "Node") (no-columns))
+          cb (if cfg-keep (cfg-mask-for d "Block") (no-columns))
+          fc (if (ops-mode? d) (no-columns) (fact-columns d))
+          has-facts (and (not (ops-mode? d)) (not (no-columns? fc)))]
+      (when cfg-keep
+        (t/line! (mut o) "(defn clear-cfg! [(cx (mut State))] (-> void)")
+        (for [i (range 0 masks)]
+          (let [m (get (.words cn) i)]
+            (when (!= m 0)
+              (let [ms (t/int-text m)]
+                (t/line! (mut o) (cat5 "  (columns/empty! (first-column (mut cx)) COLUMNS (& (." (ready-name i) " cx) " ms (t/cat3 ") " (t/int-text (* i SET-WORD)) ")")))
+                (t/line! (mut o) (cat5 "  (set! (." (soiled-name i) " cx) (& (." (soiled-name i) (t/cat3 " cx) (^ -1 " ms ")))")))
+                (t/line! (mut o) (cat5 "  (set! (." (ready-name i) " cx) (& (." (ready-name i) (t/cat3 " cx) (^ -1 " ms ")))")))))))
+        (for [i (range 0 (column-words (len (entity-columns d "Block"))))]
+          (t/line! (mut o) (t/cat3 "  (columns/clean! (first-block-column (mut cx)) BLOCK-COLUMNS (." (ready-name-for "Block" i)
+                                   (cat5 " cx) (." (soiled-name-for "Block" i) " cx) " (t/int-text (* i SET-WORD)) ")")))
+          (t/line! (mut o) (t/cat3 "  (set! (." (soiled-name-for "Block" i) " cx) 0)"))
+          (t/line! (mut o) (t/cat3 "  (set! (." (ready-name-for "Block" i) " cx) 0)")))
+        (t/line! (mut o) "  (set! (.block-count cx) 0)")
+        (t/line! (mut o) "  (set! (.block-room cx) 1)")
+        (when (has-rows? d "Block")
+          (t/line! (mut o) "  (lists/empty! (mut (.block-rows cx)))")
+          (t/line! (mut o) "  (extend-zeroed! (mut (.block-rows cx)) 1)"))
+        (reset-cells-filtered! (mut o) d false 2)
+        (t/line! (mut o) "  (set! (.built-at cx) -1)")
+        (t/line! (mut o) "  (set! (.built-shape cx) -1)")
+        (t/line! (mut o) "  (do))"))
+      (t/line! (mut o) (if (ops-mode? d) "(defn begin! [(cx (mut State))] (-> void)"
+                           "(defn begin-bare! [(cx (mut State))] (-> void)"))
+      (t/line! (mut o) (cond
+                         (and cfg-keep has-facts)
+                           "  (let [a (.alc cx) keep-cfg (and (not (.gone cx)) (> (.block-count cx) 0) (= (.built-shape cx) (graph/shape-edits (.g cx)))) keep-facts (and (not (.gone cx)) (= (.facts-edits cx) (graph/graph-edits (.g cx))))]"
+                         cfg-keep
+                           "  (let [a (.alc cx) keep-cfg (and (not (.gone cx)) (> (.block-count cx) 0) (= (.built-shape cx) (graph/shape-edits (.g cx))))]"
+                         has-facts
+                           "  (let [a (.alc cx) keep-facts (and (not (.gone cx)) (= (.facts-edits cx) (graph/graph-edits (.g cx))))]"
+                         :else
+                           "  (let [a (.alc cx)]"))
+      (unless (ops-mode? d)
+        (for [i (range 0 masks)]
+          (let [cm (if cfg-keep (get (.words cn) i) 0)
+                fm (if has-facts (get (.words fc) i) 0)]
+            (if (or (!= cm 0) (!= fm 0))
+                (let [hold-expr (cond (and (!= cm 0) (!= fm 0))
+                                        (cat5 "(| (if keep-cfg " (t/int-text cm) " 0) (if keep-facts " (t/int-text fm) " 0))")
+                                      (!= cm 0) (t/cat3 "(if keep-cfg " (t/int-text cm) " 0)")
+                                      :else (t/cat3 "(if keep-facts " (t/int-text fm) " 0)"))]
+                  (t/line! (mut o) (t/cat4 (t/cat4 "  (when (!= (." (ready-name i) " cx) 0) (let [hm " hold-expr)
+                                           (t/cat4 " km (^ -1 hm)] (columns/clean! (first-column (mut cx)) COLUMNS (& (." (ready-name i) " cx) km) (| (." (soiled-name i))
+                                           (t/cat3 " cx) " (t/int-text (get (.words (never-told d)) i)) ") ")
+                                           (t/cat2 (t/int-text (* i SET-WORD)) ")")))
+                  (t/line! (mut o) (cat5 "    (set! (." (soiled-name i) " cx) (& (." (soiled-name i) " cx) hm))"))
+                  (t/line! (mut o) (cat5 "    (set! (." (ready-name i) " cx) (& (." (ready-name i) " cx) hm))))")))
+                (do
+                  (t/line! (mut o) (t/cat4 (t/cat4 "  (when (!= (." (ready-name i) " cx) 0) (columns/clean! (first-column (mut cx)) COLUMNS (." (ready-name i))
+                                           (t/cat3 " cx) (| (." (soiled-name i) " cx) ")
+                                           (t/cat3 (t/int-text (get (.words (never-told d)) i)) ") " (t/int-text (* i SET-WORD)))
+                                           ")"))
+                  (t/line! (mut o) (t/cat3 "    (set! (." (soiled-name i) " cx) 0)"))
+                  (t/line! (mut o) (t/cat3 "    (set! (." (ready-name i) " cx) 0))"))))))
+        (for [ek ["Block" "Vreg" "Inst"]]
+          (when (lazy-entity? d ek)
+            (for [i (range 0 (column-words (len (entity-columns d ek))))]
+            (let [cm (if (and cfg-keep (= ek "Block")) (get (.words cb) i) 0)]
+              (if (!= cm 0)
+                  (let [keep-expr (t/cat3 "(if keep-cfg (^ -1 " (t/int-text cm) ") -1)")
+                        hold-expr (t/cat3 "(if keep-cfg " (t/int-text cm) " 0)")]
+                    (t/line! (mut o) (t/cat4 (t/cat4 "  (when (!= (." (ready-name-for ek i) " cx) 0) (columns/clean! (" (first-name-for ek))
+                                             (t/cat4 " (mut cx)) " (table-name-for ek) " (& (." (ready-name-for ek i))
+                                             (t/cat4 " cx) " keep-expr ") (." (soiled-name-for ek i))
+                                             (t/cat3 " cx) " (t/int-text (* i SET-WORD)) ")")))
+                    (t/line! (mut o) (cat5 "    (set! (." (soiled-name-for ek i) " cx) (& (." (soiled-name-for ek i) (t/cat3 " cx) " hold-expr "))")))
+                    (t/line! (mut o) (cat5 "    (set! (." (ready-name-for ek i) " cx) (& (." (ready-name-for ek i) (t/cat3 " cx) " hold-expr ")))"))))
+                  (do
+                    (t/line! (mut o) (t/cat4 (t/cat4 "  (when (!= (." (ready-name-for ek i) " cx) 0) (columns/clean! (" (first-name-for ek))
+                                             (t/cat4 " (mut cx)) " (table-name-for ek) " (." (ready-name-for ek i))
+                                             (t/cat3 " cx) (." (soiled-name-for ek i) " cx) ")
+                                             (t/cat2 (t/int-text (* i SET-WORD)) ")")))
+                    (t/line! (mut o) (t/cat3 "    (set! (." (soiled-name-for ek i) " cx) 0)"))
+                    (t/line! (mut o) (t/cat3 "    (set! (." (ready-name-for ek i) " cx) 0))"))))))))
+        (t/line! (mut o) "  (set! (.gone cx) false)")
+        (for [i (range 0 (gone-words d))] (t/line! (mut o) (t/cat3 "  (set! (.gone-" (t/int-text i) " cx) 0)")))
+        (t/line! (mut o) (cond
+                           (and cfg-keep has-facts) "  (unless (or keep-cfg keep-facts) (set! (.nodes-grown cx) 0))"
+                           cfg-keep "  (unless keep-cfg (set! (.nodes-grown cx) 0))"
+                           has-facts "  (unless keep-facts (set! (.nodes-grown cx) 0))"
+                           :else "  (set! (.nodes-grown cx) 0)"))
+        (t/line! (mut o) (if has-facts "  (unless keep-facts (set! (.facts-edits cx) -1))" "  (set! (.facts-edits cx) -1)")))
+      (t/line! (mut o) "  (set! (.swept cx) true)")
+      (if (ops-mode? d)
+          (do
+            (for [e (.entities d)]
+              (t/line! (mut o) (t/cat3 "  (set! (." (t/lower e) "-count cx) 0)"))
+              (t/line! (mut o) (t/cat3 "  (set! (." (t/lower e) "-room cx) 1)")))
+            (for [key (row-keys d)]
+              (when (has-rows? d key)
+                (t/line! (mut o) (t/cat3 "  (lists/empty! (mut (." (rows-field key) " cx)))"))
+                (unless (sized? d key)
+                  (t/line! (mut o) (t/cat3 "  (extend-zeroed! (mut (." (rows-field key) " cx)) 1)")))))
+            (for [column (.columns d)]
+              (cond
+                (or (lazy-entity? d (.key column)) (row-column? d column)) 0
+                (list-type? (.type column))
+                  (do (t/line! (mut o) (t/cat3 "  (lists/clear! (mut (." (.name column) " cx)))"))
+                      (unless (sized? d (.key column))
+                        (t/line! (mut o) (t/cat3 "  (lists/add-key! (mut (." (.name column) " cx)))"))))
+                :else
+                  (do (t/line! (mut o) (t/cat3 "  (lists/empty! (mut (." (.name column) " cx)))"))
+                      (unless (sized? d (.key column))
+                        (t/line! (mut o)
+                                 (t/cat4 "  (push! (mut (." (.name column) " cx)) "
+                                         (t/cat2 (default-text d (.type column)) ")"))))))))
+          (do
+            ; Group each entity's row and non-lazy column resets behind (> count 0) or (= room 0),
+            ; skipping untouched entities on repeated start-over calls.
+            (for [e (.entities d)]
+              (let [el (t/lower e)
+                    guard (if (and cfg-keep (= e "Block"))
+                              "(unless keep-cfg"
+                              (t/cat4 "(when (or (> (." el "-count cx) 0) (= (." (t/cat2 el "-room cx) 0))")))]
+                (t/line! (mut o) (t/cat2 "  " guard))
+                (t/line! (mut o) (t/cat3 "    (set! (." el "-count cx) 0)"))
+                (t/line! (mut o) (t/cat3 "    (set! (." el "-room cx) 1)"))
+                (when (has-rows? d e)
+                  (t/line! (mut o) (t/cat3 "    (lists/empty! (mut (." (rows-field e) " cx)))"))
+                  (unless (sized? d e)
+                    (t/line! (mut o) (t/cat3 "    (extend-zeroed! (mut (." (rows-field e) " cx)) 1)"))))
+                (for [column (.columns d)]
+                  (when (and (= (.key column) e) (not (lazy-entity? d (.key column))) (not (row-column? d column)))
+                    (if (list-type? (.type column))
+                        (do (t/line! (mut o) (t/cat3 "    (lists/clear! (mut (." (.name column) " cx)))"))
+                            (unless (sized? d (.key column))
+                              (t/line! (mut o) (t/cat3 "    (lists/add-key! (mut (." (.name column) " cx)))"))))
+                        (do (t/line! (mut o) (t/cat3 "    (lists/empty! (mut (." (.name column) " cx)))"))
+                            (unless (sized? d (.key column))
+                              (t/line! (mut o)
+                                       (t/cat4 "    (push! (mut (." (.name column) " cx)) "
+                                               (t/cat2 (default-text d (.type column)) ")"))))))))
+                (t/line! (mut o) "    (do))")))))
+      ; A setting is whoever compiles's to give, once, and a tally counts across
+      ; starts: starting over leaves both.
+      (if cfg-keep
+          (do (reset-cells-filtered! (mut o) d false 1)
+              (t/line! (mut o) "  (unless keep-cfg")
+              (reset-cells-filtered! (mut o) d false 2)
+              (t/line! (mut o) "  (do))"))
+          (reset-cells! (mut o) d false))
+      (t/line! (mut o) (if (ops-mode? d) "  (grow-nodes! (mut cx))))" "  (do)))"))
+      ; A new graph, for a plan, may use the previous graph's storage. Nothing about
+      ; which passes fired, or which nodes they visited, carries across.
+      (unless (ops-mode? d)
+        (t/line! (mut o) "(defn recycle-tmp! :inline (Always) [(cx (mut State))] (-> void)")
+        (t/line! (mut o) "  (when (!= (primitive/cast i64 (.tmp-arena cx)) 0)")
+        (t/line! (mut o) "    (scratch/ScratchArena::recycle! (.tmp-arena cx))))")
+        (t/line! (mut o) "(defn begin-graph! [(cx (mut State)) (g graph/Graph) (tmp (dyn Allocator))] (-> void)")
+        (t/line! (mut o) "  (set! (.g cx) g)")
+        (t/line! (mut o) "  (when (= (primitive/cast i64 (.tmp-arena cx)) 0)")
+        (t/line! (mut o) "    (let [ar (alloc/unwrap-ptr [scratch/ScratchArena] (alloc/create [scratch/ScratchArena] (.alc cx)))]")
+        (t/line! (mut o) "      (scratch/ScratchArena::init-with-capacity ar (.alc cx) 65536)")
+        (t/line! (mut o) "      (set! (.tmp-arena cx) ar)))")
+        (t/line! (mut o) "  (scratch/ScratchArena::recycle! (.tmp-arena cx))")
+        (t/line! (mut o) "  (set! (.tmp cx) (allocator (.tmp-arena cx)))")
+        (t/line! (mut o) "  (set! (.rested cx) 0)")
+        (t/line! (mut o) "  (set! (.facts-edits cx) -1)")
+        (when cfg-keep
+          (t/line! (mut o) "  (set! (.built-at cx) -1)")
+          (t/line! (mut o) "  (set! (.built-shape cx) -1)"))
+        (t/line! (mut o) "  (set! (.fired cx) 0)")
+        (t/line! (mut o) "  (set! (.walk cx) 0)")
+        (t/line! (mut o) "  (clear! (mut (.walked cx)))")
+        (reset-cells! (mut o) d true)
+        (t/line! (mut o) (t/cat4 (large-text) " (free-columns! (mut cx)" (columns-text (column-set (len (.columns d)) false)) "))"))
+        (t/line! (mut o) "  (begin-bare! (mut cx)))")
+        (trace-text! (mut o) d)))
     (if (any-machine? d) (for-any (t/text-of (mut o)) "cx" "State" "M*") (t/text-of (mut o)))))
 
 ;;; Give back the memory of every column that is in none of the sets, if it is large
@@ -1438,7 +1996,7 @@
 ;;; Nothing is large in a function of few nodes, and most are such: there it is only noted
 ;;; what no step may use from here on.
 (const FEW-NODES 4096)
-(defn large-text [] (-> String) (t/cat3 "  (when (>= (.grown cx) " (t/int-text FEW-NODES) ")"))
+(defn large-text [] (-> String) (t/cat3 "  (when (>= (.nodes-grown cx) " (t/int-text FEW-NODES) ")"))
 (defn let-go-text! [(o (mut t/Out)) (d Decls)] (-> void)
   (let [columns (nodes-first d)
         nodes (len (node-columns d))]
@@ -1474,26 +2032,38 @@
     (for [i (range 0 (column-words (len columns)))] (t/emit! (mut o) (t/cat3 " (keep-" (t/int-text i) " i64)")))
     (t/line! (mut o) "] (-> void)")
     (for [i (range 0 (column-words nodes))]
-      (let [all (t/int-text (get (.words (over-nodes d (every-column d))) i)) at (t/int-text i)]
-        (t/line! (mut o) (t/cat4 "  (columns/let-go! (first-column (mut cx)) COLUMNS (& " all " (^ -1 keep-" (t/cat4 at ")) " (t/int-text (* i SET-WORD)) ")")))
-        (t/line! (mut o) (t/cat4 (t/cat3 "  (set! (." (ready-name i) " cx) (& (.") (ready-name i) " cx) keep-" (t/cat2 at "))")))))
+      (let [all (t/int-text (get (.words (over-nodes d (every-column d))) i))
+            at (t/int-text i)
+            rn (ready-name i)
+            sn (soiled-name i)]
+        (t/line! (mut o) (t/cat4 "  (let [freed (columns/let-go! (first-column (mut cx)) COLUMNS (& " all " (^ -1 keep-" (t/cat4 at ")) " (t/int-text (* i SET-WORD)) ")]")))
+        (t/line! (mut o) (t/cat4 "    (when (!= freed 0) (set! (." rn " cx) (& (." (t/cat4 rn " cx) (^ -1 freed))) (set! (." sn (t/cat4 " cx) (& (." sn " cx) (^ -1 freed)))))" ""))))))
     (for [i (range nodes (len columns))]
       (let [column (get columns i)]
-        (unless (row-column? d (.key column) (.type column))
-          (t/line! (mut o) (t/cat4 "  (when (= (& keep-" (t/cat4 (t/int-text (/ i SET-WORD)) " " (t/int-text (<< 1 (% i SET-WORD))) ") 0) (")
-                                   (if (list-type? (.type column)) "lists/let-go-keys!" "lists/let-go!")
-                                   (t/cat3 " (mut (." (.name column) " cx))))"))))))
+        (unless (row-column? d column)
+          (if (lazy-entity? d (.key column))
+              (let [k (t/index-of (entity-columns d (.key column)) (.name column))
+                    rf (t/cat3 "(." (ready-name-for (.key column) (/ k SET-WORD)) " cx)")
+                    sf (t/cat3 "(." (soiled-name-for (.key column) (/ k SET-WORD)) " cx)")
+                    bit (t/int-text (<< 1 (% k SET-WORD)))]
+                (t/line! (mut o) (t/cat4 "  (when (and (= (& keep-" (t/cat4 (t/int-text (/ i SET-WORD)) " " (t/int-text (<< 1 (% i SET-WORD))) ") 0) (")
+                                         (if (list-type? (.type column)) "lists/let-go-keys!" "lists/let-go!")
+                                         (t/cat4 " (mut (." (col-field d column) " cx)))) (set! "
+                                                 (t/cat4 rf (cat5 " (& " rf " (^ -1 " bit "))") (t/cat4 ") (set! " sf " (& " sf) (t/cat3 " (^ -1 " bit "))))"))))))
+              (t/line! (mut o) (t/cat4 "  (when (and (= (& keep-" (t/cat4 (t/int-text (/ i SET-WORD)) " " (t/int-text (<< 1 (% i SET-WORD))) ") 0) (")
+                                       (if (list-type? (.type column)) "lists/let-go-keys!" "lists/let-go!")
+                                       (t/cat4 " (mut (." (col-field d column) " cx)))) (set! (." (t/cat2 (t/lower (.key column)) "-room cx) 0))"))))))))
     (for [key (row-keys d)]
       (when (has-rows? d key)
         (let [(mut mine) (column-set (len columns) false)]
           (for [i (range nodes (len columns))]
             (let [column (get columns i)]
-              (when (and (= (.key column) key) (row-column? d key (.type column))) (add-column! (mut mine) i))))
-          (t/emit! (mut o) "  (when (= (| 0")
+              (when (and (= (.key column) key) (row-column? d column)) (add-column! (mut mine) i))))
+          (t/emit! (mut o) "  (when (and (= (| 0")
           (for [i (range 0 (len (.words mine)))]
             (unless (= (get (.words mine) i) 0)
               (t/emit! (mut o) (t/cat4 " (& keep-" (t/int-text i) " " (t/cat2 (t/int-text (get (.words mine) i)) ")")))))
-          (t/line! (mut o) (t/cat3 ") 0) (lists/let-go! (mut (." (rows-field key) " cx))))")))))
+          (t/line! (mut o) (t/cat4 ") 0) (lists/let-go! (mut (." (rows-field key) " cx)))) (set! (." (t/cat2 (t/lower key) "-room cx) 0))"))))))
     (t/line! (mut o) "  (do))")))
 
 ;;; What a trace tells of a unit (rt/trace.coil): the names, keys and types of its
@@ -1510,9 +2080,9 @@
   (let [(mut calls) (t/out-new)
         (mut number) 0]
     (for [c (.columns d)]
-      (let [row (row-column? d (.key c) (.type c))
+      (let [row (row-column? d c)
             list (list-type? (.type c))
-            place (t/cat3 "(." (if row (rows-field (.key c)) (.name c)) " cx)")
+            place (t/cat3 "(." (if row (rows-field (.key c)) (col-field d c)) " cx)")
             have (if (and list (not row)) (t/cat3 "(len (.rows " place "))") (t/cat3 "(len " place ")"))
             most (if (= (.key c) "Node") "(graph/size (.g cx))" (t/cat3 "(+ (cast i64 (." (t/lower (.key c)) "-count cx)) 1)"))
             at (if row (t/cat4 "(." (.name c) " (get " (t/cat2 place " i))")) (t/cat3 "(get " place " i)"))
@@ -1587,6 +2157,10 @@
    (breaks bool)
    (inline bool)                        ; the function being written was declared `inline fn`
    (sets (ArrayList String))            ; the sets of operations asked for, each a bit in the module's tables
+   (restart String)                     ; what `start-over()` expands to in this pass
+   (can-hoist-soil bool)                ; whether this pass has no internal start-over()
+   (loop-depth i64)                     ; nesting depth of for/while loops
+   (loop-soil (ArrayList i64))          ; Node column indices written inside the current outermost loop
    (tmp i64)])
 
 ;;; Whether local `x` is of one of the operations `set`. One or two are compared
@@ -1778,35 +2352,54 @@
         found (could-be (mut c) d module uses x 1 (mut plain))]
     (if (asked-all? (mut c)) found "")))
 
-;;; What `it`, a walk of all nodes, is of if only those of operations `set` matter: a few at most.
+(defn ops-seen-guard [(set String)] (-> String)
+  (let [(mut m0) (: 0 u64) (mut m1) (: 0 u64) (mut m2) (: 0 u64) (mut m3) (: 0 u64)]
+    (for [i (range 1 (len set))]
+      (when (= (get set i) #\1)
+        (let [w (>> i 6) bit (<< (: 1 u64) (cast u64 (& i 63)))]
+          (cond (= w 0) (set! m0 (| m0 bit))
+                (= w 1) (set! m1 (| m1 bit))
+                (= w 2) (set! m2 (| m2 bit))
+                (= w 3) (set! m3 (| m3 bit))
+                :else (do)))))
+    (cat6 "(graph/any-op-seen? (.g cx) " (t/u64-text m0) " " (t/u64-text m1) " " (t/cat4 (t/u64-text m2) " " (t/u64-text m3) ")"))))
+
+;;; What `it`, a walk of all nodes, is of if only those of operations `set` matter.
 (defn of-operations [(it Iter) (set String)] (-> Iter)
   (let [(mut many) 0]
     (for [i (range 0 (len set))] (when (= (get set i) #\1) (set! many (+ many 1))))
-    (if (and (= (.kind it) I-ENTITY) (= (.a it) "Node") (> many 0) (<= many 8)) (Iter :kind I-ENTITY :a "Node" :b set) it)))
+    (if (and (= (.kind it) I-ENTITY) (= (.a it) "Node") (> many 0)) (Iter :kind I-ENTITY :a "Node" :b set) it)))
 
-;;; The nodes of operations `set` in order: where each operation's next one is, and the least of those each time.
+;;; The nodes of operations `set` in order: guarded by an O(1) `ops-seen` bitmask check.
+;;; Up to 8 ops walk their op-lists via `sort-nodes!`; more ops do a guarded linear scan.
 (defn gen-walk [(k (mut K)) (v String) (set String) (body String)] (-> String)
-  (let [end (fresh (mut k) "end")
-        (mut heads) (ArrayList::new [String] (expansion-allocator))
-        (mut starts) (t/out-new)]
-    (for [i (range 1 (len set))]
-      (when (= (get set i) #\1)
-        (let [h (fresh (mut k) "h")]
-          (push! (mut heads) h)
-          (t/emit! (mut starts) (cat5 " (mut " h ") (graph/or-end (graph/first-of (.g cx) ir/" (.name (get (.nodes (.spec (.d k))) (- i 1))) (t/cat3 ") " end ")"))))))
-    (let [(mut least) (get heads 0)
-          (mut on) (t/out-new)]
-      (for [i (range 1 (len heads))] (set! least (t/cat4 "(graph/least-of " least " " (t/cat2 (get heads i) ")"))))
-      (if (= (len heads) 1)
-          (t/emit! (mut on) (cat5 "(set! " (get heads 0) " (graph/or-end (graph/next-of (.g cx) " v (t/cat3 ") " end "))")))
-          (do (t/emit! (mut on) "(cond")
-              (for [i (range 0 (len heads))]
-                (t/emit! (mut on) (cat6 (if (= i (- (len heads) 1)) " :else " (cat5 " (= " v " " (get heads i) ") ")) "(set! " (get heads i)
-                                        " (graph/or-end (graph/next-of (.g cx) " v (t/cat3 ") " end "))"))))
-              (t/emit! (mut on) ")")))
-      (cat6 "(do (graph/sort-nodes! (mut (.g cx))) (let [" end (t/cat2 " (cast i32 (graph/size (.g cx)))" (t/text-of (mut starts)))
-            (t/cat4 "] (while (< " least " " end) (t/cat4 ") (let [" v " " least)
-            (cat5 "] " (t/text-of (mut on)) " " body "))))")))))
+  (let [(mut many) 0
+        guard (ops-seen-guard set)]
+    (for [i (range 1 (len set))] (when (= (get set i) #\1) (set! many (+ many 1))))
+    (if (> many 8)
+        (let [x (fresh (mut k) "i")]
+          (cat6 "(when " guard " (for [" x " (range 1 (graph/size (.g cx)))] (let [" (cat5 v " (cast i32 " x ")] " (t/cat2 body ")))"))))
+        (let [end (fresh (mut k) "end")
+              (mut heads) (ArrayList::new [String] (expansion-allocator))
+              (mut starts) (t/out-new)]
+          (for [i (range 1 (len set))]
+            (when (= (get set i) #\1)
+              (let [h (fresh (mut k) "h")]
+                (push! (mut heads) h)
+                (t/emit! (mut starts) (cat5 " (mut " h ") (graph/or-end (graph/first-of (.g cx) ir/" (.name (get (.nodes (.spec (.d k))) (- i 1))) (t/cat3 ") " end ")"))))))
+          (let [(mut least) (get heads 0)
+                (mut on) (t/out-new)]
+            (for [i (range 1 (len heads))] (set! least (t/cat4 "(graph/least-of " least " " (t/cat2 (get heads i) ")"))))
+            (if (= (len heads) 1)
+                (t/emit! (mut on) (cat5 "(set! " (get heads 0) " (graph/or-end (graph/next-of (.g cx) " v (t/cat3 ") " end "))")))
+                (do (t/emit! (mut on) "(cond")
+                    (for [i (range 0 (len heads))]
+                      (t/emit! (mut on) (cat6 (if (= i (- (len heads) 1)) " :else " (cat5 " (= " v " " (get heads i) ") ")) "(set! " (get heads i)
+                                              " (graph/or-end (graph/next-of (.g cx) " v (t/cat3 ") " end "))"))))
+                    (t/emit! (mut on) ")")))
+            (cat6 "(when " guard (t/cat3 " (graph/sort-nodes! (mut (.g cx))) (let [" end (t/cat2 " (cast i32 (graph/size (.g cx)))" (t/text-of (mut starts))))
+                  (t/cat4 "] (while (< " least " " end) (t/cat4 ") (let [" v " " least)
+                  (cat5 "] " (t/text-of (mut on)) " " body "))))")))))))
 
 ;;; A loop binding `var` to each thing `it` gives, around `body`.
 (defn gen-for [(k (mut K)) (var String) (it Iter) (body String)] (-> String)
@@ -1843,11 +2436,23 @@
         (cat6 "(for [" x " (range 1 (+ (cast i64 (." (t/lower (.a it))
               (t/cat4 "-count cx)) 1))] (let [" v " (cast i32 " (t/cat2 x ")] "))
               (t/cat2 body "))"))
-      (or (= (.kind it) I-INPUTS) (= (.kind it) I-DEPENDENCIES) (= (.kind it) I-ARGUMENTS) (= (.kind it) I-BLOCK-PARAMS))
+      (= (.kind it) I-INPUTS)
         (let [n (fresh (mut k) "n")
-              what (cond (= (.kind it) I-DEPENDENCIES) "dependency" (= (.kind it) I-ARGUMENTS) "argument"
-                         (= (.kind it) I-BLOCK-PARAMS) "block-param" :else "input")
-              count (if (= (.kind it) I-INPUTS) "arity" (t/cat2 what "-count"))]
+              lr (fresh (mut k) "lr")
+              first (fresh (mut k) "fi")
+              end (fresh (mut k) "en")]
+          (cat6 (t/cat4 "(let [" n " " (.a it))
+                (t/cat4 " " lr " (get (.links (.g cx)) (cast i64 " (t/cat2 n "))"))
+                (t/cat4 " " first " (cast i64 (.first-in " (t/cat2 lr "))"))
+                (cat5 " " end " (+ " first (t/cat3 " (cast i64 (.n-in " lr ")))] (for ["))
+                (cat6 x " (range " first " " end (t/cat4 ")] (let [" v " (.target (get (.edges (.g cx)) " (t/cat2 x "))] ")))
+                (t/cat2 body ")))")))
+      (or (= (.kind it) I-DEPENDENCIES) (= (.kind it) I-ARGUMENTS) (= (.kind it) I-BLOCK-PARAMS))
+        (let [n (fresh (mut k) "n")
+              what (cond (= (.kind it) I-DEPENDENCIES) "dependency" (= (.kind it) I-ARGUMENTS) "argument-raw"
+                         :else "block-param")
+              count (cond (= (.kind it) I-DEPENDENCIES) "dependency-count" (= (.kind it) I-ARGUMENTS) "argument-count"
+                          :else "block-param-count")]
           (cat6 (t/cat4 "(let [" n " " (.a it)) "] (for [" x
                 (cat5 " (range 0 (graph/" count " (.g cx) " n "))] (let [")
                 (cat6 v " (graph/" what " (.g cx) " n (t/cat3 " " x ")] "))
@@ -1862,23 +2467,26 @@
                 body
                 (t/cat4 " (set! " x " " (t/cat2 next "))))"))))
       (= (.kind it) I-USERS)
-        (let [next (fresh (mut k) "e")]
+        (let [next (fresh (mut k) "e")
+              er (fresh (mut k) "er")]
           (cat6 (t/cat4 "(let [(mut " x ") (graph/first-use (.g cx) " (.a it))
-                (t/cat3 ")] (while (>= " x " 0) (let [")
-                (t/cat4 v " (graph/user (.g cx) " x ") ")
-                (t/cat4 next " (graph/next-use (.g cx) " x ")] ")
-                body
+                (t/cat4 ")] (while (>= " x " 0) (let [" er)
+                (t/cat4 " (get (.edges (.g cx)) (cast i64 " x ")) " v)
+                (t/cat4 " (.user " er ") " next)
+                (t/cat4 " (.use-next " er ")] " body)
                 (t/cat4 " (set! " x " " (t/cat2 next "))))"))))
       (= (.kind it) I-LISTS)
-        (let [col (t/cat3 "(." (.a it) " cx)")]
-          (cat6 (t/cat4 "(let [(mut " x ") (lists/first " (t/cat4 col " " (.b it) ")] (while (>= "))
-                x
-                (if (int-list? (.d k) (.a it))
-                    (t/cat4 " 0) (let [" v " (cast i64 (lists/at " (t/cat4 col " " x "))] "))
-                    (t/cat4 " 0) (let [" v " (lists/at " (t/cat4 col " " x ")] ")))
-                body
-                (t/cat4 ") (set! " x " (lists/after " (t/cat4 col " " x "))))"))
-                ""))
+        (let [cf (col-field-by-name (.d k) (.a it))
+              col (t/cat3 "(." cf " cx)")
+              cell (fresh (mut k) "c")
+              val (if (int-list? (.d k) (.a it)) (t/cat3 "(cast i64 (.value " cell "))") (t/cat3 "(.value " cell ")"))
+              next (fresh (mut k) "e")]
+          (cat6 (t/cat4 "(let [(mut " x ") (lists/first " col)
+                (t/cat4 " " (.b it) ")] (while (>= " x)
+                (t/cat4 " 0) (let [" cell " (get (.cells " col)
+                (t/cat4 ") (cast i64 " x ")) " (t/cat3 v " " val))
+                (t/cat4 " " next " (- (.next " (t/cat3 cell ") 1)] " body))
+                (t/cat4 " (set! " x " " (t/cat2 next "))))"))))
       ; A list, by index: what it holds when the loop starts.
       :else
         (let [l (fresh (mut k) "l")]
@@ -2070,8 +2678,8 @@
             (t/emit! (mut o) "))")
             (t/text-of (mut o)))
         (and (= name "grow-nodes") (= n 0)) "(st/grow-nodes! (mut cx))"
-        ; Forget everything the passes have worked out, keeping the graph.
-        (and (= name "start-over") (= n 0)) "(st/begin! (mut cx))"
+        ; Forget everything the passes have worked out, keeping the graph, and re-need only this module's columns.
+        (and (= name "start-over") (= n 0)) (.restart k)
         ; Whether a loop of the graph has lost its first way in and is still reached
         ; (rewrite.coil, reached?): a ring of control need then have no loop in it.
         (and (= name "irregular?") (= n 0)) "(.irregular (.g cx))"
@@ -2271,14 +2879,18 @@
                   (t/expect! (mut (.c k)) "]")
                   (set! e
                         (if (= (.kind e) E-LISTS)
-                            (E :code (if (int-list? (.d k) (.x e))
-                                         (cat6 "(cast i64 (lists/nth (mut (." (.x e) " cx)) " (.y e) " "
-                                               (t/cat2 index "))"))
-                                         (cat6 "(lists/nth (mut (." (.x e) " cx)) " (.y e) " "
-                                               (t/cat2 index ")")))
-                               :kind E-INDEX :x (t/cat2 "!" (.x e)) :y (t/cat3 (.y e) " " index))
-                            (E :code (cat5 "(get " (.code e) " " index ")")
-                               :kind E-INDEX :x (.code e) :y index)))))
+                            (let [cf (col-field-by-name (.d k) (.x e))]
+                              (E :code (if (int-list? (.d k) (.x e))
+                                           (cat6 "(cast i64 (lists/nth (mut (." cf " cx)) " (.y e) " "
+                                                 (t/cat2 index "))"))
+                                           (cat6 "(lists/nth (mut (." cf " cx)) " (.y e) " "
+                                                 (t/cat2 index ")")))
+                                 :kind E-INDEX :x (t/cat2 "!" (.x e)) :y (t/cat3 (.y e) " " index)))
+                            (if (and (= (.kind e) E-CELL) (= (.type (get (.cells (.d k)) (cell-index (.d k) (.x e)))) "[Int32]"))
+                                (E :code (t/cat4 "(cast i64 (get " (.code e) " " (t/cat2 index "))"))
+                                   :kind E-INDEX :x (t/cat2 "#" (.code e)) :y index)
+                                (E :code (cat5 "(get " (.code e) " " index ")")
+                                   :kind E-INDEX :x (.code e) :y index))))))
           :else (set! going false))))
     e))
 
@@ -2326,23 +2938,32 @@
         (cond (= name "new")
                 (do (t/expect! (mut (.c k)) "(") (t/expect! (mut (.c k)) ")")
                     (value (t/cat3 "(st/" (t/lower (.x e)) "-new! (mut cx))")))
+              (= name "make")
+                (do (t/expect! (mut (.c k)) "(")
+                    (let [n (.code (expr (mut k) 0))]
+                      (t/expect! (mut (.c k)) ")")
+                      (value (cat5 "(st/" (t/lower (.x e)) "-make! (mut cx) " n ")"))))
               (and (= name "count") (= (.x e) "Node")) (value "(- (graph/size (.g cx)) 1)")
               (and (= name "count") (ops-mode? (.d k)) (= (.x e) "Value")) (value "(view/value-count (.f cx))")
               (and (= name "count") (ops-mode? (.d k)) (= (.x e) "Block")) (value "(view/block-count (.f cx))")
               (= name "count") (value (t/cat3 "(cast i64 (." (t/lower (.x e)) "-count cx))"))
-              :else (t/die (mut (.c k)) tok "an entity has `new()` and `count`"))
+              :else (t/die (mut (.c k)) tok "an entity has `new()`, `make(n)` and `count`"))
       ; A list column's own operations.
       (= (.kind e) E-LISTS)
-        (let [col (t/cat3 "(." (.x e) " cx)")]
+        (let [col (t/cat3 "(." (col-field-by-name (.d k) (.x e)) " cx)")]
           (cond
             (= name "len") (value (cat5 "(lists/count " col " " (.y e) ")"))
             (= name "push")
               (do (t/expect! (mut (.c k)) "(")
-                  (let [v (.code (expr (mut k) 0))]
+                  (let [v (.code (expr (mut k) 0))
+                        ni (if (and (.can-hoist-soil k) (> (.loop-depth k) 0)) (soil-lazy-code (.d k) (.x e) "1") -1)
+                        soil (if (>= ni 0) (do (push! (mut (.loop-soil k)) ni) "") (soil-list-text (.d k) (.x e)))]
                     (t/expect! (mut (.c k)) ")")
-                    (value (if (int-list? (.d k) (.x e))
-                               (cat6 "(lists/push! (mut " col ") " (.y e) " (cast i32 " (t/cat2 v "))"))
-                               (cat6 "(lists/push! (mut " col ") " (.y e) " " (t/cat2 v ")"))))))
+                    (let [push-call (if (int-list? (.d k) (.x e))
+                                        (cat6 "(lists/push! (mut " col ") " (.y e) " (cast i32 " (t/cat2 v "))"))
+                                        (cat6 "(lists/push! (mut " col ") " (.y e) " " (t/cat2 v ")")))
+                          code (if (= soil "") push-call (t/cat4 "(do " soil push-call ")"))]
+                      (value code))))
             (= name "clear")
               (do (t/expect! (mut (.c k)) "(") (t/expect! (mut (.c k)) ")")
                   (value (cat5 "(lists/clear-key! (mut " col ") " (.y e) ")")))
@@ -2352,9 +2973,9 @@
         (let [column (get (.columns (.d k)) (column-index (.d k) name))]
           (if (list-type? (.type column))
               (E :code "" :kind E-LISTS :x name :y code)
-              (let [raw (if (row-column? (.d k) (.key column) (.type column))
+              (let [raw (if (row-column? (.d k) column)
                             (cat6 "(load (field (elem (mut (." (rows-field (.key column)) " cx)) (cast i64 " code (t/cat3 ")) " name "))") "")
-                            (cat5 "(get (." name " cx) (cast i64 " code "))"))]
+                            (cat5 "(get (." (col-field (.d k) column) " cx) (cast i64 " code "))"))]
                 (E :code (if (narrow-int? (.type column)) (t/cat3 "(cast i64 " raw ")") raw)
                    :kind E-COLUMN :x name :y code))))
       ; What the IR knows of a value or a block, in a unit over an IR said in
@@ -2407,9 +3028,9 @@
       (and call (or (= name "in") (= name "arg") (= name "dependency") (= name "use-site") (= name "param")))
         (do (t/advance! (mut (.c k)))
             (let [i (.code (expr (mut k) 0))
-                  op (cond (= name "arg") "argument" (= name "dependency") "dependency"
+                  op (cond (= name "arg") "argument-raw" (= name "dependency") "dependency"
                            (= name "use-site") "use-site"
-                           (= name "param") "block-param" :else "input")]
+                           (= name "param") "block-param" :else "input-raw")]
               (t/expect! (mut (.c k)) ")")
               (value (cat6 (t/cat3 "(graph/" op " ") g " " code " " (t/cat2 i ")")))))
       ; A list's operations.
@@ -2515,18 +3136,23 @@
             value (cond (= (.type column) "Int32") (t/cat3 "(bv/int32 " v ")")
                         (= (.type column) "Int8") (t/cat3 "(bv/int8 " v ")")
                         :else v)]
-        (if (row-column? (.d k) (.key column) (.type column))
+        (if (row-column? (.d k) column)
             (cat6 "(store! (field (elem (mut (." (rows-field (.key column)) " cx)) (cast i64 " (.y place)
                   (t/cat3 ")) " (.x place) ") ") (t/cat2 value ")"))
-            (let [soil (soil-text (.d k) (.x place) value)
-                  store (cat6 "(set! (mut (." (.x place) " cx)) (cast i64 " (.y place) ") " (t/cat2 value ")"))]
+            (let [ni (if (and (.can-hoist-soil k) (> (.loop-depth k) 0)) (soil-lazy-code (.d k) (.x place) value) -1)
+                  soil (if (>= ni 0) (do (push! (mut (.loop-soil k)) ni) "") (soil-text (.d k) (.x place) value))
+                  store (cat6 "(set! (mut (." (col-field (.d k) column) " cx)) (cast i64 " (.y place) ") " (t/cat2 value ")"))]
               (if (= soil "") store (t/cat4 "(do " soil store ")")))))
     (and (= (.kind place) E-INDEX) (> (len (.x place)) 0) (= (get (.x place) 0) #\!))
-      (if (int-list? (.d k) (t/slice-of (.x place) 1 (len (.x place))))
-          (cat6 "(lists/set-nth! (mut (." (t/slice-of (.x place) 1 (len (.x place))) " cx)) "
-                (.y place) " (cast i32 " (t/cat2 v "))"))
-          (cat6 "(lists/set-nth! (mut (." (t/slice-of (.x place) 1 (len (.x place))) " cx)) "
-                (.y place) " " (t/cat2 v ")")))
+      (let [cname (t/slice-of (.x place) 1 (len (.x place)))
+            cf (col-field-by-name (.d k) cname)]
+        (if (int-list? (.d k) cname)
+            (cat6 "(lists/set-nth! (mut (." cf " cx)) "
+                  (.y place) " (cast i32 " (t/cat2 v "))"))
+            (cat6 "(lists/set-nth! (mut (." cf " cx)) "
+                  (.y place) " " (t/cat2 v ")"))) )
+    (and (= (.kind place) E-INDEX) (> (len (.x place)) 0) (= (get (.x place) 0) #\#))
+      (cat6 "(set! (mut " (t/slice-of (.x place) 1 (len (.x place))) ") " (.y place) " (cast i32 " (t/cat2 v "))"))
     (= (.kind place) E-INDEX)
       (cat6 "(set! (mut " (.x place) ") " (.y place) " " (t/cat2 v ")"))
     (= (.kind place) E-FIELD) (cat6 "(set! (." (.y place) " " (.x place) ") " (t/cat2 v ")"))
@@ -2637,7 +3263,7 @@
                           (when (!= operand "_")
                             (when first
                               (t/emit! (mut binds)
-                                       (cat6 (local-name operand) " (graph/input (.g cx) " n " "
+                                       (cat6 (local-name operand) " (graph/input-raw (.g cx) " n " "
                                              (t/int-text i) ") "))
                               (push! (mut (.locals k)) operand)))
                           (set! i (+ i 1))
@@ -2663,13 +3289,39 @@
       (if (and (t/accept! (mut c) x) (t/accept! (mut c) "."))
           (let [name (.text (t/advance! (mut c))) i (t/index-of nodes name)]
             (if (and (>= i 0) (tells-writes? (get (nodes-first (.d k)) i)) (t/accept! (mut c) "=")
-                     (or (t/accept! (mut c) "none") (t/accept! (mut c) "false") (t/accept! (mut c) "0"))
+                     (or (t/accept! (mut c) "none") (t/accept! (mut c) "false") (t/accept! (mut c) "0")
+                         (and (t/accept! (mut c) "word") (t/accept! (mut c) "(") (t/accept! (mut c) "0") (t/accept! (mut c) ")")))
                      (or (t/at? (mut c) "}") (t/at? (mut c) x)))
                 (t/emit! (mut o) (cat6 " (when (!= (& (." (soiled-name (/ i SET-WORD)) " cx) " (t/int-text (<< 1 (% i SET-WORD)))
                                        ") 0) (lists/zero-again! (mut (." (t/cat2 name " cx)) (graph/size (.g cx))))")))
                 (set! good false)))
           (set! good false)))
     (if good (t/cat2 (t/text-of (mut o)) " 0)") "")))
+
+(defn emit-hoisted-soil [(k (mut K)) (loop-code String)] (-> String)
+  (if (= (len (.loop-soil k)) 0)
+      loop-code
+      (let [(mut o) (t/out-new)]
+        (t/emit! (mut o) "(do ")
+        (for [tag (range 0 4)]
+          (let [key (cond (= tag 0) "Node" (= tag 1) "Block" (= tag 2) "Vreg" :else "Inst")
+                masks (column-words (len (entity-columns (.d k) key)))
+                (mut words) (ArrayList::new [i64] (expansion-allocator))]
+            (for [_ (range 0 masks)] (push! (mut words) 0))
+            (for [code (.loop-soil k)]
+              (when (= (/ code 4096) tag)
+                (let [i (% code 4096)
+                      w (/ i SET-WORD)]
+                  (set! (mut words) w (| (get words w) (<< 1 (% i SET-WORD)))))))
+            (for [w (range 0 masks)]
+              (let [m (get words w)]
+                (when (!= m 0)
+                  (let [field (t/cat3 "(." (soiled-name-for key w) " cx)")]
+                    (t/emit! (mut o) (cat5 "(set! " field " (| " field (t/cat3 " " (t/int-text m) ")) ")))))))))
+        (clear! (mut (.loop-soil k)))
+        (t/emit! (mut o) loop-code)
+        (t/emit! (mut o) ")")
+        (t/text-of (mut o)))))
 
 (defn statement [(k (mut K))] (-> String)
   (let [tok (t/peek (mut (.c k)))]
@@ -2678,18 +3330,24 @@
       (t/accept! (mut (.c k)) "match") (match-statement (mut k))
       (t/accept! (mut (.c k)) "while")
         (let [test (.code (expr (mut k) 0))
-              outer (.breaks k)]
+              outer (.breaks k)
+              outer-depth (.loop-depth k)]
           (set! (.breaks k) false)
+          (when (= outer-depth 0) (clear! (mut (.loop-soil k))))
+          (set! (.loop-depth k) (+ outer-depth 1))
           (let [inside (block (mut k))
-                broke (.breaks k)]
+                broke (.breaks k)
+                code (if broke
+                         (cat5 "(block :brk (while " test " " inside ") 0)")
+                         (cat5 "(while " test " " inside ")"))]
             (set! (.breaks k) outer)
-            (if broke
-                (cat5 "(block :brk (while " test " " inside ") 0)")
-                (cat5 "(while " test " " inside ")"))))
+            (set! (.loop-depth k) outer-depth)
+            (if (= outer-depth 0) (emit-hoisted-soil (mut k) code) code)))
       (t/accept! (mut (.c k)) "for")
         (let [var (t/name! (mut (.c k)) "a name")
               mark (len (.locals k))
-              outer (.breaks k)]
+              outer (.breaks k)
+              outer-depth (.loop-depth k)]
           (t/expect! (mut (.c k)) "in")
           (let [every (parse-iter (mut k))
                 (mut ahead) (.c k)
@@ -2697,12 +3355,16 @@
                 it (if (all-nodes? every (.d k)) (of-operations every (body-could-be (mut ahead) (.d k) (.module k) (.aliases k) var)) every)]
             (push! (mut (.locals k)) var)
             (set! (.breaks k) false)
+            (when (and (= outer-depth 0) (= cleared "")) (clear! (mut (.loop-soil k))))
+            (when (= cleared "") (set! (.loop-depth k) (+ outer-depth 1)))
             (let [inside (block (mut k))
                   broke (.breaks k)
-                  loop (if (= cleared "") (gen-for (mut k) var it inside) cleared)]
+                  loop (if (= cleared "") (gen-for (mut k) var it inside) cleared)
+                  code (if broke (t/cat3 "(block :brk " loop " 0)") loop)]
               (set! (.breaks k) outer)
+              (set! (.loop-depth k) outer-depth)
               (while (> (len (.locals k)) mark) (pop! (mut (.locals k))))
-              (if broke (t/cat3 "(block :brk " loop " 0)") loop))))
+              (if (and (= outer-depth 0) (= cleared "")) (emit-hoisted-soil (mut k) code) code))))
       (t/accept! (mut (.c k)) "break")
         (do (set! (.breaks k) true) "(return-from :brk 0)")
       (t/accept! (mut (.c k)) "return")
@@ -2757,10 +3419,24 @@
     (let [at (t/peek (mut c))
           unit (project/resolve p (module-name! (mut c)) (.line at) (.col at))
           d (load-unit-for p (project/file-of p unit (.line at) (.col at)) path (project/module-of p path))
+          mod (project/module-of p path)
+          restart (if (or (ops-mode? d) (< (t/index-of-text src "start-over") 0))
+                      "(st/begin! (mut cx))"
+                      (let [(mut kn) (known-none)
+                            used (columns-used p d mod "" (mut kn))
+                            nover (over-nodes d used)
+                            (mut ro) (t/out-new)]
+                        (t/emit! (mut ro) (if (has-cfg-keep? d) "(do (when (and (> (.block-count cx) 0) (!= (.built-at cx) (graph/ctrl-edits (.g cx)))) (st/clear-cfg! (mut cx))) (st/begin-bare! (mut cx))" "(do (st/begin-bare! (mut cx))"))
+                        (unless (no-columns? nover) (t/emit! (mut ro) (t/cat3 " (st/need! (mut cx)" (columns-text nover) ")")))
+                        (for [ek ["Block" "Vreg" "Inst" "Piece"]]
+                          (let [eover (over-entity d ek used)]
+                            (unless (no-columns? eover) (t/emit! (mut ro) (t/cat4 " (st/" (need-name-for ek) " (mut cx)" (t/cat2 (columns-text eover) ")"))))))
+                        (t/emit! (mut ro) " (do))")
+                        (t/text-of (mut ro))))
           (mut k) (K
                     :c c
                     :d d
-                    :module (project/module-of p path)
+                    :module mod
                     :locals (ArrayList::new [String] (expansion-allocator))
                     :aliases (ArrayList::new [Field] (expansion-allocator))
                     :raws (ArrayList::new [String] (expansion-allocator))
@@ -2769,6 +3445,10 @@
                     :breaks false
                     :inline false
                     :sets (ArrayList::new [String] (expansion-allocator))
+                    :restart restart
+                    :can-hoist-soil (and (not (ops-mode? d)) (< (t/index-of-text src "start-over") 0))
+                    :loop-depth 0
+                    :loop-soil (ArrayList::new [i64] (expansion-allocator))
                     :tmp 0)
           (mut o) (t/out-new)]
       ; The node set is there under the name `ir`, for its builders and tables.
@@ -2822,7 +3502,7 @@
                     (t/emit! (mut o) (function-text (mut k) f))
                     (set! (.inline k) false)))
             ; Storage is the unit's; here a declaration is only passed over.
-            (or (t/tok-is? tok "entity") (t/tok-is? tok "column") (t/tok-is? tok "state") (t/tok-is? tok "setting")
+            (or (t/tok-is? tok "entity") (t/tok-is? tok "column") (t/tok-is? tok "state") (t/tok-is? tok "persist") (t/tok-is? tok "setting")
                 (t/tok-is? tok "tally") (t/tok-is? tok "record"))
               (skip-body! (mut (.c k)))
             :else (t/die (mut (.c k)) tok (t/cat2 "expected a declaration, found " (.text tok))))))

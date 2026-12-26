@@ -43,7 +43,9 @@
 (defstruct P [(c t/Cur) (d pass/Decls) (plans (ArrayList String)) (starts (ArrayList t/Cur))
               (modules (ArrayList String))
               ; The columns over nodes each step may use, by its label.
-              (labels (ArrayList String)) (uses (ArrayList pass/Columns))
+              (labels (ArrayList String)) (uses (ArrayList pass/Columns)) (cell-uses (ArrayList pass/Columns))
+              (wuses (ArrayList pass/Columns)) (wcell-uses (ArrayList pass/Columns))
+              (step-restarts (ArrayList bool))
               ; What the files read to find that name.
               (known pass/Known)
               (project project/Project)
@@ -53,8 +55,15 @@
               ; `loop {`, `when STEP {` or `retry {`.
               (shape t/Out)
               ; The columns that the steps read since it was last emptied may use, and those
-              ; that each plan may.
-              (used pass/Columns) (plan-uses (ArrayList pass/Columns))
+              ; that each plan may, and those used inside any `retry`.
+              (used pass/Columns) (used-cells pass/Columns) (wused pass/Columns) (wused-cells pass/Columns)
+              (plan-uses (ArrayList pass/Columns))
+              (plan-lets-go (ArrayList bool)) (after-let-go (ArrayList String))
+              (retry-used pass/Columns) (retry-cells pass/Columns)
+              (retry-wused pass/Columns) (retry-wcells pass/Columns)
+              ; Columns guaranteed ready at this point, whether `let-go` may have run, and
+              ; whether a restart happened in the current block.
+              (ready-known pass/Columns) (seen-let-go bool) (restarted bool)
               ; Whether every step of the list read last reports its changes.
               (reports bool) (retries bool)
               ; How deep the list being read is: 1 for a plan's own steps.
@@ -63,25 +72,44 @@
 ;;; The steps repeated until none of them changes anything. `quiet*` counts the
 ;;; steps in a row that found nothing to change.
 (defn until-stable [(p (mut P)) (timed bool)] (-> String)
-  (let [list (do (when timed (t/emit! (mut (.shape p)) " loop {"))
-                 (let [steps (step-list (mut p) true timed)] (when timed (t/emit! (mut (.shape p)) " }")) steps))
-        (mut o) (t/out-new)]
-    (if (.reports p)
-        (let [enough (t/int-text (len list))]
-          (t/emit! (mut o) (t/cat3 " (let [(mut changed*) 0 (mut quiet*) 0] (while (< quiet* " enough ")"))
-          (for [step list]
-            (t/emit! (mut o) (t/cat4 " (when (< quiet* " enough ") (set! changed* 0)" step))
-            (t/emit! (mut o) " (set! quiet* (if (> changed* 0) 0 (+ quiet* 1))))")))
-        (do (t/emit! (mut o) " (let [(mut changed*) 1] (while (> changed* 0) (set! changed* 0)")
-            (for [step list] (t/emit! (mut o) step))))
-    (t/emit! (mut o) "))")
-    (t/text-of (mut o))))
+  (let [start-c (.c p)
+        saved-restarted (.restarted p)
+        saved-names (len (.names p))
+        saved-shape (if timed (t/text-of (mut (.shape p))) "")]
+    (when timed (set! (.shape p) (t/out-new)) (t/emit! (mut (.shape p)) saved-shape))
+    (set! (.restarted p) false)
+    (let [(mut list) (do (when timed (t/emit! (mut (.shape p)) " loop {"))
+                         (let [steps (step-list (mut p) true timed)] (when timed (t/emit! (mut (.shape p)) " }")) steps))]
+      ; If any step inside the loop can restart (`start-over`), iteration 2 cannot rely on outer `ready-known`.
+      (when (.restarted p)
+        (set! (.c p) start-c)
+        (while (> (len (.names p)) saved-names) (pop! (mut (.names p))))
+        (when timed (set! (.shape p) (t/out-new)) (t/emit! (mut (.shape p)) saved-shape))
+        (set! (.ready-known p) (pass/column-set (len (.columns (.d p))) false))
+        (set! (.restarted p) false)
+        (when timed (t/emit! (mut (.shape p)) " loop {"))
+        (set! list (step-list (mut p) true timed))
+        (when timed (t/emit! (mut (.shape p)) " }"))
+        (set! (.ready-known p) (pass/column-set (len (.columns (.d p))) false))
+        (set! (.restarted p) true))
+      (when saved-restarted (set! (.restarted p) true))
+      (let [(mut o) (t/out-new)]
+        (if (.reports p)
+            (let [enough (t/int-text (len list))]
+              (t/emit! (mut o) (t/cat3 " (let [(mut changed*) 0 (mut quiet*) 0] (while (< quiet* " enough ")"))
+              (for [step list]
+                (t/emit! (mut o) (t/cat4 " (when (< quiet* " enough ") (set! changed* 0)" step))
+                (t/emit! (mut o) " (set! quiet* (if (> changed* 0) 0 (+ quiet* 1))))")))
+            (do (t/emit! (mut o) " (let [(mut changed*) 1] (while (> changed* 0) (set! changed* 0)")
+                (for [step list] (t/emit! (mut o) step))))
+        (t/emit! (mut o) "))")
+        (t/text-of (mut o))))))
 
-(defstruct Step [(label String) (result String) (ready String) (call String)])
+(defstruct Step [(label String) (result String) (ready String) (call String) (prefix String) (uses pass/Columns) (restarts bool)])
 
 ;;; Resolve the pass, including columns used indirectly through other passes.
 ;;; Only the response to feedback takes an argument, the observation itself.
-(defn step [(p (mut P)) (tok t/Tok) (feedback bool)] (-> Step)
+(defn step [(p (mut P)) (tok t/Tok) (feedback bool) (full-ready bool)] (-> Step)
   (t/expect! (mut (.c p)) ".")
   (let [name (.text tok)
         function (t/name! (mut (.c p)) "a function")
@@ -101,18 +129,46 @@
     (when (< (t/index-of (.labels p) label) 0)
       (push! (mut (.labels p)) label)
       (push! (mut (.uses p)) (if (pass/ops-mode? (.d p)) (pass/no-columns)
-                                 (pass/columns-used (.project p) (.d p) module function (mut (.known p))))))
+                                 (pass/columns-used (.project p) (.d p) module function (mut (.known p)))))
+      (push! (mut (.cell-uses p)) (if (pass/ops-mode? (.d p)) (pass/no-columns)
+                                      (pass/cells-used (.project p) (.d p) module function (mut (.known p)))))
+      (push! (mut (.wuses p)) (if (pass/ops-mode? (.d p)) (pass/no-columns)
+                                  (pass/columns-written (.project p) (.d p) module function (mut (.known p)))))
+      (push! (mut (.wcell-uses p)) (if (pass/ops-mode? (.d p)) (pass/no-columns)
+                                       (pass/cells-written (.project p) (.d p) module function (mut (.known p)))))
+      (push! (mut (.step-restarts p)) (if (pass/ops-mode? (.d p)) false
+                                          (pass/step-restarts? (.project p) (.d p) module function (mut (.known p))))))
     (let [i (t/index-of (.modules p) module)
-          uses (get (.uses p) (t/index-of (.labels p) label))]
+          li (t/index-of (.labels p) label)
+          uses (get (.uses p) li)
+          cuses (get (.cell-uses p) li)
+          wuses (get (.wuses p) li)
+          wcuses (get (.wcell-uses p) li)
+          restarts (get (.step-restarts p) li)
+          need-uses (if (or full-ready (pass/ops-mode? (.d p))) uses (pass/diff-columns uses (.ready-known p)))
+          prefix (if (pass/part? (.d p) module) "" (t/cat3 "m" (t/int-text i) "/"))]
       (pass/add-columns! (mut (.used p)) uses)
-      (Step :label label :result result
+      (pass/add-columns! (mut (.used-cells p)) cuses)
+      (pass/add-columns! (mut (.wused p)) wuses)
+      (pass/add-columns! (mut (.wused-cells p)) wcuses)
+      (Step :label label :result result :prefix prefix :uses uses :restarts restarts
             ; What the step before made has its place in the columns, whether or not it saw to that.
-            :ready (t/cat2 (if (pass/ops-mode? (.d p)) "" " (st/grow-nodes! (mut cx))")
-                           (let [over (if (pass/ops-mode? (.d p)) uses (pass/over-nodes (.d p) uses))]
-                             (t/cat2
-                             (if (or (pass/ops-mode? (.d p)) (pass/no-columns? uses)) "" (t/cat4 " (st/still! (mut cx)" (pass/columns-text uses) " " (t/cat3 "\"" label "\")")))
-                             (if (pass/no-columns? over) "" (t/cat3 " (st/need! (mut cx) " (pass/columns-text over) ")")))))
-            :call (t/cat4 "(" (if (pass/part? (.d p) module) "" (t/cat3 "m" (t/int-text i) "/"))
+            :ready (if (pass/ops-mode? (.d p))
+                       ""
+                       (let [over (pass/over-nodes (.d p) need-uses)
+                             (mut ro) (t/out-new)]
+                         (t/emit! (mut ro) " (st/grow-nodes! (mut cx))")
+                         (when (and (.seen-let-go p) (not (pass/no-columns? uses)))
+                           (t/emit! (mut ro) (t/cat4 " (st/still! (mut cx)" (pass/columns-text uses) " " (t/cat3 "\"" label "\")"))))
+                         (unless (pass/no-columns? over)
+                           (t/emit! (mut ro) (t/cat3 " (st/need! (mut cx)" (pass/columns-text over) ")")))
+                         (for [ek ["Block" "Vreg" "Inst"]]
+                           (when (pass/lazy-entity? (.d p) ek)
+                             (let [eover (pass/over-entity (.d p) ek need-uses)]
+                               (unless (pass/no-columns? eover)
+                                 (t/emit! (mut ro) (t/cat4 " (st/" (pass/need-name-for ek) " (mut cx)" (t/cat2 (pass/columns-text eover) ")")))))))
+                         (t/text-of (mut ro))))
+            :call (t/cat4 "(" prefix
                           (cond (pass/part? (.d p) module) (pass/need-call module function)
                                 (pass/pass-module? (.d p) module) (pass/local-name function)
                                 :else function)
@@ -121,7 +177,7 @@
 (defn hook [(p (mut P)) (word String) (type String) (feedback bool)] (-> String)
   (t/expect! (mut (.c p)) word)
   (let [tok (t/advance! (mut (.c p)))
-        s (step (mut p) tok feedback)]
+        s (step (mut p) tok feedback true)]
     (when (!= (.result s) type)
       (t/die (mut (.c p)) tok (t/cat3 (.label s) " must return " type)))
     (t/cat4 "(do" (.ready s) (.call s) ")")))
@@ -144,6 +200,16 @@
         (t/die (mut (.c p)) (t/peek (mut (.c p))) "retry requires lists of plain values"))))
   (set! (.retries p) true)
   (let [eligible (hook (mut p) "when" "Bool" false)
+        (mut saved-used) (.used p)
+        (mut saved-cells) (.used-cells p)
+        (mut saved-wused) (.wused p)
+        (mut saved-wcells) (.wused-cells p)
+        saved-ready (pass/copy-columns (.ready-known p))
+        _ (set! (.used p) (pass/column-set (len (.columns (.d p))) false))
+        _ (set! (.used-cells p) (pass/column-set (len (.cells (.d p))) false))
+        _ (set! (.wused p) (pass/column-set (len (.columns (.d p))) false))
+        _ (set! (.wused-cells p) (pass/column-set (len (.cells (.d p))) false))
+        _ (set! (.ready-known p) (pass/column-set (len (.columns (.d p))) false))
         body (do (t/expect! (mut (.c p)) "{")
                  (when timed (t/emit! (mut (.shape p)) " retry {"))
                  (let [steps (steps (mut p) false timed)] (when timed (t/emit! (mut (.shape p)) " }")) steps))
@@ -151,6 +217,19 @@
         respond (hook (mut p) "with" "Bool" true)
         score (hook (mut p) "minimize" "Int" false)
         (mut o) (t/out-new)]
+    (pass/add-columns! (mut (.retry-used p)) (.used p))
+    (pass/add-columns! (mut (.retry-cells p)) (.used-cells p))
+    (pass/add-columns! (mut (.retry-wused p)) (.wused p))
+    (pass/add-columns! (mut (.retry-wcells p)) (.wused-cells p))
+    (pass/add-columns! (mut saved-used) (.used p))
+    (pass/add-columns! (mut saved-cells) (.used-cells p))
+    (pass/add-columns! (mut saved-wused) (.wused p))
+    (pass/add-columns! (mut saved-wcells) (.wused-cells p))
+    (set! (.used p) saved-used)
+    (set! (.used-cells p) saved-cells)
+    (set! (.wused p) saved-wused)
+    (set! (.wused-cells p) saved-wcells)
+    (set! (.ready-known p) saved-ready)
     (t/line! (mut o) (t/cat3 " (let [retry* " eligible " (mut keep*) false"))
     (t/line! (mut o) "        other* (if retry* (save! (mut cx)) (primitive/cast (ptr st/State) 0))]")
     (t/line! (mut o) body)
@@ -162,20 +241,133 @@
     (t/line! (mut o) "     (finish! (mut cx) other* keep*))))")
     (t/text-of (mut o))))
 
-(defn retry-support! [(o (mut t/Out)) (d pass/Decls)] (-> void)
-  (t/line! (mut o) "(import \"coil.alloc\" :as alloc)")
-  (t/line! (mut o) "(import \"coil.mem\" :as mem)")
-  (t/line! (mut o) "(import \"native-backend.rt.lists\" :as lists)")
-  (t/line! (mut o) "(import \"native-backend.rt.graph\" :as whole)")
-  (t/line! (mut o) "(defn save! [(source (mut st/State))] (-> (ptr st/State))")
-  (t/line! (mut o) "  (let [cx (alloc/unwrap-ptr [st/State] (alloc/create [st/State] (.alc source)))]")
-  (t/line! (mut o) "    (mem/copy [st/State] cx source 1)")
-  (pass/owned-lists! (mut o) d "lists/detach!" "lists/detach-keys!")
-  (t/line! (mut o) "    cx))")
-  (t/line! (mut o) "(defn finish! [(cx (mut st/State)) (other (ptr st/State)) (keep bool)] (-> void)")
-  (t/line! (mut o) "  (whole/still-whole! (.g cx) (.g other))")
-  (t/line! (mut o) "  (if keep (do (st/release! (mut cx)) (mem/copy [st/State] cx other 1) (do)) (st/release! other))")
-  (t/line! (mut o) "  (alloc/destroy [st/State] (.alc cx) other) (do))"))
+(defn swap-line [(f String)] (-> String)
+  (t/cat4 "    (let [t* (." f " cx)] (set! (." (t/cat4 f " cx) (." f (t/cat4 " other)) (set! (." f " other) t*))" ""))))
+
+(defn retry-fields! [(o (mut t/Out)) (d pass/Decls) (used pass/Columns) (cells pass/Columns)
+                     (wused pass/Columns) (wcells pass/Columns) (mode i64)] (-> void)
+  ; mode 0: save (copy-into! written; shallow-borrow read-only)
+  ; mode 1: swap written between cx and other (when keep)
+  ; mode 2: clear borrowed read-only headers in other (always in finish!)
+  (let [cols (pass/nodes-first d)]
+    (for [key (pass/row-keys d)]
+      (when (and (pass/has-rows? d key) (pass/row-key-used? d used key))
+        (let [f (pass/rows-field key)
+              written (pass/row-key-used? d wused key)]
+          (cond
+            written
+              (cond (= mode 0) (t/line! (mut o) (t/cat4 "    (lists/copy-into! (mut (." f " cx)) (." (t/cat2 f " source))")))
+                    (= mode 1) (t/line! (mut o) (swap-line f))
+                    :else (do))
+            (= mode 0) (t/line! (mut o) (t/cat4 "    (set! (." f " cx) (." (t/cat2 f " source))")))
+            (= mode 2) (t/line! (mut o) (t/cat4 "    (set! (." f " other) (primitive/zeroed (ArrayList st/" (t/cat2 (pass/row-type key) ")))")))
+            :else (do)))))
+    (for [i (range 0 (len cols))]
+      (let [col (get cols i)]
+        (when (and (not (pass/row-column? d col))
+                   (pass/in-set? used i))
+          (let [f (pass/col-field d col)
+                is-list (pass/list-type? (.type col))
+                cp (if is-list "lists/copy-keys-into!" "lists/copy-into!")
+                emp (if is-list "lists/clear!" "lists/empty!")
+                written (pass/in-set? wused i)
+                is-lazy (pass/lazy-entity? d (.key col))]
+            (cond
+              written
+                (cond
+                  (= mode 0)
+                    (if is-lazy
+                        (let [k (t/index-of (pass/entity-columns d (.key col)) (.name col))
+                              sn (pass/soiled-name-for (.key col) (/ k pass/SET-WORD))
+                              rn (pass/ready-name-for (.key col) (/ k pass/SET-WORD))
+                              bit (t/int-text (<< 1 (% k pass/SET-WORD)))]
+                          (t/line! (mut o) (t/cat4 "    (if (!= (& (." sn " source) " (t/cat2 bit ") 0)")))
+                          (t/line! (mut o) (t/cat4 "        (" cp " (mut (." (t/cat4 f " cx)) (." f " source))")))
+                          (t/line! (mut o) (t/cat4 "        (do (" emp " (mut (." (t/cat4 f " cx))) (set! (." rn (t/cat3 " cx) (& (." rn (t/cat3 " cx) (^ -1 " bit ")))))"))))))
+                        (t/line! (mut o) (t/cat4 "    (" cp " (mut (." (t/cat4 f " cx)) (." f " source))"))))
+                  (= mode 1) (t/line! (mut o) (swap-line f))
+                  :else (do))
+              (= mode 0) (t/line! (mut o) (t/cat4 "    (set! (." f " cx) (." (t/cat2 f " source))")))
+              (= mode 2)
+                (t/line! (mut o)
+                         (if is-list
+                             (t/cat3 "    (set! (." f " other) (primitive/zeroed lists/Lists))")
+                             (t/cat4 "    (set! (." f " other) (primitive/zeroed (ArrayList " (t/cat2 (pass/coil-type d (.type col) "st/") ")))"))))
+              :else (do))))))
+    (for [ci (range 0 (len (.cells d)))]
+      (let [cell (get (.cells d) ci)]
+        (when (and (pass/list-type? (.type cell)) (pass/in-set? cells ci))
+          (let [f (.name cell)
+                written (pass/in-set? wcells ci)]
+            (cond
+              written
+                (cond (= mode 0) (t/line! (mut o) (t/cat4 "    (lists/copy-into! (mut (." f " cx)) (." (t/cat2 f " source))")))
+                      (= mode 1) (t/line! (mut o) (swap-line f))
+                      :else (do))
+              (= mode 0) (t/line! (mut o) (t/cat4 "    (set! (." f " cx) (." (t/cat2 f " source))")))
+              (= mode 2) (t/line! (mut o) (t/cat4 "    (set! (." f " other) (primitive/zeroed " (t/cat2 (pass/coil-type d (.type cell) "st/") "))")))
+              :else (do)))))))
+  (do))
+
+(defn retry-support! [(o (mut t/Out)) (d pass/Decls) (used pass/Columns) (cells pass/Columns)
+                      (wused pass/Columns) (wcells pass/Columns)] (-> void)
+  (let [nover (pass/over-nodes d used)]
+    (t/line! (mut o) "(import \"coil.alloc\" :as alloc)")
+    (t/line! (mut o) "(import \"native-backend.rt.lists\" :as lists)")
+    (t/line! (mut o) "(import \"native-backend.rt.columns\" :as columns)")
+    (t/line! (mut o) "(import \"native-backend.rt.graph\" :as whole)")
+    (t/line! (mut o) "(defn save! [(source (mut st/State))] (-> (ptr st/State))")
+    (t/line! (mut o) "  (when (= (primitive/cast i64 (.retry-buf source)) 0)")
+    (t/line! (mut o) "    (let [fresh (alloc/unwrap-ptr [st/State] (alloc/create [st/State] (.alc source)))]")
+    (t/line! (mut o) (if (pass/any-machine? d)
+                         "      (store! fresh (st/create (.m* source) (.g source) (.alc source)))"
+                         "      (store! fresh (st/create (.g source) (.alc source)))"))
+    (t/line! (mut o) "      (set! (.retry-buf source) (primitive/cast (ptr u8) fresh))))")
+    (t/line! (mut o) "  (let [cx (primitive/cast (ptr st/State) (.retry-buf source))]")
+    (t/line! (mut o) "    (st/copy-scalars! cx (mut source))")
+    ; Only columns copied or borrowed into `cx` are ready in `cx`.
+    (for [i (range 0 (len (.words nover)))]
+      (t/line! (mut o) (t/cat4 "    (set! (." (pass/ready-name i) " cx) (& (." (t/cat4 (pass/ready-name i) " cx) " (t/int-text (get (.words nover) i)) "))"))))
+    (for [ek ["Block" "Vreg" "Inst"]]
+      (when (pass/lazy-entity? d ek)
+        (let [eover (pass/over-entity d ek used)]
+          (for [i (range 0 (len (.words eover)))]
+            (t/line! (mut o) (t/cat4 "    (set! (." (pass/ready-name-for ek i) " cx) (& (." (t/cat4 (pass/ready-name-for ek i) " cx) " (t/int-text (get (.words eover) i)) "))")))))))
+    (retry-fields! (mut o) d used cells wused wcells 0)
+    (t/line! (mut o) "    cx))")
+    (t/line! (mut o) "(defn finish! [(cx (mut st/State)) (other (ptr st/State)) (keep bool)] (-> void)")
+    (t/line! (mut o) "  (whole/still-whole! (.g cx) (.g other))")
+    (t/line! (mut o) "  (when keep")
+    ; Preserve ready/soiled bits for columns outside the retry set; grow non-retry columns if entity room grew.
+    (for [i (range 0 (len (.words nover)))]
+      (let [m (t/int-text (get (.words nover) i))
+            rn (pass/ready-name i) sn (pass/soiled-name i)]
+        (t/line! (mut o) (t/cat4 "    (set! (." rn " other) (| (." (t/cat4 rn " other) (& (." rn (t/cat3 " cx) (^ -1 " m "))))"))))
+        (t/line! (mut o) (t/cat4 "    (set! (." sn " other) (| (." (t/cat4 sn " other) (& (." sn (t/cat3 " cx) (^ -1 " m "))))"))))))
+    (for [ek ["Block" "Vreg" "Inst"]]
+      (when (pass/lazy-entity? d ek)
+        (let [eover (pass/over-entity d ek used)
+              rf (t/cat2 (t/lower ek) "-room")]
+          (when (> (len (.words eover)) 0)
+            (t/line! (mut o) (t/cat4 "    (when (> (." rf " other) (." (t/cat2 rf " cx))")))
+            (for [i (range 0 (len (.words eover)))]
+              (let [m (t/int-text (get (.words eover) i))
+                    rn (pass/ready-name-for ek i)]
+                (t/line! (mut o) (t/cat4 (t/cat4 "      (columns/room! (st/" (pass/first-name-for ek) " (mut cx)) st/" (pass/table-name-for ek))
+                                         (t/cat4 " (& (." rn " cx) (^ -1 " m)
+                                         (t/cat4 ")) " (t/int-text (* i pass/SET-WORD)) " (." rf)
+                                         " other))"))))
+            (t/line! (mut o) "      (do))"))
+          (for [i (range 0 (len (.words eover)))]
+            (let [m (t/int-text (get (.words eover) i))
+                  rn (pass/ready-name-for ek i) sn (pass/soiled-name-for ek i)]
+              (t/line! (mut o) (t/cat4 "    (set! (." rn " other) (| (." (t/cat4 rn " other) (& (." rn (t/cat3 " cx) (^ -1 " m "))))"))))
+              (t/line! (mut o) (t/cat4 "    (set! (." sn " other) (| (." (t/cat4 sn " other) (& (." sn (t/cat3 " cx) (^ -1 " m "))))")))))))))
+    (t/line! (mut o) "    (st/copy-scalars! (mut cx) other)")
+    (retry-fields! (mut o) d used cells wused wcells 1)
+    (t/line! (mut o) "    (do))")
+    (retry-fields! (mut o) d used cells wused wcells 2)
+    (t/line! (mut o) "  (do))")))
 
 ;;; The steps up to `}`, as Coil, one text for each. `counted` wraps each step
 ;;; so that what it changed is added to `changed*`.
@@ -204,7 +396,11 @@
                 (push! (mut list) (until-stable (mut p) timed)))
           ; `start-over`: forget everything the passes have worked out, keeping
           ; the graph, as after a pass that changed it.
-          (= name "start-over") (do (when timed (t/emit! (mut (.shape p)) " forget")) (push! (mut list) (if (pass/ops-mode? (.d p)) " (st/begin! (mut cx))" " (st/begin-bare! (mut cx))")))
+          (= name "start-over")
+            (do (when timed (t/emit! (mut (.shape p)) " forget"))
+                (set! (.ready-known p) (pass/column-set (len (.columns (.d p))) false))
+                (set! (.restarted p) true)
+                (push! (mut list) (if (pass/ops-mode? (.d p)) " (st/begin! (mut cx))" " (do (st/begin-bare! (mut cx)) (st/recycle-tmp! (mut cx)))")))
           ; `let-go`: the memory of what no step from here on uses is given back. It is found by
           ; reading on to the end of the plan, and what is read after the plan is named: a step
           ; that uses any other is an error as it is about to run (still!).
@@ -222,22 +418,46 @@
                   (set! (.c p) resume)
                   (set! (.depth p) depth))
                 (do (pass/add-columns! (mut (.used p)) (get (.plan-uses p) plan))
+                    (set! (.ready-known p) (pass/column-set (len (.columns (.d p))) false))
+                    (set! (.restarted p) true)
+                    (when (get (.plan-lets-go p) plan) (set! (.seen-let-go p) true))
                     (push! (mut list) (t/cat3 " (" name " (mut cx))"))))
           :else
-            (let [s (step (mut p) tok false) result (.result s) call (.call s)]
+            (let [is-cfg (and (not guard) (= name "cfg") (t/tok-is? (t/peek (mut (.c p))) ".") (t/tok-is? (t/peek-at (mut (.c p)) 1) "build") (pass/has-cfg-keep? (.d p)))
+                  s (step (mut p) tok false is-cfg) result (.result s) call (.call s)]
               (set! label (.label s))
-              (when (and (not guard) (= result "Int")) (set! reporting (+ reporting 1)))
-              (push! (mut list)
-                     (t/cat2 (.ready s) (cond
+              (when (and (not guard) (or (= result "Int") (= label "facts.solve"))) (set! reporting (+ reporting 1)))
+              (if is-cfg
+                  (do
+                    (pass/add-columns! (mut (.ready-known p)) (.uses s))
+                    (push! (mut list)
+                           (t/cat3 " (cond (and (not (.gone cx)) (> (.block-count cx) 0) (= (.built-at cx) (graph/ctrl-edits (.g cx)))) (do)"
+                                   (t/cat3 " (and (not (.gone cx)) (> (.block-count cx) 0) (= (.built-shape cx) (graph/shape-edits (.g cx))) (do (st/grow-nodes! (mut cx)) (" (.prefix s) "refresh-chains (mut cx)))) (do)")
+                                   (t/cat4 " :else (do (when (> (.block-count cx) 0) (st/clear-cfg! (mut cx)))" (.ready s) " " (t/cat2 call "))")))))
+                  (do
+                    (if (.restarts s)
+                        (do (set! (.ready-known p) (pass/column-set (len (.columns (.d p))) false))
+                            (set! (.restarted p) true))
+                        (pass/add-columns! (mut (.ready-known p)) (.uses s)))
+                    (push! (mut list)
+                           (t/cat2 (.ready s) (cond
                        guard
                          (do (when (!= result "Bool") (t/die (mut (.c p)) tok "a guard must return Bool"))
                              (t/expect! (mut (.c p)) "{")
-                             (let [group (do (when timed (t/emit! (mut (.shape p)) (t/cat3 " when " label " {")))
+                             (let [saved-ready (pass/copy-columns (.ready-known p))
+                                   saved-restarted (.restarted p)
+                                   _ (set! (.restarted p) false)
+                                   group (do (when timed (t/emit! (mut (.shape p)) (t/cat3 " when " label " {")))
                                              (let [steps (steps (mut p) true timed)] (when timed (t/emit! (mut (.shape p)) " }")) steps))]
+                               (if (.restarted p)
+                                   (do (set! (.ready-known p) (pass/column-set (len (.columns (.d p))) false))
+                                       (set! (.restarted p) true))
+                                   (do (set! (.ready-known p) saved-ready)
+                                       (set! (.restarted p) saved-restarted)))
                                (t/cat4 " (when " call
                                        (if counted group (t/cat3 " (let [(mut changed*) 0]" group ")")) ")")))
                        (and counted (= result "Int")) (t/cat3 " (set! changed* (+ changed* " call "))")
-                       :else (t/cat2 " " call))))))
+                       :else (t/cat2 " " call))))))))
         (when (and timed (not guard) (< plan 0) (!= name "let-go") (!= name "until-stable") (!= name "retry"))
           (let [i (- (len list) 1)
                 slot (t/int-text (len (.names p)))]
@@ -262,7 +482,10 @@
               at (t/index-of names (t/name! (mut (.c p)) "a column"))]
           (when (< at 0) (t/die (mut (.c p)) tok (t/cat2 "no column " (.text tok))))
           (pass/add-column! (mut kept) at))))
-    (let [here (.c p) used (.used p) shape (.shape p) depth (.depth p)]
+    (let [here (.c p) used (.used p) shape (.shape p) depth (.depth p)
+          saved-ready (pass/copy-columns (.ready-known p))
+          saved-lg (.seen-let-go p)
+          saved-rs (.restarted p)]
       (set! (.used p) (pass/column-set (len names) false))
       (set! (.depth p) 0)
       ; As the plain plan is read, where a plan within is one call.
@@ -272,6 +495,10 @@
       (set! (.shape p) shape)
       (set! (.depth p) depth)
       (set! (.used p) used)
+      (set! (.ready-known p) saved-ready)
+      (pass/and-columns! (mut (.ready-known p)) kept)
+      (set! (.seen-let-go p) true)
+      (set! (.restarted p) saved-rs)
       (t/cat3 " (st/let-go! (mut cx)" (pass/columns-text kept) ")"))))
 
 ;;; Whether a unit has a `tracing`, which says if a plan is to show what it does.
@@ -285,7 +512,7 @@
 (defn traced [(p (mut P)) (slot String) (label String)] (-> String)
   (if (pass/ops-mode? (.d p)) "))"
       (t/cat4 (t/cat4 " (if (trace/on?) (do (trace/step! " slot " \"" label)
-              "\" t* e*) (trace/graph! (.g cx)) (when (trace/facts?) (st/trace-columns! (mut cx))))"
+              "\" t* e*) (trace/graph! (mut (.g cx))) (when (trace/facts?) (st/trace-columns! (mut cx))))"
               (if (traces? (.d p)) (t/cat3 " (when (.tracing cx) (println \"; after " label "\") (ir/dump (.g cx)))") " (do)")
               ")))")))
 
@@ -325,6 +552,23 @@
         (t/line! (mut o) "   (when adapt (set! (.f cx) source) (prep/release! copy)))")
         (t/text-of (mut o)))))
 
+;;; Collect identifiers that appear inside any plan after a `let-go` in that plan.
+(defn scan-after-let-go [(src String) (path String)] (-> (ArrayList String))
+  (let [(mut c) (t/cursor src path)
+        (mut out) (ArrayList::new [String] (expansion-allocator))
+        (mut depth) 0
+        (mut after) false]
+    (while (not (t/eof? (mut c)))
+      (let [tok (t/advance! (mut c))]
+        (cond
+          (t/tok-is? tok "{") (set! depth (+ depth 1))
+          (t/tok-is? tok "}") (do (set! depth (- depth 1)) (when (<= depth 0) (set! after false)))
+          (and (> depth 0) (t/tok-is? tok "let-go")) (set! after true)
+          (and after (= (.kind tok) t/T-IDENT))
+            (when (< (t/index-of out (.text tok)) 0) (push! (mut out) (.text tok)))
+          :else (do))))
+    out))
+
 (defn module-text [(context Code)] (-> String)
   (let [project (project/open context)
         path (t/path-of context)
@@ -344,13 +588,28 @@
                      :starts (ArrayList::new [t/Cur] (expansion-allocator))
                      :modules (ArrayList::new [String] (expansion-allocator))
                      :uses (ArrayList::new [pass/Columns] (expansion-allocator))
+                     :cell-uses (ArrayList::new [pass/Columns] (expansion-allocator))
+                     :wuses (ArrayList::new [pass/Columns] (expansion-allocator))
+                     :wcell-uses (ArrayList::new [pass/Columns] (expansion-allocator))
+                     :step-restarts (ArrayList::new [bool] (expansion-allocator))
                      :labels (ArrayList::new [String] (expansion-allocator))
                      :known (pass/known-none)
                      :project project
                      :names (ArrayList::new [String] (expansion-allocator))
                      :shape (t/out-new)
                      :used (pass/column-set (len (.columns d)) false)
+                     :used-cells (pass/column-set (len (.cells d)) false)
+                     :wused (pass/column-set (len (.columns d)) false)
+                     :wused-cells (pass/column-set (len (.cells d)) false)
                      :plan-uses (ArrayList::new [pass/Columns] (expansion-allocator))
+                     :plan-lets-go (ArrayList::new [bool] (expansion-allocator))
+                     :after-let-go (scan-after-let-go src path)
+                     :retry-used (pass/column-set (len (.columns d)) false)
+                     :retry-cells (pass/column-set (len (.cells d)) false)
+                     :retry-wused (pass/column-set (len (.columns d)) false)
+                     :retry-wcells (pass/column-set (len (.cells d)) false)
+                     :ready-known (pass/column-set (len (.columns d)) false)
+                     :seen-let-go false :restarted false
                      :reports false :retries false :depth 0)
           (mut body) (t/out-new)
           (mut o) (t/out-new)]
@@ -362,13 +621,23 @@
             (clear! (mut (.names p)))
             (set! (.shape p) (t/out-new))
             (let [start (.c p)
+                  start-lg (>= (t/index-of (.after-let-go p) name) 0)
                   plain (do (set! (.used p) (pass/column-set (len (.columns d)) false))
+                            (set! (.ready-known p) (pass/column-set (len (.columns d)) false))
+                            (set! (.seen-let-go p) start-lg)
+                            (set! (.restarted p) false)
                             (prepared d adapter (steps (mut p) false false)))
                   uses (.used p)
-                  timed (do (set! (.c p) start) (prepared d adapter (steps (mut p) false true)))
+                  lets-go (.seen-let-go p)
+                  timed (do (set! (.c p) start)
+                            (set! (.ready-known p) (pass/column-set (len (.columns d)) false))
+                            (set! (.seen-let-go p) start-lg)
+                            (set! (.restarted p) false)
+                            (prepared d adapter (steps (mut p) false true)))
                   (mut names) (t/out-new)]
               (push! (mut (.starts p)) start)
               (push! (mut (.plan-uses p)) uses)
+              (push! (mut (.plan-lets-go p)) lets-go)
               (for [i (range 0 (len (.names p)))]
                 (t/emit! (mut names) (t/cat3 " \"" (get (.names p) i) "\"")))
               (t/emit! (mut body) (t/mark tok))
@@ -392,12 +661,13 @@
       (t/line! (mut o) "(import \"native-backend.rt.clock\" :as clock)")
       (when (or (.retries p) (!= adapter ""))
         (t/line! (mut o) "(import \"coil.primitive\" :as primitive)"))
-      (when (.retries p) (retry-support! (mut o) d))
+      (when (.retries p) (retry-support! (mut o) d (.retry-used p) (.retry-cells p) (.retry-wused p) (.retry-wcells p)))
       (unless (= adapter "")
         (t/line! (mut o) (t/cat3 "(import \"" (.func-module (.ops d)) "\" :as irf)"))
         (t/line! (mut o) (t/cat3 "(import \"" adapter "\" :as prep)")))
       (unless (pass/ops-mode? d)
         (t/line! (mut o) (t/cat3 "(import \"" (.nodes-module d) "\" :as ir)"))
+        (t/line! (mut o) "(import \"native-backend.rt.graph\" :as graph)")
         (t/line! (mut o) "(import \"native-backend.rt.trace\" :as trace)")
         (unless (= (.target-module d) "") (t/line! (mut o) (t/cat3 "(import \"" (.target-module d) "\" :as isa)")))
         (unless (= (.lower-module d) "") (t/line! (mut o) (t/cat3 "(import \"" (.lower-module d) "\" :as lower)")))

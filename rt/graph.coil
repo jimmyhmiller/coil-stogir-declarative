@@ -125,6 +125,20 @@
   [(branch i32) (before i32) (condition i32) (taken i32) (other i32)
    (identity u64) (yes u64) (no u64) (misses u64) (samples u64)])
 
+;;; Packed per-node adjacency (16 bytes, 4 per cache line) and per-edge (16 bytes, 4 per cache line).
+;;; Dense `ops` (2B) and `tys` (1B) stay separate so linear graph scans touch 16x fewer cache lines.
+(defstruct NodeLink
+  [(first-in i32)
+   (n-in i32)
+   (use-head i32)
+   (use-count i32)])
+
+(defstruct EdgeRow
+  [(target i32)
+   (user i32)
+   (use-next i32)
+   (use-prev i32)])
+
 ;;; The lists over nodes and over edges are longer than the graph: `count`
 ;;; nodes and `edge-count` edges are in use, and the rest is room to grow into,
 ;;; so that making a node is a few stores.
@@ -134,19 +148,13 @@
    (ops (ArrayList u16))
    (tys (ArrayList u8))
    (payload (ArrayList u64))
-   (first-in (ArrayList i32))
-   (n-in (ArrayList i32))
-   (edges (ArrayList i32))
-   (edge-user (ArrayList i32))
+   (links (ArrayList NodeLink))
+   (edges (ArrayList EdgeRow))
    ; Per node: 0 for an ordinary node, 1 + signature ID for its owner,
    ; or -1 - parameter index for a block parameter.
    (block-index (ArrayList i32))
    (block-signatures (ArrayList BlockSignature))
    (block-params (ArrayList i32))
-   (use-next (ArrayList i32))
-   (use-prev (ArrayList i32))
-   (use-head (ArrayList i32))
-   (use-count (ArrayList i32))
    (table (ArrayList i32))
    (filed (ArrayList bool))             ; whether a node is in the table as it is now
    (interned i64)
@@ -162,6 +170,7 @@
    (code (ArrayList u8))
    (code-fixes (ArrayList i64))
    (quiet (ArrayList u64))
+   (quiet-slots (ArrayList u32))
    ; What the function was promised of its parameters that are addresses, a bit
    ; each for the first 64. SOLE: while it runs, memory it reaches through one
    ; is, if anything changes it, reached no other way. UNWRITTEN: and nothing
@@ -193,6 +202,7 @@
    ; Where nodes made from now on come from: whoever changes the graph in
    ; place of a node says so, and what replaces it keeps its place in the source.
    (from u32)
+   (from-node i32)
    ; Which nodes value numbering shares: SHARE-ALL, or SHARE-LEAVES.
    (sharing i64)
    ; Where the builder was as it built, for a compile that keeps its order:
@@ -210,18 +220,35 @@
    ; longer follow what they did, other than under a rewrite engine, which takes out all
    ; that is no longer come to (`tended`). `settled` is false before the first sweep.
    ; `control` says of an operation whether it is a control node.
-   (settled bool) (tended bool) (loose (ArrayList i32)) (doubted (ArrayList i32)) (control (slice bool))
+   (settled bool) (tended bool) (loose (ArrayList i32)) (doubted (ArrayList i32)) (control (slice bool)) (roles (slice i64))
    ; Whether a loop has lost its first way in and is still reached (lang/rewrite.coil,
    ; `reached?`): a ring of control need then have no loop in it. It is so of the graph,
    ; and of each that is given a copy of it.
    (irregular bool)
+   (has-loop bool)
    (touched (ArrayList i32))
    ; How often a node was made or dropped, or what one is or reads was changed, or the blocks were found again: with the
    ; same number as before, all that was found of the graph is so still. It is never set back.
    (edits i64)
+   (cfg-edits i64)
+   (ctrl-edits i64)
+   (shape-edits i64)
+   (types-seen u32)
+   (ops-seen-0 u64) (ops-seen-1 u64) (ops-seen-2 u64) (ops-seen-3 u64)
    ; The nodes of each operation in order, for walks that want only some: the first and the last of each, and after a
    ; node the next of its own. Those before `sorted` are in it (see `sort-nodes!`); what died since is too.
    (op-first (ArrayList i32)) (op-last (ArrayList i32)) (op-next (ArrayList i32)) (sorted i64)
+   (ctrl-nodes (ArrayList i32)) (ctrl-sorted i64)
+   (kill-stack (ArrayList i32))
+   (reach-bits (ArrayList u64))
+   (tmp-live (ArrayList u64))
+   (tmp-gone (ArrayList u64))
+   (tmp-seen (ArrayList u64))
+   (tmp-path (ArrayList i32))
+   (tmp-from (ArrayList i32))
+   (tmp-later (ArrayList i32))
+   (doubted-mark (ArrayList i32))
+   (doubted-gen i32)
    (alc (dyn Allocator))])
 
 ;;; What value numbering shares. Every node that is a value of its inputs alone
@@ -232,23 +259,21 @@
 (const SHARE-LEAVES 1)
 
 (defn create [(a (dyn Allocator))] (-> Graph)
+  (create-for a 0))
+
+;;; A graph pre-sized for about `hint` nodes (0 for default small sizes).
+(defn create-for [(a (dyn Allocator)) (hint i64)] (-> Graph)
   (let [(mut g) (Graph
                   :count 0
                   :edge-count 0
                   :ops (ArrayList::new [u16] a)
                   :tys (ArrayList::new [u8] a)
                   :payload (ArrayList::new [u64] a)
-                  :first-in (ArrayList::new [i32] a)
-                  :n-in (ArrayList::new [i32] a)
-                  :edges (ArrayList::new [i32] a)
-                  :edge-user (ArrayList::new [i32] a)
+                  :links (ArrayList::new [NodeLink] a)
+                  :edges (ArrayList::new [EdgeRow] a)
                   :block-index (ArrayList::new [i32] a)
                   :block-signatures (ArrayList::new [BlockSignature] a)
                   :block-params (ArrayList::new [i32] a)
-                  :use-next (ArrayList::new [i32] a)
-                  :use-prev (ArrayList::new [i32] a)
-                  :use-head (ArrayList::new [i32] a)
-                  :use-count (ArrayList::new [i32] a)
                   :table (ArrayList::new [i32] a)
                   :filed (ArrayList::new [bool] a)
                   :interned 0
@@ -263,6 +288,7 @@
                   :code (ArrayList::new [u8] a)
                   :code-fixes (ArrayList::new [i64] a)
                   :quiet (ArrayList::new [u64] a)
+                  :quiet-slots (ArrayList::new [u32] a)
                   :sole 0
                   :unwritten 0
                   :present 0
@@ -278,19 +304,47 @@
                   :colds (ArrayList::new [bool] a)
                   :said (said/none a)
                   :from 0
+                  :from-node 0
                   :sharing SHARE-ALL
                   :marks (ArrayList::new [i32] a)
                   :watching false
                   :stirred true
-                  :settled false :tended false :loose (ArrayList::new [i32] a) :doubted (ArrayList::new [i32] a) :control (primitive/zeroed (slice bool))
+                  :settled false :tended false :loose (ArrayList::new [i32] a) :doubted (ArrayList::new [i32] a) :control (primitive/zeroed (slice bool)) :roles (primitive/zeroed (slice i64))
                   :irregular false
+                  :has-loop false
                   :touched (ArrayList::new [i32] a)
                   :edits 0
+                  :cfg-edits 0
+                  :ctrl-edits 0
+                  :shape-edits 0
+                  :types-seen 0
+                  :ops-seen-0 0 :ops-seen-1 0 :ops-seen-2 0 :ops-seen-3 0
                   :op-first (ArrayList::new [i32] a) :op-last (ArrayList::new [i32] a) :op-next (ArrayList::new [i32] a) :sorted 1
+                  :ctrl-nodes (ArrayList::new [i32] a) :ctrl-sorted 1
+                  :kill-stack (ArrayList::new [i32] a)
+                  :reach-bits (ArrayList::new [u64] a)
+                  :tmp-live (ArrayList::new [u64] a)
+                  :tmp-gone (ArrayList::new [u64] a)
+                  :tmp-seen (ArrayList::new [u64] a)
+                  :tmp-path (ArrayList::new [i32] a)
+                  :tmp-from (ArrayList::new [i32] a)
+                  :tmp-later (ArrayList::new [i32] a)
+                  :doubted-mark (ArrayList::new [i32] a)
+                  :doubted-gen 0
                   :alc a)]
     ; Node 0 is "no node".
-    (first-node! (mut g))
-    (extend-zeroed! (mut (.table g)) 1024)
+    (if (> hint 0)
+        (let [nodes (if (< hint 32) 64 (+ (* hint 2) 64))
+              edges (* nodes 2)
+              (mut tsize) 128]
+          (while (< tsize (* nodes 2)) (set! tsize (* tsize 2)))
+          (node-room! (mut g) nodes)
+          (edge-room! (mut g) edges)
+          (first-node! (mut g))
+          (extend-zeroed! (mut (.table g)) tsize))
+        (do
+          (first-node! (mut g))
+          (extend-zeroed! (mut (.table g)) 1024)))
     g))
 
 ;;; Node 0, which is "no node", and nothing else.
@@ -301,55 +355,59 @@
   0)
 
 ;;; Room for `nodes` nodes in every list over nodes.
-(defn node-room! [(g (mut Graph)) (nodes i64)] (-> void)
+(defn node-room! :inline (Never) [(g (mut Graph)) (nodes i64)] (-> void)
   (let [have (len (.ops g))]
     (when (< have nodes)
       (let [n (if (< nodes (* have 2)) (* have 2) (if (< nodes 64) 64 nodes))]
         (extend-zeroed! (mut (.ops g)) (- n have))
         (extend-zeroed! (mut (.tys g)) (- n have))
         (extend-zeroed! (mut (.payload g)) (- n have))
-        (extend-zeroed! (mut (.first-in g)) (- n have))
-        (extend-zeroed! (mut (.n-in g)) (- n have))
+        (extend-zeroed! (mut (.links g)) (- n have))
         (extend-zeroed! (mut (.block-index g)) (- n have))
-        (extend-zeroed! (mut (.use-head g)) (- n have))
-        (extend-zeroed! (mut (.use-count g)) (- n have))
         (extend-zeroed! (mut (.filed g)) (- n have))))))
 
 ;;; Room for `edges` edges in every list over edges.
-(defn edge-room! [(g (mut Graph)) (edges i64)] (-> void)
+(defn edge-room! :inline (Never) [(g (mut Graph)) (edges i64)] (-> void)
   (let [have (len (.edges g))]
     (when (< have edges)
       (let [n (if (< edges (* have 2)) (* have 2) (if (< edges 64) 64 edges))]
-        (extend-zeroed! (mut (.edges g)) (- n have))
-        (extend-zeroed! (mut (.edge-user g)) (- n have))
-        (extend-zeroed! (mut (.use-next g)) (- n have))
-        (extend-zeroed! (mut (.use-prev g)) (- n have))))))
+        (extend-zeroed! (mut (.edges g)) (- n have))))))
+
+;;; Pre-reserve room for `extra-nodes` additional nodes and `extra-edges` additional edges.
+(defn reserve-more! [(g (mut Graph)) (extra-nodes i64) (extra-edges i64)] (-> void)
+  (let [want-n (+ (.count g) extra-nodes)
+        want-e (+ (.edge-count g) extra-edges)]
+    (when (< (len (.ops g)) want-n) (node-room! (mut g) want-n))
+    (when (< (len (.edges g)) want-e) (edge-room! (mut g) want-e))))
 
 ;;; A graph in memory of its own, and that given back with what it holds.
 (defn box [(g Graph)] (-> (ptr Graph)) (box! (malloc-allocator) Graph g))
+(defn keep-box! [(heap (dyn Allocator)) (n i64) (edges i64)] (-> (ptr Graph))
+  (let [p (box! (malloc-allocator) Graph (primitive/zeroed Graph))]
+    (keep-init! p heap n edges)
+    p))
 (defn unbox! [(g (ptr Graph))] (-> void)
   (release! g)
   (destroy [Graph] (malloc-allocator) g)
   (do))
+(defn take-box! [(p (ptr Graph))] (-> Graph)
+  (let [g (load p)]
+    (destroy [Graph] (malloc-allocator) p)
+    g))
 
 (defn release! [(g (mut Graph))] (-> void)
   (free! (mut (.ops g)))
   (free! (mut (.tys g)))
   (free! (mut (.payload g)))
-  (free! (mut (.first-in g)))
-  (free! (mut (.n-in g)))
+  (free! (mut (.links g)))
   (free! (mut (.edges g)))
-  (free! (mut (.edge-user g)))
   (free! (mut (.block-index g)))
   (free! (mut (.block-signatures g)))
   (free! (mut (.block-params g)))
-  (free! (mut (.use-next g)))
-  (free! (mut (.use-prev g)))
-  (free! (mut (.use-head g)))
-  (free! (mut (.use-count g)))
   (free! (mut (.table g)))
   (free! (mut (.filed g)))
   (free! (mut (.quiet g)))
+  (free! (mut (.quiet-slots g)))
   (free! (mut (.origins g)))
   (free! (mut (.kinds g)))
   (free! (mut (.accesses g)))
@@ -374,8 +432,119 @@
   (free! (mut (.op-first g)))
   (free! (mut (.op-last g)))
   (free! (mut (.op-next g)))
+  (free! (mut (.ctrl-nodes g)))
   (free! (mut (.doubted g)))
-  (free! (mut (.loose g))))
+  (free! (mut (.loose g)))
+  (free! (mut (.kill-stack g)))
+  (free! (mut (.reach-bits g)))
+  (free! (mut (.tmp-live g)))
+  (free! (mut (.tmp-gone g)))
+  (free! (mut (.tmp-seen g)))
+  (free! (mut (.tmp-path g)))
+  (free! (mut (.tmp-from g)))
+  (free! (mut (.tmp-later g)))
+  (free! (mut (.doubted-mark g))))
+
+(defn keep-init! [(g (mut Graph)) (heap (dyn Allocator)) (n i64) (edges i64)] (-> void)
+  (set! (.ops g) (ArrayList::new [u16] heap))
+  (set! (.tys g) (ArrayList::new [u8] heap))
+  (set! (.payload g) (ArrayList::new [u64] heap))
+  (set! (.links g) (ArrayList::new [NodeLink] heap))
+  (set! (.edges g) (ArrayList::new [EdgeRow] heap))
+  (set! (.block-index g) (ArrayList::new [i32] heap))
+  (set! (.block-signatures g) (ArrayList::new [BlockSignature] heap))
+  (set! (.block-params g) (ArrayList::new [i32] heap))
+  (set! (.table g) (ArrayList::new [i32] heap))
+  (set! (.filed g) (ArrayList::new [bool] heap))
+  (set! (.addresses g) (ArrayList::new [u64] heap))
+  (set! (.signature g) (ArrayList::new [i32] heap))
+  (set! (.passing g) (ArrayList::new [u64] heap))
+  (set! (.shapes g) (ArrayList::new [u64] heap))
+  (set! (.shape-at g) (ArrayList::new [i32] heap))
+  (set! (.shape-backs g) (ArrayList::new [u32] heap))
+  (set! (.pins g) (ArrayList::new [u64] heap))
+  (set! (.pin-at g) (ArrayList::new [i32] heap))
+  (set! (.code-fixes g) (ArrayList::new [i64] heap))
+  (set! (.code g) (ArrayList::new [u8] heap))
+  (set! (.quiet g) (ArrayList::new [u64] heap))
+  (set! (.quiet-slots g) (ArrayList::new [u32] heap))
+  (set! (.origins g) (ArrayList::new [u32] heap))
+  (set! (.kinds g) (ArrayList::new [u8] heap))
+  (set! (.accesses g) (ArrayList::new [Access] heap))
+  (set! (.access-slots g) (ArrayList::new [u32] heap))
+  (set! (.access-at g) (ArrayList::new [u32] heap))
+  (set! (.profiles g) (ArrayList::new [BranchProfile] heap))
+  (set! (.profile-at g) (ArrayList::new [u32] heap))
+  (set! (.colds g) (ArrayList::new [bool] heap))
+  (set! (.marks g) (ArrayList::new [i32] heap))
+  (set! (.said g) (said/none heap))
+  (set! (.alc g) heap)
+  (set! (.sharing g) SHARE-ALL)
+  (set! (.count g) n)
+  (set! (.edge-count g) edges)
+  (set! (.sorted g) 1)
+  (set! (.ctrl-sorted g) 1)
+  (lists/set-len! (mut (.ops g)) n)
+  (lists/set-len! (mut (.tys g)) n)
+  (lists/set-len! (mut (.payload g)) n)
+  (lists/set-len! (mut (.links g)) n)
+  (when (> n 0)
+    (set! (mut (.ops g)) 0 (: 0 u16))
+    (set! (mut (.tys g)) 0 (: 0 u8))
+    (set! (mut (.payload g)) 0 (: 0 u64))
+    (store! (elem (mut (.links g)) 0) (NodeLink :first-in 0 :n-in 0 :use-head -1 :use-count 0)))
+  (lists/set-len! (mut (.edges g)) edges))
+
+(defn mark-op-seen! :inline (Always) [(g (mut Graph)) (operation i32)] (-> void)
+  (let [o (cast u64 operation)
+        bit (<< (: 1 u64) (& o (: 63 u64)))
+        w (>> o (: 6 u64))]
+    (cond (= w 0) (set! (.ops-seen-0 g) (| (.ops-seen-0 g) bit))
+          (= w 1) (set! (.ops-seen-1 g) (| (.ops-seen-1 g) bit))
+          (= w 2) (set! (.ops-seen-2 g) (| (.ops-seen-2 g) bit))
+          (= w 3) (set! (.ops-seen-3 g) (| (.ops-seen-3 g) bit))
+          :else (do))))
+
+(defn any-op-seen? :inline (Always) [(g Graph) (m0 u64) (m1 u64) (m2 u64) (m3 u64)] (-> bool)
+  (!= (| (| (& (.ops-seen-0 g) m0) (& (.ops-seen-1 g) m1)) (| (& (.ops-seen-2 g) m2) (& (.ops-seen-3 g) m3))) (: 0 u64)))
+
+(defn op-seen? :inline (Always) [(g Graph) (operation i32)] (-> bool)
+  (let [o (cast u64 operation)
+        bit (<< (: 1 u64) (& o (: 63 u64)))
+        w (>> o (: 6 u64))]
+    (!= (& (cond (= w 0) (.ops-seen-0 g) (= w 1) (.ops-seen-1 g) (= w 2) (.ops-seen-2 g) (= w 3) (.ops-seen-3 g) :else (: 0 u64)) bit) (: 0 u64))))
+
+(defn keep-node! :inline (Always) [(g (mut Graph)) (m i64) (operation i32) (type i32) (data u64) (first i32) (count i32)] (-> void)
+  (set! (mut (.ops g)) m (cast u16 operation))
+  (mark-op-seen! (mut g) operation)
+  (set! (mut (.tys g)) m (cast u8 type))
+  (set! (.types-seen g) (| (.types-seen g) (<< (: 1 u32) (cast u32 type))))
+  (set! (mut (.payload g)) m data)
+  (store! (elem (mut (.links g)) m)
+          (NodeLink :first-in first :n-in count :use-head -1 :use-count 0)))
+
+(defn keep-edge! :inline (Always) [(g (mut Graph)) (at i64) (target i32)] (-> void)
+  (store! (elem (mut (.edges g)) at)
+          (EdgeRow :target target :user 0 :use-next -1 :use-prev -1)))
+
+(defn set-ty! :inline (Always) [(g (mut Graph)) (n i32) (type i32)] (-> void)
+  (set! (mut (.tys g)) (cast i64 n) (cast u8 type))
+  (set! (.types-seen g) (| (.types-seen g) (<< (: 1 u32) (cast u32 type)))))
+
+(defn shape-op? :inline (Always) [(g Graph) (operation i32)] (-> bool)
+  (if (= (len (.roles g)) 0)
+      true
+      (let [r (get (.roles g) (cast i64 operation))]
+        (or (and (>= r 1) (<= r 7)) (and (>= r 18) (<= r 22))))))
+
+(defn set-payload! :inline (Always) [(g (mut Graph)) (n i32) (data u64)] (-> void)
+  (let [o (op g n)]
+    (set! (mut (.payload g)) (cast i64 n) data)
+    (set! (.edits g) (+ (.edits g) 1))
+    (when (or (not (.settled g)) (get (.control g) (cast i64 o)))
+      (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+      (when (or (not (.settled g)) (shape-op? g o))
+        (set! (.shape-edits g) (+ (.shape-edits g) 1))))))
 
 ;;; What was promised was for as long as the function runs: not for the next
 ;;; time round, where it calls itself by going back to its start.
@@ -384,22 +553,23 @@
   (set! (.unwritten g) 0)
   (set! (.alone g) 0))
 
-(defn alone? [(g Graph) (param i64)] (-> bool) (and (< param 64) (!= (& (.alone g) (<< (: 1 u64) (cast u64 param))) 0)))
+(defn alone? :inline (Always) [(g Graph) (param i64)] (-> bool) (and (< param 64) (!= (& (.alone g) (<< (: 1 u64) (cast u64 param))) 0)))
 ;;; What a sum carries that whoever made it says is an address in the object that one of its two
 ;;; parts is an address in, or just past it: it is 0 only where both of them are. A sum that is
 ;;; said to fit so many bits carries how many, and this is more than there are.
 (const INSIDE (: 65 u64))
-(defn present? [(g Graph) (param i64)] (-> bool) (and (< param 64) (!= (& (.present g) (<< (: 1 u64) (cast u64 param))) 0)))
-(defn sole? [(g Graph) (param i64)] (-> bool) (and (< param 64) (!= (& (.sole g) (<< (: 1 u64) (cast u64 param))) 0)))
-(defn unwritten? [(g Graph) (param i64)] (-> bool) (and (< param 64) (!= (& (.unwritten g) (<< (: 1 u64) (cast u64 param))) 0)))
+(defn present? :inline (Always) [(g Graph) (param i64)] (-> bool) (and (< param 64) (!= (& (.present g) (<< (: 1 u64) (cast u64 param))) 0)))
+(defn sole? :inline (Always) [(g Graph) (param i64)] (-> bool) (and (< param 64) (!= (& (.sole g) (<< (: 1 u64) (cast u64 param))) 0)))
+(defn unwritten? :inline (Always) [(g Graph) (param i64)] (-> bool) (and (< param 64) (!= (& (.unwritten g) (<< (: 1 u64) (cast u64 param))) 0)))
 
 ;;; Empty, as `create` makes it, keeping what was allocated: for whoever builds
 ;;; one graph after another.
 (defn reset! [(g (mut Graph))] (-> void)
   (when (> (.interned g) 0)
-    (let [n (len (.table g))]
+    (let [n (len (.table g))
+          want (if (> n 1024) 1024 n)]
       (clear! (mut (.table g)))
-      (extend-zeroed! (mut (.table g)) n)))
+      (extend-zeroed! (mut (.table g)) want)))
   (set! (.interned g) 0)
   (clear! (mut (.block-signatures g)))
   (clear! (mut (.block-params g)))
@@ -415,7 +585,10 @@
   (clear! (mut (.code g)))
   (clear! (mut (.code-fixes g)))
   (clear! (mut (.quiet g)))
+  (clear! (mut (.quiet-slots g)))
   (forget-promises! (mut g))
+  (set! (.present g) 0)
+  (set! (.literals g) (primitive/cast (ptr Literals) 0))
   (clear! (mut (.origins g)))
   (clear! (mut (.kinds g)))
   (clear! (mut (.accesses g)))
@@ -429,14 +602,31 @@
   (clear! (mut (.touched g)))
   (lists/empty! (mut (.loose g)))
   (lists/empty! (mut (.doubted g)))
+  (when (> (.doubted-gen g) 2147483000)
+    (lists/empty! (mut (.doubted-mark g)))
+    (set! (.doubted-gen g) 0))
   (clear! (mut (.op-first g)))
   (clear! (mut (.op-last g)))
   (set! (.sorted g) 1)
+  (lists/empty! (mut (.ctrl-nodes g)))
+  (set! (.ctrl-sorted g) 1)
+  (set! (.edits g) 0)
+  (set! (.cfg-edits g) 0)
+  (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+  (set! (.shape-edits g) (+ (.shape-edits g) 1))
+  (set! (.types-seen g) 0)
+  (set! (.ops-seen-0 g) 0)
+  (set! (.ops-seen-1 g) 0)
+  (set! (.ops-seen-2 g) 0)
+  (set! (.ops-seen-3 g) 0)
   (set! (.settled g) false)
+  (set! (.tended g) false)
   (set! (.irregular g) false)
+  (set! (.has-loop g) false)
   (set! (.watching g) false)
   (set! (.stirred g) true)
   (set! (.from g) 0)
+  (set! (.from-node g) 0)
   (set! (.sharing g) SHARE-ALL)
   (first-node! (mut g)))
 
@@ -445,21 +635,89 @@
 (defn sort-nodes! [(g (mut Graph))] (-> void)
   (let [end (.count g)]
     (when (< (.sorted g) end)
-      (when (< (len (.op-next g)) end) (extend-zeroed! (mut (.op-next g)) (- (len (.ops g)) (len (.op-next g)))))
-      (for [n (range (.sorted g) end)]
-        (let [o (cast i64 (get (.ops g) n))]
-          (when (!= o 0)
-            (when (<= (len (.op-first g)) o)
-              (let [more (- (* 2 (+ o 64)) (len (.op-first g)))]
-                (extend-zeroed! (mut (.op-first g)) more)
-                (extend-zeroed! (mut (.op-last g)) more)))
-            (let [last (get (.op-last g) o)]
-              (if (= last 0)
-                  (set! (mut (.op-first g)) o (cast i32 n))
-                  (set! (mut (.op-next g)) (cast i64 last) (cast i32 n)))
-              (set! (mut (.op-next g)) n 0)
-              (set! (mut (.op-last g)) o (cast i32 n))))))
+      (when (< (len (.op-next g)) end) (lists/set-len! (mut (.op-next g)) (len (.ops g))))
+      (when (< (len (.op-first g)) 512)
+        (let [more (- 512 (len (.op-first g)))]
+          (extend-zeroed! (mut (.op-first g)) more)
+          (extend-zeroed! (mut (.op-last g)) more)))
+      (let [ops-p (.data (.ops g))
+            next-p (.data (.op-next g))
+            (mut first-p) (.data (.op-first g))
+            (mut last-p) (.data (.op-last g))
+            (mut cap-op) (len (.op-first g))]
+        (for [n (range (.sorted g) end)]
+          (let [o (cast i64 (load (primitive/index ops-p n)))]
+            (when (!= o 0)
+              (when (<= cap-op o)
+                (let [more (- (* 2 (+ o 64)) cap-op)]
+                  (extend-zeroed! (mut (.op-first g)) more)
+                  (extend-zeroed! (mut (.op-last g)) more)
+                  (set! first-p (.data (.op-first g)))
+                  (set! last-p (.data (.op-last g)))
+                  (set! cap-op (len (.op-first g)))))
+              (let [last (load (primitive/index last-p o))
+                    n32 (cast i32 n)]
+                (if (= last 0)
+                    (primitive/store! (primitive/index first-p o) n32)
+                    (primitive/store! (primitive/index next-p (cast i64 last)) n32))
+                (primitive/store! (primitive/index next-p n) (: 0 i32))
+                (primitive/store! (primitive/index last-p o) n32))))))
       (set! (.sorted g) end))))
+
+(defn sync-ctrl! [(g (mut Graph)) (control (slice bool))] (-> void)
+  (let [end (.count g)]
+    (when (< (.ctrl-sorted g) end)
+      (for [n (range (.ctrl-sorted g) end)]
+        (let [o (cast i64 (get (.ops g) n))]
+          (when (and (!= o 0) (get control o))
+            (lists/add! (mut (.ctrl-nodes g)) (cast i32 n)))))
+      (set! (.ctrl-sorted g) end))))
+
+(defn ctrl-count :inline (Always) [(g Graph)] (-> i64) (len (.ctrl-nodes g)))
+(defn ctrl-at :inline (Always) [(g Graph) (i i64)] (-> i32) (get (.ctrl-nodes g) i))
+
+;;; Compact dead control nodes out of `ctrl-nodes`, collect block heads into `heads`,
+;;; and populate `next-ctrl[prev] = n` for all live chain/end control nodes in one pass.
+(defn collect-cfg! [(g (mut Graph)) (control (slice bool)) (head (slice bool)) (chain (slice bool)) (chain-or-end (slice bool))
+                    (heads (mut (ArrayList i32))) (next-ctrl (mut (ArrayList i32)))] (-> i64)
+  (sync-ctrl! (mut g) control)
+  (let [nctrl (len (.ctrl-nodes g))
+        end (.count g)
+        fresh (= (len next-ctrl) 0)]
+    (when (< (len next-ctrl) end) (lists/zeros-to! (mut next-ctrl) end))
+    (lists/empty! (mut heads))
+    (lists/room! [i32] (mut heads) nctrl)
+    (let [ctrl-p (.data (.ctrl-nodes g))
+          ops-p (.data (.ops g))
+          links-p (.data (.links g))
+          edges-p (.data (.edges g))
+          head-p (.data heads)
+          next-p (.data next-ctrl)
+          (mut w) 0
+          (mut hc) 0]
+      (unless fresh
+        (for [ci (range 0 nctrl)]
+          (primitive/store! (primitive/index next-p (cast i64 (load (primitive/index ctrl-p ci)))) (: 0 i32))))
+      (for [ci (range 0 nctrl)]
+        (let [n (load (primitive/index ctrl-p ci))
+              ni (cast i64 n)
+              op (cast i64 (load (primitive/index ops-p ni)))]
+          (when (!= op 0)
+            (primitive/store! (primitive/index ctrl-p w) n)
+            (set! w (+ w 1))
+            (cond (get head op)
+                    (do (primitive/store! (primitive/index head-p hc) n)
+                        (set! hc (+ hc 1)))
+                  (get chain-or-end op)
+                    (let [prev (.target (load (primitive/index edges-p (cast i64 (.first-in (load (primitive/index links-p ni)))))))]
+                      (when (!= prev 0)
+                        (let [pop (cast i64 (load (primitive/index ops-p (cast i64 prev))))]
+                          (when (or (get head pop) (get chain pop))
+                            (primitive/store! (primitive/index next-p (cast i64 prev)) n)))))
+                  :else (do)))))
+      (lists/set-len! [i32] (mut (.ctrl-nodes g)) w)
+      (lists/set-len! [i32] (mut heads) hc)
+      hc)))
 
 ;;; The first node filed of an operation, and the one after `n` of `n`'s; 0 if there is none.
 (defn first-of :inline (Always) [(g Graph) (operation i32)] (-> i32)
@@ -481,7 +739,7 @@
 (defn mark-head [(g Graph) (i i64)] (-> i32) (get (.marks g) (+ (* i 2) 1)))
 
 ;;; One past the largest node: the size of a column over nodes.
-(defn size [(g Graph)] (-> i64)
+(defn size :inline (Always) [(g Graph)] (-> i64)
   (.count g))
 
 (defn op :inline (Always) [(g Graph) (n i32)] (-> i32)
@@ -494,7 +752,7 @@
   (get (.payload g) (cast i64 n)))
 
 (defn arity :inline (Always) [(g Graph) (n i32)] (-> i64)
-  (cast i64 (get (.n-in g) (cast i64 n))))
+  (cast i64 (.n-in (get (.links g) (cast i64 n)))))
 
 ;;; The operation of a block parameter in every node set that has them.
 (const BLOCK-PARAM 1)
@@ -505,17 +763,23 @@
 (defn bad-param-input :inline (Never) [] (-> never)
   (panic "a block parameter only has an owner"))
 
+(defn input-raw :inline (Always) [(g Graph) (n i32) (i i64)] (-> i32)
+  (.target (get (.edges g) (+ (cast i64 (.first-in (get (.links g) (cast i64 n)))) i))))
+
 (defn input :inline (Always) [(g Graph) (n i32) (i i64)] (-> i32)
   (when (and (> i 0) (= (op g n) BLOCK-PARAM)) (bad-param-input))
-  (get (.edges g) (+ (cast i64 (get (.first-in g) (cast i64 n))) i)))
+  (.target (get (.edges g) (+ (cast i64 (.first-in (get (.links g) (cast i64 n)))) i))))
 
 (defn use-count :inline (Always) [(g Graph) (n i32)] (-> i64)
-  (cast i64 (get (.use-count g) (cast i64 n))))
+  (cast i64 (.use-count (get (.links g) (cast i64 n)))))
 
 ;;; Operation zero is reserved for dead nodes. A positive test for any
 ;;; named operation in a pass therefore establishes that the node is live.
 (defn dead? :inline (Always) [(g Graph) (n i32)] (-> bool)
   (= (get (.ops g) (cast i64 n)) 0))
+
+(defn filed? :inline (Always) [(g Graph) (n i32)] (-> bool)
+  (get (.filed g) (cast i64 n)))
 
 (defn branch-profile! [(g (mut Graph)) (n i32) (taken i32) (other i32)
                        (identity u64) (yes u64) (no u64) (misses u64) (samples u64)] (-> void)
@@ -524,7 +788,9 @@
     (push! (mut (.profiles g))
       (BranchProfile :branch n :before (input g n 0) :condition (input g n 1) :taken taken :other other
                      :identity identity :yes yes :no no :misses misses :samples samples))
-    (set! (mut (.profile-at g)) (cast i64 n) (cast u32 (len (.profiles g))))))
+    (set! (mut (.profile-at g)) (cast i64 n) (cast u32 (len (.profiles g))))
+  (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+  (set! (.shape-edits g) (+ (.shape-edits g) 1))))
 
 (defn profile-index [(g Graph) (n i32)] (-> i64)
   (block :done
@@ -585,16 +851,18 @@
 
 ;;; Only for compacting and restoring a complete function. Inlining,
 ;;; cloning, threading and unrolling create distinct unobserved sites.
-(defn copy-profiles! [(g (mut Graph)) (src Graph) (number (ArrayList i32))] (-> void)
-  (for [p (.profiles src)]
-    (when (>= (profile-index src (.branch p)) 0)
-      (let [n (get number (cast i64 (.branch p))) taken (get number (cast i64 (.taken p)))
-            other (get number (cast i64 (.other p)))]
-        (when (and (> n 0) (= (> taken 0) (> (.taken p) 0)) (= (> other 0) (> (.other p) 0))
-                   (= (input g n 0) (get number (cast i64 (.before p))))
-                   (= (input g n 1) (get number (cast i64 (.condition p))))
-                   (leads-on? g n taken) (leads-on? g n other))
-          (branch-profile! (mut g) n taken other (.identity p) (.yes p) (.no p) (.misses p) (.samples p)))))))
+(defn copy-profiles! [(g (mut Graph)) (src (ptr Graph)) (number (ArrayList i32))] (-> void)
+  (when (> (len (.profiles src)) 0)
+    (let [s (load src)]
+      (for [p (.profiles src)]
+        (when (>= (profile-index s (.branch p)) 0)
+          (let [n (get number (cast i64 (.branch p))) taken (get number (cast i64 (.taken p)))
+                other (get number (cast i64 (.other p)))]
+            (when (and (> n 0) (= (> taken 0) (> (.taken p) 0)) (= (> other 0) (> (.other p) 0))
+                       (= (input g n 0) (get number (cast i64 (.before p))))
+                       (= (input g n 1) (get number (cast i64 (.condition p))))
+                       (leads-on? g n taken) (leads-on? g n other))
+              (branch-profile! (mut g) n taken other (.identity p) (.yes p) (.no p) (.misses p) (.samples p)))))))))
 
 ;;; Rounded share out of 1024. Scale only enormous counters before
 ;;; summing to leave room for both the product and rounding term.
@@ -604,33 +872,35 @@
             part (>> a shift) total (+ part (>> b shift))]
         (cast i64 (/ (+ (* part 1024) (>> total 1)) total)))))
 
-(defn branch-probability [(g Graph) (n i32)] (-> i64)
-  (let [i (profile-index g n)]
-    (if (< i 0) -1 (let [p (get (.profiles g) i)] (share (.yes p) (.no p))))))
+(defn branch-probability :inline (Always) [(g Graph) (n i32)] (-> i64)
+  (if (= (len (.profiles g)) 0) -1
+      (let [i (profile-index g n)]
+        (if (< i 0) -1 (let [p (get (.profiles g) i)] (share (.yes p) (.no p)))))))
 
 ;;; Sparse hardware samples are too noisy for changing a marginal
 ;;; decision. Edge counts are never used as a proxy for misses.
-(defn branch-misses [(g Graph) (n i32)] (-> i64)
-  (let [i (profile-index g n)]
-    (if (< i 0) -1
-        (let [p (get (.profiles g) i)]
-          (if (< (.samples p) 256) -1 (share (.misses p) (- (.samples p) (.misses p))))))))
+(defn branch-misses :inline (Always) [(g Graph) (n i32)] (-> i64)
+  (if (= (len (.profiles g)) 0) -1
+      (let [i (profile-index g n)]
+        (if (< i 0) -1
+            (let [p (get (.profiles g) i)]
+              (if (< (.samples p) 256) -1 (share (.misses p) (- (.samples p) (.misses p)))))))))
 
 ;;; The first edge that uses `n`, or -1. Walk with `next-use`; `user` and
 ;;; `slot` identify the dependency that the use supplies.
 (defn first-use :inline (Always) [(g Graph) (n i32)] (-> i32)
-  (get (.use-head g) (cast i64 n)))
+  (.use-head (get (.links g) (cast i64 n))))
 
 (defn next-use :inline (Always) [(g Graph) (e i32)] (-> i32)
-  (get (.use-next g) (cast i64 e)))
+  (.use-next (get (.edges g) (cast i64 e))))
 
 (defn user :inline (Always) [(g Graph) (e i32)] (-> i32)
-  (get (.edge-user g) (cast i64 e)))
+  (.user (get (.edges g) (cast i64 e))))
 
 ;;; The position in the user's dependency walk. An argument is used
 ;;; by its receiving parameter, after that parameter's ownership link.
 (defn slot :inline (Always) [(g Graph) (e i32)] (-> i64)
-  (- (cast i64 e) (cast i64 (get (.first-in g) (cast i64 (user g e))))))
+  (- (cast i64 e) (cast i64 (.first-in (get (.links g) (cast i64 (user g e)))))))
 
 (defn block-index :inline (Always) [(g Graph) (n i32)] (-> i64)
   (cast i64 (get (.block-index g) (cast i64 n))))
@@ -644,31 +914,34 @@
 (defn block-signature :inline (Always) [(g Graph) (head i32)] (-> BlockSignature)
   (get (.block-signatures g) (- (block-index g head) 1)))
 
-(defn block-param-count [(g Graph) (head i32)] (-> i64)
+(defn block-param-count :inline (Always) [(g Graph) (head i32)] (-> i64)
   (if (> (block-index g head) 0) (.width (block-signature g head)) 0))
 
-(defn block-param [(g Graph) (head i32) (k i64)] (-> i32)
+(defn block-param :inline (Always) [(g Graph) (head i32) (k i64)] (-> i32)
   (get (.block-params g) (+ (.base (block-signature g head)) k)))
 
 ;;; The use that is the argument for parameter `p` on control edge `way`.
 (defn arg-at :inline (Always) [(g Graph) (p i32) (way i64)] (-> i64)
-  (+ (cast i64 (get (.first-in g) (cast i64 p))) way 1))
+  (+ (cast i64 (.first-in (get (.links g) (cast i64 p)))) way 1))
 
 (defn arg-use :inline (Always) [(g Graph) (head i32) (way i64) (k i64)] (-> i32)
   (cast i32 (arg-at g (block-param g head k) way)))
 
-(defn edge-arg [(g Graph) (head i32) (way i64) (k i64)] (-> i32)
-  (get (.edges g) (cast i64 (arg-use g head way k))))
+(defn edge-arg :inline (Always) [(g Graph) (head i32) (way i64) (k i64)] (-> i32)
+  (.target (get (.edges g) (cast i64 (arg-use g head way k)))))
 
 (defn bad-argument :inline (Never) [] (-> never)
   (panic "invalid block argument read"))
 
+(defn argument-raw :inline (Always) [(g Graph) (p i32) (way i64)] (-> i32)
+  (.target (get (.edges g) (arg-at g p way))))
+
 (defn argument :inline (Always) [(g Graph) (p i32) (way i64)] (-> i32)
   (when (or (not (block-param? g p)) (< way 0) (>= way (argument-count g p))) (bad-argument))
-  (get (.edges g) (arg-at g p way)))
+  (.target (get (.edges g) (arg-at g p way))))
 
 (defn argument-count :inline (Always) [(g Graph) (p i32)] (-> i64)
-  (arity g (input g p 0)))
+  (arity g (input-raw g p 0)))
 
 (defn valid-param? [(g Graph) (p i32)] (-> bool)
   (let [head (input g p 0)
@@ -683,16 +956,18 @@
 ;;; Generic dataflow walks visit a parameter's owner and the arguments
 ;;; reaching it. Its only node input is the owner, regardless of fan-in.
 (defn dependency-count :inline (Always) [(g Graph) (n i32)] (-> i64)
-  (if (block-param? g n) (+ 1 (arity g (input g n 0))) (arity g n)))
+  (if (block-param? g n) (+ 1 (arity g (input-raw g n 0))) (arity g n)))
 
 (defn dependency :inline (Always) [(g Graph) (n i32) (i i64)] (-> i32)
-  (if (and (> i 0) (block-param? g n)) (argument g n (- i 1)) (input g n i)))
+  (if (and (> i 0) (block-param? g n))
+      (.target (get (.edges g) (arg-at g n (- i 1))))
+      (input-raw g n i)))
 
 ;;; The place where a dependency is consumed. An argument must be live
 ;;; at the end of the incoming control edge, before entering the block.
 (defn use-site :inline (Always) [(g Graph) (user i32) (slot i64)] (-> i32)
   (if (and (> slot 0) (block-param? g user))
-      (input g (input g user 0) (- slot 1))
+      (input-raw g (input-raw g user 0) (- slot 1))
       user))
 
 ;;; `n` reads something else than it did.
@@ -708,11 +983,20 @@
 
 (defn touch! :inline (Always) [(g (mut Graph)) (n i32)] (-> void)
   (set! (.edits g) (+ (.edits g) 1))
-  (when (.watching g) (push! (mut (.touched g)) n)))
+  (when (.watching g) (lists/add! (mut (.touched g)) n)))
 
 ;;; What tells a graph from what it was before (`edits`), and what says that something found of it is no longer so.
-(defn as-it-is :inline (Always) [(g Graph)] (-> i64) (.edits g))
+(defn graph-edits :inline (Always) [(g Graph)] (-> i64) (.edits g))
+(defn ctrl-edits :inline (Always) [(g Graph)] (-> i64) (.ctrl-edits g))
+(defn shape-edits :inline (Always) [(g Graph)] (-> i64) (.shape-edits g))
+(defn ctrl-edited! :inline (Always) [(g (mut Graph))] (-> void)
+  (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+  (set! (.shape-edits g) (+ (.shape-edits g) 1)))
+(defn has-type? :inline (Always) [(g Graph) (t i32)] (-> bool) (!= (& (.types-seen g) (<< (: 1 u32) (cast u32 t))) 0))
+(defn irregular? :inline (Always) [(g Graph)] (-> bool) (.irregular g))
+(defn as-it-is :inline (Always) [(g Graph)] (-> i64) (+ (.edits g) (.cfg-edits g)))
 (defn edited! :inline (Always) [(g (mut Graph))] (-> void) (set! (.edits g) (+ (.edits g) 1)))
+(defn cfg-edited! :inline (Always) [(g (mut Graph))] (-> void) (set! (.cfg-edits g) (+ (.cfg-edits g) 1)))
 
 ;;; `from` no longer reads `n`, or `n` is new and `from` is it.
 (defn loosen! :inline (Always) [(g (mut Graph)) (n i32) (from i32)] (-> void)
@@ -722,33 +1006,51 @@
           :else (do))))
 
 (defn unlink! [(g (mut Graph)) (e i64)] (-> void)
-  (let [d (get (.edges g) e)]
+  (let [edges-p (.data (.edges g))
+        er (primitive/index edges-p e)
+        d (.target (load er))]
     (when (!= d 0)
       (set! (.edits g) (+ (.edits g) 1))
       (set! (.stirred g) true)
-      (loosen! (mut g) d (get (.edge-user g) e))
-      (let [next (get (.use-next g) e)
-            prev (get (.use-prev g) e)]
+      (let [u (.user (load er))
+            next (.use-next (load er))
+            prev (.use-prev (load er))
+            dr (primitive/index (.data (.links g)) (cast i64 d))]
+        (if (not (.settled g))
+            (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+            (let [ops-p (.data (.ops g))
+                  ctrl-d (get (.control g) (cast i64 (load (primitive/index ops-p (cast i64 d)))))]
+              (if (not ctrl-d)
+                  (lists/add! (mut (.loose g)) d)
+                  (when (get (.control g) (cast i64 (load (primitive/index ops-p (cast i64 u)))))
+                    (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+                    (unless (.tended g) (lists/add! (mut (.doubted g)) u))))))
         (if (< prev 0)
-            (set! (mut (.use-head g)) (cast i64 d) next)
-            (set! (mut (.use-next g)) (cast i64 prev) next))
-        (when (>= next 0) (set! (mut (.use-prev g)) (cast i64 next) prev))
-        (set! (mut (.use-count g)) (cast i64 d) (- (get (.use-count g) (cast i64 d)) 1))
-        ; With one left it may be made where that is, and with none it is to go.
-        (when (<= (get (.use-count g) (cast i64 d)) 1) (touch! (mut g) d))
-        (set! (mut (.edges g)) e 0)))))
+            (primitive/store! (field dr use-head) next)
+            (primitive/store! (field (primitive/index edges-p (cast i64 prev)) use-next) next))
+        (when (>= next 0)
+          (primitive/store! (field (primitive/index edges-p (cast i64 next)) use-prev) prev))
+        (let [uc (- (.use-count (load dr)) 1)]
+          (primitive/store! (field dr use-count) uc)
+          ; With one left it may be made where that is, and with none it is to go.
+          (when (and (<= uc 1) (.watching g)) (lists/add! (mut (.touched g)) d)))
+        (primitive/store! (field er target) (: 0 i32))))))
 
 (defn link! :inline (Always) [(g (mut Graph)) (e i64) (d i32)] (-> void)
   (when (!= d 0)
-    (set! (.edits g) (+ (.edits g) 1))
-    (set! (.stirred g) true)
-    (let [head (get (.use-head g) (cast i64 d))]
-      (set! (mut (.edges g)) e d)
-      (set! (mut (.use-next g)) e head)
-      (set! (mut (.use-prev g)) e -1)
-      (when (>= head 0) (set! (mut (.use-prev g)) (cast i64 head) (cast i32 e)))
-      (set! (mut (.use-head g)) (cast i64 d) (cast i32 e))
-      (set! (mut (.use-count g)) (cast i64 d) (+ (get (.use-count g) (cast i64 d)) 1)))))
+    (let [er (elem (mut (.edges g)) e)
+          dr (elem (mut (.links g)) (cast i64 d))
+          head (.use-head dr)]
+      (set! (.edits g) (+ (.edits g) 1))
+      (set! (.stirred g) true)
+      (when (or (not (.settled g)) (and (get (.control g) (cast i64 (op g (.user er)))) (get (.control g) (cast i64 (op g d)))))
+        (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1)))
+      (set! (.target er) d)
+      (set! (.use-next er) head)
+      (set! (.use-prev er) -1)
+      (when (>= head 0) (set! (.use-prev (elem (mut (.edges g)) (cast i64 head))) (cast i32 e)))
+      (set! (.use-head dr) (cast i32 e))
+      (set! (.use-count dr) (+ (.use-count dr) 1)))))
 
 ;;; A new node with `count` empty inputs.
 (defn node! [(g (mut Graph)) (operation i32) (type i32) (data u64) (count i64)] (-> i32)
@@ -757,38 +1059,210 @@
     (when (< (len (.ops g)) (+ n 1)) (node-room! (mut g) (+ n 1)))
     (when (< (len (.edges g)) (+ first count)) (edge-room! (mut g) (+ first count)))
     (set! (mut (.ops g)) n (cast u16 operation))
+    (mark-op-seen! (mut g) operation)
     (set! (mut (.tys g)) n (cast u8 type))
+    (set! (.types-seen g) (| (.types-seen g) (<< (: 1 u32) (cast u32 type))))
     (set! (mut (.payload g)) n data)
-    (set! (mut (.first-in g)) n (cast i32 first))
-    (set! (mut (.n-in g)) n (cast i32 count))
+    (store! (elem (mut (.links g)) n)
+            (NodeLink :first-in (cast i32 first) :n-in (cast i32 count) :use-head -1 :use-count 0))
     (set! (mut (.block-index g)) n 0)
-    (set! (mut (.use-head g)) n -1)
-    (set! (mut (.use-count g)) n 0)
     (set! (mut (.filed g)) n false)
     (for [k (range first (+ first count))]
-      (set! (mut (.edges g)) k 0)
-      (set! (mut (.edge-user g)) k (cast i32 n))
-      (set! (mut (.use-next g)) k -1)
-      (set! (mut (.use-prev g)) k -1))
+      (store! (elem (mut (.edges g)) k)
+              (EdgeRow :target 0 :user (cast i32 n) :use-next -1 :use-prev -1)))
     (set! (.count g) (+ n 1))
     (set! (.edge-count g) (+ first count))
+    (when (and (= (.ctrl-sorted g) n) (> (len (.control g)) 0))
+      (when (get (.control g) (cast i64 operation)) (lists/add! (mut (.ctrl-nodes g)) (cast i32 n)))
+      (set! (.ctrl-sorted g) (+ n 1)))
+    (when (and (> (len (.roles g)) 0) (= (get (.roles g) (cast i64 operation)) 4))
+      (set! (.has-loop g) true))
     (touch! (mut g) (cast i32 n))
     (set! (.stirred g) true)
+    (when (or (not (.settled g)) (get (.control g) (cast i64 operation)))
+      (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+      (when (or (not (.settled g)) (shape-op? g operation))
+        (set! (.shape-edits g) (+ (.shape-edits g) 1))))
     (loosen! (mut g) (cast i32 n) (cast i32 n))
-    (when (!= (.from g) 0)
-      (while (<= (len (.origins g)) n) (push! (mut (.origins g)) 0))
-      (set! (mut (.origins g)) n (.from g)))
+    (when (and (!= (.from-node g) 0) (> (len (.origins g)) 0))
+      (let [orig (cast u32 (origin g (.from-node g)))]
+        (when (!= orig 0)
+          (while (<= (len (.origins g)) n) (push! (mut (.origins g)) 0))
+          (set! (mut (.origins g)) n orig))))
     (cast i32 n)))
+
+;;; Fast link of input `i` of a brand-new node `n` whose edge is currently 0.
+(defn link-fresh! :inline (Always) [(g (mut Graph)) (n i32) (i i64) (d i32)] (-> void)
+  (when (!= d 0)
+    (link! (mut g) (+ (cast i64 (.first-in (get (.links g) (cast i64 n)))) i) d)))
+
+;;; Bulk-restore a compacted read-only graph `from` into an empty graph `g`.
+;;; Activate a kept graph in-place for compilation without copying any of its arrays.
+;;; Initializes working lists using `(.alc g)` and builds use-lists, ctrl-nodes, and leaf interning.
+(defn activate-kept! [(g (mut Graph)) (start-op i32) (store-op i32)
+                      (slot-op i32) (param-op i32) (pure (slice bool)) (control (slice bool)) (roles (slice i64))] (-> void)
+  (let [a (.alc g)
+        n (.count g)
+        (mut tsize) 128]
+    (while (< tsize (* n 2)) (set! tsize (* tsize 2)))
+    (set! (.loose g) (ArrayList::new [i32] a))
+    (set! (.doubted g) (ArrayList::new [i32] a))
+    (set! (.touched g) (ArrayList::new [i32] a))
+    (set! (.op-first g) (ArrayList::new [i32] a))
+    (set! (.op-last g) (ArrayList::new [i32] a))
+    (set! (.op-next g) (ArrayList::new [i32] a))
+    (set! (.ctrl-nodes g) (ArrayList::new [i32] a))
+    (set! (.kill-stack g) (ArrayList::new [i32] a))
+    (set! (.reach-bits g) (ArrayList::new [u64] a))
+    (set! (.tmp-live g) (ArrayList::new [u64] a))
+    (set! (.tmp-gone g) (ArrayList::new [u64] a))
+    (set! (.tmp-seen g) (ArrayList::new [u64] a))
+    (set! (.tmp-path g) (ArrayList::new [i32] a))
+    (set! (.tmp-from g) (ArrayList::new [i32] a))
+    (set! (.tmp-later g) (ArrayList::new [i32] a))
+    (set! (.doubted-mark g) (ArrayList::new [i32] a))
+    (set! (.doubted-gen g) 0)
+    (extend-zeroed! (mut (.table g)) tsize)
+    (lists/zeros-to! (mut (.filed g)) n)
+    (set! (.has-loop g) false)
+    (for [i (range 1 n)]
+      (let [x (cast i32 i)
+            operation (cast i32 (get (.ops g) i))
+            first (cast i64 (.first-in (get (.links g) i)))
+            deps (dependency-count g x)]
+        (when (get control (cast i64 operation))
+          (lists/add! (mut (.ctrl-nodes g)) x)
+          (when (= (get roles (cast i64 operation)) 4) (set! (.has-loop g) true)))
+        (when (= operation start-op) (set! (.start g) x))
+        (when (and (= operation store-op) (= (get (.payload g) i) SHOWN))
+          (set! (mut (.payload g)) i (: 0 u64)))
+        (for [e (range first (+ first deps))]
+          (let [er (elem (mut (.edges g)) e)
+                d (.target er)]
+            (set! (.user er) x)
+            (when (!= d 0)
+              (let [dr (elem (mut (.links g)) (cast i64 d))
+                    head (.use-head dr)]
+                (set! (.use-next er) head)
+                (set! (.use-prev er) -1)
+                (when (>= head 0) (set! (.use-prev (elem (mut (.edges g)) (cast i64 head))) (cast i32 e)))
+                (set! (.use-head dr) (cast i32 e))
+                (set! (.use-count dr) (+ (.use-count dr) 1))))))
+        (when (and (= deps 0) (get pure (cast i64 operation)) (!= operation slot-op) (!= operation param-op))
+          (when (> (* (.interned g) 2) (len (.table g))) (grow-table! (mut g)))
+          (let [mask (cast u64 (- (len (.table g)) 1))
+                (mut at) (cast i64 (& (hash-node operation (ty g x) (payload g x) 0 0 0) mask))]
+            (while (!= (get (.table g) at) 0) (set! at (cast i64 (& (cast u64 (+ at 1)) mask))))
+            (file! (mut g) x at -1)))))
+    (set! (.ctrl-sorted g) n)
+    (set! (.control g) control)
+    (set! (.roles g) roles)
+    (set! (.edits g) (+ (.edits g) 1))
+    (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+    (set! (.shape-edits g) (+ (.shape-edits g) 1))
+    (set! (.stirred g) (not (.settled g)))))
+
+(defn restore-bulk! [(g (mut Graph)) (from (ptr Graph)) (start-op i32) (store-op i32)
+                     (slot-op i32) (param-op i32) (pure (slice bool)) (control (slice bool)) (roles (slice i64))] (-> void)
+  (let [n (.count from)
+        ec (.edge-count from)]
+    (lists/copy-into! (mut (.ops g)) (.ops from))
+    (lists/copy-into! (mut (.tys g)) (.tys from))
+    (lists/copy-into! (mut (.payload g)) (.payload from))
+    (lists/copy-into! (mut (.links g)) (.links from))
+    (lists/copy-into! (mut (.block-index g)) (.block-index from))
+    (lists/copy-into! (mut (.block-signatures g)) (.block-signatures from))
+    (lists/copy-into! (mut (.block-params g)) (.block-params from))
+    (lists/copy-into! (mut (.edges g)) (.edges from))
+    (lists/copy-into! (mut (.signature g)) (.signature from))
+    (lists/copy-into! (mut (.passing g)) (.passing from))
+    (lists/copy-into! (mut (.shapes g)) (.shapes from))
+    (lists/copy-into! (mut (.shape-at g)) (.shape-at from))
+    (lists/copy-into! (mut (.shape-backs g)) (.shape-backs from))
+    (lists/copy-into! (mut (.pins g)) (.pins from))
+    (lists/copy-into! (mut (.pin-at g)) (.pin-at from))
+    (lists/copy-into! (mut (.code g)) (.code from))
+    (lists/copy-into! (mut (.code-fixes g)) (.code-fixes from))
+    (lists/copy-into! (mut (.quiet g)) (.quiet from))
+    (lists/copy-into! (mut (.quiet-slots g)) (.quiet-slots from))
+    (lists/copy-into! (mut (.origins g)) (.origins from))
+    (lists/copy-into! (mut (.colds g)) (.colds from))
+    (lists/copy-into! (mut (.kinds g)) (.kinds from))
+    (lists/copy-into! (mut (.accesses g)) (.accesses from))
+    (lists/copy-into! (mut (.access-slots g)) (.access-slots from))
+    (lists/copy-into! (mut (.access-at g)) (.access-at from))
+    (lists/copy-into! (mut (.profiles g)) (.profiles from))
+    (lists/copy-into! (mut (.profile-at g)) (.profile-at from))
+    (set! (.literals g) (.literals from))
+    (set! (.irregular g) (.irregular from))
+    (set! (.sole g) (.sole from))
+    (set! (.unwritten g) (.unwritten from))
+    (set! (.present g) (.present from))
+    (set! (.types-seen g) (.types-seen from))
+    (set! (.ops-seen-0 g) (.ops-seen-0 from))
+    (set! (.ops-seen-1 g) (.ops-seen-1 from))
+    (set! (.ops-seen-2 g) (.ops-seen-2 from))
+    (set! (.ops-seen-3 g) (.ops-seen-3 from))
+    (set! (.count g) n)
+    (set! (.edge-count g) ec)
+    (when (< (len (.table g)) (* n 2))
+      (let [(mut tsize) (len (.table g))]
+        (when (= tsize 0) (set! tsize 1024))
+        (while (< tsize (* n 2)) (set! tsize (* tsize 2)))
+        (lists/empty! (mut (.table g)))
+        (lists/zeros-to! (mut (.table g)) tsize)))
+    (lists/empty! (mut (.filed g)))
+    (lists/zeros-to! (mut (.filed g)) n)
+    (lists/empty! (mut (.ctrl-nodes g)))
+    (set! (.has-loop g) false)
+    (for [i (range 1 n)]
+      (let [x (cast i32 i)
+            operation (cast i32 (get (.ops g) i))
+            first (cast i64 (.first-in (get (.links g) i)))
+            deps (dependency-count g x)]
+        (when (get control (cast i64 operation))
+          (lists/add! (mut (.ctrl-nodes g)) x)
+          (when (= (get roles (cast i64 operation)) 4) (set! (.has-loop g) true)))
+        (when (= operation start-op) (set! (.start g) x))
+        (when (and (= operation store-op) (= (get (.payload g) i) SHOWN))
+          (set! (mut (.payload g)) i (: 0 u64)))
+        (for [e (range first (+ first deps))]
+          (let [er (elem (mut (.edges g)) e)
+                d (.target er)]
+            (set! (.user er) x)
+            (when (!= d 0)
+              (let [dr (elem (mut (.links g)) (cast i64 d))
+                    head (.use-head dr)]
+                (set! (.use-next er) head)
+                (set! (.use-prev er) -1)
+                (when (>= head 0) (set! (.use-prev (elem (mut (.edges g)) (cast i64 head))) (cast i32 e)))
+                (set! (.use-head dr) (cast i32 e))
+                (set! (.use-count dr) (+ (.use-count dr) 1))))))
+        (when (and (= deps 0) (get pure (cast i64 operation)) (!= operation slot-op) (!= operation param-op))
+          (when (> (* (.interned g) 2) (len (.table g))) (grow-table! (mut g)))
+          (let [mask (cast u64 (- (len (.table g)) 1))
+                (mut at) (cast i64 (& (hash-node operation (ty g x) (payload g x) 0 0 0) mask))]
+            (while (!= (get (.table g) at) 0) (set! at (cast i64 (& (cast u64 (+ at 1)) mask))))
+            (file! (mut g) x at -1)))))
+    (set! (.ctrl-sorted g) n)
+    (set! (.control g) control)
+    (set! (.roles g) roles)
+    (set! (.settled g) (.settled from))
+    (set! (.edits g) (+ (.edits g) 1))
+    (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+    (set! (.shape-edits g) (+ (.shape-edits g) 1))
+    (set! (.stirred g) (not (.settled from)))))
 
 (defn set-input! [(g (mut Graph)) (n i32) (i i64) (d i32)] (-> void)
   (when (block-param? g n) (panic "a block parameter cannot change owner"))
   (when (or (<= n 0) (< i 0) (>= i (arity g n))) (panic "an input is set that no node has"))
-  (let [e (+ (cast i64 (get (.first-in g) (cast i64 n))) i)]
-    ; A branch put after something else is the same branch.
-    (when (and (= i 0) (> (len (.profiles g)) 0)) (rebind-branch! (mut g) (cast i32 e) d))
-    (unlink! (mut g) e)
-    (link! (mut g) e d)
-    (changed! (mut g) n)))
+  (let [e (+ (cast i64 (.first-in (get (.links g) (cast i64 n)))) i)]
+    (when (!= (.target (get (.edges g) e)) d)
+      ; A branch put after something else is the same branch.
+      (when (and (= i 0) (> (len (.profiles g)) 0)) (rebind-branch! (mut g) (cast i32 e) d))
+      (unlink! (mut g) e)
+      (link! (mut g) e d)
+      (changed! (mut g) n))))
 
 (defn reserve-block-signature! [(g (mut Graph)) (head i32) (needed i64)] (-> BlockSignature)
   (let [idx (block-index g head)
@@ -818,19 +1292,18 @@
 ;;; keeps its place among the uses of what is read, so whoever walks them finds the
 ;;; same users in the same order.
 (defn move-use! [(g (mut Graph)) (from i64) (to i64) (user i32)] (-> void)
-  (let [d (get (.edges g) from)
-        next (get (.use-next g) from)
-        prev (get (.use-prev g) from)]
-    (set! (mut (.edges g)) to d)
-    (set! (mut (.edge-user g)) to user)
-    (set! (mut (.use-next g)) to next)
-    (set! (mut (.use-prev g)) to prev)
+  (let [fr (elem (mut (.edges g)) from)
+        d (.target fr)
+        next (.use-next fr)
+        prev (.use-prev fr)]
+    (store! (elem (mut (.edges g)) to)
+            (EdgeRow :target d :user user :use-next next :use-prev prev))
     (when (!= d 0)
       (if (< prev 0)
-          (set! (mut (.use-head g)) (cast i64 d) (cast i32 to))
-          (set! (mut (.use-next g)) (cast i64 prev) (cast i32 to)))
-      (when (>= next 0) (set! (mut (.use-prev g)) (cast i64 next) (cast i32 to)))
-      (set! (mut (.edges g)) from 0))))
+          (set! (.use-head (elem (mut (.links g)) (cast i64 d))) (cast i32 to))
+          (set! (.use-next (elem (mut (.edges g)) (cast i64 prev))) (cast i32 to)))
+      (when (>= next 0) (set! (.use-prev (elem (mut (.edges g)) (cast i64 next))) (cast i32 to)))
+      (set! (.target fr) 0))))
 
 ;;; Declare a parameter and give every control edge a fresh argument
 ;;; position. Values may be filled in later, including on loop backedges.
@@ -839,7 +1312,7 @@
         k (block-param-count g head)
         s (reserve-block-signature! (mut g) head (+ k 1))
         ways (arity g head)
-        own (cast i64 (get (.first-in g) (cast i64 p)))
+        own (cast i64 (.first-in (get (.links g) (cast i64 p))))
         ; The arguments follow the parameter's own input. Where other uses were
         ; made since it was, that input moves to where there is room after it.
         last? (= (+ own 1) (.edge-count g))
@@ -850,12 +1323,10 @@
     (when (< (len (.edges g)) end) (edge-room! (mut g) end))
     (unless last?
       (move-use! (mut g) own first p)
-      (set! (mut (.first-in g)) (cast i64 p) (cast i32 first)))
+      (set! (.first-in (elem (mut (.links g)) (cast i64 p))) (cast i32 first)))
     (for [e (range (+ first 1) end)]
-      (set! (mut (.edges g)) e 0)
-      (set! (mut (.edge-user g)) e p)
-      (set! (mut (.use-next g)) e -1)
-      (set! (mut (.use-prev g)) e -1))
+      (store! (elem (mut (.edges g)) e)
+              (EdgeRow :target 0 :user p :use-next -1 :use-prev -1)))
     (set! (.edge-count g) end)))
 
 (defn pass-arg! [(g (mut Graph)) (head i32) (way i64) (k i64) (value i32)] (-> void)
@@ -903,21 +1374,24 @@
 ;;; Read-only graphs retained for inlining have no reverse use lists. The
 ;;; arguments are there with the parameters' own inputs: what is left is to
 ;;; name the parameters of each block, leaving no unused capacity.
-(defn keep-blocks! [(g (mut Graph)) (src Graph) (number (ArrayList i32))] (-> void)
+(defn keep-blocks! [(g (mut Graph)) (src (ptr Graph)) (number (ArrayList i32))] (-> void)
   (extend-zeroed! (mut (.block-index g)) (size g))
+  (when (> (len (.block-signatures src)) 0)
+    (reserve! (mut (.block-signatures g)) (len (.block-signatures src)))
+    (reserve! (mut (.block-params g)) (len (.block-params src))))
   (for [old (.block-signatures src)]
     (let [original (.head old)
           head (get number (cast i64 original))
           (mut width) 0]
       ; A parameter that nothing reads was not kept.
       (for [k (range 0 (.width old))]
-        (when (> (get number (cast i64 (block-param src original k))) 0) (set! width (+ width 1))))
+        (when (> (get number (cast i64 (get (.block-params src) (+ (.base old) k)))) 0) (set! width (+ width 1))))
       (when (and (> head 0) (> width 0))
         (let [s (reserve-block-signature! (mut g) head width)
               (mut at) 0]
           (set-width! (mut g) s width)
           (for [k (range 0 (.width old))]
-            (let [p (get number (cast i64 (block-param src original k)))]
+            (let [p (get number (cast i64 (get (.block-params src) (+ (.base old) k))))]
               (when (> p 0)
                 (name-param! (mut g) s at p)
                 (set! at (+ at 1))))))))))
@@ -939,17 +1413,34 @@
 ;;; Every use of `old` becomes a use of the equivalent value `new`.
 (defn replace-uses! [(g (mut Graph)) (old i32) (new i32)] (-> void)
   (when (> (block-param-count g old) 0) (panic "substitute block parameters before replacing a block"))
-  (when (said/any? (.said g))
-    (said/became! (mut (.said g)) old new)
-    (said/carry! (mut (.said g)) old new false))
-  (let [(mut e) (get (.use-head g) (cast i64 old))]
-    (while (>= e 0)
-      (let [next (get (.use-next g) (cast i64 e))]
-        (when (> (len (.profiles g)) 0) (rebind-branch! (mut g) e new))
-        (unlink! (mut g) (cast i64 e))
-        (link! (mut g) (cast i64 e) new)
-        (changed! (mut g) (get (.edge-user g) (cast i64 e)))
-        (set! e next)))))
+  (when (!= old new)
+    (when (said/any? (.said g))
+      (said/became! (mut (.said g)) old new)
+      (said/carry! (mut (.said g)) old new false))
+    (let [oldr (elem (mut (.links g)) (cast i64 old))
+          (mut e) (.use-head oldr)]
+      (when (>= e 0)
+        (let [old-ctrl (and (.settled g) (get (.control g) (cast i64 (op g old))))
+              has-prof (> (len (.profiles g)) 0)]
+          (set! (.use-head oldr) -1)
+          (set! (.use-count oldr) 0)
+          (set! (.edits g) (+ (.edits g) 1))
+          (set! (.stirred g) true)
+          (when (or (not (.settled g)) old-ctrl) (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1)))
+          (when (and (.settled g) (not old-ctrl)) (lists/add! (mut (.loose g)) old))
+          (touch! (mut g) old)
+          (while (>= e 0)
+            (let [er (elem (mut (.edges g)) (cast i64 e))
+                  next (.use-next er)
+                  u (.user er)]
+              (when has-prof (rebind-branch! (mut g) e new))
+              (when old-ctrl (loosen! (mut g) old u))
+              (if (!= new 0)
+                  (link! (mut g) (cast i64 e) new)
+                  (do (when (and old-ctrl (get (.control g) (cast i64 (op g u)))) (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1)))
+                      (set! (.target er) 0)))
+              (changed! (mut g) u)
+              (set! e next))))))))
 
 ;;; Node `n`, which goes, may be a constant that something is said to be.
 (defn note-number! [(g (mut Graph)) (n i32)] (-> void)
@@ -1033,8 +1524,8 @@
 ;;; if `pure` (indexed by operation) says that input is a value of its inputs
 ;;; alone. Returns how many nodes went.
 (defn kill! [(g (mut Graph)) (n i32) (pure (slice bool))] (-> i64)
-  (let [(mut stack) (ArrayList::new [i32] (.alc g))
-        (mut killed) 0
+  (lists/empty! (mut (.kill-stack g)))
+  (let [(mut killed) 0
         (mut x) n]
     (while (!= x 0)
       (do
@@ -1066,22 +1557,21 @@
             (for [way (range 0 (argument-count g x))]
               (let [d (argument g x way)]
                 (when (and (!= d 0) (get pure (cast i64 (op g d))))
-                  (lists/add! (mut stack) d))))
+                  (lists/add! (mut (.kill-stack g)) d))))
             (detach-param! (mut g) x))
           (when (said/any? (.said g)) (retell! (mut g) x))
-          (let [first (cast i64 (get (.first-in g) (cast i64 x)))]
+          (let [first (cast i64 (.first-in (get (.links g) (cast i64 x))))]
             (for [i (range 0 (arity g x))]
-              (let [d (get (.edges g) (+ first i))]
+              (let [d (.target (get (.edges g) (+ first i)))]
                 (when (!= d 0)
                   (unlink! (mut g) (+ first i))
                   (when (and (= (use-count g d) 0) (get pure (cast i64 (op g d))))
-                    (lists/add! (mut stack) d))))))
+                    (lists/add! (mut (.kill-stack g)) d))))))
           (when (said/any? (.said g)) (note-number! (mut g) x))
           (set! (mut (.ops g)) (cast i64 x) 0)
           (set! (.edits g) (+ (.edits g) 1))
           (set! killed (+ killed 1)))
-        (set! x (if (> (len stack) 0) (lists/take-last! (mut stack)) 0))))
-    (free! (mut stack))
+        (set! x (if (> (len (.kill-stack g)) 0) (lists/take-last! (mut (.kill-stack g))) 0))))
     killed))
 
 ;; ---------------------------------------------------------------- value numbering
@@ -1090,25 +1580,28 @@
   (let [x (primitive/imul (^ h v) (: 0x9E3779B97F4A7C15 u64))]
     (^ x (>> x 29))))
 
-(defn hash-node [(operation i32) (type i32) (data u64) (a i32) (b i32) (c i32)] (-> u64)
+(defn hash-node :inline (Always) [(operation i32) (type i32) (data u64) (a i32) (b i32) (c i32)] (-> u64)
   (mix (mix (mix (mix (mix (cast u64 operation) (cast u64 type)) data) (cast u64 a))
             (cast u64 b))
        (cast u64 c)))
 
-(defn same? [(g Graph) (n i32) (operation i32) (type i32) (data u64) (count i64)
+(defn same? :inline (Always) [(g Graph) (n i32) (operation i32) (type i32) (data u64) (count i64)
              (a i32) (b i32) (c i32)] (-> bool)
   (and (= (op g n) operation)
        (= (ty g n) type)
        (= (payload g n) data)
-       (= (arity g n) count)
-       (or (< count 1) (= (input g n 0) a))
-       (or (< count 2) (= (input g n 1) b))
-       (or (< count 3) (= (input g n 2) c))))
+       (let [lr (get (.links g) (cast i64 n))]
+         (and (= (cast i64 (.n-in lr)) count)
+              (let [first (cast i64 (.first-in lr))]
+                (and (or (< count 1) (= (.target (get (.edges g) first)) a))
+                     (or (< count 2) (= (.target (get (.edges g) (+ first 1))) b))
+                     (or (< count 3) (= (.target (get (.edges g) (+ first 2))) c))))))))
 
-(defn grow-table! [(g (mut Graph))] (-> void)
+(defn grow-table! :inline (Never) [(g (mut Graph))] (-> void)
   (let [old (len (.table g))
         (mut bigger) (ArrayList::new [i32] (.alc g))
-        mask (cast u64 (- (* old 2) 1))]
+        mask (cast u64 (- (* old 2) 1))
+        (mut live) 0]
     (extend-zeroed! (mut bigger) (* old 2))
     (for [n (.table g)]
       (when (and (!= n 0) (not (dead? g n)))
@@ -1119,9 +1612,11 @@
                            (if (> k 2) (input g n 2) 0))
               (mut at) (cast i64 (& h mask))]
           (while (!= (get bigger at) 0) (set! at (cast i64 (& (cast u64 (+ at 1)) mask))))
-          (set! (mut bigger) at n))))
+          (set! (mut bigger) at n)
+          (set! live (+ live 1)))))
     (free! (mut (.table g)))
-    (set! (.table g) bigger)))
+    (set! (.table g) bigger)
+    (set! (.interned g) live)))
 
 ;;; The node with this operation, type, payload and up to three inputs: the one
 ;;; already in the graph, or a new one. Inputs past `count` must be 0: what a
@@ -1150,55 +1645,146 @@
       (set! (mut (.table g)) gone n))
   (set! (mut (.filed g)) (cast i64 n) true))
 
+(defn link-pure-edge! :inline (Always) [(edges-p (ptr EdgeRow)) (links-p (ptr NodeLink)) (e i64) (d i32)] (-> void)
+  (when (!= d 0)
+    (let [er (primitive/index edges-p e)
+          dr (primitive/index links-p (cast i64 d))
+          head (.use-head (load dr))]
+      (primitive/store! (field er target) d)
+      (primitive/store! (field er use-next) head)
+      (primitive/store! (field er use-prev) (: -1 i32))
+      (when (>= head 0) (primitive/store! (field (primitive/index edges-p (cast i64 head)) use-prev) (cast i32 e)))
+      (primitive/store! (field dr use-head) (cast i32 e))
+      (primitive/store! (field dr use-count) (+ (.use-count (load dr)) 1)))))
+
 (defn intern-shared! [(g (mut Graph)) (operation i32) (type i32) (data u64) (count i64)
                       (a i32) (b i32) (c i32)] (-> i32)
   (when (> (* (.interned g) 2) (len (.table g))) (grow-table! (mut g)))
-  (let [mask (cast u64 (- (len (.table g)) 1))
+  (let [table-p (.data (.table g))
+        filed-p (.data (.filed g))
+        ops-p (.data (.ops g))
+        tys-p (.data (.tys g))
+        pay-p (.data (.payload g))
+        links-p (.data (.links g))
+        edges-p (.data (.edges g))
+        op16 (cast u16 operation)
+        ty8 (cast u8 type)
+        cnt32 (cast i32 count)
+        mask (cast u64 (- (len (.table g)) 1))
         (mut at) (cast i64 (& (hash-node operation type data a b c) mask))
         (mut gone) -1
         (mut found) (: 0 i32)]
-    (while (and (= found 0) (!= (get (.table g) at) 0))
-      (let [n (get (.table g) at)]
-        (if (and (get (.filed g) (cast i64 n)) (same? g n operation type data count a b c))
+    (while (and (= found 0) (!= (load (primitive/index table-p at)) 0))
+      (let [n (load (primitive/index table-p at))
+            ni (cast i64 n)
+            nop (load (primitive/index ops-p ni))]
+        (if (and (= nop op16)
+                 (load (primitive/index filed-p ni))
+                 (= (load (primitive/index tys-p ni)) ty8)
+                 (= (load (primitive/index pay-p ni)) data)
+                 (let [lr (load (primitive/index links-p ni))]
+                   (and (= (.n-in lr) cnt32)
+                        (let [first (cast i64 (.first-in lr))]
+                          (and (or (< count 1) (= (.target (load (primitive/index edges-p first))) a))
+                               (or (< count 2) (= (.target (load (primitive/index edges-p (+ first 1)))) b))
+                               (or (< count 3) (= (.target (load (primitive/index edges-p (+ first 2)))) c)))))))
             (set! found n)
             (do
-              (when (and (< gone 0) (dead? g n)) (set! gone at))
+              (when (and (< gone 0) (= nop 0)) (set! gone at))
               (set! at (cast i64 (& (cast u64 (+ at 1)) mask)))))))
     (when (= found 0)
-      (let [n (node! (mut g) operation type data count)]
-        (when (> count 0) (set-input! (mut g) n 0 a))
-        (when (> count 1) (set-input! (mut g) n 1 b))
-        (when (> count 2) (set-input! (mut g) n 2 c))
-        (file! (mut g) n at gone)
-        (set! found n)))
+      (let [n (.count g)
+            first (.edge-count g)]
+        (when (< (len (.ops g)) (+ n 1)) (node-room! (mut g) (+ n 1)))
+        (when (< (len (.edges g)) (+ first count)) (edge-room! (mut g) (+ first count)))
+        (let [n32 (cast i32 n)
+              lp (.data (.links g))
+              ep (.data (.edges g))]
+          (primitive/store! (primitive/index (.data (.ops g)) n) op16)
+          (mark-op-seen! (mut g) operation)
+          (primitive/store! (primitive/index (.data (.tys g)) n) ty8)
+          (set! (.types-seen g) (| (.types-seen g) (<< (: 1 u32) (cast u32 type))))
+          (primitive/store! (primitive/index (.data (.payload g)) n) data)
+          (primitive/store! (primitive/index lp n)
+                            (NodeLink :first-in (cast i32 first) :n-in cnt32 :use-head -1 :use-count 0))
+          (primitive/store! (primitive/index (.data (.block-index g)) n) (: 0 i32))
+          (for [k (range first (+ first count))]
+            (primitive/store! (primitive/index ep k)
+                              (EdgeRow :target 0 :user n32 :use-next -1 :use-prev -1)))
+          (set! (.count g) (+ n 1))
+          (set! (.edge-count g) (+ first count))
+          (when (and (= (.ctrl-sorted g) n) (> (len (.control g)) 0))
+            (set! (.ctrl-sorted g) (+ n 1)))
+          (set! (.edits g) (+ (.edits g) 1))
+          (set! (.stirred g) true)
+          (when (.watching g) (lists/add! (mut (.touched g)) n32))
+          (if (.settled g)
+              (lists/add! (mut (.loose g)) n32)
+              (do (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+                  (set! (.shape-edits g) (+ (.shape-edits g) 1))))
+          (when (and (!= (.from-node g) 0) (> (len (.origins g)) 0))
+            (let [orig (cast u32 (origin g (.from-node g)))]
+              (when (!= orig 0)
+                (while (<= (len (.origins g)) n) (push! (mut (.origins g)) 0))
+                (set! (mut (.origins g)) n orig))))
+          (when (> count 0) (link-pure-edge! ep lp first a))
+          (when (> count 1) (link-pure-edge! ep lp (+ first 1) b))
+          (when (> count 2) (link-pure-edge! ep lp (+ first 2) c))
+          (file! (mut g) n32 at gone)
+          (set! found n32))))
     found))
 
 ;;; A node that is the same as `n` in operation, type, payload and inputs and is
 ;;; not `n`, or 0. If there is none, `n` is now the one later lookups find. For
 ;;; a node that is a value of its inputs alone, after its inputs changed.
 (defn canonical! [(g (mut Graph)) (n i32)] (-> i32)
-  (let [count (arity g n)]
-    (if (or (> count 3) (get (.filed g) (cast i64 n)))
+  (let [ni (cast i64 n)
+        lr (get (.links g) ni)
+        count (cast i64 (.n-in lr))]
+    (if (or (> count 3) (get (.filed g) ni))
         0
         (do
           (when (> (* (.interned g) 2) (len (.table g))) (grow-table! (mut g)))
-          (let [a (if (> count 0) (input g n 0) 0)
-                b (if (> count 1) (input g n 1) 0)
-                c (if (> count 2) (input g n 2) 0)
+          (let [table-p (.data (.table g))
+                filed-p (.data (.filed g))
+                ops-p (.data (.ops g))
+                tys-p (.data (.tys g))
+                pay-p (.data (.payload g))
+                links-p (.data (.links g))
+                edges-p (.data (.edges g))
+                nfirst (cast i64 (.first-in lr))
+                nop16 (load (primitive/index ops-p ni))
+                nty8 (load (primitive/index tys-p ni))
+                npay (load (primitive/index pay-p ni))
+                cnt32 (cast i32 count)
+                a (if (> count 0) (.target (load (primitive/index edges-p nfirst))) (: 0 i32))
+                b (if (> count 1) (.target (load (primitive/index edges-p (+ nfirst 1)))) (: 0 i32))
+                c (if (> count 2) (.target (load (primitive/index edges-p (+ nfirst 2)))) (: 0 i32))
                 mask (cast u64 (- (len (.table g)) 1))
-                (mut at) (cast i64 (& (hash-node (op g n) (ty g n) (payload g n) a b c) mask))
+                (mut at) (cast i64 (& (hash-node (cast i32 nop16) (cast i32 nty8) npay a b c) mask))
                 (mut gone) -1
                 (mut found) (: 0 i32)
                 (mut present) false]
-            (while (and (= found 0) (!= (get (.table g) at) 0))
-              (let [x (get (.table g) at)]
+            (while (and (= found 0) (!= (load (primitive/index table-p at)) 0))
+              (let [x (load (primitive/index table-p at))
+                    xi (cast i64 x)
+                    xop (load (primitive/index ops-p xi))]
                 (cond (= x n) (set! present true)
-                      (dead? g x) (when (< gone 0) (set! gone at))
-                      (and (get (.filed g) (cast i64 x)) (same? g x (op g n) (ty g n) (payload g n) count a b c))
+                      (= xop 0) (when (< gone 0) (set! gone at))
+                      (and (= xop nop16)
+                           (load (primitive/index filed-p xi))
+                           (= (load (primitive/index tys-p xi)) nty8)
+                           (= (load (primitive/index pay-p xi)) npay)
+                           (let [xlr (load (primitive/index links-p xi))]
+                             (and (= (.n-in xlr) cnt32)
+                                  (let [xfirst (cast i64 (.first-in xlr))]
+                                    (and (or (< count 1) (= (.target (load (primitive/index edges-p xfirst))) a))
+                                         (or (< count 2) (= (.target (load (primitive/index edges-p (+ xfirst 1)))) b))
+                                         (or (< count 3) (= (.target (load (primitive/index edges-p (+ xfirst 2)))) c)))))))
                         (set! found x))
                 (set! at (cast i64 (& (cast u64 (+ at 1)) mask)))))
             (when (= found 0)
-              (if present (set! (mut (.filed g)) (cast i64 n) true) (file! (mut g) n at gone)))
+              (if present (primitive/store! (primitive/index filed-p ni) true) (file! (mut g) n at gone)))
             found)))))
 
 ;;; A new node that is `n` over again: the same operation, type, payload and
@@ -1233,10 +1819,10 @@
 ;;; What was said of where load or store `n` touches memory, as `kind-of` in native/cir.pass
 ;;; has it: the kind of what is kept there, 0 if it may be anything, and how many bytes of the
 ;;; same object surely lie before it.
-(defn kept [(g Graph) (n i32)] (-> i64)
+(defn kept :inline (Always) [(g Graph) (n i32)] (-> i64)
   (if (< (cast i64 n) (len (.kinds g))) (cast i64 (get (.kinds g) (cast i64 n))) 0))
-(defn kind-of [(g Graph) (n i32)] (-> i64) (& (kept g n) 15))
-(defn lies-before [(g Graph) (n i32)] (-> i64) (<< (>> (kept g n) 4) 2))
+(defn kind-of :inline (Always) [(g Graph) (n i32)] (-> i64) (& (kept g n) 15))
+(defn lies-before :inline (Always) [(g Graph) (n i32)] (-> i64) (<< (>> (kept g n) 4) 2))
 
 (defn keeps! [(g (mut Graph)) (n i32) (kind i64)] (-> void)
   (when (!= kind (kept g n))
@@ -1246,7 +1832,7 @@
 ;;; Resolve a module name once on admission to a graph, including
 ;;; inlining. Copies within that graph share the resolved ID. Merging
 ;;; or resizing memory operations must drop the original certificate.
-(defn access-id [(g Graph) (n i32)] (-> i64)
+(defn access-id :inline (Always) [(g Graph) (n i32)] (-> i64)
   (if (< (cast i64 n) (len (.access-at g))) (cast i64 (get (.access-at g) (cast i64 n))) 0))
 
 (defn set-access! [(g (mut Graph)) (n i32) (id i64)] (-> void)
@@ -1268,7 +1854,7 @@
         (set! pos (& (+ pos 1) mask)))
       (load pos))))
 
-(defn intern-access! [(g (mut Graph)) (n i32) (x Access)] (-> void)
+(defn intern-access-id! [(g (mut Graph)) (x Access)] (-> u32)
   (when (>= (* 2 (len (.accesses g))) (len (.access-slots g)))
     (let [size (max 16 (* 2 (len (.access-slots g))))]
       (clear! (mut (.access-slots g)))
@@ -1280,15 +1866,19 @@
     (when (= (get (.access-slots g) pos) 0)
       (push! (mut (.accesses g)) x)
       (set! (mut (.access-slots g)) pos (cast u32 (len (.accesses g)))))
-    (set-access! (mut g) n (cast i64 (get (.access-slots g) pos)))))
+    (get (.access-slots g) pos)))
 
-(defn copy-access! [(to (mut Graph)) (n i32) (from Graph) (x i32)] (-> void)
-  (let [id (access-id from x)]
-    (when (!= id 0) (intern-access! (mut to) n (get (.accesses from) (- id 1))))))
+(defn intern-access! [(g (mut Graph)) (n i32) (x Access)] (-> void)
+  (set-access! (mut g) n (cast i64 (intern-access-id! (mut g) x))))
+
+(defn copy-access! :inline (Always) [(to (mut Graph)) (n i32) (from (ptr Graph)) (x i32)] (-> void)
+  (when (< (cast i64 x) (len (.access-at from)))
+    (let [id (cast i64 (get (.access-at from) (cast i64 x)))]
+      (when (!= id 0) (intern-access! (mut to) n (get (.accesses from) (- id 1)))))))
 
 ;;; A certified writer cannot supply a certified reader from another
 ;;; partition of the same domain. Only this direction is authorized.
-(defn cannot-supply? [(g Graph) (store i64) (reader i64)] (-> bool)
+(defn cannot-supply? :inline (Always) [(g Graph) (store i64) (reader i64)] (-> bool)
   (and (!= store 0) (!= reader 0)
        (let [s (get (.accesses g) (- store 1)) l (get (.accesses g) (- reader 1))]
          (and (!= (& (.grants s) (: 2 u32)) 0) (!= (& (.grants l) (: 1 u32)) 0)
@@ -1296,11 +1886,11 @@
 
 ;;; Whether what a load with certificate `id` read stays there while the
 ;;; function runs, whatever is written or called.
-(defn lasting? [(g Graph) (id i64)] (-> bool)
+(defn lasting? :inline (Always) [(g Graph) (id i64)] (-> bool)
   (and (!= id 0) (!= (& (.grants (get (.accesses g) (- id 1))) (: 4 u32)) 0)))
 
 ;;; Whether what a load with certificate `id` read is an address and not zero.
-(defn read-present? [(g Graph) (id i64)] (-> bool)
+(defn read-present? :inline (Always) [(g Graph) (id i64)] (-> bool)
   (and (!= id 0) (!= (& (.grants (get (.accesses g) (- id 1))) (: 16 u32)) 0)))
 
 ;;; What is known of the routine a symbol is, beyond that it can be called:
@@ -1347,18 +1937,61 @@
 ;;; `quiet` has ROUTINE-WORDS for each: the symbol, its kind, its LETS-GO,
 ;;; its FORGETS, its BOTH, and its DROPS.
 (const ROUTINE-WORDS 6)
+(defn quiet-slot [(g Graph) (symbol u64)] (-> i64)
+  (let [mask (- (len (.quiet-slots g)) 1)
+        (mut pos) (cast i64 (& (mix symbol (: 0 u64)) (cast u64 mask)))]
+    (block :found
+      (while (!= (get (.quiet-slots g) pos) 0)
+        (let [at (* (- (cast i64 (get (.quiet-slots g) pos)) 1) ROUTINE-WORDS)]
+          (when (= (get (.quiet g) at) symbol) (return-from :found (load pos))))
+        (set! pos (& (+ pos 1) mask)))
+      (load pos))))
+
 (defn routine-at [(g Graph) (symbol u64)] (-> i64)
-  (let [(mut found) -1]
-    (for [i (range 0 (/ (len (.quiet g)) ROUTINE-WORDS))]
-      (when (= (get (.quiet g) (* i ROUTINE-WORDS)) symbol) (set! found (* i ROUTINE-WORDS))))
-    found))
+  (let [n (len (.quiet g))]
+    (cond (= n 0) -1
+          (<= n 24)
+            (let [(mut i) 0 (mut found) -1]
+              (while (and (< i n) (< found 0))
+                (if (= (get (.quiet g) i) symbol)
+                    (set! found i)
+                    (set! i (+ i ROUTINE-WORDS))))
+              found)
+          (> (len (.quiet-slots g)) 0)
+            (let [pos (quiet-slot g symbol)
+                  slot (cast i64 (get (.quiet-slots g) pos))]
+              (if (= slot 0) -1 (* (- slot 1) ROUTINE-WORDS)))
+          :else
+            (let [(mut i) 0 (mut found) -1]
+              (while (and (< i n) (< found 0))
+                (if (= (get (.quiet g) i) symbol)
+                    (set! found i)
+                    (set! i (+ i ROUTINE-WORDS))))
+              found))))
+
+(defn quiet-rehash! [(g (mut Graph))] (-> void)
+  (let [entries (/ (len (.quiet g)) ROUTINE-WORDS)
+        (mut size) (max 16 (* 2 (len (.quiet-slots g))))]
+    (while (< size (* entries 2)) (set! size (* size 2)))
+    (lists/empty! (mut (.quiet-slots g)))
+    (lists/zeros-to! (mut (.quiet-slots g)) size)
+    (for [i (range 0 entries)]
+      (let [pos (quiet-slot g (get (.quiet g) (* i ROUTINE-WORDS)))]
+        (set! (mut (.quiet-slots g)) pos (cast u32 (+ i 1)))))))
 
 (defn routine-for! [(g (mut Graph)) (symbol u64)] (-> i64)
   (let [at (routine-at g symbol)]
     (if (>= at 0) at
-        (do (push! (mut (.quiet g)) symbol)
-            (for [_ (range 1 ROUTINE-WORDS)] (push! (mut (.quiet g)) 0))
-            (- (len (.quiet g)) ROUTINE-WORDS)))))
+        (let [idx (/ (len (.quiet g)) ROUTINE-WORDS)]
+          (push! (mut (.quiet g)) symbol)
+          (for [_ (range 1 ROUTINE-WORDS)] (push! (mut (.quiet g)) 0))
+          (let [entries (+ idx 1)]
+            (when (> entries 4)
+              (if (>= (* 2 entries) (len (.quiet-slots g)))
+                  (quiet-rehash! (mut g))
+                  (let [pos (quiet-slot g symbol)]
+                    (set! (mut (.quiet-slots g)) pos (cast u32 entries))))))
+          (* idx ROUTINE-WORDS)))))
 
 (defn routine-kind [(g Graph) (symbol u64)] (-> i64)
   (let [at (routine-at g symbol)] (if (< at 0) 0 (cast i64 (get (.quiet g) (+ at 1))))))
@@ -1522,16 +2155,18 @@
 ;;; whole block the node is in, whatever blocks are made one after this.
 (defn cold! [(g (mut Graph)) (n i32)] (-> void)
   (while (<= (len (.colds g)) (cast i64 n)) (push! (mut (.colds g)) false))
-  (set! (mut (.colds g)) (cast i64 n) true))
+  (set! (mut (.colds g)) (cast i64 n) true)
+  (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+  (set! (.shape-edits g) (+ (.shape-edits g) 1)))
 
 ;;; So is every node from `first` on. (Of one that is not control it says nothing.)
 (defn cold-from! [(g (mut Graph)) (first i64)] (-> void)
   (for [n (range first (size g))] (cold! (mut g) (cast i32 n))))
 
-(defn cold? [(g Graph) (n i32)] (-> bool)
+(defn cold? :inline (Always) [(g Graph) (n i32)] (-> bool)
   (and (< (cast i64 n) (len (.colds g))) (get (.colds g) (cast i64 n))))
 
-(defn any-cold? [(g Graph)] (-> bool) (> (len (.colds g)) 0))
+(defn any-cold? :inline (Always) [(g Graph)] (-> bool) (> (len (.colds g)) 0))
 
 ;;; Where a node came from, for whoever builds graphs from something that has
 ;;; places in a source: a number of the builder's own, or 0. Every node from
@@ -1541,7 +2176,7 @@
   (for [n (range first (size g))]
     (when (= (get (.origins g) n) 0) (set! (mut (.origins g)) n from))))
 
-(defn origin [(g Graph) (n i32)] (-> i64)
+(defn origin :inline (Always) [(g Graph) (n i32)] (-> i64)
   (if (< (cast i64 n) (len (.origins g))) (cast i64 (get (.origins g) (cast i64 n))) 0))
 
 ;;; `n` came from `from`, whatever was said before.
@@ -1550,8 +2185,8 @@
   (set! (mut (.origins g)) (cast i64 n) from))
 
 ;;; Nodes made from now on come from where `n` came from; with 0, from nowhere.
-(defn from! [(g (mut Graph)) (n i32)] (-> void)
-  (set! (.from g) (cast u32 (origin g n))))
+(defn from! :inline (Always) [(g (mut Graph)) (n i32)] (-> void)
+  (set! (.from-node g) n))
 
 ;;; The function's parameters are these types, in order. Where each arrives
 ;;; depends on all of them, so a parameter nothing reads still has to be said.
@@ -1793,10 +2428,12 @@
 ;;; one input fewer.
 (defn remove-input! [(g (mut Graph)) (n i32) (i i64)] (-> void)
   (when (> (block-index g n) 0) (remove-arguments! (mut g) n i))
+  (when (or (not (.settled g)) (shape-op? g (op g n)))
+    (set! (.shape-edits g) (+ (.shape-edits g) 1)))
   (let [count (arity g n)]
     (for [j (range i (- count 1))] (set-input! (mut g) n j (input g n (+ j 1))))
     (set-input! (mut g) n (- count 1) 0)
-    (set! (mut (.n-in g)) (cast i64 n) (cast i32 (- count 1)))))
+    (set! (.n-in (elem (mut (.links g)) (cast i64 n))) (cast i32 (- count 1)))))
 
 ;;; Whether a frame object of `bytes` is worth saying the end of, for others to
 ;;; have its room: what is no larger is mostly made a value.
@@ -1805,82 +2442,144 @@
 ;;; Detach `n` from everything it reads and mark it gone. What used it must
 ;;; already have let go, or be about to go the same way.
 (defn drop! [(g (mut Graph)) (n i32)] (-> void)
-  (set! (.edits g) (+ (.edits g) 1))
+  (let [o (op g n)]
+    (set! (.edits g) (+ (.edits g) 1))
+    (when (or (not (.settled g)) (get (.control g) (cast i64 o)))
+      (set! (.ctrl-edits g) (+ (.ctrl-edits g) 1))
+      (when (or (not (.settled g)) (shape-op? g o))
+        (set! (.shape-edits g) (+ (.shape-edits g) 1)))))
   (when (block-param? g n) (detach-param! (mut g) n))
   (when (said/any? (.said g))
     (when (> (arity g n) 0) (retell! (mut g) n))
     (cond (> (arity g n) 0) (said/going! (mut (.said g)) n (cast i64 (op g n)) (input g n 0))
           :else (note-number! (mut g) n)))
-  (let [first (cast i64 (get (.first-in g) (cast i64 n)))]
-    (for [i (range 0 (arity g n))] (unlink! (mut g) (+ first i)))
+  (let [lr (get (.links g) (cast i64 n))
+        first (cast i64 (.first-in lr))
+        count (cast i64 (.n-in lr))]
+    (for [i (range 0 count)] (unlink! (mut g) (+ first i)))
     (set! (mut (.ops g)) (cast i64 n) 0)))
 
 (defn mark! :inline (Always) [(keep (mut (ArrayList u64))) (stack (mut (ArrayList i32))) (n i32)] (-> void)
   (when (pending/add! (mut keep) (cast i64 n)) (lists/add! (mut stack) n)))
+
+(defn mark-fast! :inline (Always) [(keep (mut (ArrayList u64))) (stack (mut (ArrayList i32))) (n i32)] (-> void)
+  (when (pending/add-fast! (mut keep) (cast i64 n)) (lists/add! (mut stack) n)))
 
 ;;; Whether a control node reads `n`, in one step or several. `live` has values
 ;;; that are known to be so read, `gone` those that are known not to. What was gone
 ;;; through is left in `path`, with what each was come to from in `from`, and marked in
 ;;; `seen`. Those on the way to who reads it are then known to be read too: a chain of
 ;;; values, each asked about, is gone through once and not once for each.
-(defn read-by-control? [(g Graph) (n i32) (live (mut (ArrayList u64))) (gone (ArrayList u64)) (seen (mut (ArrayList u64)))
+(defn read-by-control? [(g (mut Graph)) (n i32) (live (mut (ArrayList u64))) (gone (ArrayList u64)) (seen (mut (ArrayList u64)))
                         (path (mut (ArrayList i32))) (from (mut (ArrayList i32))) (later (mut (ArrayList i32)))] (-> bool)
-  (let [(mut read) false
+  (let [ops-p (.data (.ops g))
+        links-p (.data (.links g))
+        edges-p (.data (.edges g))
+        ctrl (.control g)
+        (mut read) false
         (mut on) n
-        (mut e) (first-use g n)]
-    (mark! (mut seen) (mut path) n)
+        (mut e) (.use-head (load (primitive/index links-p (cast i64 n))))]
+    (mark-fast! (mut seen) (mut path) n)
     (lists/add! (mut from) 0)
     (while (and (not read) (or (>= e 0) (> (len later) 0)))
       (if (< e 0)
           (set! e (lists/take-last! (mut later)))
-          (let [u (user g e) x (get (.edges g) (cast i64 e))]
-            (set! e (next-use g e))
-            (cond (or (get (.control g) (cast i64 (op g u))) (pending/in? live (cast i64 u))) (do (set! read true) (set! on x))
-                  (or (pending/in? gone (cast i64 u)) (pending/in? seen (cast i64 u))) (do)
-                  :else (do (mark! (mut seen) (mut path) u)
+          (let [er (load (primitive/index edges-p (cast i64 e)))
+                u (.user er) x (.target er)
+                ui (cast i64 u)]
+            (set! e (.use-next er))
+            (cond (or (get ctrl (cast i64 (load (primitive/index ops-p ui)))) (pending/in? live ui)) (do (set! read true) (set! on x))
+                  (or (pending/in? gone ui) (pending/in? seen ui)) (do)
+                  :else (do (mark-fast! (mut seen) (mut path) u)
                             (lists/add! (mut from) x)
                             (when (>= e 0) (lists/add! (mut later) e))
-                            (set! e (first-use g u)))))))
+                            (set! e (.use-head (load (primitive/index links-p ui)))))))))
     (lists/empty! (mut later))
     (when read
       (let [(mut i) (len path)]
         (while (> i 0)
           (set! i (- i 1))
           (when (= (get path i) on)
-            (pending/add! (mut live) (cast i64 on))
+            (pending/add-fast! (mut live) (cast i64 on))
             (set! on (get from i))))))
     read))
 
 ;;; Of a settled graph: every control node is come to, so what goes is the values
 ;;; that none of them reads. Only what is loose can be such, and what only that read.
 (defn drop-loose! [(g (mut Graph)) (tmp (dyn Allocator))] (-> void)
-  (let [(mut live) (ArrayList::new [u64] tmp)
-        (mut gone) (ArrayList::new [u64] tmp)
-        (mut seen) (ArrayList::new [u64] tmp)
-        (mut path) (ArrayList::new [i32] tmp)
-        (mut from) (ArrayList::new [i32] tmp)
-        (mut later) (ArrayList::new [i32] tmp)
-        (mut any) false
-        (mut i) 0]
-    (pending/none! (mut live) (size g))
-    (pending/none! (mut gone) (size g))
-    (pending/none! (mut seen) (size g))
-    (while (< i (len (.loose g)))
-      (let [n (get (.loose g) i)
-            at (cast i64 n)]
-        (set! i (+ i 1))
-        (unless (or (dead? g n) (get (.control g) (cast i64 (op g n))) (pending/in? live at) (pending/in? gone at))
-          (if (read-by-control? g n (mut live) gone (mut seen) (mut path) (mut from) (mut later))
-              (for [x path] (pending/take! (mut seen) (cast i64 x)))
-              (do (set! any true)
-                  (for [x path] (pending/add! (mut gone) (cast i64 x)))
-                  (for [x path]
-                    (for [k (range 0 (dependency-count g x))]
-                      (let [d (dependency g x k)] (when (!= d 0) (lists/add! (mut (.loose g)) d)))))))
-          (lists/empty! (mut path))
-          (lists/empty! (mut from)))))
-    (when any (drop-all! (mut g) gone))
-    (free! (mut live)) (free! (mut gone)) (free! (mut seen)) (free! (mut path)) (free! (mut from)) (free! (mut later))))
+  (when (> (len (.loose g)) 0)
+    (let [may-cycle (and (op-seen? g BLOCK-PARAM) (or (.has-loop g) (.irregular g) (= (len (.roles g)) 0)))
+          ops-p (.data (.ops g))
+          links-p (.data (.links g))
+          edges-p (.data (.edges g))
+          ctrl (.control g)]
+      (if (not may-cycle)
+          ; Loop-free reducible graph: no pure cycle can exist, so draining use-count == 0
+          ; in a single pass is exact with zero bitset allocations or DFS.
+          (let [(mut i) 0]
+            (while (< i (len (.loose g)))
+              (let [n (get (.loose g) i)
+                    ni (cast i64 n)
+                    op (cast i64 (load (primitive/index ops-p ni)))]
+                (set! i (+ i 1))
+                (when (and (!= op 0) (not (get ctrl op)) (= (.use-count (load (primitive/index links-p ni))) 0))
+                  (drop! (mut g) n)))))
+          ; Graph may contain cycles: single pass with lazy bitset init (skips bitsets if all loose nodes
+          ; drain via use-count == 0 or are directly read by a control node).
+          (let [(mut live) (.tmp-live g)
+                (mut gone) (.tmp-gone g)
+                (mut seen) (.tmp-seen g)
+                (mut path) (.tmp-path g)
+                (mut from) (.tmp-from g)
+                (mut later) (.tmp-later g)
+                (mut inited) false
+                (mut any) false
+                (mut j) 0]
+            (lists/empty! (mut path))
+            (lists/empty! (mut from))
+            (lists/empty! (mut later))
+            (while (< j (len (.loose g)))
+              (let [n (get (.loose g) j)
+                    at (cast i64 n)
+                    op (cast i64 (load (primitive/index ops-p at)))]
+                (set! j (+ j 1))
+                (when (and (!= op 0) (not (get ctrl op)))
+                  (let [lr (load (primitive/index links-p at))]
+                    (if (= (.use-count lr) 0)
+                        (drop! (mut g) n)
+                        (let [h (.use-head lr)]
+                          (unless (and (>= h 0)
+                                       (let [u (.user (load (primitive/index edges-p (cast i64 h))))
+                                             ui (cast i64 u)]
+                                         (or (get ctrl (cast i64 (load (primitive/index ops-p ui))))
+                                             (let [h2 (.use-head (load (primitive/index links-p ui)))]
+                                               (and (>= h2 0)
+                                                    (get ctrl (cast i64 (load (primitive/index ops-p (cast i64 (.user (load (primitive/index edges-p (cast i64 h2))))))))))))))
+                            (when (not inited)
+                              (lists/empty! (mut live))
+                              (lists/empty! (mut gone))
+                              (lists/empty! (mut seen))
+                              (pending/none! (mut live) (size g))
+                              (pending/none! (mut gone) (size g))
+                              (pending/none! (mut seen) (size g))
+                              (set! inited true))
+                            (unless (or (pending/in? live at) (pending/in? gone at))
+                              (if (read-by-control? (mut g) n (mut live) gone (mut seen) (mut path) (mut from) (mut later))
+                                  (for [x path] (pending/take! (mut seen) (cast i64 x)))
+                                  (do (set! any true)
+                                      (for [x path] (pending/add-fast! (mut gone) (cast i64 x)))
+                                      (for [x path]
+                                        (for [k (range 0 (dependency-count g x))]
+                                          (let [d (dependency g x k)] (when (!= d 0) (lists/add! (mut (.loose g)) d)))))))
+                              (lists/empty! (mut path))
+                              (lists/empty! (mut from))))))))))
+            (when any (drop-all! (mut g) gone))
+            (set! (.tmp-live g) live)
+            (set! (.tmp-gone g) gone)
+            (set! (.tmp-seen g) seen)
+            (set! (.tmp-path g) path)
+            (set! (.tmp-from g) from)
+            (set! (.tmp-later g) later))))))
 
 ;;; The nodes in `gone` go, the first of them first.
 (defn drop-all! [(g (mut Graph)) (gone (ArrayList u64))] (-> void)
@@ -1897,60 +2596,358 @@
 ;;; does, by an edge that is no more: so the first such is doubted, and if all those are come to, all are. Each is followed back by
 ;;; its first input, which is the way in of a loop, to the start or to where another was followed from. A way that ends elsewhere
 ;;; or comes round tells nothing, and is a no.
-(defn still-reached? [(g Graph) (tmp (dyn Allocator))] (-> bool)
+(defn still-reached? [(g (mut Graph)) (tmp (dyn Allocator))] (-> bool)
   (let [(mut sure) true]
     (when (> (len (.doubted g)) 0)
-      (let [(mut seen) (ArrayList::new [u64] tmp)
-            (mut own) (ArrayList::new [u64] tmp)
-            (mut path) (ArrayList::new [i32] tmp)]
-        (pending/none! (mut seen) (size g))
-        (pending/none! (mut own) (size g))
-        (pending/add! (mut seen) (cast i64 (.start g)))
+      (when (> (.doubted-gen g) 2147483000)
+        (lists/empty! (mut (.doubted-mark g)))
+        (set! (.doubted-gen g) 0))
+      (let [end (size g)]
+        (when (< (len (.doubted-mark g)) end)
+          (lists/zeros-to! (mut (.doubted-mark g)) end)))
+      (let [own-gen (+ (.doubted-gen g) 1)
+            seen-gen (+ own-gen 1)
+            mark-p (.data (.doubted-mark g))
+            ops-p (.data (.ops g))
+            links-p (.data (.links g))
+            edges-p (.data (.edges g))
+            (mut path) (.tmp-path g)]
+        (set! (.doubted-gen g) seen-gen)
+        (lists/empty! (mut path))
+        (primitive/store! (primitive/index mark-p (cast i64 (.start g))) seen-gen)
         (for [n (.doubted g)]
-          (when (and sure (not (dead? g n)))
+          (when (and sure (!= (load (primitive/index ops-p (cast i64 n))) 0))
             (let [(mut x) n]
-              (while (and sure (not (pending/in? seen (cast i64 x))))
-                (cond (or (= x 0) (dead? g x) (= (arity g x) 0) (not (pending/add! (mut own) (cast i64 x)))) (set! sure false)
-                      :else (do (lists/add! (mut path) x) (set! x (input g x 0))))))
-            (for [x path] (pending/add! (mut seen) (cast i64 x)))
-            (lists/empty! (mut path))))
-        (free! (mut seen)) (free! (mut own)) (free! (mut path))))
+              (while (and sure (!= (load (primitive/index mark-p (cast i64 x))) seen-gen))
+                (let [xi (cast i64 x)]
+                  (if (or (= x 0) (= (load (primitive/index ops-p xi)) 0))
+                      (set! sure false)
+                      (let [lr (load (primitive/index links-p xi))]
+                        (if (or (= (.n-in lr) 0) (= (load (primitive/index mark-p xi)) own-gen))
+                            (set! sure false)
+                            (do (primitive/store! (primitive/index mark-p xi) own-gen)
+                                (lists/add! (mut path) x)
+                                (set! x (.target (load (primitive/index edges-p (cast i64 (.first-in lr))))))))))))
+            (for [x path] (primitive/store! (primitive/index mark-p (cast i64 x)) seen-gen))
+            (lists/empty! (mut path)))))
+        (set! (.tmp-path g) path)))
     sure))
+
+;;; Push all live non-control users of `n` onto `(.loose g)` before dropping `n`.
+(defn note-users-loose! :inline (Always) [(g (mut Graph)) (n i32) (control (slice bool))] (-> void)
+  (let [ops-p (.data (.ops g))
+        links-p (.data (.links g))
+        edges-p (.data (.edges g))
+        (mut e) (.use-head (load (primitive/index links-p (cast i64 n))))]
+    (while (>= e 0)
+      (let [er (load (primitive/index edges-p (cast i64 e)))
+            u (.user er)
+            uop (cast i64 (load (primitive/index ops-p (cast i64 u))))]
+        (when (and (!= uop 0) (not (get control uop)))
+          (lists/add! (mut (.loose g)) u))
+        (set! e (.use-next er))))))
+
+;;; Fast O(control-only) reachability sweep when `g` was already settled:
+;;; walks ONLY control nodes (~10% of graph) to find unreachable control nodes,
+;;; drops them and their block params (which pushes unlinked data inputs and
+;;; non-control users onto `loose`), then calls `drop-loose!` to clean up only
+;;; the newly-disconnected pure values and dead value rings.
+(defn drop-unreached-settled! [(g (mut Graph)) (tmp (dyn Allocator)) (control (slice bool)) (roles (slice i64))] (-> void)
+  (sync-ctrl! (mut g) control)
+  (set! (.has-loop g) false)
+  (let [end (size g)]
+    (lists/empty! (mut (.reach-bits g)))
+    (pending/none! (mut (.reach-bits g)) end)
+    (lists/room! [i32] (mut (.kill-stack g)) (+ (len (.ctrl-nodes g)) 4))
+    (let [ops-p (.data (.ops g))
+          links-p (.data (.links g))
+          edges-p (.data (.edges g))
+          bits-p (.data (.reach-bits g))
+          stk-p (.data (.kill-stack g))
+          (mut sp) 0]
+      (when (!= (.start g) 0)
+        (let [s (.start g)
+              si (cast i64 s)
+              w (>> si 6)
+              b (<< (: 1 u64) (cast u64 (& si 63)))]
+          (primitive/store! (primitive/index bits-p w) (| (load (primitive/index bits-p w)) b))
+          (primitive/store! (primitive/index stk-p 0) s)
+          (set! sp 1)))
+      (while (> sp 0)
+        (set! sp (- sp 1))
+        (let [n (load (primitive/index stk-p sp))
+              ni (cast i64 n)
+              nop (cast i64 (load (primitive/index ops-p ni)))
+              lr (load (primitive/index links-p ni))
+              nrole (get roles nop)]
+          (when (= nrole 4) (set! (.has-loop g) true))
+          ; Also keep any control input of a reached control node (e.g. REGION/LOOP edges).
+          (let [first (cast i64 (.first-in lr))
+                nin (cast i64 (.n-in lr))
+                lim (if (or (= nrole 3) (= nrole 4)) nin (if (> nin 0) 1 0))]
+            (for [e (range first (+ first lim))]
+              (let [d (.target (load (primitive/index edges-p e)))]
+                (when (!= d 0)
+                  (let [di (cast i64 d)
+                        dop (cast i64 (load (primitive/index ops-p di)))]
+                    (when (get control dop)
+                      (let [w (>> di 6)
+                            b (<< (: 1 u64) (cast u64 (& di 63)))
+                            slot (primitive/index bits-p w)
+                            old (load slot)]
+                        (when (= (& old b) 0)
+                          (primitive/store! slot (| old b))
+                          (primitive/store! (primitive/index stk-p sp) d)
+                          (set! sp (+ sp 1))))))))))
+          ; Follow forward control users.
+          (unless (or (= nrole 2) (= nrole 18) (= nrole 22))
+            (let [(mut e) (.use-head lr)]
+              (while (>= e 0)
+                (let [er (load (primitive/index edges-p (cast i64 e)))
+                      u (.user er)
+                      ui (cast i64 u)
+                      operation (cast i64 (load (primitive/index ops-p ui)))]
+                  (when (get control operation)
+                    (let [w (>> ui 6)
+                          b (<< (: 1 u64) (cast u64 (& ui 63)))
+                          slot (primitive/index bits-p w)
+                          old (load slot)]
+                      (when (= (& old b) 0)
+                        (let [role (get roles operation)]
+                          (when (or (= role 3) (= role 4) (= e (.first-in (load (primitive/index links-p ui)))))
+                            (when (= role 4) (set! (.has-loop g) true))
+                            (primitive/store! slot (| old b))
+                            (primitive/store! (primitive/index stk-p sp) u)
+                            (set! sp (+ sp 1)))))))
+                  (set! e (.use-next er)))))))))
+    ; Drop every unreached live control node and its block params.
+    (let [nctrl (len (.ctrl-nodes g))
+          ctrl-p (.data (.ctrl-nodes g))
+          ops-p (.data (.ops g))
+          bits-p (.data (.reach-bits g))]
+      (for [ci (range 0 nctrl)]
+        (let [c (load (primitive/index ctrl-p ci))
+              ci64 (cast i64 c)]
+          (when (and (!= (load (primitive/index ops-p ci64)) 0)
+                     (= (& (load (primitive/index bits-p (>> ci64 6))) (<< (: 1 u64) (cast u64 (& ci64 63)))) 0))
+            (while (> (block-param-count g c) 0)
+              (let [bp (block-param g c 0)]
+                (note-users-loose! (mut g) bp control)
+                (drop! (mut g) bp)))
+            (note-users-loose! (mut g) c control)
+            (drop! (mut g) c)))))
+    (drop-loose! (mut g) tmp)))
 
 ;;; Keep what control from the start reaches and what that reads, and drop the
 ;;; rest, which may be rings of values that only read each other. `control` and
 ;;; `roles` say of an operation whether it is a control node, and its role.
 (defn keep-reached! [(g (mut Graph)) (tmp (dyn Allocator)) (control (slice bool)) (roles (slice i64))] (-> void)
-  (if (and (.settled g) (still-reached? g tmp)) (drop-loose! (mut g) tmp) (drop-unreached! (mut g) tmp control roles))
+  (if (.settled g)
+      (if (or (= (len (.doubted g)) 0) (still-reached? (mut g) tmp))
+          (drop-loose! (mut g) tmp)
+          (drop-unreached-settled! (mut g) tmp control roles))
+      (drop-unreached! (mut g) tmp control roles))
   (lists/empty! (mut (.loose g)))
   (lists/empty! (mut (.doubted g)))
   (set! (.control g) control)
+  (set! (.roles g) roles)
   (set! (.settled g) true))
 
 (defn drop-unreached! [(g (mut Graph)) (tmp (dyn Allocator)) (control (slice bool)) (roles (slice i64))] (-> void)
-  (let [(mut keep) (ArrayList::new [u64] tmp)
-        (mut stack) (ArrayList::new [i32] tmp)
-        end (size g)]
-    (pending/none! (mut keep) end)
-    (when (!= (.start g) 0) (mark! (mut keep) (mut stack) (.start g)))
-    (while (> (len stack) 0)
-      (let [n (lists/take-last! (mut stack))
-            first (cast i64 (get (.first-in g) (cast i64 n)))]
-        ; Whatever a kept node reads is kept.
-        (for [e (range first (+ first (dependency-count g n)))]
-          (let [d (get (.edges g) e)] (when (!= d 0) (mark! (mut keep) (mut stack) d))))
-        ; Control goes on to the control nodes that follow a kept one.
-        (when (get control (cast i64 (op g n)))
-          (let [(mut e) (first-use g n)]
-            (while (>= e 0)
-              (let [u (user g e)
-                    operation (cast i64 (op g u))]
-                (when (get control operation)
-                  (let [role (get roles operation)]
-                    (when (or (= role 3) (= role 4) (= (input g u 0) n)) (mark! (mut keep) (mut stack) u)))))
-              (set! e (next-use g e)))))))
+  (set! (.has-loop g) false)
+  (let [end (size g)]
+    (lists/empty! (mut (.reach-bits g)))
+    (pending/none! (mut (.reach-bits g)) end)
+    (lists/room! [i32] (mut (.kill-stack g)) end)
+    (let [ops-p (.data (.ops g))
+          links-p (.data (.links g))
+          edges-p (.data (.edges g))
+          bits-p (.data (.reach-bits g))
+          stk-p (.data (.kill-stack g))
+          (mut sp) 0]
+      (when (!= (.start g) 0)
+        (let [s (.start g)
+              si (cast i64 s)
+              w (>> si 6)
+              b (<< (: 1 u64) (cast u64 (& si 63)))]
+          (primitive/store! (primitive/index bits-p w) (| (load (primitive/index bits-p w)) b))
+          (primitive/store! (primitive/index stk-p 0) s)
+          (set! sp 1)))
+      (while (> sp 0)
+        (set! sp (- sp 1))
+        (let [n (load (primitive/index stk-p sp))
+              ni (cast i64 n)
+              nop (cast i64 (load (primitive/index ops-p ni)))
+              lr (load (primitive/index links-p ni))
+              first (cast i64 (.first-in lr))
+              deps (if (= nop BLOCK-PARAM)
+                       (+ 1 (cast i64 (.n-in (load (primitive/index links-p (cast i64 (.target (load (primitive/index edges-p first)))))))))
+                       (cast i64 (.n-in lr)))]
+          ; Whatever a kept node reads is kept.
+          (for [e (range first (+ first deps))]
+            (let [d (.target (load (primitive/index edges-p e)))]
+              (when (!= d 0)
+                (let [di (cast i64 d)
+                      w (>> di 6)
+                      b (<< (: 1 u64) (cast u64 (& di 63)))
+                      slot (primitive/index bits-p w)
+                      old (load slot)]
+                  (when (= (& old b) 0)
+                    (primitive/store! slot (| old b))
+                    (primitive/store! (primitive/index stk-p sp) d)
+                    (set! sp (+ sp 1)))))))
+          ; Control goes on to the control nodes that follow a kept one.
+          (when (get control nop)
+            (let [nrole (get roles nop)]
+              (when (= nrole 4) (set! (.has-loop g) true))
+              (unless (or (= nrole 2) (= nrole 18) (= nrole 22))
+                (let [(mut e) (.use-head lr)]
+                  (while (>= e 0)
+                    (let [er (load (primitive/index edges-p (cast i64 e)))
+                          u (.user er)
+                          ui (cast i64 u)
+                          operation (cast i64 (load (primitive/index ops-p ui)))]
+                      (when (get control operation)
+                        (let [w (>> ui 6)
+                              b (<< (: 1 u64) (cast u64 (& ui 63)))
+                              slot (primitive/index bits-p w)
+                              old (load slot)]
+                          (when (= (& old b) 0)
+                            (let [role (get roles operation)]
+                              (when (or (= role 3) (= role 4) (= e (.first-in (load (primitive/index links-p ui)))))
+                                (when (= role 4) (set! (.has-loop g) true))
+                                (primitive/store! slot (| old b))
+                                (primitive/store! (primitive/index stk-p sp) u)
+                                (set! sp (+ sp 1)))))))
+                      (set! e (.use-next er))))))))))
     ; The rest goes.
-    (for [w (range 0 (len keep))] (set! (mut keep) w (primitive/inot (get keep w))))
-    (drop-all! (mut g) keep)
-    (free! (mut keep))
-    (free! (mut stack))))
+    (let [nwords (len (.reach-bits g))
+          ops-p (.data (.ops g))]
+      (for [w (range 0 nwords)]
+        (let [(mut left) (primitive/inot (get (.reach-bits g) w))]
+          (while (!= left 0)
+            (let [i (+ (<< w 6) (cast i64 (primitive/ctz left)))]
+              (set! left (& left (- left 1)))
+              (when (and (> i 0) (< i end) (!= (load (primitive/index ops-p i)) 0)) (drop! (mut g) (cast i32 i)))))))))))
+
+;;; Fast forward-dependency topological order of live nodes in `g` (used by inline.keep!).
+;;; Uses pre-sized raw pointers and scalar stack/output cursors to avoid per-step ArrayList
+;;; capacity checks and frame spills.
+(defn topo-order! [(g Graph) (a (dyn Allocator)) (number (mut (ArrayList i32)))
+                   (pure (slice bool)) (loop-op i32) (param-op i32)] (-> (ArrayList i32))
+  (let [n (.count g)
+        (mut order) (ArrayList::new [i32] a)
+        (mut stack-n) (ArrayList::new [i32] a)
+        (mut stack-cur) (ArrayList::new [i32] a)
+        (mut stack-end) (ArrayList::new [i32] a)
+        ops-p (.data (.ops g))
+        links-p (.data (.links g))
+        edges-p (.data (.edges g))
+        bidx-p (.data (.block-index g))
+        num-p (.data number)]
+    (lists/room! [i32] (mut order) n)
+    (lists/room! [i32] (mut stack-n) n)
+    (lists/room! [i32] (mut stack-cur) n)
+    (lists/room! [i32] (mut stack-end) n)
+    (let [ord-p (.data order)
+          sn-p (.data stack-n)
+          sc-p (.data stack-cur)
+          se-p (.data stack-end)
+          (mut olen) 0
+          (mut sp) 0]
+      (for [k (range 1 n)]
+        (let [operation (cast i32 (load (primitive/index ops-p k)))]
+          (when (and (!= operation 0) (= (load (primitive/index num-p k)) 0)
+                     (or (not (get pure (cast i64 operation))) (> (.use-count (load (primitive/index links-p k))) 0)))
+            (let [lr (load (primitive/index links-p k))
+                  first (cast i64 (.first-in lr))
+                  deps (if (and (= operation param-op) (< (cast i64 (load (primitive/index bidx-p k))) 0))
+                           (+ 1 (cast i64 (.n-in (load (primitive/index links-p (cast i64 (.target (load (primitive/index edges-p first)))))))))
+                           (cast i64 (.n-in lr)))
+                  lim (cond (= operation loop-op) (if (> deps 1) 1 deps)
+                            (and (= operation param-op) (> deps 2)
+                                 (= (cast i32 (load (primitive/index ops-p (cast i64 (.target (load (primitive/index edges-p first))))))) loop-op))
+                              2
+                            :else deps)]
+              (primitive/store! (primitive/index sn-p 0) (cast i32 k))
+              (primitive/store! (primitive/index sc-p 0) (cast i32 first))
+              (primitive/store! (primitive/index se-p 0) (cast i32 (+ first lim)))
+              (set! sp 1)
+              (primitive/store! (primitive/index num-p k) (: -1 i32))
+              (while (> sp 0)
+                (let [top (- sp 1)
+                      cur (cast i64 (load (primitive/index sc-p top)))
+                      end-e (cast i64 (load (primitive/index se-p top)))]
+                  (if (>= cur end-e)
+                      (let [x (load (primitive/index sn-p top))]
+                        (set! sp top)
+                        (primitive/store! (primitive/index ord-p olen) x)
+                        (set! olen (+ olen 1))
+                        (primitive/store! (primitive/index num-p (cast i64 x)) (cast i32 olen)))
+                      (let [d (.target (load (primitive/index edges-p cur)))
+                            di (cast i64 d)]
+                        (primitive/store! (primitive/index sc-p top) (cast i32 (+ cur 1)))
+                        (when (and (!= d 0) (= (load (primitive/index num-p di)) 0))
+                          (let [dop (cast i32 (load (primitive/index ops-p di)))
+                                dlr (load (primitive/index links-p di))
+                                dfirst (cast i64 (.first-in dlr))
+                                ddeps (if (and (= dop param-op) (< (cast i64 (load (primitive/index bidx-p di))) 0))
+                                          (+ 1 (cast i64 (.n-in (load (primitive/index links-p (cast i64 (.target (load (primitive/index edges-p dfirst)))))))))
+                                          (cast i64 (.n-in dlr)))
+                                dlim (cond (= dop loop-op) (if (> ddeps 1) 1 ddeps)
+                                           (and (= dop param-op) (> ddeps 2)
+                                                (= (cast i32 (load (primitive/index ops-p (cast i64 (.target (load (primitive/index edges-p dfirst))))))) loop-op))
+                                             2
+                                           :else ddeps)]
+                            (primitive/store! (primitive/index sn-p sp) d)
+                            (primitive/store! (primitive/index sc-p sp) (cast i32 dfirst))
+                            (primitive/store! (primitive/index se-p sp) (cast i32 (+ dfirst dlim)))
+                            (set! sp (+ sp 1))
+                            (primitive/store! (primitive/index num-p di) (: -1 i32))))))))))))
+      (primitive/store! (field order len) olen))
+    order))
+
+;;; Fast bulk edge linking for `inline.copy-from!`: links all non-BLOCK-PARAM inputs using
+;;; hoisted raw pointers, avoiding per-edge `graph/input` BLOCK-PARAM checks and header reloads.
+(defn copy-edges! [(g (mut Graph)) (from Graph) (cnode (ArrayList i32)) (ccall (ArrayList i32))
+                   (call-op i32) (tailcall-op i32) (result-op i32) (param-op i32) (nowhere i32)] (-> void)
+  (let [n (.count from)
+        f-ops (.data (.ops from))
+        f-links (.data (.links from))
+        f-edges (.data (.edges from))
+        g-links (.data (.links g))
+        g-edges (.data (.edges g))
+        cn-p (.data cnode)
+        cc-p (.data ccall)]
+    (for [i (range 1 n)]
+      (let [op (cast i32 (load (primitive/index f-ops i)))
+            made (if (or (= op call-op) (= op tailcall-op))
+                     (let [cc (load (primitive/index cc-p i))]
+                       (if (!= cc 0) cc (load (primitive/index cn-p i))))
+                     (load (primitive/index cn-p i)))]
+        (when (> made 0)
+          (let [flr (load (primitive/index f-links i))
+                arity (cast i64 (.n-in flr))]
+            (when (> arity 0)
+              (let [ffirst (cast i64 (.first-in flr))
+                    mfirst (cast i64 (.first-in (load (primitive/index g-links (cast i64 made)))))
+                    is-res (= op result-op)]
+                (for [j (range 0 arity)]
+                  (let [d (.target (load (primitive/index f-edges (+ ffirst j))))
+                        v (cond (= d 0) (: 0 i32)
+                                is-res (let [cc (load (primitive/index cc-p (cast i64 d)))]
+                                         (if (!= cc 0) cc (load (primitive/index cn-p (cast i64 d)))))
+                                :else (load (primitive/index cn-p (cast i64 d))))]
+                    (when (= v nowhere) (panic "inlining: a call that does not return is returned from"))
+                    (when (!= v 0)
+                      (let [e (+ mfirst j)
+                            er (primitive/index g-edges e)
+                            tr (primitive/index g-links (cast i64 v))
+                            head (.use-head (load tr))]
+                        (primitive/store! (field er target) v)
+                        (primitive/store! (field er use-next) head)
+                        (primitive/store! (field er use-prev) (: -1 i32))
+                        (when (>= head 0)
+                          (primitive/store! (field (primitive/index g-edges (cast i64 head)) use-prev) (cast i32 e)))
+                        (primitive/store! (field tr use-head) (cast i32 e))
+                        (primitive/store! (field tr use-count) (+ (.use-count (load tr)) 1))))))))))))))
