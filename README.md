@@ -75,6 +75,7 @@ smallest to start from. What is written for each:
 | `M.lower` | The instructions for each graph node, and the templates the passes ask for by name. |
 | `direct/M.select` | The instructions for each CIR operation, at `-O0` and `-O1`. |
 | `elf.layout` or another | Its object file. |
+| `M.asm` | Its assembly, for programs that have some: names, constraints, and each instruction as it is written and the bits it is ([`lang/asm.coil`](lang/asm.coil)). `refuse "why"` alone is a start. |
 | `room.pass`, `peephole.pass`, `simd.pass` | The passes that are the machine's own. |
 
 A machine can begin with the compile straight from CIR alone: `only quick` in its `.machine`
@@ -96,6 +97,25 @@ including when a void wrapper discards a scalar result. It keeps the
 frame live if an address into it escaped, even for a call without arguments.
 Set `Asm.no-sibling-calls` to keep ordinary calls and disable conversion
 of tail recursion to loops. Explicit CIR tail calls retain their semantics.
+
+## Inline assembly
+
+[`adapter/inline-asm.coil`](adapter/inline-asm.coil) puts a program's `asm` in a function. It takes
+what LLVM's `call asm` has: a template (`$0`, `${0:w}`, `$$`, `$(att$|intel$)`), constraints
+(`=&r`, `0`, `{x0}`, `I`, `*m`, `{@ccz}`, `!i`, `~{memory}`) and the inputs. A front end calls
+`plan`, reports `.problem` and `.line` if the assembly is wrong, and else calls `put!`, which gives
+the outputs. C and Rust clients have it as `cir_asm` and `Builder::asm`.
+
+- Every fact about a machine is in its `.asm` file. [`rt/inline-asm.coil`](rt/inline-asm.coil), which
+  gives operands their registers, and [`rt/assembler.coil`](rt/assembler.coil) know none. To add an
+  instruction is to add a line there; `tests/assembly.py` then compares it with LLVM's assembler.
+- Operands get registers when the assembly is put in the function, which makes it a `shimcall`. The
+  optimizer keeps every one that has code, in its place among accesses of memory, also if nothing
+  uses what it gives.
+- AArch64, x86-64 (AT&T's syntax and Intel's) and RISC-V have it. On ARM and Thumb it is refused.
+- What is not there is an error at its line: instructions that a table lacks (AVX and SVE among
+  them), other sections, `.p2align`, `.cfi` directives, operands of 128 bits that are whole
+  numbers, and symbols as immediate numbers on x86-64.
 
 ## Block arguments in CIR
 

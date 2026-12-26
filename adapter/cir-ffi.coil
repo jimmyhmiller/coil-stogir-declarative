@@ -18,6 +18,9 @@
 (import "native-backend.cir-graph" :as graph)
 (import "native-backend.cir-object" :as object)
 (import "native-backend.cir-write" :as write)
+(import "native-backend.inline-asm" :as inline-asm)
+(import "native-backend.output-target" :as output-target)
+(import "native-backend.target" :as target)
 
 (defstruct CirValue [(raw u64)])
 (defstruct CirBlock [(raw u64)])
@@ -416,6 +419,62 @@
           (let [call (get (.insts f) (- n 1))]
             (when (>= offset (.next (cir/val f call))) (fail! s "offset outside inline code"))
             (unless (failed? s) (cir/shim-fix! f call offset kind (cast u32 sym))))))))
+
+;;; Assembly in the program's own text, as LLVM's `call asm` has it (adapter/inline-asm.coil): `target` is the
+;;; triple it is for, or null for this machine. `args` are the inputs, in the order of the constraints,
+;;; with how many bits of each are given, all of them if `widths` is null. The `count` outputs that are
+;;; values are of `types`, a whole number of so many `bits`, all if that is null. A symbol
+;;; that the text has is the function's of that name.
+(defstruct CirRawAsm
+  [(target (ptr i8)) (text (ptr i8)) (constraints (ptr i8)) (args (ptr CirValue)) (widths (ptr i64)) (nargs i64)
+   (types (ptr i64)) (bits (ptr i64)) (count i64) (intel bool) (throws bool)])
+
+(defn text! [(s (ptr CirBuilder)) (input (ptr i8)) (default String)] (-> String)
+  (if (= (p/cast u64 input) 0) default
+      (match (String::from-utf8 (slice::new (p/cast (ptr u8) input) (str/length-of-cstr input)))
+        (Ok [text] text)
+        (Err [_] (fail! s "inline assembly must be UTF-8") default))))
+
+;;; `out` gets the outputs. If the assembly may go to other blocks, `way` gets a number to switch on: 0
+;;; for what follows it, 1 for the first `!i`, and so on.
+(defn assembly! [(s (ptr CirBuilder)) (x CirRawAsm) (out (ptr CirValue)) (way (ptr CirValue))] (-> void)
+  (block :done
+    (let [a (.a s) f (.f s) n (.count x) triple (text! s (.target x) "")
+          arch (if (= triple "") target/TRIPLE (output-target/arch-of triple))
+          darwin (if (= triple "") (comptime (match (target-os) (Darwin [] true) (_ false))) (= (output-target/os-of triple) "darwin"))
+          (mut values) (ArrayList::new [u32] a) (mut widths) (ArrayList::new [i64] a)
+          (mut outputs) (ArrayList::new [inline-asm/Output] a) (mut symbols) (ArrayList::new [u32] a)]
+      (unless (and (inserting? s) (valid-list? s (p/cast u64 (.args x)) (.nargs x)) (valid-list? s (p/cast u64 (.types x)) n)
+                   (valid-list? s (p/cast u64 out) n))
+        (return-from :done (do)))
+      (unless (inline-asm/machine? arch) (fail! s (str/format a "inline assembly: no machine is called {}" arch)))
+      (for [i (range 0 (.nargs x))]
+        (let [v (lookup! s (.raw (p/load (p/index (.args x) i))))]
+          (when (failed? s) (return-from :done (do)))
+          (push! (mut values) v)
+          (push! (mut widths) (if (= (p/cast u64 (.widths x)) 0) (ops/type-bits (build/ty f v)) (p/load (p/index (.widths x) i))))))
+      (for [i (range 0 n)]
+        (let [ty (p/load (p/index (.types x) i))]
+          (unless (abi-type? s ty) (return-from :done (do)))
+          (push! (mut outputs) (inline-asm/Output :ty ty :bits (if (= (p/cast u64 (.bits x)) 0) (ops/type-bits ty) (p/load (p/index (.bits x) i)))))))
+      (let [asm (inline-asm/Asm :arch arch :template (text! s (.text x) "") :constraints (text! s (.constraints x) "")
+                                :intel (.intel x) :format (if darwin "macho" "elf") :widths (slice widths) :outputs (slice outputs)
+                                :throws (.throws x))]
+        (when (failed? s) (return-from :done (do)))
+        (let [plan (inline-asm/plan f a asm (slice values)) ways (> (.ways plan) 0)]
+          (when (!= (.problem plan) "")
+            (fail! s (if (> (.line plan) 0) (str/format a "inline assembly, line {}: {}" (.line plan) (.problem plan))
+                         (str/format a "inline assembly: {}" (.problem plan)))))
+          (when (and ways (= (p/cast u64 way) 0)) (fail! s "inline assembly: it may go to other blocks, and nothing is to say which"))
+          (when (failed? s) (return-from :done (do)))
+          (for [name (inline-asm/names plan a)]
+            (push! (mut symbols) (cast u32 (symbol-index s (.raw (intern! s (str/to-cstr a name)))))))
+          (when (failed? s) (return-from :done (do)))
+          (let [results (inline-asm/put! f a plan asm (slice values) (slice symbols))]
+            (for [i (range 0 n)] (p/store! (p/index out i) (define! s (get results i))))
+            (when ways (p/store! way (define! s (get results n))))))))))
+
+(export-c [assembly! :as "cir_raw_asm"])
 
 (defstruct CirFunctionOptions
   [(trace_pc CirSymbol) (needs_low u64) (needs_high u64)

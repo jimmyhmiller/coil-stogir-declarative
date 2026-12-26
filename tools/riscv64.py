@@ -10,6 +10,7 @@ At every level:
     from CIR; and this machine's optimized code against that as well;
   - calls: random functions that C calls and that call C, against the convention as clang has it;
   - clients: the ABI, control, transfer, reference and thread tests of the module writer (tests/output-*);
+  - assembly: functions with assembly of the machine's in them (tests/inline-asm.coil);
   - fuzz: COUNT random CIR functions against CIR's interpreter.
 
 It needs clang and ld.lld that know RISC-V, and qemu-system-riscv64."""
@@ -37,7 +38,7 @@ TARGET = "riscv64-unknown-linux-gnu"
 HOST = "arm64-apple-macosx11.0.0" if sys.platform == "darwin" else f"{platform.machine().lower()}-unknown-linux-gnu"
 CHUNK = 250          # as many functions as output-fuzz-cross.c can name in an exit code
 SIGNATURES = 400     # and in one program of the calls
-CLIENTS = ("adapter/cir-cli.coil", "output-fuzz.coil", "output.coil", "output-system.coil")
+CLIENTS = ("adapter/cir-cli.coil", "output-fuzz.coil", "output.coil", "output-system.coil", "inline-asm.coil")
 
 
 class Failed(Exception):
@@ -149,6 +150,19 @@ class Tests:
         return [(f"client {case}", lambda case=case: job(case))
                 for case in ("main", "abi", "control", "transfers", "thread")]
 
+    def assembly(self, levels: str):
+        at = self.place("assembly")
+        lines = run(self.built / "inline-asm", "write", cwd=at).splitlines()
+        (at / "cases.cir").write_text("\n".join(line for line in lines if not line.startswith(";;")) + "\n")
+        (at / "cases.h").write_text("".join(line[2:] + "\n" for line in lines if line.startswith(";;")))
+        self.c(at, HERE / "assembly.c", "caller.o")
+        self.c(at, HERE / "memory.c", "memory.o")
+
+        def job(level):
+            self.cir(at, "cases.cir", f"cases{level}.o", TARGET, level)
+            self.emulate(at, f"cases{level}", "caller.o", "memory.o", f"cases{level}.o")
+        return [(f"assembly O{level}", lambda level=level: job(level)) for level in levels]
+
     def fuzz(self, levels: str, count: int):
         def job(level, size, first):
             n = min(CHUNK, count + 1 - first)
@@ -177,7 +191,7 @@ def check(coil: str, count: int, levels: str = "0123", built: Path | None = None
         with ThreadPoolExecutor(2) as pool:
             list(pool.map(tests.build, missing))
         jobs = (tests.operations(levels) + tests.calls(levels, max(1, count // 1000)) + tests.clients(levels)
-                + tests.fuzz(levels, count))
+                + tests.assembly(levels) + tests.fuzz(levels, count))
     except Failed as failed:
         raise SystemExit(f"riscv64 FAIL  {failed}\n(in {work})") from None
 
@@ -191,7 +205,7 @@ def check(coil: str, count: int, levels: str = "0123", built: Path | None = None
     if bad:
         raise SystemExit("\n".join(f"riscv64 FAIL  {text}" for text in bad) + f"\n(in {work})")
     shutil.rmtree(work)
-    print(f"ok   riscv64: operations, calls, clients and {count} CIR programs at -O{', -O'.join(levels)}"
+    print(f"ok   riscv64: operations, calls, clients, assembly and {count} CIR programs at -O{', -O'.join(levels)}"
           + (", and small and smallest" if "2" in levels else ""))
 
 

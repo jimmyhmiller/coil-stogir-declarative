@@ -205,8 +205,25 @@ The object writer supports arm64 Mach-O on macOS and AArch64 or x86-64 ELF
 on Linux. Link external symbols separately. Use trusted CIR and follow the
 target ABI, including register flags and instruction-specific promises.
 The checker validates the CIR structure. The target may still reject it.
-The object API reports unsupported `shimcall`, `tlsaddr` and coverage
+The object API reports unsupported `tlsaddr` and coverage
 instrumentation. These functions can still be built and printed.
+
+## Inline assembly
+
+`cir_asm` and `Builder::asm` take what LLVM's `call asm` does: a template, constraints, the
+inputs, and the type of each output that is a value. `target` is the triple that it is for, this
+machine if it is not given.
+
+```c
+CirType types[] = {CIR_I64};
+CirValue args[] = {x, y}, sum;
+cir_asm(f, (CirAsm){.text = "add $0, $1, $2", .constraints = "=r,r,r",
+                    .args = args, .nargs = 2, .types = types, .count = 1}, &sum);
+```
+
+A mistake in it is the builder's error, such as `inline assembly, line 2: ...`. Assembly that may
+go to other blocks (`!i`) also gives a number to switch on, 0 for what follows it and 1 for the
+first of those blocks: use `cir_asm_goto`, or the second value that `asm` gives in Rust.
 
 ## Choose a target
 
@@ -296,8 +313,7 @@ units and defaults.
   imported function. Other uses must agree. A symbol referenced only as an
   address is external data. Use the [module API](../adapter/module.coil)
   for explicit declarations, data definitions, aliases and custom linkage.
-  Pinned register calls and host coverage instrumentation need a separate
-  machine-specific adapter.
+  Host coverage instrumentation needs a separate machine-specific adapter.
 - Compilation borrows the inputs. Both the target and the functions can be
   reused after an error. Result bytes live until `cir_artifact_free` or Rust
   `Artifact` drop, independently of both inputs. A Rust artifact implements

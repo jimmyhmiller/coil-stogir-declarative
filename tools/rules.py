@@ -405,6 +405,8 @@ def shape_of(words: list[str]) -> Shape:
             else:
                 type = words[at + 1]
             at += 2
+        if kids and named():                     # `ADD(x, y) fits`: what it says of itself, by a name
+            payload, at = words[at], at + 1
         return Shape(op, kids, name, payload, once, type)
     found = one()
     if at != len(words):

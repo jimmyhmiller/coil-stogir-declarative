@@ -10,6 +10,7 @@ int64_t subwords(int64_t, int64_t);
 int64_t swap_byte(int8_t *, int64_t);
 int64_t swap_packed(uint8_t *, int64_t);
 int64_t access_facts(uint32_t *, int64_t);
+int64_t bump_by_hand(int64_t);
 int64_t bump(int64_t x) { return x + 1; }
 
 /* Sentinels detect overwrites. The guard also detects a widened load. */
@@ -40,6 +41,7 @@ int main(void) {
         }
     }
     for (int64_t i = -10; i < 100; ++i) {
+        assert(bump_by_hand(i) == (i ? i + 1 : -7));
         assert(sum_to(i) == (i < 0 ? 0 : i * (i + 1) / 2));
         assert(choose(i) == (i == -1 ? 2 : i == 0 ? 43 : i + 1));
     }

@@ -84,13 +84,15 @@ COIL and run:
     as a value, a choice and a branch;
   - shift-counts: shifts by constants as large as there are, which count modulo the width;
   - baseline: bits counted and numbers rounded on an x86-64 without LZCNT,
-    TZCNT, POPCNT and SSE4.1;
+    TZCNT, POPCNT and SSE4.1; bits counted and turned round on any, with others above them;
   - endings: what small code may not share: instructions with a branch that goes
     elsewhere, and calls whose exceptions are handled otherwise;
   - merged: records made parts of a longer one, partly over each other, in units
     told of memmove, of memcpy alone and of no routine;
   - scale: quadruple the number of incoming branches or copies of one local
     and check how many more instructions compilation takes;
+  - guard: a frame's guard word lies between its objects and the saved registers, so that writing past
+    the end of an array reaches the guard first;
   - far: a function longer than its branches reach, from both compiles, and a
     call further than a call reaches;
   - loaded: images put in memory: sharing pages, beside code that runs, given
@@ -116,6 +118,9 @@ COIL and run:
     them, compiled straight from CIR and by the optimizer, against that
     interpreter; that there is nothing in CIR they are not made of; and that what is said
     to fit so many bits does, at each place in the plan where that can be tried;
+  - inline-asm: assembly in functions (adapter/inline-asm.coil), run at each level, with more
+    values live across it than there are registers;
+  - assembler: every instruction of every machine's .asm file, as LLVM's assembler has it;
   - fuzz: COUNT random graphs, in chunks under a
     time limit so that code that never returns fails, a failing chunk run again
     a seed at a time to name the seeds; every transformation must have fired,
@@ -134,6 +139,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -148,26 +154,33 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two"]
+SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two", "guard", "inline-asm"]
+
+# Those of them that are built as one program, tests/together.coil, which does as the name it is run by
+# says: each has the whole optimizer in it, and to build that is most of what they take.
+TOGETHER = ["fitting", "variadic", "results", "passing", "updates", "block-args", "memory", "baseline",
+    "guard", "link", "inline-asm", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked",
+    "dynamic", "tiers", "tiers-crew", "early", "review-two", "products", "whole-products", "pressure",
+    "scheduled-notes", "located", "narrow", "shift-counts", "far", "scale", "endings", "merged"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
 PARTS = {
     "clients": ["split", "whole", "each-rule-once", "library-boundary", "column-sets", "translate-boundary", "nodes-boundary",
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
-    "code": ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
+    "code": ["soft", "rules", "baseline", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
-        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "link"],
+        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "guard", "link", "inline-asm", "assembler"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
         "tiers-crew", "early", "review-two"],
-    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline",
+    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts",
         "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
     "outputs": ["outputs"],
 }
 # What only the machine it runs on can answer: its own code, run, as C passes arguments there, by a compiler
 # that writes code while other threads run it; its linker; its object files. With --own these are run and no
 # others, on a Mac, of which there are few: Linux has the rest.
-OWN = {"variadic", "passing", "direct", "optimized", "tiers-crew", "far", "link", "cir-fuzz", "outputs"}
+OWN = {"variadic", "passing", "direct", "optimized", "inline-asm", "tiers-crew", "far", "link", "cir-fuzz", "outputs"}
 
 
 def fail(message: str) -> None:
@@ -250,8 +263,8 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
 
 
 def check_split() -> None:
-    # explorer/ is an application beside the backend, not a part of it, and examples/ are programs it compiles.
-    allowed = {"lang", "rt", "adapter", "jit", "tests", "explorer", "examples"}
+    # explorer/ and llvmc/ are applications/libraries beside the backend, not a part of it, and examples/ are programs it compiles.
+    allowed = {"lang", "rt", "adapter", "jit", "llvmc", "tests", "explorer", "examples"}
     # Worktrees, dependency checkouts and generated projects can each
     # contain their own complete source tree. Check this package only.
     skip = {".git", ".coil", ".worktrees", "out"}
@@ -664,9 +677,9 @@ def check_stack_rules(coil: str, work: Path) -> None:
         ("template t : i64 -> i64 => tee $q $q i64-add", "", "$q is not one of them"),
         ("template t($a: i64) : -> => i64(1) set $a", "", "the template is given $a to read"),
         ("template t(set $a: i64) : -> => nothing", "", "the head says that this sets $a, and it does not"),
-        ("rule ATOMIC-LOAD(p) when bytes == 3 => place(3) load-word(1, 0, at)", "", "reaches memory at an offset"),
+        ("rule ATOMIC-LOAD(p): I64 when bytes == 3 => place(3) load-word(1, 0, at)", "", "reaches memory at an offset"),
         (load.replace("at)", "0)"), expanded, "nothing here uses `at`"),
-        ("rule ATOMIC-LOAD(p) when bytes == 3 => address(p) i64-atomic-load(3, 0)", "", "ask for shared"),
+        ("rule ATOMIC-LOAD(p): I64 when bytes == 3 => address(p) i64-atomic-load(3, 0)", "", "ask for shared"),
     ]
 
     refused = refusals(coil, work, "stack-rules", source, cases)
@@ -757,7 +770,7 @@ def check_clients(coil: str, project: Path, cli: Path, *, extended: bool) -> Non
         fail("client output changed during text round trips")
     for language in ("c", "rust"):
         run("cc", SOURCES / "tests" / "cir-clients-link.c", f"max-{language}.o", "sum.o", "choose.o",
-            "swap.o", "packed.o", "widths.o", "access.o", "-o", "linked")
+            "swap.o", "packed.o", "widths.o", "access.o", "asm.o", "-o", "linked")
         run(project / "linked")
     print("ok   CIR clients: C11, Rust, typed edges, diagnostics, text, native objects and external calls")
 
@@ -925,7 +938,17 @@ def main() -> int:
         for part in [pool.submit(run, [exe, *argv], f"{label} {argv}", env, timeout) for argv, timeout in parts]:
             part.result()
 
+    one_build = threading.Lock()
+
     def build_now(name: str, backend: str | None, level: int, checked: bool) -> Path:
+        if name in TOGETHER and (backend, level, checked) == (None, 1, False):
+            with one_build:
+                whole = work / "together"
+                if not whole.exists():
+                    build_now("together", None, 1, False)
+            exe = work / name
+            exe.symlink_to(whole)
+            return exe
         exe = work / (f"{name}-checked" if checked else name if backend is None else f"{name}-{backend}-O{level}")
         flags = (["--debug-checks"] if checked else ["--release"]) + [f"-O{level}"] + (["--backend", backend] if backend else [])
         result = subprocess.run([coil, "build", str(SOURCES / "tests" / f"{name}.coil"), *flags,
@@ -951,7 +974,7 @@ def main() -> int:
         return result.stdout
 
     if args.jobs > 1:
-        for name in ("cir-text", *SINGLES, "link", "cir-fuzz", "fuzz"):
+        for name in ("cir-text", *SINGLES, "assembler", "link", "cir-fuzz", "fuzz"):
             if checks.wants(name):
                 ahead[name, None, 1, False] = pool.submit(build_now, name, None, 1, False)
         for name in ("optimized", "cir-fuzz"):
@@ -992,6 +1015,13 @@ def main() -> int:
         if name == "toy":
             out = run([build(name, backend="native", level=0)], "toy, native O0")
             print(f"ok   toy/native-O0: {out.strip().splitlines()[-1] if out.strip() else ''}")
+
+    if checks.begin("assembler"):
+        if tool := shutil.which("llvm-mc") or shutil.which("llvm-mc", path="/opt/homebrew/opt/llvm/bin"):
+            out = run([sys.executable, SOURCES / "tests" / "assembly.py", build("assembler"), Path(tool).parent], "assembler")
+            print(f"ok   assembler: {out.strip().splitlines()[-1]}")
+        else:
+            print("     assembler: NOT RUN, no llvm-mc to compare with")
 
     if checks.begin("link"):
         link = build("link")

@@ -1,0 +1,1058 @@
+;;; Native LLVM binary bitcode (.bc) bitstream reader for LLVMParseBitcode* and
+;;; LLVMParseIRInContext* (auto-detecting raw BC\xc0\xde and wrapper 0x0B17C0DE).
+;;; Decodes LLVM bitstream blocks, BLOCKINFO abbreviations, STRTAB, TYPE_BLOCK_ID_NEW,
+;;; MODULE_BLOCK, CONSTANTS_BLOCK, FUNCTION_BLOCK, and VALUE_SYMTAB_BLOCK directly
+;;; into native-backend.llvmc.ir Module structures.
+(module native-backend.llvmc.bitcode)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as p)
+(import "coil.string" :as str :use [StringBuilder format])
+(import "native-backend.llvmc.enums" :as e)
+(import "native-backend.llvmc.ir" :as ir
+  :use [BasicBlock Builder Context Module Type Value])
+(import "native-backend.llvmc.api_core" :as core)
+(import "native-backend.llvmc.api_builder" :as bld)
+
+;;; ---- Bitstream Constants ----
+(const END-BLOCK 0)
+(const ENTER-SUBBLOCK 1)
+(const DEFINE-ABBREV 2)
+(const UNABBREV-RECORD 3)
+(const FIRST-APP-ABBREV 4)
+
+(const BLOCKINFO-BLOCK-ID 0)
+(const MODULE-BLOCK-ID 8)
+(const PARAMATTR-BLOCK-ID 9)
+(const PARAMATTR-GROUP-BLOCK-ID 10)
+(const CONSTANTS-BLOCK-ID 11)
+(const FUNCTION-BLOCK-ID 12)
+(const IDENTIFICATION-BLOCK-ID 13)
+(const VALUE-SYMTAB-BLOCK-ID 14)
+(const TYPE-BLOCK-ID-NEW 17)
+(const STRTAB-BLOCK-ID 23)
+
+;;; Abbrev operand encodings
+(const ENC-LITERAL 0)
+(const ENC-FIXED 1)
+(const ENC-VBR 2)
+(const ENC-ARRAY 3)
+(const ENC-CHAR6 4)
+(const ENC-BLOB 5)
+
+;;; ---- Data Structures ----
+
+(defstruct AbbrevOp
+  [(enc i32)
+   (data u64)])
+
+(defstruct Abbrev
+  [(ops (ArrayList AbbrevOp))])
+
+(defstruct BlockAbbrevs
+  [(block-id u32)
+   (abbrevs (ArrayList Abbrev))])
+
+(defstruct PendingInit
+  [(gv (ptr Value))
+   (val-idx i64)])
+
+(defstruct PendingBcPhi
+  [(phi (ptr Value))
+   (val-idx i64)
+   (bb-idx i64)])
+
+(defstruct BcReader
+  [(ctx (ptr Context))
+   (mod (ptr Module))
+   (a (dyn Allocator))
+   (buf (ptr u8))
+   (byte-len i64)
+   (bit-pos i64)
+   (bit-end i64)
+   (err String)
+   (strtab String)
+   (version u64)
+   (types (ArrayList (ptr Type)))
+   (struct-name String)
+   (mod-vals (ArrayList (ptr Value)))
+   (def-funcs (ArrayList (ptr Value)))
+   (next-def-fn i64)
+   (pending-inits (ArrayList PendingInit))
+   (blockinfo (ArrayList BlockAbbrevs))])
+
+(defn is-bitcode? [(data (ptr u8)) (size i64)] (-> bool)
+  (and (>= size 4)
+       (or (and (= (p/load (p/index data 0)) #\B)
+                (= (p/load (p/index data 1)) #\C)
+                (= (p/load (p/index data 2)) (: 0xC0 u8))
+                (= (p/load (p/index data 3)) (: 0xDE u8)))
+           (and (= (p/load (p/index data 0)) (: 0xDE u8))
+                (= (p/load (p/index data 1)) (: 0xC0 u8))
+                (= (p/load (p/index data 2)) (: 0x17 u8))
+                (= (p/load (p/index data 3)) (: 0x0B u8))))))
+
+(defn fail! [(r (ptr BcReader)) (msg String)] (-> void)
+  (when (= (.err r) "")
+    (set! (.err r) msg)))
+
+(defn read-u32-le [(data (ptr u8)) (off i64)] (-> u32)
+  (let [b0 (cast u32 (p/load (p/index data off)))
+        b1 (cast u32 (p/load (p/index data (+ off 1))))
+        b2 (cast u32 (p/load (p/index data (+ off 2))))
+        b3 (cast u32 (p/load (p/index data (+ off 3))))]
+    (| b0 (| (<< b1 (: 8 u32)) (| (<< b2 (: 16 u32)) (<< b3 (: 24 u32)))))))
+
+(defn read-bits! [(r (ptr BcReader)) (nbits i64)] (-> u64)
+  (if (or (<= nbits 0) (> (+ (.bit-pos r) nbits) (.bit-end r)))
+      (: 0 u64)
+      (let [(mut acc) (: 0 u64)
+            (mut got) 0
+            (mut pos) (.bit-pos r)]
+        (while (< got nbits)
+          (let [byte-idx (>> pos 3)
+                bit-off (& pos 7)
+                avail (- 8 bit-off)
+                need (- nbits got)
+                take (if (< avail need) avail need)
+                b (cast u64 (p/load (p/index (.buf r) byte-idx)))
+                mask (- (<< (: 1 u64) (cast u64 take)) (: 1 u64))
+                chunk (& (>> b (cast u64 bit-off)) mask)]
+            (set! acc (| acc (<< chunk (cast u64 got))))
+            (set! pos (+ pos take))
+            (set! got (+ got take))))
+        (set! (.bit-pos r) pos)
+        acc)))
+
+(defn align32! [(r (ptr BcReader))] (-> void)
+  (let [rem (& (.bit-pos r) 31)]
+    (when (!= rem 0)
+      (set! (.bit-pos r) (+ (.bit-pos r) (- 32 rem))))))
+
+(defn read-vbr! [(r (ptr BcReader)) (width i64)] (-> u64)
+  (if (<= width 1) (: 0 u64)
+      (let [data-bits (- width 1)
+            high-bit (<< (: 1 u64) (cast u64 data-bits))
+            low-mask (- high-bit (: 1 u64))
+            (mut acc) (: 0 u64)
+            (mut shift) 0]
+        (while (< (.bit-pos r) (.bit-end r))
+          (let [piece (read-bits! r width)]
+            (when (< shift 64)
+              (set! acc (| acc (<< (& piece low-mask) (cast u64 shift)))))
+            (when (= (& piece high-bit) (: 0 u64)) (break))
+            (set! shift (+ shift data-bits))))
+        acc)))
+
+(defn decode-svbr [(v u64)] (-> i64)
+  (if (= (& v (: 1 u64)) (: 0 u64))
+      (cast i64 (>> v (: 1 u64)))
+      (if (= v (: 1 u64))
+          (cast i64 (: 0x8000000000000000 u64))
+          (p/isub 0 (cast i64 (>> v (: 1 u64)))))))
+
+(defn decode-char6 [(v u64)] (-> u8)
+  (let [x (cast i64 (& v (: 63 u64)))]
+    (cond (< x 26) (cast u8 (+ (cast i64 #\a) x))
+          (< x 52) (cast u8 (+ (cast i64 #\A) (- x 26)))
+          (< x 62) (cast u8 (+ (cast i64 #\0) (- x 52)))
+          (= x 62) #\.
+          :else #\_)))
+
+(defn ops-to-string [(a (dyn Allocator)) (ops (ArrayList u64)) (start i64)] (-> String)
+  (let [(mut sb) (StringBuilder::new a)]
+    (for [i (range start (len ops))]
+      (push! (mut sb) (cast u8 (get ops i))))
+    (finish! (mut sb))))
+
+;;; ---- Abbreviation Management ----
+
+(defn read-abbrev-def! [(r (ptr BcReader))] (-> Abbrev)
+  (let [nops (cast i64 (read-vbr! r 5))
+        (mut ops) (ArrayList::new [AbbrevOp] (.a r))]
+    (for [_ (range 0 nops)]
+      (let [is-lit (read-bits! r 1)]
+        (if (!= is-lit (: 0 u64))
+            (push! (mut ops) (AbbrevOp :enc ENC-LITERAL :data (read-vbr! r 8)))
+            (let [enc (cast i32 (read-bits! r 3))
+                  dat (if (or (= enc ENC-FIXED) (= enc ENC-VBR)) (read-vbr! r 5) (: 0 u64))]
+              (push! (mut ops) (AbbrevOp :enc enc :data dat))))))
+    (Abbrev :ops ops)))
+
+(defn get-blockinfo-abbrevs! [(r (ptr BcReader)) (bid u32)] (-> (ptr BlockAbbrevs))
+  (let [(mut found) (p/cast (ptr BlockAbbrevs) 0)]
+    (for [i (range 0 (len (.blockinfo r)))]
+      (when (= (.block-id (get (.blockinfo r) i)) bid)
+        (set! found (elem (mut (.blockinfo r)) i))))
+    (if (!= (p/cast u64 found) 0) found
+        (do (push! (mut (.blockinfo r))
+                   (BlockAbbrevs :block-id bid :abbrevs (ArrayList::new [Abbrev] (.a r))))
+            (elem (mut (.blockinfo r)) (- (len (.blockinfo r)) 1))))))
+
+(defn init-block-abbrevs [(r (ptr BcReader)) (bid u32)] (-> (ArrayList Abbrev))
+  (let [(mut list) (ArrayList::new [Abbrev] (.a r))]
+    (for [i (range 0 (len (.blockinfo r)))]
+      (let [ba (get (.blockinfo r) i)]
+        (when (= (.block-id ba) bid)
+          (for [j (range 0 (len (.abbrevs ba)))]
+            (push! (mut list) (get (.abbrevs ba) j))))))
+    list))
+
+(defn read-abbrev-op! [(r (ptr BcReader)) (op AbbrevOp) (out (mut (ArrayList u64)))] (-> void)
+  (cond
+    (= (.enc op) ENC-LITERAL) (push! (mut out) (.data op))
+    (= (.enc op) ENC-FIXED) (push! (mut out) (read-bits! r (cast i64 (.data op))))
+    (= (.enc op) ENC-VBR) (push! (mut out) (read-vbr! r (cast i64 (.data op))))
+    (= (.enc op) ENC-CHAR6) (push! (mut out) (cast u64 (decode-char6 (read-bits! r 6))))
+    :else (do)))
+
+(defn read-abbreviated-record! [(r (ptr BcReader)) (ab Abbrev) (ops-out (mut (ArrayList u64)))
+                                (blob-ptr (mut (ptr u8))) (blob-len (mut i64))] (-> u64)
+  (clear! (mut ops-out))
+  (set! blob-ptr (p/cast (ptr u8) 0))
+  (set! blob-len 0)
+  (let [n (len (.ops ab))
+        (mut i) 0]
+    (while (< i n)
+      (let [op (get (.ops ab) i)]
+        (cond
+          (= (.enc op) ENC-ARRAY)
+            (do (let [cnt (cast i64 (read-vbr! r 6))
+                      elt (get (.ops ab) (+ i 1))]
+                  (for [_ (range 0 cnt)] (read-abbrev-op! r elt (mut ops-out)))
+                  (set! i (+ i 2))))
+          (= (.enc op) ENC-BLOB)
+            (do (let [blen (cast i64 (read-vbr! r 6))]
+                  (align32! r)
+                  (let [boff (>> (.bit-pos r) 3)]
+                    (when (<= (+ boff blen) (.byte-len r))
+                      (set! blob-ptr (p/index (.buf r) boff))
+                      (set! blob-len blen))
+                    (set! (.bit-pos r) (+ (.bit-pos r) (* blen 8)))
+                    (align32! r)))
+                (set! i (+ i 1)))
+          :else
+            (do (read-abbrev-op! r op (mut ops-out))
+                (set! i (+ i 1)))))))
+  (if (= (len ops-out) 0) (: 0 u64)
+      (let [code (get ops-out 0)]
+        ;; Shift remaining operands left by 1 so ops-out holds only operands (matching UNABBREV)
+        (for [k (range 1 (len ops-out))]
+          (set! (mut ops-out) (- k 1) (get ops-out k)))
+        (pop! (mut ops-out))
+        code)))
+
+(defn read-record! [(r (ptr BcReader)) (abbrevs (ArrayList Abbrev)) (entry-id u64)
+                    (ops-out (mut (ArrayList u64)))
+                    (blob-ptr (mut (ptr u8))) (blob-len (mut i64))] (-> u64)
+  (if (= entry-id (: UNABBREV-RECORD u64))
+      (do (clear! (mut ops-out))
+          (set! blob-ptr (p/cast (ptr u8) 0))
+          (set! blob-len 0)
+          (let [code (read-vbr! r 6)
+                nops (cast i64 (read-vbr! r 6))]
+            (for [_ (range 0 nops)] (push! (mut ops-out) (read-vbr! r 6)))
+            code))
+      (let [idx (- (cast i64 entry-id) FIRST-APP-ABBREV)]
+        (if (and (>= idx 0) (< idx (len abbrevs)))
+            (read-abbreviated-record! r (get abbrevs idx) (mut ops-out) (mut blob-ptr) (mut blob-len))
+            (do (fail! r (format (.a r) "invalid bitcode abbrev id {}" entry-id)) (: 0 u64))))))
+
+;;; Enter a subblock: returns [block-id, new-abbrev-len, end-bit-pos].
+(defstruct SubBlock [(id u32) (abbrev-len i64) (end-bit i64)])
+
+(defn enter-subblock! [(r (ptr BcReader))] (-> SubBlock)
+  (let [bid (cast u32 (read-vbr! r 8))
+        new-len (cast i64 (read-vbr! r 4))]
+    (align32! r)
+    (let [num-words (cast i64 (read-bits! r 32))
+          end-bit (+ (.bit-pos r) (* num-words 32))]
+      (SubBlock :id bid :abbrev-len new-len :end-bit end-bit))))
+
+(defn skip-block! [(r (ptr BcReader)) (sb SubBlock)] (-> void)
+  (set! (.bit-pos r) (.end-bit sb)))
+
+;;; ---- Decode Helpers ----
+
+(defn decode-linkage [(raw u64)] (-> i32)
+  (let [k (cast i64 raw)]
+    (cond (= k 0) e/LINK-EXTERNAL
+          (= k 1) e/LINK-WEAK-ANY
+          (= k 2) e/LINK-APPENDING
+          (= k 3) e/LINK-INTERNAL
+          (= k 4) e/LINK-LINKONCE-ANY
+          (= k 7) e/LINK-EXTERNAL-WEAK
+          (= k 8) e/LINK-COMMON
+          (= k 9) e/LINK-PRIVATE
+          (= k 10) e/LINK-WEAK-ODR
+          (= k 11) e/LINK-LINKONCE-ODR
+          (= k 12) e/LINK-AVAILABLE-EXTERNALLY
+          (= k 13) e/LINK-PRIVATE
+          (= k 14) e/LINK-PRIVATE
+          (= k 16) e/LINK-WEAK-ODR
+          (= k 17) e/LINK-LINKONCE-ODR
+          (= k 18) e/LINK-WEAK-ANY
+          (= k 19) e/LINK-LINKONCE-ANY
+          :else e/LINK-EXTERNAL)))
+
+(defn decode-ordering [(raw u64)] (-> i32)
+  (let [k (cast i64 raw)]
+    (cond (= k 0) e/ORD-NOT-ATOMIC
+          (= k 1) e/ORD-UNORDERED
+          (= k 2) e/ORD-MONOTONIC
+          (= k 3) e/ORD-ACQUIRE
+          (= k 4) e/ORD-RELEASE
+          (= k 5) e/ORD-ACQ-REL
+          (= k 6) e/ORD-SEQ-CST
+          :else e/ORD-NOT-ATOMIC)))
+
+(defn decode-align [(raw u64)] (-> u32)
+  (if (= raw (: 0 u64)) (: 0 u32)
+      (<< (: 1 u32) (cast u32 (- raw (: 1 u64))))))
+
+(defn decode-cast-opcode [(raw u64)] (-> i32)
+  (let [k (cast i64 raw)]
+    (cond (= k 0) e/OP-TRUNC
+          (= k 1) e/OP-ZEXT
+          (= k 2) e/OP-SEXT
+          (= k 3) e/OP-FPTOUI
+          (= k 4) e/OP-FPTOSI
+          (= k 5) e/OP-UITOFP
+          (= k 6) e/OP-SITOFP
+          (= k 7) e/OP-FPTRUNC
+          (= k 8) e/OP-FPEXT
+          (= k 9) e/OP-PTRTOINT
+          (= k 10) e/OP-INTTOPTR
+          (= k 11) e/OP-BITCAST
+          (= k 12) e/OP-ADDRSPACECAST
+          (= k 13) e/OP-PTRTOINT
+          :else e/OP-BITCAST)))
+
+(defn type-at [(r (ptr BcReader)) (idx u64)] (-> (ptr Type))
+  (let [i (cast i64 idx)]
+    (if (and (>= i 0) (< i (len (.types r))))
+        (get (.types r) i)
+        (.void-ty (.ctx r)))))
+
+(defn is-fp-type? [(ty (ptr Type))] (-> bool)
+  (let [k (.kind ty)]
+    (or (= k e/TK-FLOAT) (= k e/TK-DOUBLE) (= k e/TK-HALF) (= k e/TK-BFLOAT)
+        (and (= k e/TK-VECTOR) (!= (p/cast u64 (.elem ty)) 0)
+             (let [ek (.kind (.elem ty))]
+               (or (= ek e/TK-FLOAT) (= ek e/TK-DOUBLE) (= ek e/TK-HALF) (= ek e/TK-BFLOAT)))))))
+
+(defn strtab-slice [(r (ptr BcReader)) (off u64) (sz u64)] (-> String)
+  (let [s (cast i64 off) n (cast i64 sz)]
+    (if (and (>= s 0) (>= n 0) (<= (+ s n) (len (.strtab r))))
+        (sub (.strtab r) s (+ s n))
+        "")))
+
+;;; ---- BLOCKINFO & STRTAB ----
+
+(defn parse-blockinfo! [(r (ptr BcReader)) (sb SubBlock)] (-> void)
+  (let [(mut cur-bid) (: 0 u32)
+        (mut ops) (ArrayList::new [u64] (.a r))
+        (mut bp) (p/cast (ptr u8) 0)
+        (mut bl) 0
+        (mut empty) (ArrayList::new [Abbrev] (.a r))]
+    (while (and (= (.err r) "") (< (.bit-pos r) (.end-bit sb)))
+      (let [id (read-bits! r (.abbrev-len sb))]
+        (cond
+          (= id (: END-BLOCK u64)) (do (align32! r) (break))
+          (= id (: ENTER-SUBBLOCK u64)) (skip-block! r (enter-subblock! r))
+          (= id (: DEFINE-ABBREV u64))
+            (let [ab (read-abbrev-def! r)
+                  ba (get-blockinfo-abbrevs! r cur-bid)]
+              (push! (mut (.abbrevs ba)) ab))
+          :else
+            (let [code (read-record! r empty id (mut ops) (mut bp) (mut bl))]
+              (when (and (= code (: 1 u64)) (>= (len ops) 1))
+                (set! cur-bid (cast u32 (get ops 0))))))))))
+
+(defn parse-strtab! [(r (ptr BcReader)) (sb SubBlock)] (-> void)
+  (let [(mut abbrevs) (init-block-abbrevs r STRTAB-BLOCK-ID)
+        (mut ops) (ArrayList::new [u64] (.a r))
+        (mut bp) (p/cast (ptr u8) 0)
+        (mut bl) 0]
+    (while (and (= (.err r) "") (< (.bit-pos r) (.end-bit sb)))
+      (let [id (read-bits! r (.abbrev-len sb))]
+        (cond
+          (= id (: END-BLOCK u64)) (do (align32! r) (break))
+          (= id (: ENTER-SUBBLOCK u64)) (skip-block! r (enter-subblock! r))
+          (= id (: DEFINE-ABBREV u64)) (push! (mut abbrevs) (read-abbrev-def! r))
+          :else
+            (let [code (read-record! r abbrevs id (mut ops) (mut bp) (mut bl))]
+              (when (= code (: 1 u64))
+                (if (!= (p/cast u64 bp) 0)
+                    (set! (.strtab r) (ir/from-cstr-len-copy (.a r) (p/cast (ptr i8) bp) bl))
+                    (set! (.strtab r) (ops-to-string (.a r) ops 0))))))))))
+
+;;; Pre-scan top-level blocks to extract STRTAB_BLOCK before parsing MODULE_BLOCK.
+(defn prescan-strtab! [(r (ptr BcReader))] (-> void)
+  (let [saved (.bit-pos r)]
+    (while (< (.bit-pos r) (.bit-end r))
+      (let [id (read-bits! r 2)]
+        (cond
+          (= id (: ENTER-SUBBLOCK u64))
+            (let [sb (enter-subblock! r)]
+              (if (= (.id sb) (: STRTAB-BLOCK-ID u32))
+                  (parse-strtab! r sb)
+                  (skip-block! r sb)))
+          (= id (: END-BLOCK u64)) (do (align32! r) (break))
+          :else (break))))
+    (set! (.bit-pos r) saved)))
+
+;;; ---- TYPE_BLOCK_ID_NEW ----
+
+(defn parse-type-block! [(r (ptr BcReader)) (sb SubBlock)] (-> void)
+  (let [c (.ctx r)
+        (mut abbrevs) (init-block-abbrevs r TYPE-BLOCK-ID-NEW)
+        (mut ops) (ArrayList::new [u64] (.a r))
+        (mut bp) (p/cast (ptr u8) 0)
+        (mut bl) 0]
+    (while (and (= (.err r) "") (< (.bit-pos r) (.end-bit sb)))
+      (let [id (read-bits! r (.abbrev-len sb))]
+        (cond
+          (= id (: END-BLOCK u64)) (do (align32! r) (break))
+          (= id (: ENTER-SUBBLOCK u64)) (skip-block! r (enter-subblock! r))
+          (= id (: DEFINE-ABBREV u64)) (push! (mut abbrevs) (read-abbrev-def! r))
+          :else
+            (let [code (cast i64 (read-record! r abbrevs id (mut ops) (mut bp) (mut bl)))]
+              (cond
+                (= code 1) (do) ; NUMENTRY
+                (= code 2) (push! (mut (.types r)) (.void-ty c))
+                (= code 3) (push! (mut (.types r)) (.float-ty c))
+                (= code 4) (push! (mut (.types r)) (.double-ty c))
+                (= code 5) (push! (mut (.types r)) (.label-ty c))
+                (= code 6)
+                  (let [st (ir/struct-create-named c (.struct-name r))]
+                    (set! (.struct-name r) "")
+                    (push! (mut (.types r)) st))
+                (= code 7) (push! (mut (.types r)) (ir/int-type c (cast u32 (get ops 0))))
+                (= code 8)
+                  (let [as (if (>= (len ops) 2) (cast u32 (get ops 1)) (: 0 u32))]
+                    (push! (mut (.types r)) (ir/typed-ptr-type (type-at r (get ops 0)) as)))
+                (= code 9) ; FUNCTION_OLD: [vararg, attrid, retty, params...]
+                  (let [va (!= (get ops 0) (: 0 u64))
+                        rt (type-at r (get ops 2))
+                        (mut ps) (ArrayList::new [(ptr Type)] (.a r))]
+                    (for [i (range 3 (len ops))] (push! (mut ps) (type-at r (get ops i))))
+                    (push! (mut (.types r)) (ir/fn-type rt (data (slice ps)) (cast u32 (len ps)) va)))
+                (= code 10) (push! (mut (.types r)) (.half-ty c))
+                (= code 11) (push! (mut (.types r)) (ir/array-type (type-at r (get ops 1)) (get ops 0)))
+                (= code 12)
+                  (let [cnt (cast u32 (get ops 0))
+                        el (type-at r (get ops 1))
+                        scalable (and (>= (len ops) 3) (!= (get ops 2) (: 0 u64)))]
+                    (push! (mut (.types r)) (ir/vector-type el cnt scalable)))
+                (= code 13) (push! (mut (.types r)) (.x86-fp80-ty c))
+                (= code 14) (push! (mut (.types r)) (.fp128-ty c))
+                (= code 15) (push! (mut (.types r)) (.ppc-fp128-ty c))
+                (= code 16) (push! (mut (.types r)) (.metadata-ty c))
+                (= code 17) (push! (mut (.types r)) (ir/int-type c (: 64 u32)))
+                (= code 18) ; STRUCT_ANON: [ispacked, elts...]
+                  (let [pk (!= (get ops 0) (: 0 u64))
+                        (mut fs) (ArrayList::new [(ptr Type)] (.a r))]
+                    (for [i (range 1 (len ops))] (push! (mut fs) (type-at r (get ops i))))
+                    (push! (mut (.types r)) (ir/struct-type c (data (slice fs)) (cast u32 (len fs)) pk)))
+                (= code 19) ; STRUCT_NAME
+                  (set! (.struct-name r) (ops-to-string (.a r) ops 0))
+                (= code 20) ; STRUCT_NAMED: [ispacked, elts...]
+                  (let [pk (!= (get ops 0) (: 0 u64))
+                        st (ir/struct-create-named c (.struct-name r))
+                        (mut fs) (ArrayList::new [(ptr Type)] (.a r))]
+                    (set! (.struct-name r) "")
+                    (for [i (range 1 (len ops))] (push! (mut fs) (type-at r (get ops i))))
+                    (ir/struct-set-body! st (data (slice fs)) (cast u32 (len fs)) pk)
+                    (push! (mut (.types r)) st))
+                (= code 21) ; FUNCTION: [vararg, retty, params...]
+                  (let [va (!= (get ops 0) (: 0 u64))
+                        rt (type-at r (get ops 1))
+                        (mut ps) (ArrayList::new [(ptr Type)] (.a r))]
+                    (for [i (range 2 (len ops))] (push! (mut ps) (type-at r (get ops i))))
+                    (push! (mut (.types r)) (ir/fn-type rt (data (slice ps)) (cast u32 (len ps)) va)))
+                (= code 22) (push! (mut (.types r)) (.token-ty c))
+                (= code 23) (push! (mut (.types r)) (.bfloat-ty c))
+                (= code 25) ; OPAQUE_POINTER: [addrspace]
+                  (let [as (if (>= (len ops) 1) (cast u32 (get ops 0)) (: 0 u32))]
+                    (push! (mut (.types r)) (ir/ptr-type c as)))
+                (= code 27) (push! (mut (.types r)) (ir/int-type c (cast u32 (get ops 0))))
+                :else (push! (mut (.types r)) (.void-ty c)))))))))
+
+;;; ---- CONSTANTS_BLOCK ----
+
+(defn val-at-abs [(vals (ArrayList (ptr Value))) (idx i64) (fallback-ty (ptr Type))] (-> (ptr Value))
+  (if (and (>= idx 0) (< idx (len vals)))
+      (get vals idx)
+      (ir/const-undef fallback-ty)))
+
+(defn parse-constants-block! [(r (ptr BcReader)) (sb SubBlock) (vals (mut (ArrayList (ptr Value))))] (-> void)
+  (let [c (.ctx r) a (.a r)
+        (mut abbrevs) (init-block-abbrevs r CONSTANTS-BLOCK-ID)
+        (mut cur-ty) (ir/int-type c (: 32 u32))
+        (mut ops) (ArrayList::new [u64] a)
+        (mut bp) (p/cast (ptr u8) 0)
+        (mut bl) 0]
+    (while (and (= (.err r) "") (< (.bit-pos r) (.end-bit sb)))
+      (let [id (read-bits! r (.abbrev-len sb))]
+        (cond
+          (= id (: END-BLOCK u64)) (do (align32! r) (break))
+          (= id (: ENTER-SUBBLOCK u64)) (skip-block! r (enter-subblock! r))
+          (= id (: DEFINE-ABBREV u64)) (push! (mut abbrevs) (read-abbrev-def! r))
+          :else
+            (let [code (cast i64 (read-record! r abbrevs id (mut ops) (mut bp) (mut bl)))]
+              (cond
+                (= code 1) (set! cur-ty (type-at r (get ops 0))) ; SETTYPE
+                (= code 2) (push! (mut vals) (ir/const-null cur-ty)) ; NULL
+                (= code 3) (push! (mut vals) (ir/const-undef cur-ty)) ; UNDEF
+                (= code 26) (push! (mut vals) (ir/const-poison cur-ty)) ; POISON
+                (or (= code 4) (= code 35)) ; INTEGER / BYTE
+                  (let [sv (cast u64 (decode-svbr (get ops 0)))]
+                    (push! (mut vals) (ir/const-int cur-ty sv false)))
+                (or (= code 5) (= code 36)) ; WIDE_INTEGER / WIDE_BYTE
+                  (let [n (len ops)
+                        (mut words) (ArrayList::new [u64] a)]
+                    (for [i (range 0 n)] (push! (mut words) (cast u64 (decode-svbr (get ops i)))))
+                    (push! (mut vals) (core/llvm-const-int-arb cur-ty (cast u32 n) (data (slice words)))))
+                (= code 6) ; FLOAT
+                  (let [bits (get ops 0)
+                        fv (cond (= (.kind cur-ty) e/TK-FLOAT)
+                                   (ir/const-fp cur-ty (cast f64 (ir/bits-to-f32 (cast u32 bits))))
+                                 (= (.kind cur-ty) e/TK-DOUBLE)
+                                   (ir/const-fp cur-ty (ir/bits-to-f64 bits))
+                                 :else (ir/const-fp cur-ty 0.0))]
+                    (push! (mut vals) fv))
+                (= code 7) ; AGGREGATE: [n x value-idx]
+                  (let [(mut elems) (ArrayList::new [(ptr Value)] a)]
+                    (for [i (range 0 (len ops))]
+                      (push! (mut elems) (val-at-abs vals (cast i64 (get ops i)) cur-ty)))
+                    (let [v (cond
+                              (= (.kind cur-ty) e/TK-ARRAY)
+                                (core/llvm-const-array2 (.elem cur-ty) (data (slice elems)) (cast u64 (len elems)))
+                              (= (.kind cur-ty) e/TK-VECTOR)
+                                (core/llvm-const-vector (data (slice elems)) (cast u32 (len elems)))
+                              (= (.kind cur-ty) e/TK-STRUCT)
+                                (if (!= (.name cur-ty) "")
+                                    (core/llvm-const-named-struct cur-ty (data (slice elems)) (cast u32 (len elems)))
+                                    (core/llvm-const-struct-in-ctx c (data (slice elems)) (cast u32 (len elems)) (if (.packed cur-ty) (: 1 i32) (: 0 i32))))
+                              :else (ir/const-null cur-ty))]
+                      (push! (mut vals) v)))
+                (or (= code 8) (= code 9)) ; STRING / CSTRING
+                  (let [s (ops-to-string a ops 0)
+                        dont-null (= code 8)]
+                    (push! (mut vals) (ir/const-string c (str/to-cstr a s) (cast u32 (len s)) dont-null)))
+                (= code 22) ; DATA: [n x raw elements]
+                  (let [el (.elem cur-ty)
+                        (mut elems) (ArrayList::new [(ptr Value)] a)]
+                    (for [i (range 0 (len ops))]
+                      (let [raw (get ops i)
+                            ev (cond (= (.kind el) e/TK-FLOAT) (ir/const-fp el (cast f64 (ir/bits-to-f32 (cast u32 raw))))
+                                     (= (.kind el) e/TK-DOUBLE) (ir/const-fp el (ir/bits-to-f64 raw))
+                                     :else (ir/const-int el raw false))]
+                        (push! (mut elems) ev)))
+                    (let [v (if (= (.kind cur-ty) e/TK-VECTOR)
+                                (core/llvm-const-vector (data (slice elems)) (cast u32 (len elems)))
+                                (core/llvm-const-array2 el (data (slice elems)) (cast u64 (len elems))))]
+                      (push! (mut vals) v)))
+                (= code 11) ; CE_CAST: [opcode, opty, opval]
+                  (let [opc (decode-cast-opcode (get ops 0))
+                        opv (val-at-abs vals (cast i64 (get ops 2)) (type-at r (get ops 1)))
+                        v (cond (= opc e/OP-BITCAST) (core/llvm-const-bitcast opv cur-ty)
+                                (= opc e/OP-PTRTOINT) (core/llvm-const-ptrtoint opv cur-ty)
+                                (= opc e/OP-INTTOPTR) (core/llvm-const-inttoptr opv cur-ty)
+                                :else (core/llvm-const-bitcast opv cur-ty))]
+                    (push! (mut vals) v))
+                (or (= code 12) (= code 20) (= code 32) (= code 31) (= code 24)) ; CE_GEP variants
+                  (let [(mut inb) (= code 20)
+                        (mut start) 0
+                        (mut src-ty) (ir/int-type c (: 8 u32))]
+                    (cond
+                      (= code 32) ; [opty, flags, pairs (ty, val)...]
+                        (do (set! src-ty (type-at r (get ops 0)))
+                            (set! inb (!= (& (get ops 1) (: 1 u64)) (: 0 u64)))
+                            (set! start 2))
+                      (= code 31) ; [opty, flags, lo, hi, pairs...]
+                        (do (set! src-ty (type-at r (get ops 0)))
+                            (set! inb (!= (& (get ops 1) (: 1 u64)) (: 0 u64)))
+                            (set! start 4))
+                      (= code 24) ; [opty, flags, pairs...]
+                        (do (set! src-ty (type-at r (get ops 0)))
+                            (set! inb (!= (& (get ops 1) (: 1 u64)) (: 0 u64)))
+                            (set! start 2))
+                      :else (set! start 0))
+                    (if (<= (+ start 2) (len ops))
+                        (let [base (val-at-abs vals (cast i64 (get ops (+ start 1))) (type-at r (get ops start)))
+                              (mut idxs) (ArrayList::new [(ptr Value)] a)
+                              (mut j) (+ start 2)]
+                          (while (<= (+ j 2) (len ops))
+                            (push! (mut idxs) (val-at-abs vals (cast i64 (get ops (+ j 1))) (type-at r (get ops j))))
+                            (set! j (+ j 2)))
+                          (push! (mut vals)
+                                 (if inb
+                                     (core/llvm-const-inbounds-gep2 src-ty base (data (slice idxs)) (cast u32 (len idxs)))
+                                     (core/llvm-const-gep2 src-ty base (data (slice idxs)) (cast u32 (len idxs))))))
+                        (push! (mut vals) (ir/const-null cur-ty))))
+                :else (push! (mut vals) (ir/const-undef cur-ty)))))))))
+
+;;; ---- VALUE_SYMTAB_BLOCK ----
+
+(defn parse-vst-block! [(r (ptr BcReader)) (sb SubBlock) (vals (ArrayList (ptr Value)))
+                        (bbs (ArrayList (ptr BasicBlock)))] (-> void)
+  (let [(mut abbrevs) (init-block-abbrevs r VALUE-SYMTAB-BLOCK-ID)
+        (mut ops) (ArrayList::new [u64] (.a r))
+        (mut bp) (p/cast (ptr u8) 0)
+        (mut bl) 0]
+    (while (and (= (.err r) "") (< (.bit-pos r) (.end-bit sb)))
+      (let [id (read-bits! r (.abbrev-len sb))]
+        (cond
+          (= id (: END-BLOCK u64)) (do (align32! r) (break))
+          (= id (: ENTER-SUBBLOCK u64)) (skip-block! r (enter-subblock! r))
+          (= id (: DEFINE-ABBREV u64)) (push! (mut abbrevs) (read-abbrev-def! r))
+          :else
+            (let [code (cast i64 (read-record! r abbrevs id (mut ops) (mut bp) (mut bl)))]
+              (cond
+                (= code 1) ; VST_CODE_ENTRY: [valueid, name...]
+                  (when (>= (len ops) 2)
+                    (let [vid (cast i64 (get ops 0))
+                          nm (ops-to-string (.a r) ops 1)]
+                      (when (and (>= vid 0) (< vid (len vals)))
+                        (ir/set-value-name! (get vals vid) nm))))
+                (= code 2) ; VST_CODE_BBENTRY: [bbid, name...]
+                  (when (>= (len ops) 2)
+                    (let [bid (cast i64 (get ops 0))
+                          nm (ops-to-string (.a r) ops 1)]
+                      (when (and (>= bid 0) (< bid (len bbs)))
+                        (set! (.name (get bbs bid)) nm))))
+                (= code 3) ; VST_CODE_FNENTRY: [valueid, offset, name...]
+                  (when (>= (len ops) 3)
+                    (let [vid (cast i64 (get ops 0))
+                          nm (ops-to-string (.a r) ops 2)]
+                      (when (and (>= vid 0) (< vid (len vals)))
+                        (ir/set-value-name! (get vals vid) nm))))
+                :else (do))))))))
+
+;;; ---- FUNCTION_BLOCK ----
+
+(defn resolve-rel [(vals (ArrayList (ptr Value))) (next-v i64) (rel u64) (fallback (ptr Type))] (-> (ptr Value))
+  (let [idx (- next-v (cast i64 rel))]
+    (if (and (>= idx 0) (< idx (len vals)))
+        (get vals idx)
+        (ir/const-undef fallback))))
+
+(defn build-binop! [(b (ptr Builder)) (opcode u64) (lhs (ptr Value)) (rhs (ptr Value))] (-> (ptr Value))
+  (let [fp (is-fp-type? (.ty lhs))
+        k (cast i64 opcode)
+        nm (p/cast (ptr i8) 0)]
+    (cond
+      (= k 0) (if fp (bld/llvm-build-fadd b lhs rhs nm) (bld/llvm-build-add b lhs rhs nm))
+      (= k 1) (if fp (bld/llvm-build-fsub b lhs rhs nm) (bld/llvm-build-sub b lhs rhs nm))
+      (= k 2) (if fp (bld/llvm-build-fmul b lhs rhs nm) (bld/llvm-build-mul b lhs rhs nm))
+      (= k 3) (bld/llvm-build-udiv b lhs rhs nm)
+      (= k 4) (if fp (bld/llvm-build-fdiv b lhs rhs nm) (bld/llvm-build-sdiv b lhs rhs nm))
+      (= k 5) (bld/llvm-build-urem b lhs rhs nm)
+      (= k 6) (if fp (bld/llvm-build-frem b lhs rhs nm) (bld/llvm-build-srem b lhs rhs nm))
+      (= k 7) (bld/llvm-build-shl b lhs rhs nm)
+      (= k 8) (bld/llvm-build-lshr b lhs rhs nm)
+      (= k 9) (bld/llvm-build-ashr b lhs rhs nm)
+      (= k 10) (bld/llvm-build-and b lhs rhs nm)
+      (= k 11) (bld/llvm-build-or b lhs rhs nm)
+      (= k 12) (bld/llvm-build-xor b lhs rhs nm)
+      :else (bld/llvm-build-add b lhs rhs nm))))
+
+(defn parse-function-block! [(r (ptr BcReader)) (sb SubBlock)] (-> void)
+  (if (>= (.next-def-fn r) (len (.def-funcs r)))
+      (skip-block! r sb)
+      (let [c (.ctx r) a (.a r)
+            fn-val (get (.def-funcs r) (.next-def-fn r))
+            ft (ir/val-global-type fn-val)
+            (mut abbrevs) (init-block-abbrevs r FUNCTION-BLOCK-ID)
+            (mut vals) (ArrayList::new [(ptr Value)] a)
+            (mut bbs) (ArrayList::new [(ptr BasicBlock)] a)
+            (mut pphis) (ArrayList::new [PendingBcPhi] a)
+            (mut ops) (ArrayList::new [u64] a)
+            (mut bp) (p/cast (ptr u8) 0)
+            (mut bl) 0
+            b (bld/llvm-create-builder-in-ctx c)
+            (mut cur-bb-idx) 0
+            nm (p/cast (ptr i8) 0)]
+        (set! (.next-def-fn r) (+ (.next-def-fn r) 1))
+        ;; Copy module value list, then append function parameters
+        (for [i (range 0 (len (.mod-vals r)))] (push! (mut vals) (get (.mod-vals r) i)))
+        (let [nparams (if (!= (p/cast u64 ft) 0) (len (.params ft)) 0)]
+          (for [i (range 0 nparams)]
+            (push! (mut vals) (core/llvm-get-param fn-val (cast u32 i)))))
+        (while (and (= (.err r) "") (< (.bit-pos r) (.end-bit sb)))
+          (let [id (read-bits! r (.abbrev-len sb))]
+            (cond
+              (= id (: END-BLOCK u64)) (do (align32! r) (break))
+              (= id (: DEFINE-ABBREV u64)) (push! (mut abbrevs) (read-abbrev-def! r))
+              (= id (: ENTER-SUBBLOCK u64))
+                (let [sub (enter-subblock! r)]
+                  (cond
+                    (= (.id sub) (: CONSTANTS-BLOCK-ID u32)) (parse-constants-block! r sub (mut vals))
+                    (= (.id sub) (: VALUE-SYMTAB-BLOCK-ID u32)) (parse-vst-block! r sub vals bbs)
+                    :else (skip-block! r sub)))
+              :else
+                (let [code (cast i64 (read-record! r abbrevs id (mut ops) (mut bp) (mut bl)))
+                      next-v (len vals)
+                      (mut inst) (p/cast (ptr Value) 0)
+                      (mut is-term) false]
+                  (cond
+                    (= code 1) ; DECLAREBLOCKS: [n]
+                      (let [nb (cast i64 (get ops 0))]
+                        (for [k (range 0 nb)]
+                          (let [bb (ir/new-basic-block c (format a "bb{}" k))]
+                            (ir/append-bb-to-fn! fn-val bb)
+                            (push! (mut bbs) bb)))
+                        (when (> (len bbs) 0)
+                          (set! cur-bb-idx 0)
+                          (bld/llvm-position-at-end b (get bbs 0))))
+                    (= code 2) ; INST_BINOP: [lhs, rhs, opcode, flags?] (or with opty if forward)
+                      (let [lhs (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))
+                            rhs (resolve-rel vals next-v (get ops 1) (.ty lhs))]
+                        (set! inst (build-binop! b (get ops 2) lhs rhs)))
+                    (= code 56) ; INST_UNOP: [val, opcode, flags?]
+                      (let [v (resolve-rel vals next-v (get ops 0) (.double-ty c))]
+                        (set! inst (bld/llvm-build-fneg b v nm)))
+                    (= code 3) ; INST_CAST: [val, dstty, opcode, flags?]
+                      (let [n (len ops)
+                            v (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))
+                            dst-ty (type-at r (get ops 1))
+                            opc (decode-cast-opcode (get ops 2))]
+                        (set! inst (bld/llvm-build-cast b opc v dst-ty nm)))
+                    (or (= code 9) (= code 28)) ; INST_CMP / INST_CMP2: [lhs, rhs, pred, flags?]
+                      (let [lhs (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))
+                            rhs (resolve-rel vals next-v (get ops 1) (.ty lhs))
+                            pred (cast i32 (get ops 2))]
+                        (set! inst (if (is-fp-type? (.ty lhs))
+                                       (bld/llvm-build-fcmp b pred lhs rhs nm)
+                                       (bld/llvm-build-icmp b pred lhs rhs nm))))
+                    (or (= code 5) (= code 29)) ; INST_SELECT / INST_VSELECT: [tval, fval, cond]
+                      (let [tv (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))
+                            fv (resolve-rel vals next-v (get ops 1) (.ty tv))
+                            cv (resolve-rel vals next-v (get ops 2) (ir/int-type c (: 1 u32)))]
+                        (set! inst (bld/llvm-build-select b cv tv fv nm)))
+                    (= code 6) ; INST_EXTRACTELT: [vec, idx]
+                      (let [vv (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))
+                            iv (resolve-rel vals next-v (get ops 1) (ir/int-type c (: 32 u32)))]
+                        (set! inst (bld/llvm-build-extract-element b vv iv nm)))
+                    (= code 7) ; INST_INSERTELT: [vec, elt, idx]
+                      (let [vv (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))
+                            ev (resolve-rel vals next-v (get ops 1) (ir/int-type c (: 32 u32)))
+                            iv (resolve-rel vals next-v (get ops 2) (ir/int-type c (: 32 u32)))]
+                        (set! inst (bld/llvm-build-insert-element b vv ev iv nm)))
+                    (= code 8) ; INST_SHUFFLEVEC: [v1, v2, mask]
+                      (let [v1 (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))
+                            v2 (resolve-rel vals next-v (get ops 1) (.ty v1))
+                            mv (resolve-rel vals next-v (get ops 2) (ir/int-type c (: 32 u32)))]
+                        (set! inst (bld/llvm-build-shuffle-vector b v1 v2 mv nm)))
+                    (= code 10) ; INST_RET: [] or [val]
+                      (do (set! is-term true)
+                          (if (= (len ops) 0)
+                              (set! inst (bld/llvm-build-ret-void b))
+                              (let [rv (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))]
+                                (set! inst (bld/llvm-build-ret b rv)))))
+                    (= code 11) ; INST_BR: [bb] or [tbb, fbb, cond]
+                      (do (set! is-term true)
+                          (if (= (len ops) 1)
+                              (set! inst (bld/llvm-build-br b (get bbs (cast i64 (get ops 0)))))
+                              (let [tbb (get bbs (cast i64 (get ops 0)))
+                                    fbb (get bbs (cast i64 (get ops 1)))
+                                    cv (resolve-rel vals next-v (get ops 2) (ir/int-type c (: 1 u32)))]
+                                (set! inst (bld/llvm-build-condbr b cv tbb fbb)))))
+                    (= code 12) ; INST_SWITCH: [opty, cond_rel, def_bb, (case_abs, bb)...]
+                      (do (set! is-term true)
+                          (let [ty (type-at r (get ops 0))
+                                cv (resolve-rel vals next-v (get ops 1) ty)
+                                dbb (get bbs (cast i64 (get ops 2)))
+                                sw (bld/llvm-build-switch b cv dbb (cast u32 (/ (- (len ops) 3) 2)))
+                                (mut j) 3]
+                            (while (<= (+ j 2) (len ops))
+                              (let [case-v (val-at-abs vals (cast i64 (get ops j)) ty)
+                                    cbb (get bbs (cast i64 (get ops (+ j 1))))]
+                                (core/llvm-add-case sw case-v cbb))
+                              (set! j (+ j 2)))
+                            (set! inst sw)))
+                    (= code 15) ; INST_UNREACHABLE
+                      (do (set! is-term true)
+                          (set! inst (bld/llvm-build-unreachable b)))
+                    (= code 16) ; INST_PHI: [ty, (svbr_rel_val, bb)...]
+                      (let [ty (type-at r (get ops 0))
+                            phi (bld/llvm-build-phi b ty nm)
+                            (mut j) 1]
+                        (while (<= (+ j 2) (len ops))
+                          (let [delta (decode-svbr (get ops j))
+                                vidx (- next-v delta)
+                                bidx (cast i64 (get ops (+ j 1)))]
+                            (push! (mut pphis) (PendingBcPhi :phi phi :val-idx vidx :bb-idx bidx)))
+                          (set! j (+ j 2)))
+                        (set! inst phi))
+                    (= code 19) ; INST_ALLOCA: [instty, sizety, size_abs_val, align_flags]
+                      (let [ty (type-at r (get ops 0))
+                            sz-val (val-at-abs vals (cast i64 (get ops 2)) (type-at r (get ops 1)))
+                            af (get ops 3)
+                            al-enc (| (& af (: 31 u64)) (& (>> af (: 2 u64)) (: 224 u64)))
+                            al (decode-align al-enc)
+                            is-one (and (= (.kind sz-val) e/VK-CONSTANT-INT) (= (core/llvm-const-int-get-zext sz-val) (: 1 u64)))]
+                        (set! inst (if is-one
+                                       (bld/llvm-build-alloca b ty nm)
+                                       (bld/llvm-build-array-alloca b ty sz-val nm)))
+                        (when (> al (: 0 u32)) (core/llvm-set-alignment inst al)))
+                    (= code 20) ; INST_LOAD: [ptr_rel, load_ty, align, vol]
+                      (let [pv (resolve-rel vals next-v (get ops 0) (ir/ptr-type c (: 0 u32)))
+                            lty (if (>= (len ops) 4) (type-at r (get ops 1)) (.elem (.ty pv)))
+                            al-i (if (>= (len ops) 4) 2 1)
+                            al (decode-align (get ops al-i))
+                            vol (!= (get ops (+ al-i 1)) (: 0 u64))]
+                        (set! inst (bld/llvm-build-load2 b lty pv nm))
+                        (when (> al (: 0 u32)) (core/llvm-set-alignment inst al))
+                        (when vol (core/llvm-set-volatile inst (: 1 i32))))
+                    (= code 41) ; INST_LOADATOMIC: [ptr_rel, load_ty, align, vol, ord, syncscope]
+                      (let [pv (resolve-rel vals next-v (get ops 0) (ir/ptr-type c (: 0 u32)))
+                            lty (type-at r (get ops 1))
+                            al (decode-align (get ops 2))
+                            vol (!= (get ops 3) (: 0 u64))
+                            ord (decode-ordering (get ops 4))]
+                        (set! inst (bld/llvm-build-load2 b lty pv nm))
+                        (when (> al (: 0 u32)) (core/llvm-set-alignment inst al))
+                        (when vol (core/llvm-set-volatile inst (: 1 i32)))
+                        (core/llvm-set-ordering inst ord))
+                    (or (= code 44) (= code 24)) ; INST_STORE: [ptr_rel, val_rel, align, vol]
+                      (let [pv (resolve-rel vals next-v (get ops 0) (ir/ptr-type c (: 0 u32)))
+                            vv (resolve-rel vals next-v (get ops 1) (ir/int-type c (: 64 u32)))
+                            al (decode-align (get ops 2))
+                            vol (!= (get ops 3) (: 0 u64))]
+                        (set! inst (bld/llvm-build-store b vv pv))
+                        (when (> al (: 0 u32)) (core/llvm-set-alignment inst al))
+                        (when vol (core/llvm-set-volatile inst (: 1 i32))))
+                    (or (= code 45) (= code 42)) ; INST_STOREATOMIC: [ptr_rel, val_rel, align, vol, ord, ss]
+                      (let [pv (resolve-rel vals next-v (get ops 0) (ir/ptr-type c (: 0 u32)))
+                            vv (resolve-rel vals next-v (get ops 1) (ir/int-type c (: 64 u32)))
+                            al (decode-align (get ops 2))
+                            vol (!= (get ops 3) (: 0 u64))
+                            ord (decode-ordering (get ops 4))]
+                        (set! inst (bld/llvm-build-store b vv pv))
+                        (when (> al (: 0 u32)) (core/llvm-set-alignment inst al))
+                        (when vol (core/llvm-set-volatile inst (: 1 i32)))
+                        (core/llvm-set-ordering inst ord))
+                    (= code 43) ; INST_GEP: [flags, src_ty, ptr_rel, idx0_rel, ...]
+                      (let [inb (!= (& (get ops 0) (: 1 u64)) (: 0 u64))
+                            src-ty (type-at r (get ops 1))
+                            pv (resolve-rel vals next-v (get ops 2) (ir/ptr-type c (: 0 u32)))
+                            (mut idxs) (ArrayList::new [(ptr Value)] a)]
+                        (for [j (range 3 (len ops))]
+                          (push! (mut idxs) (resolve-rel vals next-v (get ops j) (ir/int-type c (: 64 u32)))))
+                        (set! inst (if inb
+                                       (bld/llvm-build-inbounds-gep2 b src-ty pv (data (slice idxs)) (cast u32 (len idxs)) nm)
+                                       (bld/llvm-build-gep2 b src-ty pv (data (slice idxs)) (cast u32 (len idxs)) nm))))
+                    (= code 26) ; INST_EXTRACTVAL: [agg_rel, idx0, ...]
+                      (let [av (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))]
+                        (set! inst (bld/llvm-build-extract-value b av (cast u32 (get ops 1)) nm)))
+                    (= code 27) ; INST_INSERTVAL: [agg_rel, elt_rel, idx0, ...]
+                      (let [av (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32)))
+                            ev (resolve-rel vals next-v (get ops 1) (ir/int-type c (: 64 u32)))]
+                        (set! inst (bld/llvm-build-insert-value b av ev (cast u32 (get ops 2)) nm)))
+                    (= code 34) ; INST_CALL: [attr, cc_flags, (fmf?), (fnty?), callee_rel, args_rel...]
+                      (let [cc-flags (get ops 1)
+                            has-fmf (!= (& (>> cc-flags (: 17 u64)) (: 1 u64)) (: 0 u64))
+                            has-fty (!= (& (>> cc-flags (: 15 u64)) (: 1 u64)) (: 0 u64))
+                            (mut idx) 2]
+                        (when has-fmf (set! idx (+ idx 1)))
+                        (let [explicit-ft (if has-fty (let [t (type-at r (get ops idx))] (set! idx (+ idx 1)) t)
+                                              (p/cast (ptr Type) 0))
+                              callee (resolve-rel vals next-v (get ops idx) (ir/ptr-type c (: 0 u32)))
+                              (mut args) (ArrayList::new [(ptr Value)] a)]
+                          (set! idx (+ idx 1))
+                          (while (< idx (len ops))
+                            (push! (mut args) (resolve-rel vals next-v (get ops idx) (ir/int-type c (: 64 u32))))
+                            (set! idx (+ idx 1)))
+                          (let [ft2 (if (!= (p/cast u64 explicit-ft) 0) explicit-ft
+                                        (if (!= (p/cast u64 (ir/val-global-type callee)) 0)
+                                            (ir/val-global-type callee)
+                                            (.void-ty c)))]
+                            (set! inst (bld/llvm-build-call2 b ft2 callee (data (slice args)) (cast u32 (len args)) nm)))))
+                    (= code 36) ; INST_FENCE: [ord, syncscope]
+                      (set! inst (bld/llvm-build-fence b (decode-ordering (get ops 0)) (: 0 i32) nm))
+                    (or (= code 59) (= code 38)) ; INST_ATOMICRMW: [ptr, val, op, vol, ord, ss, align?]
+                      (let [pv (resolve-rel vals next-v (get ops 0) (ir/ptr-type c (: 0 u32)))
+                            vv (resolve-rel vals next-v (get ops 1) (ir/int-type c (: 64 u32)))
+                            rmw-op (cast i32 (get ops 2))
+                            vol (!= (get ops 3) (: 0 u64))
+                            ord (decode-ordering (get ops 4))]
+                        (set! inst (bld/llvm-build-atomic-rmw b rmw-op pv vv ord (: 0 i32)))
+                        (when vol (core/llvm-set-volatile inst (: 1 i32))))
+                    (or (= code 46) (= code 37)) ; INST_CMPXCHG: [ptr, cmp, new, vol, sord, ss, ford, weak, align?]
+                      (let [pv (resolve-rel vals next-v (get ops 0) (ir/ptr-type c (: 0 u32)))
+                            cv (resolve-rel vals next-v (get ops 1) (ir/int-type c (: 64 u32)))
+                            nv (resolve-rel vals next-v (get ops 2) (.ty cv))
+                            vol (!= (get ops 3) (: 0 u64))
+                            sord (decode-ordering (get ops 4))
+                            ford (if (>= (len ops) 7) (decode-ordering (get ops 6)) sord)]
+                        (set! inst (bld/llvm-build-atomic-cmpxchg b pv cv nv sord ford (: 0 i32)))
+                        (when vol (core/llvm-set-volatile inst (: 1 i32))))
+                    (= code 58) ; INST_FREEZE: [val]
+                      (set! inst (resolve-rel vals next-v (get ops 0) (ir/int-type c (: 64 u32))))
+                    ;; Debug records & metadata hints (non-value-producing)
+                    (or (= code 33) (= code 35) (= code 60) (= code 61) (= code 62) (= code 63) (= code 64) (= code 65) (= code 66))
+                      (do)
+                    :else (do))
+                  (when (and (!= (p/cast u64 inst) 0) (!= (.kind (.ty inst)) e/TK-VOID))
+                    (push! (mut vals) inst))
+                  (when is-term
+                    (set! cur-bb-idx (+ cur-bb-idx 1))
+                    (when (< cur-bb-idx (len bbs))
+                      (bld/llvm-position-at-end b (get bbs cur-bb-idx))))))))
+        ;; Resolve deferred PHI incoming edges
+        (for [pp pphis]
+          (let [vv (val-at-abs vals (.val-idx pp) (.ty (.phi pp)))
+                bb (if (and (>= (.bb-idx pp) 0) (< (.bb-idx pp) (len bbs)))
+                       (get bbs (.bb-idx pp))
+                       (get bbs 0))
+                (mut vs) (ArrayList::new [(ptr Value)] a)
+                (mut bs) (ArrayList::new [(ptr BasicBlock)] a)]
+            (push! (mut vs) vv) (push! (mut bs) bb)
+            (core/llvm-add-incoming (.phi pp) (data (slice vs)) (data (slice bs)) (: 1 u32))))
+        (bld/llvm-dispose-builder b))))
+
+;;; ---- MODULE_BLOCK ----
+
+(defn parse-module-block! [(r (ptr BcReader)) (sb SubBlock)] (-> void)
+  (let [c (.ctx r) a (.a r) m (.mod r)
+        (mut abbrevs) (init-block-abbrevs r MODULE-BLOCK-ID)
+        (mut ops) (ArrayList::new [u64] a)
+        (mut bp) (p/cast (ptr u8) 0)
+        (mut bl) 0
+        (mut empty-bbs) (ArrayList::new [(ptr BasicBlock)] a)]
+    (while (and (= (.err r) "") (< (.bit-pos r) (.end-bit sb)))
+      (let [id (read-bits! r (.abbrev-len sb))]
+        (cond
+          (= id (: END-BLOCK u64)) (do (align32! r) (break))
+          (= id (: DEFINE-ABBREV u64)) (push! (mut abbrevs) (read-abbrev-def! r))
+          (= id (: ENTER-SUBBLOCK u64))
+            (let [sub (enter-subblock! r)]
+              (cond
+                (= (.id sub) (: BLOCKINFO-BLOCK-ID u32)) (parse-blockinfo! r sub)
+                (= (.id sub) (: TYPE-BLOCK-ID-NEW u32)) (parse-type-block! r sub)
+                (= (.id sub) (: CONSTANTS-BLOCK-ID u32))
+                  (do (parse-constants-block! r sub (mut (.mod-vals r)))
+                      ;; Resolve pending global initializers once module constants exist
+                      (for [pi (.pending-inits r)]
+                        (let [init (val-at-abs (.mod-vals r) (.val-idx pi) (ir/val-global-type (.gv pi)))]
+                          (core/llvm-set-initializer (.gv pi) init)))
+                      (clear! (mut (.pending-inits r))))
+                (= (.id sub) (: FUNCTION-BLOCK-ID u32)) (parse-function-block! r sub)
+                (= (.id sub) (: VALUE-SYMTAB-BLOCK-ID u32)) (parse-vst-block! r sub (.mod-vals r) empty-bbs)
+                :else (skip-block! r sub)))
+          :else
+            (let [code (cast i64 (read-record! r abbrevs id (mut ops) (mut bp) (mut bl)))]
+              (cond
+                (= code 1) (set! (.version r) (get ops 0)) ; VERSION
+                (= code 2) ; TRIPLE
+                  (let [s (ops-to-string a ops 0)]
+                    (core/llvm-set-target m (str/to-cstr a s)))
+                (= code 3) ; DATALAYOUT
+                  (let [s (ops-to-string a ops 0)]
+                    (core/llvm-set-data-layout m (str/to-cstr a s)))
+                (= code 16) ; SOURCE_FILENAME
+                  (let [s (ops-to-string a ops 0)]
+                    (core/llvm-set-source-file m (str/to-cstr a s) (cast usize (len s))))
+                (= code 7) ; GLOBALVAR
+                  (let [use-st (>= (.version r) (: 2 u64))
+                        base-i (if use-st 2 0)
+                        name (if use-st (strtab-slice r (get ops 0) (get ops 1)) "")
+                        raw-ty (type-at r (get ops base-i))
+                        flags (get ops (+ base-i 1))
+                        is-const (!= (& flags (: 1 u64)) (: 0 u64))
+                        explicit-ty (!= (& flags (: 2 u64)) (: 0 u64))
+                        vty (if explicit-ty raw-ty (.elem raw-ty))
+                        init-id (cast i64 (get ops (+ base-i 2)))
+                        link (decode-linkage (get ops (+ base-i 3)))
+                        al (decode-align (get ops (+ base-i 4)))
+                        tls (if (> (len ops) (+ base-i 7)) (!= (get ops (+ base-i 7)) (: 0 u64)) false)
+                        gv (core/llvm-add-global m vty (str/to-cstr a name))]
+                    (core/llvm-set-linkage gv link)
+                    (when is-const (core/llvm-set-global-const gv (: 1 i32)))
+                    (when (> al (: 0 u32)) (core/llvm-set-alignment gv al))
+                    (when tls (core/llvm-set-thread-local gv (: 1 i32)))
+                    (when (> init-id 0)
+                      (push! (mut (.pending-inits r)) (PendingInit :gv gv :val-idx (- init-id 1))))
+                    (push! (mut (.mod-vals r)) gv))
+                (= code 8) ; FUNCTION
+                  (let [use-st (>= (.version r) (: 2 u64))
+                        base-i (if use-st 2 0)
+                        name (if use-st (strtab-slice r (get ops 0) (get ops 1)) "")
+                        raw-ty (type-at r (get ops base-i))
+                        ft (if (= (.kind raw-ty) e/TK-FUNCTION) raw-ty (.elem raw-ty))
+                        cc (cast u32 (get ops (+ base-i 1)))
+                        is-proto (!= (get ops (+ base-i 2)) (: 0 u64))
+                        link (decode-linkage (get ops (+ base-i 3)))
+                        fn-val (core/llvm-add-function m (str/to-cstr a name) ft)]
+                    (core/llvm-set-linkage fn-val link)
+                    (when (!= cc (: 0 u32)) (core/llvm-set-fn-call-conv fn-val cc))
+                    (push! (mut (.mod-vals r)) fn-val)
+                    (unless is-proto (push! (mut (.def-funcs r)) fn-val)))
+                (= code 14) ; ALIAS
+                  (let [use-st (>= (.version r) (: 2 u64))
+                        base-i (if use-st 2 0)
+                        name (if use-st (strtab-slice r (get ops 0) (get ops 1)) "")
+                        vty (type-at r (get ops base-i))
+                        gv (core/llvm-add-global m vty (str/to-cstr a name))]
+                    (push! (mut (.mod-vals r)) gv))
+                :else (do))))))))
+
+;;; ---- Entry Point ----
+
+(defn parse-bitcode! [(c (ptr Context)) (data (ptr u8)) (size i64)
+                      (out-m (ptr (ptr Module))) (out-msg (ptr (ptr i8)))] (-> i32)
+  (if (not (is-bitcode? data size))
+      (do (when (!= (p/cast u64 out-msg) 0)
+            (p/store! out-msg (ir/alloc-cstr "invalid LLVM bitcode header")))
+          (: 1 i32))
+      (let [(mut start-off) 4
+            (mut end-off) size]
+        ;; Handle Darwin / LLVM bitcode wrapper header (0x0B17C0DE, 20 bytes)
+        (when (and (>= size 20)
+                   (= (p/load (p/index data 0)) (: 0xDE u8))
+                   (= (p/load (p/index data 1)) (: 0xC0 u8))
+                   (= (p/load (p/index data 2)) (: 0x17 u8))
+                   (= (p/load (p/index data 3)) (: 0x0B u8)))
+          (let [off (cast i64 (read-u32-le data 8))
+                sz (cast i64 (read-u32-le data 12))]
+            (set! start-off (+ off 4))
+            (set! end-off (+ off sz))))
+        (if (or (< start-off 4) (> end-off size) (> start-off end-off))
+            (do (when (!= (p/cast u64 out-msg) 0)
+                  (p/store! out-msg (ir/alloc-cstr "corrupt LLVM bitcode wrapper")))
+                (: 1 i32))
+            (let [a (.a c)
+                  m (core/llvm-module-create-in-ctx (str/to-cstr a "bitcode") c)
+                  (mut st) (BcReader :ctx c :mod m :a a :buf data :byte-len end-off
+                                     :bit-pos (* start-off 8) :bit-end (* end-off 8)
+                                     :err "" :strtab "" :version (: 0 u64)
+                                     :types (ArrayList::new [(ptr Type)] a)
+                                     :struct-name ""
+                                     :mod-vals (ArrayList::new [(ptr Value)] a)
+                                     :def-funcs (ArrayList::new [(ptr Value)] a)
+                                     :next-def-fn 0
+                                     :pending-inits (ArrayList::new [PendingInit] a)
+                                     :blockinfo (ArrayList::new [BlockAbbrevs] a))
+                  r (p/cast (ptr BcReader) (mut st))]
+              (prescan-strtab! r)
+              (while (and (= (.err r) "") (< (.bit-pos r) (.bit-end r)))
+                (let [id (read-bits! r 2)]
+                  (cond
+                    (= id (: ENTER-SUBBLOCK u64))
+                      (let [sb (enter-subblock! r)]
+                        (cond
+                          (= (.id sb) (: MODULE-BLOCK-ID u32)) (parse-module-block! r sb)
+                          (= (.id sb) (: BLOCKINFO-BLOCK-ID u32)) (parse-blockinfo! r sb)
+                          (= (.id sb) (: STRTAB-BLOCK-ID u32)) (parse-strtab! r sb)
+                          :else (skip-block! r sb)))
+                    (= id (: END-BLOCK u64)) (do (align32! r) (break))
+                    :else (break))))
+              (if (!= (.err r) "")
+                  (do (when (!= (p/cast u64 out-msg) 0) (p/store! out-msg (ir/alloc-cstr (.err r))))
+                      (: 1 i32))
+                  (do (when (!= (p/cast u64 out-m) 0) (p/store! out-m m))
+                      (: 0 i32))))))))

@@ -121,6 +121,32 @@ static void subwords(void) {
     finish(f, "widths.o");
 }
 
+/* bump(x) called by assembly, or -7 by way of its other block if x is 0. */
+#ifdef __aarch64__
+#define BUMP "cbz $1, ${3:l}\nmov x0, $1\nbl $2\nmov $0, x0"
+#define WRITTEN "={x19},{x20},S,!i,~{memory},~{cc},~{lr},~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7}," \
+    "~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17}"
+#else
+#define BUMP "testq $1, $1\njz ${3:l}\nmovq $1, %rdi\ncall ${2:P}\nmovq %rax, $0"
+#define WRITTEN "={rbx},{r12},i,!i,~{memory},~{cc},~{rax},~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11}"
+#endif
+static void assembly(void) {
+    CirBuilder *f = cir_begin("bump_by_hand", CIR_I64, &error);
+    CirValue x = cir_arg(f, CIR_I64), args[] = {x, cir_sym(f, cir_symbol(f, "bump"))};
+    CirType types[] = {CIR_I64};
+    CirBlock on = cir_block(f), away = cir_block(f);
+    CirValue y, way;
+    cir_asm_goto(f, (CirAsm){.text = BUMP, .constraints = WRITTEN, .args = args, .nargs = 2,
+                             .types = types, .count = 1}, &y, &way);
+    CirEdge arms[] = {cir_case(1, cir_to(away))};
+    cir_switch(f, way, cir_to(on), arms, 1);
+    cir_at(f, on);
+    cir_ret(f, y);
+    cir_at(f, away);
+    cir_ret(f, cir_iconst(f, -7));
+    finish(f, "asm.o");
+}
+
 static void invalid(CirBuilder *f, const char *why) {
     assert(!cir_finish(f, &error));
     if (!strstr(error.message, why)) {
@@ -175,6 +201,23 @@ static void errors(void) {
     cir_access(f, 1, 1, 0, 4, 3);
     cir_access(f, 1, 1, 0, 4, 3);
     invalid(f, "invalid memory access");
+
+    CirValue out;
+    f = cir_begin("no_instruction", CIR_VOID, NULL);
+    cir_asm(f, (CirAsm){.target = "aarch64-linux-gnu", .text = "nop\nfrob x0", .constraints = ""}, NULL);
+    invalid(f, "inline assembly, line 2: ");
+
+    f = cir_begin("no_machine", CIR_VOID, NULL);
+    cir_asm(f, (CirAsm){.target = "vax-dec-vms", .text = "nop", .constraints = ""}, NULL);
+    invalid(f, "no machine is called vax");
+
+    f = cir_begin("no_way", CIR_VOID, NULL);
+    cir_asm(f, (CirAsm){.text = "", .constraints = "!i"}, NULL);
+    invalid(f, "nothing is to say which");
+
+    f = cir_begin("no_output", CIR_VOID, NULL);
+    cir_asm(f, (CirAsm){.text = "nop", .constraints = "", .types = (CirType[]){CIR_I64}, .count = 1}, &out);
+    invalid(f, "inline assembly: ");
 
     f = cir_begin("foreign", CIR_I64, NULL);
     cir_arg(f, CIR_I64);
@@ -231,6 +274,7 @@ int main(void) {
     memory();
     access_facts();
     subwords();
+    assembly();
     assert(fclose(sexp) == 0);
     return 0;
 }

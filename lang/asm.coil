@@ -1,0 +1,543 @@
+;;; The `.asm` language: a machine's assembly, as programs write it in C and Rust. One file says
+;;; all of a machine that inline assembly has to know: what its registers are called, what an
+;;; operand's constraint lets it be, how operands are written, and its instructions, each as it is
+;;; written and the bits that is.
+;;;
+;;;   comment "//"
+;;;   separator elf ";"
+;;;   names X 5 gpr = x0..x30, xzr 31, fp 29, lr 30
+;;;   names V 5 simd = v0..v31
+;;;   constraint r = gpr
+;;;   constraint x = simd 0..15
+;;;   constraint I = 0..4095
+;;;   constraint i = any symbol
+;;;   written gpr = X
+;;;   written w gpr = W
+;;;   known cc nzcv
+;;;
+;;;   inst [Op k in add 0, sub 1] Op d:X, n:X, m:X      = 1 k 0 01011 00 0 m 000000 n d
+;;;   inst ldr t:X, [n:XSP, i:u12*8]                    = 11 111001 01 i n t
+;;;   inst lsl d:X, n:X, s:0..63                        = 1 10 100110 1 (64 - s)[5:0] (63 - s)[5:0] n d
+;;;   inst b to:near26*4                                = 0 00101 to
+;;;   inst b s:symbol                                   = 0 00101 0{26} fix R-BRANCH26
+;;;
+;;; `names` are what an operand can be one of, each with a number, in a field of so many bits. If
+;;; they are registers, the `.isa` class they are of follows: number 0 is its first. Names that
+;;; differ only in the number at their end are said as a range, which begins at that number or at
+;;; the one after it (`a0..a7 10`).
+;;;
+;;; A constraint is a letter (or several) of LLVM's, and what an operand said with it may be: a
+;;; register of a class, all or those from one number to another; registers by name; a number, `any`
+;;; or in a range; `zero`, the number 0 as the register that always is; a number that `bitmask32`
+;;; or `bitmask64` can say; a `symbol`; `memory`.
+;;; Registers are given to operands only if the `.isa` file has them as `allocatable`.
+;;;
+;;; `written MODIFIER CLASS BITS = GROUP` is how a register is written: `${0:w}` in the text has the
+;;; modifier `w`; a style without one is for operands without, and one without bits is for values
+;;; of any width. Assembly may write what the `.isa` file has a function keep or lose at a call, and
+;;; what is `overwritten` besides. `known` is what a program may say it overwrites that no value
+;;; here is ever in.
+;;;
+;;; An instruction is its text, then `=`, then its bits from the most significant. `name:KIND` is an
+;;; operand, and all else stands for itself (also what is in quotes). The first instruction whose
+;;; text fits is what was written. The kinds:
+;;;
+;;;   X  V.4s       one of the names of a group, here with `.4s` after it
+;;;   u12  s9*8     a number of so many bits, with a sign or not, as many times 8 as they say
+;;;   1..32         a number from one to another; `1..32 after s`, and no more than 32 with operand `s`
+;;;   near21*4      a place in the code, how far it is from the instruction
+;;;   V.4s after t  the name after the one that operand `t` is, as in a list of registers
+;;;   W apart t n   one that is none of what the operands `t` and `n` are, but for the one that is zero
+;;;   symbol        a symbol's address, which `fix` at the end says the relocation of: one of
+;;;                 native/asm.pass by name, or `fix elf 283` by the object format's own number
+;;;   bitmask64  wide64  wide-not64  float8     numbers as AArch64's instructions have them
+;;;
+;;; In the bits, an operand is a field of its kind's width; `i[5:0]` is some of its bits, and
+;;; `(64 - s)[5:0]` or `(l + w - 1)[5:0]` those of a sum. `0{26}` is so many zeros, and `then`
+;;; begins another word.
+;;;
+;;; For a machine whose instructions are bytes (`bytes` in its `.isa`) they are said as its manual
+;;; has them, in the order of Intel's text, from which AT&T's follows:
+;;;
+;;;   inst [N O in add 0x01, sub 0x29] N m:R64/64, r:R64  = size 64 O rm(m, r)
+;;;   inst add m:R64/64, i:s8                             = size 64 0x83 rm(m, 0) bytes(i, 1)
+;;;   inst push r:R64                                     = low(0x50, r)
+;;;
+;;; where `R64/64` is a register or 64 bits of memory, `/64` memory alone and `/0` memory of any size.
+;;; `size` is what makes the operands so wide, and by it AT&T's name may end in a letter; `wide` is
+;;; what `size 64` is, for a name that has no such letter. An `inst att`
+;;; or `inst intel` is written so in that dialect only.
+;;;
+;;; `prefix lock 0xf0` is a word that may be before an instruction. What the lowering writes itself
+;;; are texts with `{0}` and `{1}` where their operands go, and `{w}` where the first does as the
+;;; modifier `w` writes it: `memory`, how an address in a register is written; `symbol`, how a symbol
+;;; is as an operand (as it is, if nothing is said), and `place`, as an address; `flag`, what puts a
+;;; condition of a group in a register; `way` and `jump`, for assembly that may go to one of several
+;;; labels. `ignore ".option"` is a directive that changes nothing here. `refuse "why"`, alone in a
+;;; file, is for a machine that has no assembly yet.
+(module lang.asm)
+(import "coil.primitive" :as primitive)
+(import "lang.kept" :use [expansion-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(import "lang.text" :as t)
+(import "lang.isa" :as isa)
+(import "lang.project" :as project)
+(import "lang.asm-table" :as as)
+
+;;; An operand of the instruction being read: its name, and the bits of its field (0: say which).
+(defstruct Hole [(name String) (bits i64)])
+
+(defstruct Reading
+  [(c t/Cur) (spec isa/Spec)
+   (names (ArrayList as/Name)) (groups (ArrayList as/Group)) (steps (ArrayList as/Step)) (rows (ArrayList as/Row))
+   (constraints (ArrayList as/Constraint)) (styles (ArrayList as/Style)) (spellings (ArrayList as/Spelling))
+   (known (ArrayList String))
+   (more u64) (flags i64) (zero i64) (refusal String)
+   (coding i64)])             ; where the steps of the bits being read begin
+
+(defn step [(kind i64) (text String) (a i64) (b i64) (c i64) (d i64) (e i64)] (-> as/Step)
+  (as/Step :kind kind :text text :a a :b b :c c :d d :e e :f -1))
+
+;;; Whether what is being read ends here: the next thing starts at the margin.
+(defn ended? [(r (mut Reading))] (-> bool)
+  (let [tok (t/peek (mut (.c r)))] (or (= (.kind tok) t/T-EOF) (= (.col tok) 1))))
+
+;;; In lower case, which is how names are compared.
+(defn lowered [(s String)] (-> String) (as/lowered (expansion-allocator) s))
+
+;;; What stands together with no space, as one word: `v0`, `b.eq`, `0x0f`, `4s`.
+(defn word! [(r (mut Reading))] (-> String)
+  (let [first (t/advance! (mut (.c r)))
+        (mut text) (.text first)]
+    (while (let [next (t/peek (mut (.c r)))]
+             (and (.glued next) (or (= (.kind next) t/T-IDENT) (= (.kind next) t/T-NUM) (t/tok-is? next "."))))
+      (set! text (t/cat2 text (.text (t/advance! (mut (.c r)))))))
+    text))
+
+(defn number! [(r (mut Reading)) (what String)] (-> i64)
+  (let [negative (t/accept! (mut (.c r)) "-") n (primitive/cast i64 (t/num! (mut (.c r)) what))]
+    (if negative (- 0 n) n)))
+
+(defn text! [(r (mut Reading)) (what String)] (-> String)
+  (let [tok (t/advance! (mut (.c r)))]
+    (unless (= (.kind tok) t/T-STR) (t/die (mut (.c r)) tok (t/cat3 "expected " what ", in quotes")))
+    (.text tok)))
+
+(defn class! [(r (mut Reading)) (tok t/Tok)] (-> isa/Class)
+  (block :found
+    (for [k (.classes (.spec r))] (when (= (.name k) (.text tok)) (return-from :found k)))
+    (t/die (mut (.c r)) tok (t/cat2 "the .isa file has no class of registers " (.text tok)))))
+(defn class? [(r (mut Reading)) (name String)] (-> bool)
+  (let [(mut found) false] (for [k (.classes (.spec r))] (when (= (.name k) name) (set! found true))) found))
+
+(defn group! [(r (mut Reading)) (tok t/Tok) (name String)] (-> i64)
+  (block :found
+    (for [i (range 0 (len (.groups r)))] (when (= (.name (get (.groups r) i)) name) (return-from :found i)))
+    (t/die (mut (.c r)) tok (t/cat2 "no names are called " name))))
+
+;;; Where the number at the end of NAME begins.
+(defn digits-at [(name String)] (-> i64)
+  (let [(mut i) (len name)]
+    (while (and (> i 0) (t/digit? (get name (- i 1)))) (set! i (- i 1)))
+    i))
+(defn number-in [(text String)] (-> i64)
+  (let [(mut n) 0] (for [ch (bytes text)] (set! n (+ (* n 10) (cast i64 (- ch #\0))))) n))
+
+;;; names X 5 gpr = x0..x30, xzr 31
+(defn names! [(r (mut Reading))] (-> void)
+  (let [at (t/peek (mut (.c r))) name (word! (mut r)) bits (number! (mut r) "how many bits say which")
+        base (if (t/at? (mut (.c r)) "=") -1 (.base (class! (mut r) (t/advance! (mut (.c r))))))
+        from (len (.names r))]
+    (for [g (.groups r)] (when (= (.name g) name) (t/die (mut (.c r)) at (t/cat2 "there are names already called " name))))
+    (t/expect! (mut (.c r)) "=")
+    (loop
+      (let [tok (t/peek (mut (.c r))) first (word! (mut r))]
+        (if (t/accept! (mut (.c r)) "..")
+            (let [last (word! (mut r)) cut (digits-at first) stem (sub first 0 cut)
+                  low (number-in (sub first cut (len first))) high (number-in (sub last (digits-at last) (len last)))
+                  start (if (and (t/at-num? (mut (.c r))) (not (ended? (mut r)))) (number! (mut r) "a number") low)]
+              (unless (and (= stem (sub last 0 (digits-at last))) (<= low high))
+                (t/die (mut (.c r)) tok "a range is of names that differ in the number at their end"))
+              (for [k (range low (+ high 1))]
+                (push! (mut (.names r)) (as/Name :text (t/cat2 stem (t/int-text k)) :number (+ start (- k low))))))
+            (push! (mut (.names r)) (as/Name :text (lowered first) :number (number! (mut r) "the name's number")))))
+      (unless (t/accept! (mut (.c r)) ",") (break)))
+    (push! (mut (.groups r)) (as/Group :name name :bits bits :base base :from from :to (len (.names r))))))
+
+(defn bit [(n i64)] (-> u64) (<< (: 1 u64) (cast u64 n)))
+;;; The registers of a set of the `.isa` file.
+(defn set-of [(r Reading) (name String)] (-> u64)
+  (let [(mut mask) (: 0 u64)]
+    (for [s (.sets (.spec r))]
+      (when (= (.name s) name)
+        (for [m (.members s)] (set! mask (| mask (bit (isa/reg-number (.spec r) m)))))))
+    mask))
+
+;;; constraint i = any symbol
+(defn constraint! [(r (mut Reading))] (-> void)
+  (let [name (word! (mut r))]
+    (t/expect! (mut (.c r)) "=")
+    (while (not (ended? (mut r)))
+      (let [tok (t/peek (mut (.c r)))
+            (mut kind) as/IN-NUMBER (mut registers) (: 0 u64) (mut low) 0 (mut high) 0]
+        (cond
+          (or (= (.kind tok) t/T-NUM) (t/tok-is? tok "-"))
+            (do (set! low (number! (mut r) "a number")) (t/expect! (mut (.c r)) "..") (set! high (number! (mut r) "a number")))
+          :else
+            (let [word (word! (mut r))]
+              (cond
+                (= word "any") (do (set! low (<< 1 63)) (set! high (- (<< 1 63) 1)))
+                (= word "symbol") (set! kind as/IN-SYMBOL)
+                (= word "zero") (set! kind as/IN-ZERO)
+                (= word "memory") (set! kind as/IN-MEMORY)
+                (= word "bitmask32") (do (set! kind as/IN-BITMASK) (set! low 32))
+                (= word "bitmask64") (do (set! kind as/IN-BITMASK) (set! low 64))
+                (class? (mut r) word)
+                  (let [k (class! (mut r) tok) ranged (and (t/at-num? (mut (.c r))) (not (ended? (mut r))))
+                        first (if ranged (number! (mut r) "a register's number") 0)
+                        last (if ranged (do (t/expect! (mut (.c r)) "..") (number! (mut r) "a register's number")) (- (<< 1 (.width k)) 1))]
+                    (set! kind as/IN-REGISTER)
+                    (for [n (range first (+ last 1))] (set! registers (| registers (bit (+ (.base k) n)))))
+                    (set! registers (& registers (set-of r "allocatable"))))
+                :else
+                  (let [n (isa/reg-number (.spec r) word)]
+                    (when (< n 0) (t/die (mut (.c r)) tok "expected a class of registers, a register, a number from..to, any, zero, bitmask32, bitmask64, symbol or memory"))
+                    (set! kind as/IN-REGISTER)
+                    (set! registers (bit n))))))
+        ; Registers said one by one are one set.
+        (let [last (- (len (.constraints r)) 1)]
+          (if (and (= kind as/IN-REGISTER) (>= last 0) (= (.name (get (.constraints r) last)) name)
+                   (= (.kind (get (.constraints r) last)) as/IN-REGISTER))
+              (set! (.registers (elem (mut (.constraints r)) last)) (| registers (.registers (get (.constraints r) last))))
+              (push! (mut (.constraints r)) (as/Constraint :name name :kind kind :registers registers :low low :high high))))))))
+
+;;; written w gpr 32 = W
+(defn written! [(r (mut Reading))] (-> void)
+  (let [modifier (if (class? (mut r) (.text (t/peek (mut (.c r))))) "" (word! (mut r)))
+        k (class! (mut r) (t/advance! (mut (.c r))))
+        bits (if (t/at? (mut (.c r)) "=") 0 (number! (mut r) "a width in bits"))]
+    (t/expect! (mut (.c r)) "=")
+    (let [tok (t/peek (mut (.c r))) name (t/name! (mut (.c r)) "names")
+          suffix (if (and (t/at? (mut (.c r)) ".") (.glued (t/peek (mut (.c r))))) (word! (mut r)) "")]
+      (push! (mut (.styles r)) (as/Style :modifier modifier :base (.base k) :bits bits :group (group! (mut r) tok name) :suffix suffix)))))
+
+(defn dialect! [(r (mut Reading))] (-> i64)
+  (cond (t/accept! (mut (.c r)) "att") as/ATT (t/accept! (mut (.c r)) "intel") as/INTEL :else as/ANY))
+
+(defn spelling! [(r (mut Reading)) (what String)] (-> void)
+  (let [dialect (dialect! (mut r))
+        format (if (t/at-ident? (mut (.c r))) (t/name! (mut (.c r)) "elf or macho") "")]
+    (push! (mut (.spellings r)) (as/Spelling :what what :dialect dialect :format format :text (text! (mut r) "what is written")))))
+
+;; ---------------------------------------------------------------- instructions
+
+;;; A kind that is a letter and a number: `u12`. The number, or -1.
+(defn width-of [(word String) (stem String)] (-> i64)
+  (if (and (starts-with? word stem) (> (len word) (len stem)) (= (digits-at word) (len stem)))
+      (number-in (sub word (len stem) (len word)))
+      -1))
+
+(defn times! [(r (mut Reading))] (-> i64)
+  (if (t/accept! (mut (.c r)) "*") (number! (mut r) "what the number is a multiple of") 1))
+
+;;; `name:KIND`, past the colon.
+(defn operand! [(r (mut Reading)) (name String) (holes (mut (ArrayList Hole)))] (-> void)
+  (let [tok (t/peek (mut (.c r)))
+        (mut bits) 0
+        (mut made)
+          (cond
+            (t/accept! (mut (.c r)) "/")
+              (step as/NAMED "" -1 (number! (mut r) "bits of memory") 0 0 0)
+            (or (= (.kind tok) t/T-NUM) (t/tok-is? tok "-"))
+              (let [low (number! (mut r) "a number") _ (t/expect! (mut (.c r)) "..") high (number! (mut r) "a number")]
+                (step as/NUMBER "" low high (times! (mut r)) 0 0))
+            :else
+              (let [word (t/name! (mut (.c r)) "what kind of operand it is")
+                    u (width-of word "u") s (width-of word "s") near (width-of word "near")]
+                (cond
+                  (> u 0) (let [k (times! (mut r))] (set! bits u) (step as/NUMBER "" 0 (* k (- (<< 1 u) 1)) k 0 0))
+                  (> s 0) (let [k (times! (mut r)) half (<< 1 (- s 1))]
+                            (set! bits s) (step as/NUMBER "" (if (= s 64) (<< 1 63) (* k (- 0 half))) (if (= s 64) (- (<< 1 63) 1) (* k (- half 1))) k 0 0))
+                  (> near 0) (do (set! bits near) (step as/NEAR "" near 0 (times! (mut r)) 0 0))
+                  (= word "symbol") (step as/SYMBOL "" 0 0 0 0 0)
+                  (= word "float8") (do (set! bits 8) (step as/FLOAT8 "" 0 0 0 0 0))
+                  (> (width-of word "bitmask") 0) (do (set! bits 13) (step as/BITMASK "" (width-of word "bitmask") 0 0 0 0))
+                  (> (width-of word "wide-not") 0) (do (set! bits 18) (step as/WIDE-NOT "" (width-of word "wide-not") 0 0 0 0))
+                  (> (width-of word "wide") 0) (do (set! bits 18) (step as/WIDE "" (width-of word "wide") 0 0 0 0))
+                  :else
+                    (let [group (group! (mut r) tok word)
+                          suffix (if (and (t/at? (mut (.c r)) ".") (.glued (t/peek (mut (.c r))))) (word! (mut r)) "")
+                          memory (if (t/accept! (mut (.c r)) "/") (number! (mut r) "bits of memory") -1)]
+                      (set! bits (.bits (get (.groups r) group)))
+                      (let [after (if (t/accept! (mut (.c r)) "after") (+ 1 (hole! (mut r) holes)) 0) (mut others) 0]
+                        (when (t/accept! (mut (.c r)) "apart")
+                          (while (hole? (mut r) holes) (set! others (| others (<< 1 (hole! (mut r) holes))))))
+                        (step as/NAMED suffix group memory after others 0))))))]
+    ; `w:1..32 after l`: so many bits after the first `l`, of 32.
+    (when (and (= (.kind made) as/NUMBER) (t/accept! (mut (.c r)) "after"))
+      (set! made (step as/NUMBER "" (.a made) (.b made) (.c made) (+ 1 (hole! (mut r) holes)) 0)))
+    (for [h holes] (when (= (.name h) name) (t/die (mut (.c r)) tok (t/cat2 "two operands are called " name))))
+    (push! (mut holes) (Hole :name name :bits bits))
+    (push! (mut (.steps r)) made)))
+
+(defn hole? [(r (mut Reading)) (holes (ArrayList Hole))] (-> bool)
+  (let [name (.text (t/peek (mut (.c r)))) (mut yes) false]
+    (for [h holes] (when (= (.name h) name) (set! yes true)))
+    yes))
+(defn hole! [(r (mut Reading)) (holes (ArrayList Hole))] (-> i64)
+  (let [tok (t/peek (mut (.c r))) name (t/name! (mut (.c r)) "an operand")]
+    (block :found
+      (for [i (range 0 (len holes))] (when (= (.name (get holes i)) name) (return-from :found i)))
+      (t/die (mut (.c r)) tok (t/cat2 "no operand is called " name)))))
+
+(defn bits-text? [(s String)] (-> bool)
+  (let [(mut yes) (> (len s) 0)] (for [ch (bytes s)] (unless (or (= ch #\0) (= ch #\1)) (set! yes false))) yes))
+
+;;; A field: `i`, `i[5:0]`, `(64 - s)[5:0]`. The bits it takes.
+(defn field! [(r (mut Reading)) (holes (ArrayList Hole))] (-> i64)
+  (let [tok (t/peek (mut (.c r))) (mut hole) 0 (mut other) -1 (mut times) 1 (mut plus) 0 (mut sum) false]
+    (if (t/accept! (mut (.c r)) "(")
+        (do
+          (set! sum true)
+          (cond (t/accept! (mut (.c r)) "-") (do (set! times -1) (set! hole (hole! (mut r) holes)))
+                (t/at-num? (mut (.c r)))
+                  (do (set! plus (number! (mut r) "a number")) (t/expect! (mut (.c r)) "-") (set! times -1) (set! hole (hole! (mut r) holes)))
+                :else
+                  (do (set! hole (hole! (mut r) holes))
+                      (when (and (t/at? (mut (.c r)) "+") (= (.kind (t/peek-at (mut (.c r)) 1)) t/T-IDENT))
+                        (t/expect! (mut (.c r)) "+")
+                        (set! other (hole! (mut r) holes)))
+                      (if (t/accept! (mut (.c r)) "+") (set! plus (number! (mut r) "a number"))
+                          (do (t/expect! (mut (.c r)) "-") (set! plus (- 0 (number! (mut r) "a number")))))))
+          (t/expect! (mut (.c r)) ")"))
+        (set! hole (hole! (mut r) holes)))
+    (let [(mut low) 0 (mut bits) (.bits (get holes hole))]
+      (if (and (t/at? (mut (.c r)) "[") (.glued (t/peek (mut (.c r)))))
+          (do (t/advance! (mut (.c r)))
+              (let [high (number! (mut r) "a bit")]
+                (t/expect! (mut (.c r)) ":")
+                (set! low (number! (mut r) "a bit"))
+                (set! bits (+ (- high low) 1))
+                (t/expect! (mut (.c r)) "]")))
+          (when (or sum (= bits 0)) (t/die (mut (.c r)) tok "say which bits of it: [HIGH:LOW]")))
+      (let [(mut made) (step as/FIELD "" hole bits low times plus)]
+        (set! (.f made) other)
+        (push! (mut (.steps r)) made))
+      bits)))
+
+;;; `n` bits that are `v`, as one step with bits right before them.
+(defn bits! [(r (mut Reading)) (v i64) (n i64)] (-> void)
+  (let [last (- (len (.steps r)) 1)]
+    (if (and (>= last (.coding r)) (= (.kind (get (.steps r) last)) as/BITS))
+        (let [had (get (.steps r) last)] (set! (mut (.steps r)) last (step as/BITS "" (| (<< (.a had) n) v) (+ (.b had) n) 0 0 0)))
+        (push! (mut (.steps r)) (step as/BITS "" v n 0 0 0)))))
+
+;;; Where steps the same as those from `from` on are already, or `from`: a text is there once for all
+;;; the instructions that are written so.
+(defn same-steps [(r (mut Reading)) (from i64)] (-> i64)
+  (let [n (- (len (.steps r)) from) (mut found) from]
+    (for [w (.rows r)]
+      (when (and (= found from) (= (- (.end w) (.from w)) n))
+        (let [(mut same) true]
+          (for [k (range 0 n)]
+            (when same
+              (let [x (get (.steps r) (+ (.from w) k)) y (get (.steps r) (+ from k))]
+                (set! same (and (= (.kind x) (.kind y)) (= (.a x) (.a y)) (= (.b x) (.b y)) (= (.c x) (.c y)) (= (.d x) (.d y)) (= (.text x) (.text y)))))))
+          (when same (set! found (.from w))))))
+    found))
+
+;;; The bits of an instruction that is words.
+(defn words! [(r (mut Reading)) (at t/Tok) (holes (ArrayList Hole))] (-> void)
+  (let [word (.word (.spec r)) (mut have) 0]
+    (while (not (ended? (mut r)))
+      (let [tok (t/peek (mut (.c r)))]
+        (cond
+          (= (.kind tok) t/T-NUM)
+            (let [text (.text (t/advance! (mut (.c r))))]
+              (unless (bits-text? text) (t/die (mut (.c r)) tok "bits are 0 and 1"))
+              (if (t/accept! (mut (.c r)) "{")
+                  (let [n (number! (mut r) "how many")]
+                    (unless (= text "0") (t/die (mut (.c r)) tok "only zeros are said so many at once"))
+                    (t/expect! (mut (.c r)) "}")
+                    (set! have (+ have n))
+                    (bits! (mut r) 0 n))
+                  (let [(mut v) 0]
+                    (for [ch (bytes text)] (set! v (+ (* v 2) (cast i64 (- ch #\0)))))
+                    (set! have (+ have (len text)))
+                    (bits! (mut r) v (len text)))))
+          (t/accept! (mut (.c r)) "then")
+            (do (unless (= have word) (wrong-width (mut r) at have word))
+                (set! have 0)
+                (push! (mut (.steps r)) (step as/THEN "" 0 0 0 0 0)))
+          (t/accept! (mut (.c r)) "fix") (fix! (mut r))
+          :else (set! have (+ have (field! (mut r) holes))))))
+    (unless (= have word) (wrong-width (mut r) at have word))))
+(defn wrong-width [(r (mut Reading)) (at t/Tok) (have i64) (word i64)] (-> never)
+  (t/die (mut (.c r)) at (t/cat4 "the instruction has " (t/int-text have) " bits, not " (t/int-text word))))
+
+;;; The relocations of native/asm.pass that a word of code can have, by their numbers there from 0.
+(def FIXES ["R-BRANCH26" "R-PAGE21" "R-PAGEOFF12" "R-GOT-PAGE21" "R-GOT-PAGEOFF12"])
+(const OF-FORMAT 1024)
+(defn fix! [(r (mut Reading))] (-> void)
+  (let [tok (t/peek (mut (.c r)))
+        kind (if (t/accept! (mut (.c r)) "elf") (+ OF-FORMAT (number! (mut r) "the relocation's number"))
+                 (let [name (word! (mut r)) (mut k) -1]
+                   (for [i (range 0 (len FIXES))] (when (= (get FIXES i) name) (set! k i)))
+                   (when (< k 0) (t/die (mut (.c r)) tok (t/cat2 "no relocation that code can have is called " name)))
+                   k))]
+    (push! (mut (.steps r)) (step as/FIX "" kind 0 0 0 0))))
+
+;;; The bytes of one that is bytes. Gives back what its `size` is.
+(defn bytes! [(r (mut Reading)) (holes (ArrayList Hole))] (-> i64)
+  (let [(mut size) 0]
+    (while (not (ended? (mut r)))
+      (let [tok (t/advance! (mut (.c r)))]
+        (cond
+          (= (.kind tok) t/T-NUM) (push! (mut (.steps r)) (step as/BYTE "" (byte-of (mut r) tok) 0 0 0 0))
+          (t/tok-is? tok "size")
+            (do (set! size (number! (mut r) "a width in bits")) (push! (mut (.steps r)) (step as/SIZE "" size 0 0 0 0)))
+          (t/tok-is? tok "wide") (push! (mut (.steps r)) (step as/SIZE "" 64 0 0 0 0))
+          (t/tok-is? tok "rm")
+            (let [_ (t/expect! (mut (.c r)) "(") m (hole! (mut r) holes) _ (t/expect! (mut (.c r)) ",")]
+              (if (t/at-num? (mut (.c r)))
+                  (let [digit (number! (mut r) "a digit")] (push! (mut (.steps r)) (step as/RM "" m -1 digit 0 0)))
+                  (let [reg (hole! (mut r) holes)] (push! (mut (.steps r)) (step as/RM "" m reg 0 0 0))))
+              (t/expect! (mut (.c r)) ")"))
+          (t/tok-is? tok "low")
+            (let [_ (t/expect! (mut (.c r)) "(") first (t/advance! (mut (.c r))) code (byte-of (mut r) first) _ (t/expect! (mut (.c r)) ",") reg (hole! (mut r) holes)]
+              (push! (mut (.steps r)) (step as/LOW "" code reg 0 0 0))
+              (t/expect! (mut (.c r)) ")"))
+          (t/tok-is? tok "bytes")
+            (let [_ (t/expect! (mut (.c r)) "(") x (hole! (mut r) holes) _ (t/expect! (mut (.c r)) ",") n (number! (mut r) "how many bytes")]
+              (push! (mut (.steps r)) (step as/BYTES "" x n 0 0 0))
+              (t/expect! (mut (.c r)) ")"))
+          :else (t/die (mut (.c r)) tok "expected a byte, size, wide, rm, low or bytes"))))
+    size))
+(defn byte-of [(r (mut Reading)) (tok t/Tok)] (-> i64)
+  (when (or (!= (.kind tok) t/T-NUM) (> (.value tok) (: 255 u64)) (not (starts-with? (.text tok) "0x"))) (t/die (mut (.c r)) tok "a byte is written 0x and two digits"))
+  (cast i64 (.value tok)))
+
+;;; inst ldr t:X, [n:XSP, i:u12*8] = 11 111001 01 i n t
+(defn inst! [(r (mut Reading)) (at t/Tok)] (-> void)
+  (let [dialect (dialect! (mut r)) from (len (.steps r)) name (lowered (word! (mut r)))
+        (mut holes) (ArrayList::new [Hole] (expansion-allocator)) (mut size) 0]
+    (while (not (t/at? (mut (.c r)) "="))
+      (let [tok (t/peek (mut (.c r))) next (t/peek-at (mut (.c r)) 1)]
+        (when (or (= (.kind tok) t/T-EOF) (= (.col tok) 1)) (t/die (mut (.c r)) at "an instruction's text ends with `=`, and its bits follow"))
+        (cond
+          (and (= (.kind tok) t/T-IDENT) (t/tok-is? next ":") (.glued next))
+            (do (t/advance! (mut (.c r))) (t/advance! (mut (.c r))) (operand! (mut r) (.text tok) (mut holes)))
+          (= (.kind tok) t/T-STR)
+            (let [c (t/cursor (.text (t/advance! (mut (.c r)))) (.path (.c r)))]
+              (for [part (.toks c)] (unless (= (.kind part) t/T-EOF) (push! (mut (.steps r)) (step as/WORD (lowered (.text part)) 0 0 0 0 0)))))
+          (= (.kind tok) t/T-NUM)
+            (let [n (number! (mut r) "a number") real (and (t/at? (mut (.c r)) ".") (.glued (t/peek (mut (.c r)))))]
+              ; `0.0` is only written as a floating number.
+              (when real (word! (mut r)))
+              (push! (mut (.steps r)) (step as/SAME "" n (if real 1 0) 0 0 0)))
+          (= (.kind tok) t/T-IDENT) (push! (mut (.steps r)) (step as/WORD (lowered (word! (mut r))) 0 0 0 0 0))
+          :else (push! (mut (.steps r)) (step as/WORD (.text (t/advance! (mut (.c r)))) 0 0 0 0 0)))))
+    (t/expect! (mut (.c r)) "=")
+    (let [begun (same-steps (mut r) from) end (+ begun (- (len (.steps r)) from))]
+      (when (< begun from) (while (> (len (.steps r)) from) (pop! (mut (.steps r)))))
+    (let [code (len (.steps r))]
+      (set! (.coding r) code)
+      (if (= (.word (.spec r)) 0) (set! size (bytes! (mut r) holes)) (words! (mut r) at holes))
+      (push! (mut (.rows r)) (as/Row :name name :dialect dialect :size size :from begun :end end :code code :to (len (.steps r))))))))
+
+;; ---------------------------------------------------------------- the file
+
+(def WRITTEN ["comment" "separator" "register" "immediate" "memory" "symbol" "place" "flag" "way" "jump" "ignore"])
+
+(defn read! [(r (mut Reading))] (-> void)
+  (while (not (t/eof? (mut (.c r))))
+    (let [tok (t/advance! (mut (.c r)))]
+      (cond
+        (!= (.col tok) 1) (t/die (mut (.c r)) tok (t/cat2 "this belongs to nothing: " (.text tok)))
+        (t/tok-is? tok "names") (names! (mut r))
+        (t/tok-is? tok "constraint") (constraint! (mut r))
+        (t/tok-is? tok "written") (written! (mut r))
+        (t/tok-is? tok "inst") (inst! (mut r) tok)
+        (t/tok-is? tok "refuse") (set! (.refusal r) (text! (mut r) "why there is no assembly"))
+        (t/tok-is? tok "zero") (set! (.zero r) (number! (mut r) "the number of the register that is zero"))
+        (t/tok-is? tok "conditions")
+          (let [at (t/peek (mut (.c r)))] (set! (.flags r) (group! (mut r) at (word! (mut r)))))
+        (t/tok-is? tok "overwritten")
+          (while (not (ended? (mut r)))
+            (let [at (t/peek (mut (.c r))) n (isa/reg-number (.spec r) (word! (mut r)))]
+              (when (< n 0) (t/die (mut (.c r)) at "the .isa file has no such register"))
+              (set! (.more r) (| (.more r) (bit n)))))
+        (t/tok-is? tok "known")
+          (while (not (ended? (mut r)))
+            (let [first (word! (mut r))]
+              (if (t/accept! (mut (.c r)) "..")
+                  (let [last (word! (mut r)) stem (sub first 0 (digits-at first))]
+                    (for [k (range (number-in (sub first (digits-at first) (len first))) (+ 1 (number-in (sub last (digits-at last) (len last)))))]
+                      (push! (mut (.known r)) (t/cat2 stem (t/int-text k)))))
+                  (push! (mut (.known r)) first))))
+        (t/tok-is? tok "prefix")
+          ; It is an instruction of one byte, and may be before another on its line.
+          (let [name (lowered (word! (mut r))) byte (byte-of (mut r) (t/advance! (mut (.c r)))) from (len (.steps r))]
+            (push! (mut (.steps r)) (step as/BYTE "" byte 0 0 0 0))
+            (push! (mut (.rows r)) (as/Row :name name :dialect as/ANY :size 0 :from from :end from :code from :to (+ from 1)))
+            (push! (mut (.spellings r)) (as/Spelling :what "prefix" :dialect as/ANY :format name :text name)))
+        :else
+          (do (for [what WRITTEN] (when (t/tok-is? tok what) (spelling! (mut r) what)))
+              (unless (written? (.text tok))
+                (t/die (mut (.c r)) tok "expected names, constraint, written, conditions, zero, overwritten, known, prefix, inst, refuse, comment, separator, register, immediate, memory, symbol, place, flag, way, jump or ignore")))))))
+(defn written? [(text String)] (-> bool)
+  (let [(mut yes) false] (for [what WRITTEN] (when (= what text) (set! yes true))) yes))
+
+(defn quoted [(s String)] (-> String) (t/cat3 "\"" s "\""))
+(defn hex [(n u64)] (-> String)
+  (let [(mut b) (str/StringBuilder::new (expansion-allocator))] (str/format! (mut b) "(primitive/cast u64 {})" (primitive/cast i64 n)) (finish! (mut b))))
+
+(defn module-text [(context Code)] (-> String)
+  (let [path (t/path-of context) p (project/open context)
+        file (project/near p (project/dir-of path) "isa" true 1 1)
+        _ (when (= file "") (t/fail-at path 1 1 "there is no .isa file beside it"))
+        spec (isa/parse (project/read-file file path) file)
+        e (expansion-allocator)
+        (mut r) (Reading :c (t/spread-parts (t/cursor (t/source-of context) path)) :spec spec
+                         :names (ArrayList::new [as/Name] e) :groups (ArrayList::new [as/Group] e) :steps (ArrayList::new [as/Step] e)
+                         :rows (ArrayList::new [as/Row] e) :constraints (ArrayList::new [as/Constraint] e) :styles (ArrayList::new [as/Style] e)
+                         :spellings (ArrayList::new [as/Spelling] e) :known (ArrayList::new [String] e)
+                         :more (: 0 u64) :flags -1 :zero -1 :refusal "" :coding 0)
+        (mut o) (t/out-new)]
+    (read! (mut r))
+    (t/line! (mut o) (t/cat3 "(depends-on \"" file "\")"))
+    (t/line! (mut o) "(import \"coil.primitive\" :as primitive)")
+    (t/line! (mut o) "(import \"lang.asm-table\" :as as)")
+    (t/emit! (mut o) "(def NAMES [")
+    (for [n (.names r)] (str/format! (mut (.buf o)) "\n (as/Name :text \"{}\" :number {})" (.text n) (.number n)))
+    (when (= (len (.names r)) 0) (t/emit! (mut o) "(as/Name :text \"\" :number 0)"))
+    (t/emit! (mut o) "])\n(def GROUPS [")
+    (for [g (.groups r)] (str/format! (mut (.buf o)) "\n (as/Group :name \"{}\" :bits {} :base {} :from {} :to {})" (.name g) (.bits g) (.base g) (.from g) (.to g)))
+    (when (= (len (.groups r)) 0) (t/emit! (mut o) "(as/Group :name \"\" :bits 0 :base -1 :from 0 :to 0)"))
+    (t/emit! (mut o) "])\n(def STEPS [")
+    (for [s (.steps r)] (str/format! (mut (.buf o)) "\n (as/Step :kind {} :text \"{}\" :a {} :b {} :c {} :d {} :e {} :f {})" (.kind s) (.text s) (.a s) (.b s) (.c s) (.d s) (.e s) (.f s)))
+    (when (= (len (.steps r)) 0) (t/emit! (mut o) "(as/Step :kind 0 :text \"\" :a 0 :b 0 :c 0 :d 0 :e 0 :f -1)"))
+    (t/emit! (mut o) "])\n(def ROWS [")
+    (for [w (.rows r)] (str/format! (mut (.buf o)) "\n (as/Row :name \"{}\" :dialect {} :size {} :from {} :end {} :code {} :to {})" (.name w) (.dialect w) (.size w) (.from w) (.end w) (.code w) (.to w)))
+    (when (= (len (.rows r)) 0) (t/emit! (mut o) "(as/Row :name \"\" :dialect 0 :size 0 :from 0 :end 0 :code 0 :to 0)"))
+    (t/emit! (mut o) "])\n(def CONSTRAINTS [")
+    (for [k (.constraints r)]
+      (str/format! (mut (.buf o)) "\n (as/Constraint :name \"{}\" :kind {} :registers {} :low {} :high {})" (.name k) (.kind k) (hex (.registers k)) (.low k) (.high k)))
+    (when (= (len (.constraints r)) 0) (t/emit! (mut o) "(as/Constraint :name \"\" :kind 0 :registers 0 :low 0 :high 0)"))
+    (t/emit! (mut o) "])\n(def STYLES [")
+    (for [s (.styles r)] (str/format! (mut (.buf o)) "\n (as/Style :modifier \"{}\" :base {} :bits {} :group {} :suffix \"{}\")" (.modifier s) (.base s) (.bits s) (.group s) (.suffix s)))
+    (when (= (len (.styles r)) 0) (t/emit! (mut o) "(as/Style :modifier \"\" :base -1 :bits 0 :group 0 :suffix \"\")"))
+    (t/emit! (mut o) "])\n(def SPELLINGS [")
+    (for [s (.spellings r)] (str/format! (mut (.buf o)) "\n (as/Spelling :what \"{}\" :dialect {} :format \"{}\" :text \"{}\")" (.what s) (.dialect s) (.format s) (.text s)))
+    (when (= (len (.spellings r)) 0) (t/emit! (mut o) "(as/Spelling :what \"\" :dialect 0 :format \"\" :text \"\")"))
+    (t/emit! (mut o) "])\n(def KNOWN [\"memory\"")
+    (for [k (.known r)] (t/emit! (mut o) (t/cat2 " " (quoted k))))
+    (t/line! (mut o) "])")
+    (t/line! (mut o) "(defn table [] (-> as/Table)")
+    (str/format! (mut (.buf o)) " (as/Table :machine \"{}\" :word {} :refusal \"{}\"\n" (project/last-part (project/dir-of path)) (.word spec) (.refusal r))
+    (t/line! (mut o) "  :names NAMES :groups GROUPS :steps STEPS :rows ROWS :constraints CONSTRAINTS :styles STYLES :spellings SPELLINGS :known KNOWN")
+    (let [allocatable (set-of r "allocatable") kept (set-of r "callee-saved")]
+      (str/format! (mut (.buf o)) "  :allocatable {} :writable {} :kept {} :flags {} :zero {}))\n"
+                   (hex allocatable) (hex (| (.more r) (| allocatable (| kept (set-of r "caller-saved"))))) (hex kept) (.flags r) (.zero r)))
+    (t/text-of (mut o))))

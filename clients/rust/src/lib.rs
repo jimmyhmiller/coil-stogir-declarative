@@ -517,6 +517,22 @@ pub struct Shim<'a> {
     pub throws: bool,
 }
 
+/// Inline assembly as LLVM's `call asm` has it.
+#[derive(Default, Debug, Copy, Clone)]
+pub struct Asm<'a> {
+    /// The triple it is for, or this machine.
+    pub target: Option<&'a str>,
+    pub template: &'a str,
+    pub constraints: &'a str,
+    /// How many bits of each input are given; empty for all of each.
+    pub widths: &'a [u32],
+    /// The type of each output that is a value, and how many of its bits are wanted.
+    pub outputs: &'a [(Type, u32)],
+    /// Intel's syntax, on x86.
+    pub intel: bool,
+    pub throws: bool,
+}
+
 impl Builder {
     pub fn call<const N: usize>(
         &mut self,
@@ -611,6 +627,41 @@ impl Builder {
             self.0.check()?;
         }
         Ok(results)
+    }
+
+    /// Inline assembly with LLVM's templates and constraints. Gives the outputs and,
+    /// if it may go to other blocks (`!i`), a number to switch on: 0 for what
+    /// follows it, 1 for the first of those blocks, and so on.
+    pub fn asm(&mut self, asm: Asm<'_>, args: &[Value]) -> Result<(Vec<Value>, Option<Value>)> {
+        if !asm.widths.is_empty() && asm.widths.len() != args.len() {
+            return Err(Error("expected one width per input of the assembly".into()));
+        }
+        let text = |s: &str| CString::new(s).map_err(|_| Error("assembly contains a zero byte".into()));
+        let target = asm.target.map(text).transpose()?;
+        let (template, constraints) = (text(asm.template)?, text(asm.constraints)?);
+        let types: Vec<i64> = asm.outputs.iter().map(|&(ty, _)| ty as i64).collect();
+        let bits: Vec<i64> = asm.outputs.iter().map(|&(_, bits)| bits.into()).collect();
+        let widths: Vec<i64> = asm.widths.iter().map(|&bits| bits.into()).collect();
+        let raw = ffi::CirRawAsm {
+            target: target.as_ref().map_or(ptr::null_mut(), |t| t.as_ptr().cast_mut().cast()),
+            text: template.as_ptr().cast_mut().cast(),
+            constraints: constraints.as_ptr().cast_mut().cast(),
+            args: input(args),
+            widths: if widths.is_empty() { ptr::null_mut() } else { input(&widths) },
+            nargs: args.len() as i64,
+            types: input(&types),
+            bits: input(&bits),
+            count: types.len() as i64,
+            intel: asm.intel,
+            throws: asm.throws,
+        };
+        let mut out = vec![NO_VALUE; types.len()];
+        let mut way = NO_VALUE;
+        // SAFETY: the texts and lists live through the call, with their lengths, and
+        // there is one writable output per type.
+        unsafe { ffi::cir_raw_asm(self.0.ptr(), raw, out.as_mut_ptr(), &mut way) };
+        self.0.check()?;
+        Ok((out, (way != NO_VALUE).then_some(way)))
     }
 
     fn invoke(

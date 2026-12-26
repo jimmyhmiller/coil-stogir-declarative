@@ -677,7 +677,9 @@ def many():
         run("clang", "-fuse-ld=lld", "-no-pie", "-Wl,--gc-sections", "many.c", "many.o", "-o", "many")
         run("./many")
         left = sorted(set(re.findall(r"\bmany_\w+", run("llvm-readobj", "--symbols", "many"))))
-        require(left == ["many_65998", "many_65999", "many_first", "many_word"], f"a link that drops what nothing reaches left {left[:9]}")
+        # Optimized, the two functions called once each are part of the first, and nothing reaches their own code.
+        want = ["many_first", "many_word"] if level else ["many_65998", "many_65999", "many_first", "many_word"]
+        require(left == want, f"a link that drops what nothing reaches left {left[:9]}")
         run("clang", "-no-pie", "-Wl,--gc-sections", "many.c", "many.o", "-o", "many")
         run("./many")
     ok("an ELF object of 66000 functions, each a section of its own, by two linkers that drop what nothing reaches")
