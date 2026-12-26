@@ -61,15 +61,15 @@
 (defn word-twice! [(f (ptr cir/Func)) (w u32)] (-> u32)
   (let [d (cir/op1! f cop/OP-BITCAST cop/T-F64 w 0 0)] (cir/op2! f cop/OP-VPACK64 cop/T-V128 d d 0 0)))
 
-;;; `a` and `b` joined lane by lane, of `bits` each, as reduction `name` joins two: their sum, or the less or the
-;;; greater of the two; 0 if it is another reduction. The lanes compared are signed ones, so those of numbers
+;;; `a` and `b` joined lane by lane, of `bits` each, as intrinsic `name` joins two: their sum, or the less or the
+;;; greater of the two; 0 if it is another one. The lanes compared are signed ones, so those of numbers
 ;;; without a sign have their top bits flipped first.
 (defn lanes-joined! [(f (ptr cir/Func)) (name String) (bits i64) (a u32) (b u32)] (-> u32)
   (let [size (cond (= bits 8) 0 (= bits 16) 1 :else 2)
-        less (starts-with? name "llvm.vector.reduce.umin.") more (starts-with? name "llvm.vector.reduce.umax.")
-        signed-less (starts-with? name "llvm.vector.reduce.smin.") signed-more (starts-with? name "llvm.vector.reduce.smax.")]
+        less (str-has-sub? name ".umin.") more (str-has-sub? name ".umax.")
+        signed-less (str-has-sub? name ".smin.") signed-more (str-has-sub? name ".smax.")]
     (cond
-      (starts-with? name "llvm.vector.reduce.add.")
+      (str-has-sub? name ".add.")
         (cir/op2! f (get [cop/OP-VADD8 cop/OP-VADD16 cop/OP-VADD32] size) cop/T-V128 a b 0 0)
       (or (or less more) (or signed-less signed-more))
         (let [tops (get [(: 0x8080808080808080 u64) (: 0x8000800080008000 u64) (: 0x8000000080000000 u64)] size)
@@ -102,8 +102,46 @@
 (defn is-half-type? [(ty (ptr Type))] (-> bool)
   (or (= (.kind ty) e/TK-HALF) (= (.kind ty) e/TK-BFLOAT)))
 
-(defn needs-synth-sret? [(td (ptr TargetData)) (ty (ptr Type))] (-> bool)
-  (and (is-agg-type? ty) (> (dl/abi-size td ty) (: 16 u64))))
+; Of a record that is nothing but one to four floats, or as many doubles, the type of each (T-F32 or T-F64);
+; 0 of any other.
+(defn alike-reals [(ty (ptr Type)) (count (mut i64))] (-> i64)
+  (block :done
+    (let [k (.kind ty)]
+      (cond
+        (or (= k e/TK-FLOAT) (= k e/TK-DOUBLE))
+          (do (set! count (+ count 1)) (return-from :done (if (= k e/TK-FLOAT) cop/T-F32 cop/T-F64)))
+        (= k e/TK-ARRAY)
+          (do (when (or (= (.count ty) (: 0 u64)) (> (.count ty) (: 4 u64))) (return-from :done 0))
+              (let [(mut one) 0 r (alike-reals (.elem ty) (mut one))]
+                (set! count (+ count (* one (cast i64 (.count ty)))))
+                (return-from :done (if (> count 4) 0 r))))
+        (= k e/TK-STRUCT)
+          (let [(mut r) 0]
+            (for [f (.fields ty)]
+              (let [t (alike-reals f (mut count))]
+                (when (or (= t 0) (or (> count 4) (and (!= r 0) (!= t r)))) (return-from :done 0))
+                (set! r t)))
+            r)
+        :else 0))))
+
+;;; How a record that is a value crosses a call, as an argument or a result: in the registers for floats if it is
+;;; nothing but a few of them, each in its own, and else, of up to 16 bytes, in one or two for words. There are
+;;; no pieces of what is larger, which goes by memory. FLAGS are an argument's: how many follow that go with it.
+(defstruct Piece [(ty i64) (at i64) (size i64) (flags i64)])
+(defn pieces-of [(lc (ptr LowerCtx)) (ty (ptr Type)) (out (mut (ArrayList Piece)))] (-> void)
+  (let [sz (cast i64 (dl/abi-size (.td lc) ty)) (mut n) 0 real (alike-reals ty (mut n)) each (if (= real cop/T-F32) 4 8)]
+    (cond
+      (and (!= real 0) (<= sz (if (.four-reals lc) 32 16)))
+        (for [i (range 0 n)]
+          (push! (mut out) (Piece :ty real :at (* i each) :size each :flags (if (= (.kind ty) e/TK-ARRAY) (<< (- (- n 1) i) 16) 0))))
+      (or (<= sz 0) (> sz 16)) (do)
+      :else
+        (do (push! (mut out) (Piece :ty cop/T-I64 :at 0 :size (if (< sz 8) sz 8) :flags (if (> sz 8) (<< 1 16) 0)))
+            (when (> sz 8) (push! (mut out) (Piece :ty cop/T-I64 :at 8 :size (- sz 8) :flags 0)))))))
+
+(defn needs-synth-sret? [(lc (ptr LowerCtx)) (ty (ptr Type))] (-> bool)
+  (and (is-agg-type? ty) (and (> (dl/abi-size (.td lc) ty) (: 16 u64))
+       (let [(mut n) 0] (or (= (alike-reals ty (mut n)) 0) (or (not (.four-reals lc)) (> (dl/abi-size (.td lc) ty) (: 32 u64))))))))
 
 (defn cir-scalar-type [(ty (ptr Type))] (-> i64)
   (let [k (.kind ty)]
@@ -193,20 +231,6 @@
                 :else 0))
       :else 0)))
 
-;;; Classify an aggregate return type into 1 or 2 CIR register types (for small structs <= 16 bytes).
-(defn agg-return-pieces [(td (ptr TargetData)) (ty (ptr Type)) (out (mut (ArrayList i64)))] (-> void)
-  (let [sz (dl/abi-size td ty)]
-    (cond
-      (= sz (: 0 u64)) (do)
-      (and (= (.kind ty) e/TK-STRUCT) (= (len (.fields ty)) 2)
-           (= (.kind (get (.fields ty) 0)) e/TK-FLOAT) (= (.kind (get (.fields ty) 1)) e/TK-FLOAT))
-        (do (push! (mut out) cop/T-F32) (push! (mut out) cop/T-F32))
-      (and (= (.kind ty) e/TK-STRUCT) (= (len (.fields ty)) 2)
-           (= (.kind (get (.fields ty) 0)) e/TK-DOUBLE) (= (.kind (get (.fields ty) 1)) e/TK-DOUBLE))
-        (do (push! (mut out) cop/T-F64) (push! (mut out) cop/T-F64))
-      (<= sz (: 8 u64)) (push! (mut out) cop/T-I64)
-      :else (do (push! (mut out) cop/T-I64) (push! (mut out) cop/T-I64)))))
-
 ;;; ---- Lowering State ----
 
 (defstruct LowerCtx
@@ -215,6 +239,8 @@
    (td (ptr TargetData))
    (stogir-mod (ptr Module))
    (has-simd bool)
+   (apple bool)
+   (four-reals bool)                 ; whether a record of up to four floats or doubles is in registers for them
    (const-seq i64)
    (mod-gen u32)                     ; generation tag for GlobalValue -> Stogir symbol id in Value.cir-val
    (helpers (HashMap String i64))    ; runtime helper name -> Stogir symbol id
@@ -438,11 +464,23 @@
    (gen u32)                         ; generation tag for Value.cir-val & BasicBlock.rpo-gen
    (rpo (ArrayList (ptr BasicBlock)))
    (cur-llvm-bb (ptr BasicBlock))
-   (sret-slot u32)])
+   (sret-slot u32)
+   (variadic u32)])                  ; where the arguments without a name are, or none
 
 (defn bind-val! [(fl (ptr FnLower)) (v (ptr Value)) (cid u32)] (-> void)
   (set! (.cir-val v) cid)
   (set! (.lower-gen v) (.gen fl)))
+
+;;; Says that `what` cannot be compiled: the module is refused, and nothing is made up in its place.
+(defn unsupported! [(fl (ptr FnLower)) (what String)] (-> void)
+  (when (= (.error (.lc fl)) "")
+    (set! (.error (.lc fl)) (format (.a fl) "'{}': {} is not supported" (.name (.llvm-fn fl)) what))))
+
+;;; The frame of the function `level` calls out from this one, by the chain of them.
+(defn frame-of! [(fl (ptr FnLower)) (level i64)] (-> u32)
+  (let [f (.f fl) (mut at) (cir/op0! f cop/OP-FRAMEADDR cop/T-I64 0 0)]
+    (for [_ (range 0 level)] (set! at (cir/load-mem! f cop/T-I64 at 0 8 false)))
+    at))
 
 (defn mask-cir! [(f (ptr cir/Func)) (v u32) (bits u32)] (-> u32)
   (if (or (>= bits (: 64 u32)) (= bits (: 0 u32))) v
@@ -877,10 +915,50 @@
 
 ;;; Try to lower a recognized `llvm.*` intrinsic directly to CIR!
 ;;; Returns (Some cir_val) if handled, (None) otherwise.
+;;; Whether intrinsic `name` does to each lane of a vector what it does to one number.
+(defn lane-wise? [(name String)] (-> bool)
+  (not (or (or (starts-with? name "llvm.aarch64.") (starts-with? name "llvm.x86.")) (or (starts-with? name "llvm.vector.") (starts-with? name "llvm.expect.")))))
+
+;;; What `inst`, a call of the lane-wise intrinsic `name`, comes to for a vector: of whole registers where these have
+;;; an instruction for it, and else lane by lane, each as the same intrinsic for one number, whose operands are
+;;; those of the call with one lane in the place of every vector.
+(defn lower-lane-wise! [(fl (ptr FnLower)) (inst (ptr Value)) (name String)] (-> (Option u32))
+  (block :done
+    (let [f (.f fl) lc (.lc fl) td (.td lc) ty (.ty inst) el-ty (.elem ty) n (ir/op-count inst)
+          el-sz (cast i64 (dl/abi-size td el-ty)) bits (* el-sz 8)]
+      (when (and (is-ssa-vec? lc ty) (and (= (.kind el-ty) e/TK-INTEGER) (and (<= bits 32) (> (.bitwidth el-ty) (: 1 u32)))))
+        (when (starts-with? name "llvm.abs.")
+          (let [x (lower-value! fl (ir/op-at inst 0)) size (cond (= bits 8) 0 (= bits 16) 1 :else 2)
+                negated (cir/op2! f (get [cop/OP-VSUB8 cop/OP-VSUB16 cop/OP-VSUB32] size) cop/T-V128 (cir/const! f cop/T-V128 (: 0 u64) (: 0 u64)) x 0 0)]
+            (return-from :done (Some (lanes-joined! f ".smax." bits x negated)))))
+        (when (= n 3)
+          (let [joined (lanes-joined! f name bits (lower-value! fl (ir/op-at inst 0)) (lower-value! fl (ir/op-at inst 1)))]
+            (when (!= joined (: 0 u32)) (return-from :done (Some joined))))))
+      (let [sz (vec-slot-size td ty)
+            slot (cir/alloca! f (if (< sz 1) 1 sz) (is-pow2-align (cast i64 (dl/abi-align td ty))))
+            one (ir/new-value (.ctx inst) (.kind inst) el-ty)
+            (mut given) (ArrayList::new [u32] (.a fl))]
+        (set! (.opcode one) (.opcode inst))
+        ; (The last operand of a call is what is called.)
+        (for [i (range 0 (- n 1))]
+          (let [v (ir/op-at inst i) vt (.ty v) w (lower-value! fl v)]
+            (push! (mut given) (if (is-vec-type? vt) (vec-as-slot! fl w vt) w))
+            (ir/add-operand! one (ir/new-value (.ctx inst) e/VK-ARGUMENT (if (is-vec-type? vt) (.elem vt) vt)))))
+        (for [lane (range 0 (cast i64 (.count ty)))]
+          (for [i (range 0 (- n 1))]
+            (let [vt (.ty (ir/op-at inst i)) w (get given i)]
+              (bind-val! fl (ir/op-at one i)
+                (if (is-vec-type? vt) (load-typed! fl (cir/addi! f w (* lane (cast i64 (dl/abi-size td (.elem vt))))) (.elem vt) false) w))))
+          (match (try-lower-intrinsic! fl one name)
+            (Some [r] (store-typed! fl (cir/addi! f slot (* lane el-sz)) r el-ty false))
+            (None [] (return-from :done (None)))))
+        (Some (slot-as-vec! fl slot ty))))))
+
 (defn try-lower-intrinsic! [(fl (ptr FnLower)) (inst (ptr Value)) (name String)] (-> (Option u32))
   (block :done
     (let [f (.f fl) lc (.lc fl) td (.td lc) a (.a fl) ty (.ty inst)]
       (unless (starts-with? name "llvm.") (return-from :done (None)))
+      (when (and (is-vec-type? ty) (lane-wise? name)) (return-from :done (lower-lane-wise! fl inst name)))
       (cond
         (or (starts-with? name "llvm.dbg.") (starts-with? name "llvm.lifetime.start")
             (starts-with? name "llvm.lifetime.end") (starts-with? name "llvm.assume")
@@ -1036,6 +1114,21 @@
                       neg (cir/op1! f cop/OP-NEG cop/T-I64 sx 0 0)
                       c (cir/op2! f cop/OP-ICMP cop/T-I64 sx (cir/iconst! f 0) cir/P-SLT 0)]
                   (return-from :done (Some (mask-cir! f (cir/op3! f cop/OP-SELECT cop/T-I64 c neg sx 0 0) bits))))))
+        (and (or (or (starts-with? name "llvm.sadd.sat.") (starts-with? name "llvm.uadd.sat."))
+                 (or (starts-with? name "llvm.ssub.sat.") (starts-with? name "llvm.usub.sat.")))
+             (<= (.bitwidth ty) (: 64 u32)))
+          ; What there is no room for is the most or the least there is: with signs, the one on `x`'s side.
+          (let [bits (.bitwidth ty) signed (starts-with? name "llvm.s") adds (str-has-sub? name "add.")
+                a1 (lower-value! fl (ir/op-at inst 0)) b1 (lower-value! fl (ir/op-at inst 1))
+                x (if signed (sext-cir! f a1 bits) (mask-cir! f a1 bits)) y (if signed (sext-cir! f b1 bits) (mask-cir! f b1 bits))
+                r (cir/op2! f (if adds cop/OP-ADD cop/OP-SUB) cop/T-I64 x y 0 0)
+                over (cir/op2! f (if adds cop/OP-ADDO cop/OP-SUBO) cop/T-I64 x y (cast i64 bits) (if signed 1 0))
+                most (ir/mask-bits (: 18446744073709551615 u64) bits)
+                limit (cond signed (cir/op2! f cop/OP-XOR cop/T-I64 (cir/op2! f cop/OP-ASHR cop/T-I64 x (cir/iconst! f 63) 0 0)
+                                             (cir/const! f cop/T-I64 (>> most (: 1 u64)) (: 0 u64)) 0 0)
+                            adds (cir/const! f cop/T-I64 most (: 0 u64))
+                            :else (cir/iconst! f 0))]
+            (return-from :done (Some (mask-cir! f (cir/op3! f cop/OP-SELECT cop/T-I64 over limit r 0 0) bits))))
         (or (starts-with? name "llvm.sadd.with.overflow.") (starts-with? name "llvm.uadd.with.overflow.")
             (starts-with? name "llvm.ssub.with.overflow.") (starts-with? name "llvm.usub.with.overflow.")
             (starts-with? name "llvm.smul.with.overflow.") (starts-with? name "llvm.umul.with.overflow."))
@@ -1133,18 +1226,6 @@
         (starts-with? name "llvm.sqrt.")
           (let [v (lower-value! fl (ir/op-at inst 0))]
             (cond
-              (is-vec-type? ty)
-                (let [vp (vec-as-slot! fl v ty)
-                      el-ty (.elem ty) n (cast i64 (.count ty)) el-sz (cast i64 (dl/abi-size td el-ty))
-                      sz (vec-slot-size td ty) al (is-pow2-align (cast i64 (dl/abi-align td ty)))
-                      slot (cir/alloca! f (if (< sz 1) 1 sz) al) bf (= (.kind el-ty) e/TK-BFLOAT)]
-                  (for [lane (range 0 n)]
-                    (let [off (* lane el-sz) lv (load-typed! fl (cir/addi! f vp off) el-ty false)
-                          lr (if (is-half-type? el-ty)
-                                 (f32-to-half-cir! f (cir/op1! f cop/OP-FSQRT cop/T-F32 (half-to-f32-cir! f lv bf) 0 0) bf)
-                                 (cir/op1! f cop/OP-FSQRT (cir-scalar-type el-ty) lv 0 0))]
-                      (store-typed! fl (cir/addi! f slot off) lr el-ty false)))
-                  (return-from :done (Some (slot-as-vec! fl slot ty))))
               (is-half-type? ty)
                 (let [bf (= (.kind ty) e/TK-BFLOAT)]
                   (return-from :done (Some (f32-to-half-cir! f (cir/op1! f cop/OP-FSQRT cop/T-F32 (half-to-f32-cir! f v bf) 0 0) bf))))
@@ -1152,18 +1233,6 @@
         (starts-with? name "llvm.fabs.")
           (let [v (lower-value! fl (ir/op-at inst 0))]
             (cond
-              (is-vec-type? ty)
-                (let [vp (vec-as-slot! fl v ty)
-                      el-ty (.elem ty) n (cast i64 (.count ty)) el-sz (cast i64 (dl/abi-size td el-ty))
-                      sz (vec-slot-size td ty) al (is-pow2-align (cast i64 (dl/abi-align td ty)))
-                      slot (cir/alloca! f (if (< sz 1) 1 sz) al)]
-                  (for [lane (range 0 n)]
-                    (let [off (* lane el-sz) lv (load-typed! fl (cir/addi! f vp off) el-ty false)
-                          lr (if (is-half-type? el-ty)
-                                 (cir/op2! f cop/OP-AND cop/T-I64 lv (cir/iconst! f 0x7fff) 0 0)
-                                 (cir/op1! f cop/OP-FABS (cir-scalar-type el-ty) lv 0 0))]
-                      (store-typed! fl (cir/addi! f slot off) lr el-ty false)))
-                  (return-from :done (Some (slot-as-vec! fl slot ty))))
               (is-half-type? ty)
                 (return-from :done (Some (cir/op2! f cop/OP-AND cop/T-I64 v (cir/iconst! f 0x7fff) 0 0)))
               :else (return-from :done (Some (cir/op1! f cop/OP-FABS (cir-scalar-type ty) v 0 0)))))
@@ -1172,21 +1241,6 @@
                 a2 (lower-value! fl (ir/op-at inst 1))
                 a3 (lower-value! fl (ir/op-at inst 2))]
             (cond
-              (is-vec-type? ty)
-                (let [p1 (vec-as-slot! fl a1 ty) p2 (vec-as-slot! fl a2 ty) p3 (vec-as-slot! fl a3 ty)
-                      el-ty (.elem ty) n (cast i64 (.count ty)) el-sz (cast i64 (dl/abi-size td el-ty))
-                      sz (vec-slot-size td ty) al (is-pow2-align (cast i64 (dl/abi-align td ty)))
-                      slot (cir/alloca! f (if (< sz 1) 1 sz) al) bf (= (.kind el-ty) e/TK-BFLOAT)]
-                  (for [lane (range 0 n)]
-                    (let [off (* lane el-sz)
-                          l1 (load-typed! fl (cir/addi! f p1 off) el-ty false)
-                          l2 (load-typed! fl (cir/addi! f p2 off) el-ty false)
-                          l3 (load-typed! fl (cir/addi! f p3 off) el-ty false)
-                          lr (if (is-half-type? el-ty)
-                                 (f32-to-half-cir! f (cir/op3! f cop/OP-FMA cop/T-F32 (half-to-f32-cir! f l1 bf) (half-to-f32-cir! f l2 bf) (half-to-f32-cir! f l3 bf) 0 0) bf)
-                                 (cir/op3! f cop/OP-FMA (cir-scalar-type el-ty) l1 l2 l3 0 0))]
-                      (store-typed! fl (cir/addi! f slot off) lr el-ty false)))
-                  (return-from :done (Some (slot-as-vec! fl slot ty))))
               (is-half-type? ty)
                 (let [bf (= (.kind ty) e/TK-BFLOAT)
                       r (cir/op3! f cop/OP-FMA cop/T-F32 (half-to-f32-cir! f a1 bf) (half-to-f32-cir! f a2 bf) (half-to-f32-cir! f a3 bf) 0 0)]
@@ -1201,20 +1255,6 @@
                 a1 (lower-value! fl (ir/op-at inst 0))
                 a2 (lower-value! fl (ir/op-at inst 1))]
             (cond
-              (is-vec-type? ty)
-                (let [p1 (vec-as-slot! fl a1 ty) p2 (vec-as-slot! fl a2 ty)
-                      el-ty (.elem ty) n (cast i64 (.count ty)) el-sz (cast i64 (dl/abi-size td el-ty))
-                      sz (vec-slot-size td ty) al (is-pow2-align (cast i64 (dl/abi-align td ty)))
-                      slot (cir/alloca! f (if (< sz 1) 1 sz) al) bf (= (.kind el-ty) e/TK-BFLOAT)]
-                  (for [lane (range 0 n)]
-                    (let [off (* lane el-sz)
-                          l1 (load-typed! fl (cir/addi! f p1 off) el-ty false)
-                          l2 (load-typed! fl (cir/addi! f p2 off) el-ty false)
-                          lr (if (is-half-type? el-ty)
-                                 (f32-to-half-cir! f (cir/op2! f cop-id cop/T-F32 (half-to-f32-cir! f l1 bf) (half-to-f32-cir! f l2 bf) 0 0) bf)
-                                 (cir/op2! f cop-id (cir-scalar-type el-ty) l1 l2 0 0))]
-                      (store-typed! fl (cir/addi! f slot off) lr el-ty false)))
-                  (return-from :done (Some (slot-as-vec! fl slot ty))))
               (is-half-type? ty)
                 (let [bf (= (.kind ty) e/TK-BFLOAT)
                       r (cir/op2! f cop-id cop/T-F32 (half-to-f32-cir! f a1 bf) (half-to-f32-cir! f a2 bf) 0 0)]
@@ -1230,18 +1270,6 @@
                          :else 0)
                 v (lower-value! fl (ir/op-at inst 0))]
             (cond
-              (is-vec-type? ty)
-                (let [vp (vec-as-slot! fl v ty)
-                      el-ty (.elem ty) n (cast i64 (.count ty)) el-sz (cast i64 (dl/abi-size td el-ty))
-                      sz (vec-slot-size td ty) al (is-pow2-align (cast i64 (dl/abi-align td ty)))
-                      slot (cir/alloca! f (if (< sz 1) 1 sz) al) bf (= (.kind el-ty) e/TK-BFLOAT)]
-                  (for [lane (range 0 n)]
-                    (let [off (* lane el-sz) lv (load-typed! fl (cir/addi! f vp off) el-ty false)
-                          lr (if (is-half-type? el-ty)
-                                 (f32-to-half-cir! f (cir/op1! f cop/OP-FRINT cop/T-F32 (half-to-f32-cir! f lv bf) rm 0) bf)
-                                 (cir/op1! f cop/OP-FRINT (cir-scalar-type el-ty) lv rm 0))]
-                      (store-typed! fl (cir/addi! f slot off) lr el-ty false)))
-                  (return-from :done (Some (slot-as-vec! fl slot ty))))
               (is-half-type? ty)
                 (let [bf (= (.kind ty) e/TK-BFLOAT)]
                   (return-from :done (Some (f32-to-half-cir! f (cir/op1! f cop/OP-FRINT cop/T-F32 (half-to-f32-cir! f v bf) rm 0) bf))))
@@ -1250,28 +1278,6 @@
           (let [x (lower-value! fl (ir/op-at inst 0))
                 y (lower-value! fl (ir/op-at inst 1))]
             (cond
-              (is-vec-type? ty)
-                (let [xp (vec-as-slot! fl x ty) yp (vec-as-slot! fl y ty)
-                      el-ty (.elem ty) n (cast i64 (.count ty)) el-sz (cast i64 (dl/abi-size td el-ty))
-                      sz (vec-slot-size td ty) al (is-pow2-align (cast i64 (dl/abi-align td ty)))
-                      slot (cir/alloca! f (if (< sz 1) 1 sz) al)]
-                  (for [lane (range 0 n)]
-                    (let [off (* lane el-sz)
-                          lx (load-typed! fl (cir/addi! f xp off) el-ty false)
-                          ly (load-typed! fl (cir/addi! f yp off) el-ty false)
-                          lr (if (is-half-type? el-ty)
-                                 (cir/op2! f cop/OP-OR cop/T-I64
-                                           (cir/op2! f cop/OP-AND cop/T-I64 lx (cir/iconst! f 0x7fff) 0 0)
-                                           (cir/op2! f cop/OP-AND cop/T-I64 ly (cir/iconst! f 0x8000) 0 0) 0 0)
-                                 (let [is-f32 (= (.kind el-ty) e/TK-FLOAT)
-                                       bx (cir/op1! f cop/OP-BITCAST cop/T-I64 lx 0 0)
-                                       by (cir/op1! f cop/OP-BITCAST cop/T-I64 ly 0 0)
-                                       sm (cir/const! f cop/T-I64 (if is-f32 (: 2147483648 u64) (: 9223372036854775808 u64)) (: 0 u64))
-                                       mm (cir/const! f cop/T-I64 (if is-f32 (: 2147483647 u64) (: 9223372036854775807 u64)) (: 0 u64))
-                                       cb (cir/op2! f cop/OP-OR cop/T-I64 (cir/op2! f cop/OP-AND cop/T-I64 bx mm 0 0) (cir/op2! f cop/OP-AND cop/T-I64 by sm 0 0) 0 0)]
-                                   (cir/op1! f cop/OP-BITCAST (if is-f32 cop/T-F32 cop/T-F64) cb 0 0)))]
-                      (store-typed! fl (cir/addi! f slot off) lr el-ty false)))
-                  (return-from :done (Some (slot-as-vec! fl slot ty))))
               (is-half-type? ty)
                 (let [comb (cir/op2! f cop/OP-OR cop/T-I64
                                      (cir/op2! f cop/OP-AND cop/T-I64 x (cir/iconst! f 0x7fff) 0 0)
@@ -1293,7 +1299,7 @@
           (do (cir/op1! f cop/OP-STACKRESTORE cop/T-VOID (lower-value! fl (ir/op-at inst 0)) 0 0)
               (return-from :done (Some (cir/iconst! f 0))))
         (starts-with? name "llvm.frameaddress")
-          (return-from :done (Some (cir/op0! f cop/OP-FRAMEADDR cop/T-I64 0 0)))
+          (return-from :done (Some (frame-of! fl (const-int-as-i64 (ir/op-at inst 0)))))
         ;; Libm unary/binary math intrinsics -> C libm function (with f16/bf16 promotion to f32)
         (or (starts-with? name "llvm.sin.") (starts-with? name "llvm.cos.")
             (starts-with? name "llvm.exp.") (starts-with? name "llvm.exp2.")
@@ -1778,7 +1784,22 @@
             (push! (mut rtypes) (cast u8 cop/T-I64))
             (let [sid (ensure-helper! lc "mach_absolute_time" (slice pspec) (slice rspec))]
               (return-from :done (Some (cir/call! f (cast u32 sid) (cir/none) (mut cargs) (mut cflags) (mut rtypes) false)))))
-        (or (starts-with? name "llvm.returnaddress") (starts-with? name "llvm.addressofreturnaddress"))
+        (starts-with? name "llvm.addressofreturnaddress")
+          (return-from :done (Some (cir/addi! f (frame-of! fl 0) 8)))
+        (starts-with? name "llvm.returnaddress")
+          (return-from :done (Some (cir/load-mem! f cop/T-I64 (frame-of! fl (const-int-as-i64 (ir/op-at inst 0))) 8 8 false)))
+        ;; Variable arguments. Apple has them all on the stack, and a list of them is the address of the next.
+        (starts-with? name "llvm.va_start")
+          (do (if (= (.variadic fl) (cir/none))
+                  (unsupported! fl "a list of variable arguments")
+                  (cir/store-mem! f (lower-value! fl (ir/op-at inst 0)) (.variadic fl) 0 8))
+              (return-from :done (Some (cir/iconst! f 0))))
+        (starts-with? name "llvm.va_copy")
+          (do (if (= (.variadic fl) (cir/none))
+                  (unsupported! fl "a list of variable arguments")
+                  (cir/store-mem! f (lower-value! fl (ir/op-at inst 0)) (cir/load-mem! f cop/T-I64 (lower-value! fl (ir/op-at inst 1)) 0 8 false) 0 8))
+              (return-from :done (Some (cir/iconst! f 0))))
+        (starts-with? name "llvm.va_end")
           (return-from :done (Some (cir/iconst! f 0)))
         :else (return-from :done (None))))))
 
@@ -2752,14 +2773,16 @@
             (when is-direct
               (match (try-lower-intrinsic! fl inst (.name callee-val))
                 (Some [res] (return-from :done res))
-                (None [] (do))))
+                (None [] (when (starts-with? (.name callee-val) "llvm.") (unsupported! fl (.name callee-val))))))
             (let [ft (if (!= (p/cast u64 (.aux-type inst)) 0) (.aux-type inst)
                          (if is-direct (ir/val-global-type callee-val) (p/cast (ptr Type) 0)))
                   ret-ty (if (!= (p/cast u64 ft) 0) (.ret ft) ty)
                   is-vararg (and (!= (p/cast u64 ft) 0) (.is-vararg ft))
                   nfixed (if (!= (p/cast u64 ft) 0) (len (.params ft)) 0)
                   arg-end (if (= op e/OP-INVOKE) (- nops 3) (- nops 1))
-                  target-sym (if is-direct
+                  ; (A function called as one of another type is called by its address: what it is declared as says nothing then.)
+                  as-declared (or (not is-direct) (ir/types-equal? ft (ir/val-global-type callee-val)))
+                  target-sym (if (and is-direct as-declared)
                                  (let [sid (lookup-sym-id lc callee-val)]
                                    (if (>= sid 0) (cast u32 sid) (cir/none)))
                                  (cir/none))
@@ -2769,12 +2792,14 @@
                   (mut rtypes) (ArrayList::new [u8] a)
                   ret-abi-vec (is-abi-vec? lc ret-ty)
                   ret-agg (and (is-agg-type? ret-ty) (not ret-abi-vec))
-                  synth-sret (needs-synth-sret? td ret-ty)
+                  synth-sret (needs-synth-sret? lc ret-ty)
+                  (mut ret-pieces) (ArrayList::new [Piece] a)
                   sret-buf (if synth-sret
                                (let [asz (cast i64 (dl/abi-size td ret-ty))
                                      al (is-pow2-align (cast i64 (dl/abi-align td ret-ty)))]
                                  (cir/alloca! f (if (< asz 1) 1 asz) al))
                                (cir/none))]
+              (when ret-agg (pieces-of lc ret-ty (mut ret-pieces)))
               (when synth-sret
                 (push! (mut cargs) sret-buf)
                 (push! (mut cflags) (cast u32 cir/AF-SRET)))
@@ -2791,7 +2816,9 @@
                       merged (cond (or (!= (& base-flags cir/AF-SRET) 0) (!= (& callee-flags cir/AF-SRET) 0)) cir/AF-SRET
                                    (!= (& base-flags cir/AF-BYVAL) 0) base-flags
                                    (!= (& callee-flags cir/AF-BYVAL) 0) callee-flags
-                                   :else (| base-flags callee-flags))
+                                   ; (How a narrow number is widened is as it is declared, where that is known.)
+                                   (and is-direct (and as-declared (< aidx nfixed))) callee-flags
+                                   :else base-flags)
                       flags (| merged (if is-var cir/AF-VARIADIC 0))
                       raw (lower-value! fl arg-v)]
                   (cond
@@ -2803,18 +2830,18 @@
                           (push! (mut cflags) (cast u32 flags)))
                     (and (is-agg-type? arg-ty) (= (& flags cir/AF-BYVAL) 0))
                       (let [asz (cast i64 (dl/abi-size td arg-ty))
+                            (mut ps) (ArrayList::new [Piece] a)
                             al (is-pow2-align (cast i64 (dl/abi-align td arg-ty)))]
+                        (pieces-of lc arg-ty (mut ps))
                         (cond
                           (<= asz 0) (do)
-                          (> asz 16)
+                          (= (len ps) 0)
                             (do (push! (mut cargs) raw)
                                 (push! (mut cflags) (cast u32 (cir/af-byval asz al))))
                           :else
-                            (do (push! (mut cargs) (cir/load-mem! f cop/T-I64 raw 0 (if (< asz 8) asz 8) false))
-                                (push! (mut cflags) (cast u32 (if (> asz 8) (<< 1 16) 0)))
-                                (when (> asz 8)
-                                  (push! (mut cargs) (cir/load-mem! f cop/T-I64 raw 8 (- asz 8) false))
-                                  (push! (mut cflags) (: 0 u32))))))
+                            (for [p ps]
+                              (push! (mut cargs) (cir/load-mem! f (.ty p) raw (.at p) (.size p) false))
+                              (push! (mut cflags) (cast u32 (.flags p))))))
                     :else
                       (let [v (if (and (= (.kind arg-ty) e/TK-INTEGER) (< (.bitwidth arg-ty) (: 64 u32)))
                                   (if (!= (& flags cir/AF-SEXT) 0)
@@ -2829,9 +2856,7 @@
                   ret-abi-vec
                     (push! (mut rtypes) (cast u8 cop/T-V128))
                   ret-agg
-                    (let [(mut pieces) (ArrayList::new [i64] a)]
-                      (agg-return-pieces td ret-ty (mut pieces))
-                      (for [pt pieces] (push! (mut rtypes) (cast u8 pt))))
+                    (for [p ret-pieces] (push! (mut rtypes) (cast u8 (.ty p))))
                   (!= (.kind ret-ty) e/TK-VOID)
                     (push! (mut rtypes) (cast u8 (cir-scalar-type ret-ty)))
                   :else (do)))
@@ -2851,25 +2876,26 @@
                     (let [asz (cast i64 (dl/abi-size td ret-ty))
                           al (is-pow2-align (cast i64 (dl/abi-align td ret-ty)))
                           slot (cir/alloca! f (if (< asz 1) 1 asz) al)]
-                      (when (> (len rtypes) 0)
-                        (let [r0 (cir/call-result f cv 0)
-                              t0 (cast i64 (get rtypes 0))]
-                          (cond (= t0 cop/T-F32) (cir/store-mem! f slot r0 0 4)
-                                (= t0 cop/T-F64) (cir/store-mem! f slot r0 0 8)
-                                :else (cir/store-mem! f slot r0 0 (if (< asz 8) asz 8)))))
-                      (when (> (len rtypes) 1)
-                        (let [r1 (cir/call-result f cv 1)
-                              t1 (cast i64 (get rtypes 1))
-                              rem (- asz 8)]
-                          (cond (= t1 cop/T-F32) (cir/store-mem! f slot r1 4 4)
-                                (= t1 cop/T-F64) (cir/store-mem! f slot r1 8 8)
-                                :else (cir/store-mem! f slot r1 8 (if (< rem 8) rem 8)))))
+                      (for [k (range 0 (len ret-pieces))]
+                        (let [p (get ret-pieces k)] (cir/store-mem! f slot (cir/call-result f cv k) (.at p) (.size p))))
                       (return-from :done slot))
                   :else
                     (if (and (= (.kind ret-ty) e/TK-INTEGER) (< (.bitwidth ret-ty) (: 64 u32)))
                         (return-from :done (mask-cir! f cv (.bitwidth ret-ty)))
                         (return-from :done cv))))))
-        :else (return-from :done (cir/iconst! f 0))))))
+        (= op e/OP-VAARG)
+          (let [list-v (lower-value! fl (ir/op-at inst 0))
+                al (cast i64 (dl/abi-align td ty)) sz (cast i64 (dl/abi-size td ty))
+                next (cir/load-mem! f cop/T-I64 list-v 0 8 false)
+                at (if (<= al 8) next (cir/op2! f cop/OP-AND cop/T-I64 (cir/addi! f next (- al 1)) (cir/iconst! f (- 0 al)) 0 0))]
+            (unless (.apple lc) (unsupported! fl "reading a variable argument on this target"))
+            (cir/store-mem! f list-v (cir/addi! f at (* (/ (+ sz 7) 8) 8)) 0 8)
+            (return-from :done (load-typed! fl at ty false)))
+        ;; (No call here is left by its exceptional edge, so nothing lands.)
+        (= op e/OP-LANDINGPAD)
+          (return-from :done (cir/iconst! f 0))
+        :else (do (unsupported! fl (format a "LLVM instruction {}" op))
+                  (return-from :done (cir/iconst! f 0)))))))
 
 ;;; Compute the CIR edge arguments for a branch from `from-bb` to `to-bb`
 ;;; (matching the PHI nodes at the top of `to-bb`).
@@ -2945,7 +2971,7 @@
     ;; Entry block parameters = function arguments
     (cir/set-block! f (: 0 u32))
     (set! (.sret-slot fl) (cir/none))
-    (when (needs-synth-sret? td (.ret ft))
+    (when (needs-synth-sret? lc (.ret ft))
       (set! (.sret-slot fl) (cir/arg-flagged! f cop/T-I64 true (cast u32 cir/AF-SRET))))
     (for [i (range 0 (len (.params fn-ex)))]
       (let [param (get (.params fn-ex) i)
@@ -2961,25 +2987,25 @@
               (bind-val! fl param (cir/op1! f cop/OP-VLANES8 cop/T-V128 av 0 0)))
           (and (is-agg-type? pty) (= (& flags cir/AF-BYVAL) 0))
             (let [asz (cast i64 (dl/abi-size td pty))
-                  al (is-pow2-align (cast i64 (dl/abi-align td pty)))]
+                  al (is-pow2-align (cast i64 (dl/abi-align td pty)))
+                  (mut ps) (ArrayList::new [Piece] a)]
+              (pieces-of lc pty (mut ps))
               (cond
                 (<= asz 0)
                   (bind-val! fl param (cir/alloca! f 1 1))
-                (> asz 16)
+                (= (len ps) 0)
                   (let [av (cir/arg-flagged! f cop/T-I64 false (cast u32 (cir/af-byval asz al)))]
                     (bind-val! fl param av))
                 :else
-                  (let [slot (cir/alloca! f asz al)
-                        a0 (cir/arg-flagged! f cop/T-I64 false (cast u32 (if (> asz 8) (<< 1 16) 0)))]
-                    (cir/store-mem! f slot a0 0 (if (< asz 8) asz 8))
-                    (when (> asz 8)
-                      (let [a1 (cir/arg-flagged! f cop/T-I64 false (: 0 u32))]
-                        (cir/store-mem! f slot a1 8 (- asz 8))))
+                  (let [slot (cir/alloca! f asz al)]
+                    (for [p ps]
+                      (cir/store-mem! f slot (cir/arg-flagged! f (.ty p) false (cast u32 (.flags p))) (.at p) (.size p)))
                     (bind-val! fl param slot))))
           :else
             (let [cty (cir-scalar-type pty)
                   av (cir/arg-flagged! f cty is-sret (cast u32 flags))]
               (bind-val! fl param av)))))
+    (set! (.variadic fl) (if (and (.is-vararg ft) (.apple lc)) (cir/arg-flagged! f cop/T-I64 false (| (cast u32 cir/AF-VARIADIC) (cast u32 (cir/af-byval 8 8)))) (cir/none)))
     ;; Declare CIR block parameters for every non-entry block's PHI nodes
     (for [bi (range 1 (len (.rpo fl)))]
       (let [bb (get (.rpo fl) bi)
@@ -3005,7 +3031,7 @@
                   (let [ret-ty (.ret ft)]
                     (cond
                       (= (.kind ret-ty) e/TK-VOID) (cir/ret0! f)
-                      (needs-synth-sret? td ret-ty)
+                      (needs-synth-sret? lc ret-ty)
                         (let [slot (lower-value! fl (ir/op-at inst 0))
                               asz (cast i64 (dl/abi-size td ret-ty))]
                           (when (> asz 0) (cir/op2! f cop/OP-MEMCPY cop/T-VOID (.sret-slot fl) slot asz 0))
@@ -3018,20 +3044,10 @@
                           (cir/ret1! f (cir/op1! f cop/OP-VSIGNS8 cop/T-I64 rv 0 0)))
                       (is-agg-type? ret-ty)
                         (let [slot (lower-value! fl (ir/op-at inst 0))
-                              (mut pieces) (ArrayList::new [i64] a)
-                              (mut rvals) (ArrayList::new [u32] a)
-                              asz (cast i64 (dl/abi-size td ret-ty))]
-                          (agg-return-pieces td ret-ty (mut pieces))
-                          (when (> (len pieces) 0)
-                            (let [t0 (get pieces 0)]
-                              (cond (= t0 cop/T-F32) (push! (mut rvals) (cir/load-mem! f cop/T-F32 slot 0 4 false))
-                                    (= t0 cop/T-F64) (push! (mut rvals) (cir/load-mem! f cop/T-F64 slot 0 8 false))
-                                    :else (push! (mut rvals) (cir/load-mem! f cop/T-I64 slot 0 (if (< asz 8) asz 8) false)))))
-                          (when (> (len pieces) 1)
-                            (let [t1 (get pieces 1) rem (- asz 8)]
-                              (cond (= t1 cop/T-F32) (push! (mut rvals) (cir/load-mem! f cop/T-F32 slot 4 4 false))
-                                    (= t1 cop/T-F64) (push! (mut rvals) (cir/load-mem! f cop/T-F64 slot 8 8 false))
-                                    :else (push! (mut rvals) (cir/load-mem! f cop/T-I64 slot 8 (if (< rem 8) rem 8) false)))))
+                              (mut pieces) (ArrayList::new [Piece] a)
+                              (mut rvals) (ArrayList::new [u32] a)]
+                          (pieces-of lc ret-ty (mut pieces))
+                          (for [p pieces] (push! (mut rvals) (cir/load-mem! f (.ty p) slot (.at p) (.size p) false)))
                           (cir/ret! f (mut rvals)))
                       :else
                         (let [rv (lower-value! fl (ir/op-at inst 0))]
@@ -3104,10 +3120,11 @@
 
 ;;; Synthesize a macOS pthread_key-backed thread-local address getter function
 ;;; for a defined TLS global variable (`tmpl-sid` holds its template bytes + relocs).
-(defn build-tls-getter-fn! [(lc (ptr LowerCtx)) (name String) (tmpl-sid i64) (state-sid i64) (sz i64)] (-> (ptr cir/Func))
+(defn build-tls-getter-fn! [(lc (ptr LowerCtx)) (name String) (tmpl-sid i64) (state-sid i64) (sz i64) (al i64)] (-> (ptr cir/Func))
   (let [a (.a lc)
         f (box! a cir/Func (cir/Func::new))
-        alloc-sz (if (< sz 16) 16 sz)
+        alloc-al (if (< al 16) 16 al)
+        alloc-sz (* (/ (+ (if (< sz 1) 1 sz) (- alloc-al 1)) alloc-al) alloc-al)
         ;; Ensure libc/pthread helpers exist
         (mut p-kc) (ArrayList::new [mod/Parameter] a)
         (mut r-i64) (ArrayList::new [i64] a)
@@ -3124,6 +3141,7 @@
     (push! (mut p-ss) (mod/Parameter :ty cop/T-I64 :flags 0))
     (push! (mut p-ss) (mod/Parameter :ty cop/T-I64 :flags cir/AF-ADDRESS))
     (push! (mut p-ma) (mod/Parameter :ty cop/T-I64 :flags 0))
+    (push! (mut p-ma) (mod/Parameter :ty cop/T-I64 :flags 0))
     (push! (mut p-fr) (mod/Parameter :ty cop/T-I64 :flags cir/AF-ADDRESS))
     (push! (mut p-mc) (mod/Parameter :ty cop/T-I64 :flags cir/AF-ADDRESS))
     (push! (mut p-mc) (mod/Parameter :ty cop/T-I64 :flags cir/AF-ADDRESS))
@@ -3131,7 +3149,7 @@
     (let [kc-sid (ensure-helper! lc "pthread_key_create" (slice p-kc) (slice r-i64))
           gs-sid (ensure-helper! lc "pthread_getspecific" (slice p-gs) (slice r-i64))
           ss-sid (ensure-helper! lc "pthread_setspecific" (slice p-ss) (slice r-i64))
-          ma-sid (ensure-helper! lc "malloc" (slice p-ma) (slice r-i64))
+          ma-sid (ensure-helper! lc "aligned_alloc" (slice p-ma) (slice r-i64))
           fr-sid (ensure-helper! lc "free" (slice p-fr) (slice r-void))
           mc-sid (ensure-helper! lc "memcpy" (slice p-mc) (slice r-i64))
           bb-entry (cir/new-block! f)
@@ -3182,9 +3200,10 @@
                 (mut p-args) (ArrayList::new [u32] a)]
             (push! (mut p-args) pv)
             (cir/condbr-args! f is-null bb-alloc (slice empty-args) bb-ret (slice p-args)))
-          ;; bb-alloc: p2 = malloc(alloc-sz); memcpy(p2, tmpl, sz); pthread_setspecific(key, p2); goto bb-ret(p2)
+          ;; bb-alloc: p2 = aligned_alloc(alloc-al, alloc-sz); memcpy(p2, tmpl, sz); pthread_setspecific(key, p2); goto bb-ret(p2)
           (cir/set-block! f bb-alloc)
           (let [(mut ma) (ArrayList::new [u32] a) (mut mf) (ArrayList::new [u32] a) (mut mrt) (ArrayList::new [u8] a)]
+            (push! (mut ma) (cir/iconst! f alloc-al)) (push! (mut mf) (: 0 u32))
             (push! (mut ma) (cir/iconst! f alloc-sz)) (push! (mut mf) (: 0 u32))
             (push! (mut mrt) (cast u8 cop/T-I64))
             (let [p2 (cir/call! f (cast u32 ma-sid) (cir/none) (mut ma) (mut mf) (mut mrt) false)
@@ -3239,11 +3258,9 @@
           (and (is-abi-vec? lc pty) (= (& flags cir/AF-BYVAL) 0))
             (set! slot (+ slot 1))
           (and (is-agg-type? pty) (= (& flags cir/AF-BYVAL) 0))
-            (let [asz (cast i64 (dl/abi-size td pty))]
-              (cond (<= asz 0) (do)
-                    (> asz 16) (set! slot (+ slot 1))
-                    (> asz 8) (set! slot (+ slot 2))
-                    :else (set! slot (+ slot 1))))
+            (let [asz (cast i64 (dl/abi-size td pty)) (mut ps) (ArrayList::new [Piece] (.a lc))]
+              (pieces-of lc pty (mut ps))
+              (when (> asz 0) (set! slot (+ slot (if (= (len ps) 0) 1 (len ps))))))
           :else
             (do
               (when (and (< slot 64) (= (.kind pty) e/TK-POINTER) (= (& flags cir/AF-BYVAL) 0))
@@ -3282,6 +3299,8 @@
       (set! (.td lc) td)
       (set! (.stogir-mod lc) sm)
       (set! (.has-simd lc) (or (= (.arch target) "aarch64") (= (.arch target) "x86_64")))
+      (set! (.four-reals lc) (= (.arch target) "aarch64"))
+      (set! (.apple lc) (and (= (.arch target) "aarch64") (= (target/os-of (.triple (.options target))) "darwin")))
       (set! (.mod-gen lc) (next-lower-gen! (.ctx llvm-mod)))
       (set! (.helpers lc) (HashMap::new [String i64] a))
       (set! (.tls-getters lc) (HashMap::new [u64 i64] a))
@@ -3346,7 +3365,7 @@
                                     (mut z16) (ArrayList::new [u8] a)]
                                 (for [_ (range 0 16)] (push! (mut z16) (: 0 u8)))
                                 (mod/define-data! sm state-sid (slice z16) 8 true mod/LOCAL)
-                                (let [gf (build-tls-getter-fn! lc (format a "__stogir_tls_{}" (.name g)) sid state-sid orig-sz)
+                                (let [gf (build-tls-getter-fn! lc (format a "__stogir_tls_{}" (.name g)) sid state-sid orig-sz al)
                                       gs (mod/define! sm gid gf (map-linkage lnk vis))]
                                   (mod/result! gs cop/T-I64)
                                   (mod/function-abi! gs cir/AF-ADDRESS "C"))))
@@ -3362,7 +3381,7 @@
           (let [sid (lookup-sym-id lc fn-v)]
             (when (>= sid 0)
               (let [ft (ir/val-global-type fn-v) ret-ty (.ret ft)
-                    synth-sret (needs-synth-sret? td ret-ty)]
+                    synth-sret (needs-synth-sret? lc ret-ty)]
                 (if (= (p/cast u64 (ir/val-first-bb fn-v)) 0)
                     ;; External declaration
                     (let [s (mod/external! sm sid mod/FUNCTION)]
@@ -3376,21 +3395,22 @@
                               (mod/parameter! s cop/T-V128 flags)
                             (and (is-agg-type? pty) (= (& flags cir/AF-BYVAL) 0))
                               (let [asz (cast i64 (dl/abi-size td pty))
-                                    al (is-pow2-align (cast i64 (dl/abi-align td pty)))]
+                                    al (is-pow2-align (cast i64 (dl/abi-align td pty)))
+                                    (mut ps) (ArrayList::new [Piece] a)]
+                                (pieces-of lc pty (mut ps))
                                 (cond
                                   (<= asz 0) (do)
-                                  (> asz 16) (mod/parameter! s cop/T-I64 (cast i64 (cir/af-byval asz al)))
-                                  :else (do (mod/parameter! s cop/T-I64 (if (> asz 8) (<< 1 16) 0))
-                                            (when (> asz 8) (mod/parameter! s cop/T-I64 0)))))
+                                  (= (len ps) 0) (mod/parameter! s cop/T-I64 (cast i64 (cir/af-byval asz al)))
+                                  :else (for [p ps] (mod/parameter! s (.ty p) (.flags p)))))
                             :else (mod/parameter! s (cir-scalar-type pty) flags))))
                       (unless synth-sret
                         (cond
                           (is-abi-vec? lc ret-ty)
                             (mod/result! s cop/T-V128)
                           (is-agg-type? ret-ty)
-                            (let [(mut pieces) (ArrayList::new [i64] a)]
-                              (agg-return-pieces td ret-ty (mut pieces))
-                              (for [pt pieces] (mod/result! s pt)))
+                            (let [(mut pieces) (ArrayList::new [Piece] a)]
+                              (pieces-of lc ret-ty (mut pieces))
+                              (for [p pieces] (mod/result! s (.ty p))))
                           (!= (.kind ret-ty) e/TK-VOID)
                             (mod/result! s (cir-scalar-type ret-ty))
                           :else (do)))
@@ -3407,9 +3427,9 @@
                             (is-abi-vec? lc ret-ty)
                               (mod/result! s cop/T-V128)
                             (is-agg-type? ret-ty)
-                              (let [(mut pieces) (ArrayList::new [i64] a)]
-                                (agg-return-pieces td ret-ty (mut pieces))
-                                (for [pt pieces] (mod/result! s pt)))
+                              (let [(mut pieces) (ArrayList::new [Piece] a)]
+                                (pieces-of lc ret-ty (mut pieces))
+                                (for [p pieces] (mod/result! s (.ty p))))
                             (!= (.kind ret-ty) e/TK-VOID)
                               (mod/result! s (cir-scalar-type ret-ty))
                             :else (do)))
