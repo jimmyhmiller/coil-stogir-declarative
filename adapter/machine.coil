@@ -1093,7 +1093,7 @@
         (declare-block! (mut s) b region))
       (when (> back 0)
         (let [loop (ir/loop! (mut (.g s)) (+ back 1))]
-          (when (ending? (.module s) (.symbol s)) (set! (mut (field (field s g) payload)) (cast i64 loop) graph/ENDS))
+          (when (ending? (.module s) (.symbol s)) (graph/set-payload! (mut (.g s)) loop graph/ENDS))
           (set! (mut (.loop s)) at loop)
           (declare-block! (mut s) b loop)
           (when (!= region 0)
@@ -2672,9 +2672,14 @@
   (when (timed? (mut s)) (atomic/add (data (.totals (.settings s))) 1))
   (passes-done! cx))
 
-;;; The graph is in the function's arena, which the columns can outlive.
+;;; The graph is either in the worker's pool (kept across functions) or in the
+;;; function's arena, which the columns can outlive.
 (defn passes-done! [(cx (ptr (st/State opt/Here)))] (-> void)
   (trace/done!)
+  (when (and (!= (primitive/cast u64 (.pool-g cx)) 0) (> (len (.ops (.g cx))) 0))
+    (if (= (len (.ops (.pool-g cx))) 0)
+        (primitive/store! (.pool-g cx) (.g cx))
+        (graph/release! (mut (.g cx)))))
   (set! (.g cx) (zeroed graph/Graph))
   (st/use-tmp! cx (.alc cx)))
 
@@ -3136,7 +3141,7 @@
 ;;; Whether `call` is worth replacing by what is kept of `symbol`. `copied` is
 ;;; whether the call came here in the place of another, as it may have
 ;;; elsewhere: then it is not the one call there is. `beside` is as for in/price.
-(defn worth? [(s (mut Adapter)) (g graph/Graph) (call i32) (symbol i64) (k (ptr in/Kept)) (cold bool) (round bool) (beside bool) (copied bool)] (-> bool)
+(defn worth? [(s (mut Adapter)) (g (mut graph/Graph)) (call i32) (symbol i64) (k (ptr in/Kept)) (cold bool) (round bool) (beside bool) (copied bool)] (-> bool)
   (let [m (.module s)
         settings (.settings s)
         ; Where the caller is given to others itself, what is put in it does not come once.
@@ -3167,20 +3172,20 @@
     (when (.calls settings)
       (eprintln "{} calls {}: size {}{}{}{}{}{}, {} of {}" (.name (.f s)) (.name (get (.functions m) symbol)) (.size k)
                 (if (.fits k) "" " unfit") (if (= (.returns k) 0) " never-returns" "")
-                (if (get (.never m) symbol) " never" "") (if (in/agrees? g call k) "" " disagrees")
-                (if cold " cold" "") (in/price g call k enough beside (.a s)) enough))
+                (if (get (.never m) symbol) " never" "") (if (in/agrees? (mut g) call k) "" " disagrees")
+                (if cold " cold" "") (in/price (mut g) call k enough beside (.a s)) enough))
     (let [(mut cost) (: (None) (Option i64))
           reason
             (cond
               (or (not (.fits k)) (= (.returns k) 0)) "skipped, unsupported body"
               (get (.never m) symbol) "skipped, noinline"
-              (not (in/agrees? g call k)) "skipped, incompatible call"
+              (not (in/agrees? (mut g) call k)) "skipped, incompatible call"
               (not (can-do? (.f s) (get (.functions m) symbol) (and (!= (primitive/cast u64 (.ta s)) 0) (.fp-contract (.ta s))))) "skipped, incompatible options"
               (get (.always m) symbol) ""
               (<= enough 0) "skipped, zero budget"
               (!= (& (graph/shape-marks g (cast i64 (graph/payload g call))) graph/CALL-AGAIN) 0) "skipped, recursion"
               :else
-                (let [price (in/price g call k enough beside (.a s))]
+                (let [price (in/price (mut g) call k enough beside (.a s))]
                   (set! cost (Some price))
                   (cond (<= price 0) ""
                         (> price enough) "skipped, over budget"
@@ -3242,12 +3247,12 @@
 ;;; Whether what `g` is the graph of, `own`, calls itself where that is not seldom reached: what it
 ;;; does it does over and over, as a loop does. One that comes round to itself through others need
 ;;; not: in a large program that is much of it, and says little of how often any of it runs.
-(defn goes-round? [(m (ptr Module)) (g graph/Graph) (own i64) (cold (ArrayList bool))] (-> bool)
+(defn goes-round? [(m (ptr Module)) (g (mut graph/Graph)) (own i64) (cold (ArrayList bool))] (-> bool)
   (block :in
     (do
-      (for [x (range 1 (graph/size g))]
-        (let [call (cast i32 x) op (graph/op g call)]
-          (when (and (= op ir/CALL) (not (get cold x)) (= (graph/op g (graph/input g call 1)) ir/SYMBOL))
+      (for [call (.ctrl-nodes g)]
+        (let [op (graph/op g call)]
+          (when (and (= op ir/CALL) (not (get cold (cast i64 call))) (= (graph/op g (graph/input g call 1)) ir/SYMBOL))
             (let [to (cast i64 (graph/payload g (graph/input g call 1)))]
               (when (= to own) (break :in true))))))
       false)))
@@ -3259,69 +3264,83 @@
 ;;; `first` time one waits that may be made once for all rounds of a loop that writes nothing (see
 ;;; loops.lift-calls): what it calls would be called in its place each round.
 (defn calls-in-place! [(s (mut Adapter)) (g (mut graph/Graph)) (copied (mut (ArrayList bool))) (first-time bool)] (-> i64)
-  (let [m (.module s)
-        started (if (timed? (mut s)) (clock/now) 0)
-        traced-from (trace/now)
-        own (.symbol s)
-        listed (and (>= own 0) (< own (len (.functions m)))
-                    (= (primitive/cast u64 (get (.functions m) own)) (primitive/cast u64 (.f s))))
-        (mut calls) (ArrayList::new [i32] (.a s))
-        (mut changed) 0]
-    (extend-zeroed! (mut copied) (- (graph/size g) (len copied)))
-    (for [x (range 1 (graph/size g))]
-      (let [call (cast i32 x)
-            op (graph/op g call)]
-        (when (and (or (= op ir/CALL) (= op ir/TAILCALL))
-                   (= (graph/op g (graph/input g call 1)) ir/SYMBOL))
-          (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))]
-            (when (and (or (not listed) (and (done-before? m own symbol) (sure? m own symbol (.a s))))
-                       (and (!= (primitive/cast u64 (kept-of m symbol)) 0) (not (replaced-otherwise? (.ta s) (cast u32 symbol)))))
-              (push! (mut calls) call))))))
-    (when (> (len calls) 0)
-      (let [cold (in/seldom g (.a s))
-            round (in/round g false (.a s))
-            again (and listed (goes-round? m g own cold))
-            beside (in/runs g calls (.a s))
-            (mut waits) (ArrayList::new [bool] (.a s))]
-        ; What calls that stay may write.
-        (for [call calls]
-          (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
-                k (kept-of m symbol)]
-            (when (.tells k)
-              (graph/routine-is! (mut g) (cast u64 symbol) graph/READS)
-              (when (and first-time (and (= (len waits) 0) (.calls k))) (push! (mut waits) true)))
-            (graph/writes-through! (mut g) (cast u64 symbol) (.writes k))
-            (graph/lets-go! (mut g) (cast u64 symbol) (.lets-go k))
-            (graph/drops! (mut g) (cast u64 symbol) (.drops k))))
-        (when (> (len waits) 0) (set! waits (in/round g true (.a s))))
-        (for [call calls]
-          (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
-                k (kept-of m symbol)]
-            (cond
-              (and (and (> (len waits) 0) (get waits (cast i64 call)))
-                   (and (= (graph/routine-kind g (cast u64 symbol)) graph/READS) (.calls k)))
-                (set! changed (+ changed 1))
-              (worth? (mut s) g call symbol k (get cold (cast i64 call)) (or again (get round (cast i64 call))) (get beside (cast i64 call)) (get copied (cast i64 call)))
-                (let [first (graph/size g)]
-                  (in/splice! (mut g) (mut (.places s)) call k (.a s))
-                  (when (trace/on?) (trace/spliced! (cast i64 call) (.name (get (.functions m) symbol)) first (graph/size g)))
-                  (came-again! m (mut g) symbol first)
-                  (while (< (len copied) (graph/size g)) (push! (mut copied) true))
-                  (set! changed (+ changed 1)))
-              (not (.throws k)) (when (in/quiet! (mut g) call) (set! changed (+ changed 1)))
-              :else 0)))))
-    (when (timed? (mut s)) (spent! (mut s) TOTAL-INLINED started))
-    (when (and (trace/on?) (> (len calls) 0))
-      (trace/step! -1 "inline" traced-from (clock/now))
-      (places-traced! (mut s))
-      (trace/graph! g))
-    changed))
+  (if (and (not (graph/op-seen? g ir/CALL)) (not (graph/op-seen? g ir/TAILCALL)))
+      0
+      (let [m (.module s)
+            started (if (timed? (mut s)) (clock/now) 0)
+            traced-from (trace/now)
+            own (.symbol s)
+            listed (and (>= own 0) (< own (len (.functions m)))
+                        (= (primitive/cast u64 (get (.functions m) own)) (primitive/cast u64 (.f s))))
+            (mut calls) (ArrayList::new [i32] (.a s))
+            (mut changed) 0]
+        (graph/sync-ctrl! (mut g) ir/CONTROL)
+        (for [call (.ctrl-nodes g)]
+          (let [op (graph/op g call)]
+            (when (and (or (= op ir/CALL) (= op ir/TAILCALL))
+                       (= (graph/op g (graph/input g call 1)) ir/SYMBOL))
+              (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))]
+                (when (and (or (not listed) (and (done-before? m own symbol) (sure? m own symbol (.a s))))
+                           (and (!= (primitive/cast u64 (kept-of m symbol)) 0) (not (replaced-otherwise? (.ta s) (cast u32 symbol)))))
+                  (push! (mut calls) call))))))
+        (when (> (len calls) 0)
+          (let [(mut waits) (ArrayList::new [bool] (.a s))
+                (mut any-fits) false]
+            ; What calls that stay may write.
+            (for [call calls]
+              (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
+                    k (kept-of m symbol)]
+                (when (and (.fits k) (> (.returns k) 0) (not (get (.never m) symbol))) (set! any-fits true))
+                (when (.tells k)
+                  (graph/routine-is! (mut g) (cast u64 symbol) graph/READS)
+                  (when (and first-time (and (= (len waits) 0) (.calls k))) (push! (mut waits) true)))
+                (graph/writes-through! (mut g) (cast u64 symbol) (.writes k))
+                (graph/lets-go! (mut g) (cast u64 symbol) (.lets-go k))
+                (graph/drops! (mut g) (cast u64 symbol) (.drops k))))
+            (when (> (len waits) 0) (set! waits (in/round (mut g) true (.a s))))
+            (if any-fits
+                (let [_ (when (< (len copied) (graph/size g)) (extend-zeroed! (mut copied) (- (graph/size g) (len copied))))
+                      cold (in/seldom (mut g) (.a s))
+                      round (in/round (mut g) false (.a s))
+                      again (and listed (goes-round? m (mut g) own cold))
+                      beside (in/runs (mut g) calls (.a s))]
+                  (for [call calls]
+                    (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
+                          k (kept-of m symbol)]
+                      (cond
+                        (and (and (> (len waits) 0) (get waits (cast i64 call)))
+                             (and (= (graph/routine-kind g (cast u64 symbol)) graph/READS) (.calls k)))
+                          (set! changed (+ changed 1))
+                        (worth? (mut s) (mut g) call symbol k (get cold (cast i64 call)) (or again (get round (cast i64 call))) (and (> (len beside) 0) (get beside (cast i64 call))) (get copied (cast i64 call)))
+                          (let [first (graph/size g)]
+                            (in/splice! (mut g) (mut (.places s)) call k (.a s))
+                            (when (trace/on?) (trace/spliced! (cast i64 call) (.name (get (.functions m) symbol)) first (graph/size g)))
+                            (came-again! m (mut g) symbol first)
+                            (while (< (len copied) (graph/size g)) (push! (mut copied) true))
+                            (set! changed (+ changed 1)))
+                        (not (.throws k)) (when (in/quiet! (mut g) call) (set! changed (+ changed 1)))
+                        :else 0))))
+                (for [call calls]
+                  (let [symbol (cast i64 (graph/payload g (graph/input g call 1)))
+                        k (kept-of m symbol)]
+                    (cond
+                      (and (and (> (len waits) 0) (get waits (cast i64 call)))
+                           (and (= (graph/routine-kind g (cast u64 symbol)) graph/READS) (.calls k)))
+                        (set! changed (+ changed 1))
+                      (not (.throws k)) (when (in/quiet! (mut g) call) (set! changed (+ changed 1)))
+                      :else 0))))))
+        (when (timed? (mut s)) (spent! (mut s) TOTAL-INLINED started))
+        (when (and (trace/on?) (> (len calls) 0))
+          (trace/step! -1 "inline" traced-from (clock/now))
+          (places-traced! (mut s))
+          (trace/graph! (mut g)))
+        changed)))
 
 ;; ---------------------------------------------------------------- one function
 
 ;;; The graph of `f`, as it is written, in an adapter for it.
 (defn build! [(module (ptr Module)) (settings Settings) (source (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
-              (level i32) (index i64) (debug bool) (a (dyn Allocator))] (-> Adapter)
+              (level i32) (index i64) (debug bool) (a (dyn Allocator)) (saved (ptr (st/State opt/Here)))] (-> Adapter)
   (show-cir! settings source ta a)
   ; Retain typed arithmetic in the graph. Only split packed memory
   ; operands, preserving the original IDs and source locations.
@@ -3329,7 +3348,7 @@
         f (if (.has-packed source)
               (do (cir/copy-finished! copy source) (native-words/split! copy) copy)
               source)
-        (mut s) (adapter-for module settings f ta symbol level index debug a)
+        (mut s) (adapter-for module settings f ta symbol level index debug a saved)
         started (if (timed? (mut s)) (clock/now) 0)
         traced-from (trace/now)]
     (trace/function! (.name f) (i64-of symbol) "early")
@@ -3355,7 +3374,7 @@
     (when (trace/on?)
       (trace/step! -1 "build" traced-from (clock/now))
       (places-traced! (mut s))
-      (trace/graph! (.g s)))
+      (trace/graph! (mut (.g s))))
     (when (and (!= (primitive/cast u64 (.show settings)) 0) (= (str/from-cstr (.show settings)) "?"))
       (println "; {} {}" index (.name f)))
     (when (.has-packed source)
@@ -3363,29 +3382,28 @@
       (cir/func-free! copy))
     s))
 
-;;; An adapter for `f` with an empty graph.
-(defn adapter-for [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
-                   (level i32) (index i64) (debug bool) (a (dyn Allocator))] (-> Adapter)
-  (let [; Past the functions a trial is on for, the limits tried are not used either.
-        (mut limits) settings
+;;; An adapter for `f` with a caller-supplied graph.
+(defn adapter-with [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
+                    (level i32) (index i64) (debug bool) (a (dyn Allocator)) (g graph/Graph)] (-> Adapter)
+  (let [(mut limits) settings
         (mut s) (do (when (and (>= (.trial settings) 0) (>= index (.trial settings)))
                       (set! (.small limits) SMALL)
                       (set! (.growth limits) GROWTH))
-                    (adapter f ta (graph-for a level) a module limits))]
-    ; -O0 compiles straight from CIR (compile-quick!), never from a graph.
-    ; -O1 uses the light optimization plan (early-light / late-light).
+                    (adapter f ta g a module limits))]
     (when (< (cast i64 level) 1) (fail f "a graph was built to be compiled at -O0"))
     (when (= (cast i64 level) 1) (set! (.light (.settings s)) true))
     (set! (.literals (.g s)) (.literals settings))
-    ; Each call of a function whose call returns twice keeps a frame of its
-    ; own, for that return to come back to: none goes round a loop instead.
-    ; The graph can also turn recursion into a loop after simplification.
     (set! (.self s) (if (or (.returns-twice f) (.elsewhere f) (replaced-otherwise? ta symbol)
                             (no-sibling-calls? ta)) -1 (i64-of symbol)))
     (set! (.symbol s) (i64-of symbol))
     (set! (.debug s) debug)
     (set! (.level s) level)
     s))
+
+;;; An adapter for `f` with an empty graph.
+(defn adapter-for [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32)
+                   (level i32) (index i64) (debug bool) (a (dyn Allocator)) (saved (ptr (st/State opt/Here)))] (-> Adapter)
+  (adapter-with module settings f ta symbol level index debug a (pool-graph! saved a level (i64-of (cir/value-count f)))))
 
 (defn only-direct? [(settings Settings) (index i64)] (-> bool)
   (and (>= (.only settings) 0) (>= index (.only settings))))
@@ -3406,9 +3424,9 @@
                       (level i32) (index i64) (debug bool) (out (ptr Compiled))
                       (saved (ptr (st/State opt/Here))) (work (ptr scratch/ScratchArena))] (-> void)
   (scratch/ScratchArena::recycle! work)
-  (let [(mut s) (build! module settings f ta symbol level index debug (allocator work))]
+  (let [(mut s) (build! module settings f ta symbol level index debug (allocator work) saved)]
     (if (only-direct? settings index)
-        (emit-direct! (mut s) out)
+        (do (emit-direct! (mut s) out) (park-graph! saved (.g s)))
         (let [objects (objects-of (mut s))
               cx (simplify! (mut s) index saved)]
           (finish! (mut s) cx objects out)))))
@@ -3419,7 +3437,7 @@
 (defn compile-light! [(module (ptr Module)) (settings Settings) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32)
                       (out (ptr Compiled)) (saved (ptr (st/State opt/Here))) (work (ptr scratch/ScratchArena))] (-> void)
   (scratch/ScratchArena::recycle! work)
-  (let [(mut s) (build! module settings f ta symbol level -1 false (allocator work))
+  (let [(mut s) (build! module settings f ta symbol level -1 false (allocator work) saved)
         objects (objects-of (mut s))
         cx (begin-passes! (mut s) -1 saved)]
     (set! (.far-tables cx) true)
@@ -3438,15 +3456,29 @@
         index (get (.position m) at)
         k (elem (mut (.kept m)) at)
         asked (and finishing (not (get (.private m) at)) (not (only-direct? (.settings m) index)))
-        (mut s) (build! m (.settings m) f (.ta m) symbol (.level m) index (.debug-lines m) a)
+        (mut s) (build! m (.settings m) f (.ta m) symbol (.level m) index (.debug-lines m) a saved)
         objects (objects-of (mut s))
         cx (simplify! (mut s) index saved)]
-    (when (.sparing m) (settle-once! m at (.g cx)))
+    (when (.sparing m) (settle-once! m at (mut (.g cx))))
     (when (or (not asked) (> (get (.calls m) at) 0) (get (.listed m) at))
-      (let [started (if (timed? (mut s)) (clock/now) 0)]
-        (in/keep! k (.g cx) (.places s) objects
-                  (not (or (.has-dynamic-alloca f) (.returns-twice f)))
-                  (if (or (.elsewhere f) (replaced-otherwise? (.ta m) symbol)) -1 at) a)
+      (let [started (if (timed? (mut s)) (clock/now) 0)
+            movable (not (or (.has-dynamic-alloca f) (.returns-twice f)))
+            own (if (or (.elsewhere f) (replaced-otherwise? (.ta m) symbol)) -1 at)
+            no-inline (and (.sparing m) (not (get (.always m) at))
+                           (or (not movable) (get (.never m) at)
+                               (in/too-large? (mut (.g cx)) (most-given m at false))))]
+        (cond
+          (and asked no-inline)
+            (in/keep-summary! k (mut (.g cx)) own a)
+          (and no-inline (not asked) (not (trace/on?)) (not (said/any? (.said (.g cx))))
+               (!= (primitive/cast u64 saved) 0))
+            (let [moved (.g cx)]
+              (set! (.g cx) (primitive/zeroed graph/Graph))
+              (in/keep-raw! k moved (.places s) objects own a))
+          no-inline
+            (in/keep-linear! k (mut (.g cx)) (.places s) objects own a)
+          :else
+            (in/keep! k (mut (.g cx)) (.places s) objects movable own a))
         (when (timed? (mut s)) (spent! (mut s) TOTAL-KEPT started))))
     ; What no call will be given a copy of is withheld: whoever compiles it, which is the task that
     ; it is `NEEDED`, lets go of its graph. Those that wait for this function begin while its code is made.
@@ -3460,15 +3492,15 @@
 ;;; The functions only `at` calls, which is now simplified, as `g`: one whose call was
 ;;; replaced is called by nothing, and its graph is let go of. One whose call stayed is
 ;;; withheld, if no copy of that call will be given a copy of it either.
-(defn settle-once! [(m (ptr Module)) (at i64) (g graph/Graph)] (-> void)
+(defn settle-once! [(m (ptr Module)) (at i64) (g (mut graph/Graph))] (-> void)
   (for [i (range (get (.callees-at m) (* 2 at)) (get (.callees-at m) (+ (* 2 at) 1)))]
     (let [to (get (.callees m) i)]
       (when (and (and (called-once? m to) (not (or (get (.listed m) to) (get (.far m) to))))
                  (and (done-before? m at to) (.fits (elem (mut (.kept m)) to))))
-        (cond (not (names? g to)) (do (in/let-go! (elem (mut (.kept m)) to)) (spend! m to))
+        (cond (not (names? (mut g) to)) (do (in/let-go! (elem (mut (.kept m)) to)) (spend! m to))
               (never-copied? m to true) (in/withhold! (elem (mut (.kept m)) to))
               :else (do))))))
-(defn names? [(g graph/Graph) (symbol i64)] (-> bool)
+(defn names? [(g (mut graph/Graph)) (symbol i64)] (-> bool)
   (let [(mut found) false]
     (for [x (range 1 (graph/size g))]
       (let [n (cast i32 x) op (graph/op g n)]
@@ -3483,26 +3515,67 @@
         a (allocator work)
         f (get (.functions m) at)
         index (get (.position m) at)
-        (mut s) (adapter-for m (.settings m) f (.ta m) symbol (.level m) index (.debug-lines m) a)
-        started (if (timed? (mut s)) (clock/now) 0)
+        k (elem (mut (.kept m)) at)
+        move-g (and (.held k) (not (.fits k)) (not (said/any? (.said (.g k))))
+                    (!= (primitive/cast u64 saved) 0))
         (mut objects) (ArrayList::new [i32] a)
         traced-from (trace/now)]
     (trace/function! (.name f) (i64-of symbol) "late")
-    (in/restore! (mut (.g s)) (mut (.places s)) (mut objects) (elem (mut (.kept m)) at) a)
-    (when (timed? (mut s)) (spent! (mut s) TOTAL-KEPT started))
-    (when (trace/on?)
-      (trace/step! -1 "restore" traced-from (clock/now))
-      (places-traced! (mut s))
-      (trace/graph! (.g s)))
-    (finish! (mut s) (begin-passes! (mut s) index saved) objects (elem (mut (.compiled m)) at))))
+    (if move-g
+        (let [(mut s) (adapter-with m (.settings m) f (.ta m) symbol (.level m) index (.debug-lines m) a (primitive/zeroed graph/Graph))
+              started (if (timed? (mut s)) (clock/now) 0)]
+          (set! (.g s) (in/take-kept! (mut (.places s)) (mut objects) k a))
+          (set! (.literals (.g s)) (.literals (.settings m)))
+          (when (timed? (mut s)) (spent! (mut s) TOTAL-KEPT started))
+          (when (trace/on?)
+            (trace/step! -1 "restore" traced-from (clock/now))
+            (places-traced! (mut s))
+            (trace/graph! (mut (.g s))))
+          (let [cx (begin-passes! (mut s) index saved)]
+            (finish! (mut s) cx objects (elem (mut (.compiled m)) at))))
+        (let [(mut s) (adapter-for m (.settings m) f (.ta m) symbol (.level m) index (.debug-lines m) a saved)
+              started (if (timed? (mut s)) (clock/now) 0)]
+          (in/restore! (mut (.g s)) (mut (.places s)) (mut objects) k a)
+          (when (timed? (mut s)) (spent! (mut s) TOTAL-KEPT started))
+          (when (trace/on?)
+            (trace/step! -1 "restore" traced-from (clock/now))
+            (places-traced! (mut s))
+            (trace/graph! (mut (.g s))))
+          (finish! (mut s) (begin-passes! (mut s) index saved) objects (elem (mut (.compiled m)) at))))))
 
 ;;; The graph a function is built into. A quick compile computes each node in
 ;;; the block it was built in, so no node made for one block may be shared
 ;;; with another; only nodes with no inputs are.
-(defn graph-for [(a (dyn Allocator)) (level i32)] (-> graph/Graph)
-  (let [(mut g) (graph/create a)]
+(defn graph-for [(a (dyn Allocator)) (level i32) (hint i64)] (-> graph/Graph)
+  (let [(mut g) (graph/create-for a hint)]
     (when (< (cast i64 level) 1) (set! (.sharing g) graph/SHARE-LEAVES))
+    (set! (.control g) ir/CONTROL)
+    (set! (.roles g) ir/ROLES)
     g))
+
+(defn pool-graph! [(saved (ptr (st/State opt/Here))) (a (dyn Allocator)) (level i32) (hint i64)] (-> graph/Graph)
+  (if (= (primitive/cast u64 saved) 0)
+      (graph-for a level hint)
+      (do
+        (if (= (primitive/cast u64 (.pool-g saved)) 0)
+            (set! (.pool-g saved) (box! (malloc-allocator) graph/Graph (graph-for (malloc-allocator) level hint)))
+            (if (= (len (.ops (.pool-g saved))) 0)
+                (primitive/store! (.pool-g saved) (graph-for (malloc-allocator) level hint))
+                (do
+                  (graph/reset! (.pool-g saved))
+                  (let [est-n (+ (* hint 2) 32) est-e (+ (* hint 4) 64)]
+                    (graph/reserve-more! (.pool-g saved) est-n est-e))
+                  (when (< (cast i64 level) 1) (set! (.sharing (.pool-g saved)) graph/SHARE-LEAVES))
+                  (set! (.control (.pool-g saved)) ir/CONTROL)
+                  (set! (.roles (.pool-g saved)) ir/ROLES))))
+        (let [g (primitive/load (.pool-g saved))]
+          (primitive/store! (.pool-g saved) (primitive/zeroed graph/Graph))
+          g))))
+
+(defn park-graph! [(saved (ptr (st/State opt/Here))) (g graph/Graph)] (-> void)
+  (when (and (!= (primitive/cast u64 saved) 0) (!= (primitive/cast u64 (.pool-g saved)) 0)
+             (= (len (.ops (.pool-g saved))) 0))
+    (primitive/store! (.pool-g saved) g)))
 
 ;;; A thread compiling individual functions keeps its output buffers and a
 ;;; scratch arena emptied between functions. The direct path also keeps the

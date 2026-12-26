@@ -5,20 +5,31 @@ use cfg as cfg
 use known-divisors as known-divisors
 use simd as simd
 import target as isa
+import native-backend.rt.graph as rt-graph
+import native-backend.rt.lists as rt-lists
 
 column privacy: Node -> Int32        # 0 unknown, 1 frame-only, -1 escaped
 column freshness: Node -> Int32       # 0 unknown, 1 it is (fresh?), -1 it is not
 column hiding: Node -> Int32         # 0 unknown, 1 its address is kept nowhere (hidden?), -1 it may be
-column known-at: Block -> [Node]      # at a block's end: the addresses whose value is known,
-column known-as: Block -> [Node]      # and for each the value
-column known-kind: Block -> [Int]     # and the kind it was read or written as (see `kinds-apart?`)
+column known-first: Block -> Int32    # at a block's end: slice in saved-at/saved-as/saved-kind
+column known-len: Block -> Int32
+column known-mask: Block -> Word      # 64-bit bloom mask of saved-base IDs
+state saved-at: [Node]
+state saved-base: [Node]
+state saved-off: [Int]
+state saved-as: [Node]
+state saved-kind: [Int]
 state at: [Node]                      # the same for the block being walked
+state at-base: [Node]                 # cached base(at[i])
+state at-off: [Int]                   # cached offset(at[i])
+state at-mask: Word                   # 64-bit bloom mask of at-base IDs
 state as: [Node]
 state kind: [Int]
+state fact-dirty: Bool                # whether at/as/kind diverged from inherited predecessor
 state origin-low: Int                # where the address last looked into (origin) is from what it is counted from:
 state origin-span: Int               # this far at least, and at most this much further
 column lane-in: Node -> Node          # of what was read out of a vector that is known to lie there: the vector,
-column lane-at: Node -> Int           # and the byte of it that is the first
+column lane-at: Node -> Int32         # and the byte of it that is the first
 state byte-in: Node                   # the byte asked about last (trace-byte): the vector it is in, or none, and where
 state byte-at: Int
 state open: [Node]                    # the stores of the block being walked that nothing has read since
@@ -32,8 +43,8 @@ tally overwritten: Int
 # every block reachable after a possible escape, stopping when the
 # lifetime starts over. Track up to one machine word of objects.
 column identity: Node -> Word
-column made-seen: Node -> Int32      # == `look`: met as what an address is made from was looked through
-state look: Int
+persist made-seen-arr: [Int32]       # == `look`: met as what an address is made from was looked through
+persist look: Int
 state looks: Int                     # how many were
 column exposed: Block -> Word
 state escapes: [Block]
@@ -41,6 +52,11 @@ state escapes: [Block]
 # What an address is an offset from, and the offset.
 fn base(a: Node) -> Node =
   if a is ADD and a.in(1) is CONST then a.in(0) else if a is ADD and a.in(0) is CONST then a.in(1) else a
+
+inline fn base-bit(b: Node) -> Word = word(1) << word(int(b) & 63)
+
+inline fn compound-addr?(n: Node) -> Bool =
+  n is ADD or n is SHL or n is MUL or n is SEXT or n is ZEXT
 
 fn offset(a: Node) -> Int =
   if a is ADD and a.in(1) is CONST then int(a.in(1).payload) else if a is ADD and a.in(0) is CONST then int(a.in(0).payload) else 0
@@ -72,11 +88,12 @@ fn directly-used?(a: Node) -> Bool {
   true
 }
 
-fn private?(a: Node) -> Bool {
-  if not (a is SLOT) { return false }
+fn private-slot?(a: Node) -> Bool {
   if a.privacy == 0 { a.privacy = if directly-used?(a) then 1 else -1 }
   a.privacy == 1
 }
+
+inline fn private?(a: Node) -> Bool = a is SLOT and private-slot?(a)
 
 fn expose(b: Block, bit: Word) {
   if (b.exposed & bit) == word(0) {
@@ -247,10 +264,16 @@ fn origin(a: Node) -> Node {
       origin-low = origin-low + int(x.in(k).payload)
       x = x.in(1 - k)
     } else {
-      let i = if most(x.in(1), 0) >= 0 then 1 else if most(x.in(0), 0) >= 0 then 0 else -1
-      if i < 0 { return x }
-      origin-span = origin-span + most(x.in(i), 0)
-      x = x.in(1 - i)
+      let m1 = most(x.in(1), 0)
+      if m1 >= 0 {
+        origin-span = origin-span + m1
+        x = x.in(0)
+      } else {
+        let m0 = most(x.in(0), 0)
+        if m0 < 0 { return x }
+        origin-span = origin-span + m0
+        x = x.in(1)
+      }
     }
   }
   x
@@ -342,16 +365,22 @@ fn distinct?(x: Node, a: Int, m: Int, y: Node, b: Int, n: Int) -> Bool =
 # Whether `n`, 64 bits wide, is put together from constants and numbers of no more than 32
 # bits alone. No address went into it: added to the address of an object, it leads to a
 # place in that object, and never from there to another.
+inline fn ensure-made() {
+  let need = rt-graph.size(graph)
+  if need > made-seen-arr.len { rt-lists.zeros-i32!(mut made-seen-arr, need + 64) }
+}
+
 fn number?(n: Node) -> Bool {
+  ensure-made()
   look = look + 1
   looks = 0
   counts?(n)
 }
 
 fn counts?(n: Node) -> Bool {
-  if n is CONST or n.made-seen == look { return true }
+  if n is CONST or made-seen-arr[int(n)] == look { return true }
   if n is ZEXT or n is SEXT { return n.in(0).bits <= 32 }
-  n.made-seen = look
+  made-seen-arr[int(n)] = look
   looks = looks + 1
   if looks > 24 { return false }
   if n is BLOCK-PARAM { return all a in arguments(n): counts?(a) }
@@ -361,14 +390,16 @@ fn counts?(n: Node) -> Bool {
 # Whether `x` is the address of memory that was nobody else's when a call gave it. Another
 # such, or an object with a name, or what came in, is then other memory: what had been given
 # at the same address before is not there any more to be read or written.
-fn fresh?(x: Node) -> Bool {
-  if not (x is RESULT) or not (x.in(0) is CALL) { return false }
+fn fresh-result?(x: Node) -> Bool {
+  if not (x.in(0) is CALL) { return false }
   if x.freshness == 0 {
     let of = x.in(0).in(1)
     x.freshness = if of is SYMBOL and x.payload == word(0) and routine-allocates?(of.payload) and cfg.on?(49) then 1 else -1
   }
   x.freshness > 0
 }
+
+inline fn fresh?(x: Node) -> Bool = x is RESULT and fresh-result?(x)
 
 # Whether `x` is the address of memory of this frame sized as it runs: an array of variable
 # length. As with memory a call gave, giving it back stops anything moving past there.
@@ -378,11 +409,28 @@ fn reserved?(x: Node) -> Bool = x is RESERVE and cfg.on?(49)
 # was: an object of this frame or of a name, memory newly given, or a parameter. A pointer that
 # walks through an object, or is one of two into it, leads on from where that object starts.
 # None if there are several or it is not known.
-column led-through: Node -> Int32
-state walk-number: Int
+persist led-through-arr: [Int32]
+persist root-cache-arr: [Node]
+persist root-gen-arr: [Int32]
+persist root-epoch: Int
+state root-fresh: Bool
+persist walk-number: Int
 state ways: [Node]
 
 fn root-of(a: Node) -> Node {
+  let need = rt-graph.size(graph)
+  if need > root-gen-arr.len {
+    let sz = need + 64
+    rt-lists.zeros-i32!(mut root-gen-arr, sz)
+    rt-lists.set-len-i32!(mut root-cache-arr, sz)
+    rt-lists.zeros-i32!(mut led-through-arr, sz)
+  }
+  if not root-fresh {
+    root-fresh = true
+    root-epoch = root-epoch + 1
+  }
+  let ai = int(a)
+  if root-gen-arr[ai] == root-epoch { return root-cache-arr[ai] }
   walk-number = walk-number + 1
   ways.clear()
   ways.push(a)
@@ -390,15 +438,28 @@ fn root-of(a: Node) -> Node {
   var steps = 0
   while ways.len > 0 {
     let w = ways.pop()
-    if w == none { return none }
+    if w == none {
+      root-gen-arr[ai] = root-epoch
+      root-cache-arr[ai] = none
+      return none
+    }
     let x = base(w)
-    if x.led-through != walk-number {
-      x.led-through = walk-number
+    let xi = int(x)
+    if led-through-arr[xi] != walk-number {
+      led-through-arr[xi] = walk-number
       steps = steps + 1
-      if steps > 16 { return none }
+      if steps > 16 {
+        root-gen-arr[ai] = root-epoch
+        root-cache-arr[ai] = none
+        return none
+      }
       if x is SLOT or x is PARAM or x is SYMBOL or x is EXTERN or fresh?(x) or reserved?(x) {
         if root == none { root = x }
-        else if not (x is SYMBOL) or not (root is SYMBOL) or x.payload != root.payload { return none }
+        else if not (x is SYMBOL) or not (root is SYMBOL) or x.payload != root.payload {
+          root-gen-arr[ai] = root-epoch
+          root-cache-arr[ai] = none
+          return none
+        }
       } else if x is BLOCK-PARAM { for a in arguments(x) { ways.push(a) } }
       else if x is COND {
         ways.push(x.in(1))
@@ -407,9 +468,15 @@ fn root-of(a: Node) -> Node {
       else if x is ADD and number?(x.in(1)) { ways.push(x.in(0)) }
       else if x is ADD and number?(x.in(0)) { ways.push(x.in(1)) }
       else if x is SUB and number?(x.in(1)) { ways.push(x.in(0)) }
-      else { return none }
+      else {
+        root-gen-arr[ai] = root-epoch
+        root-cache-arr[ai] = none
+        return none
+      }
     }
   }
+  root-gen-arr[ai] = root-epoch
+  root-cache-arr[ai] = root
   root
 }
 
@@ -419,6 +486,7 @@ fn root-of(a: Node) -> Node {
 # and to come back with it keep no copy either that this function could meet.
 fn hidden?(o: Node) -> Bool {
   if o.hiding == 0 {
+    ensure-made()
     look = look + 1
     o.hiding = if kept-here?(o, 0) then 1 else -1
   }
@@ -449,7 +517,7 @@ fn kept-here?(a: Node, deep: Int) -> Bool {
     else if lent-to?(u, edge-slot(e)) { }
     else if u is RETURN or (u is CALL and edge-slot(e) == 2 and u.arity == 3 and u.in(1) is SYMBOL and routine-kind(u.in(1).payload) == RELEASES()) { }
     else if u is ADD { if not kept-here?(u, deep + 1) { return false } }
-    else if u is BLOCK-PARAM { if u.made-seen != look { u.made-seen = look  if not kept-here?(u, deep + 1) { return false } } }
+    else if u is BLOCK-PARAM { if made-seen-arr[int(u)] != look { made-seen-arr[int(u)] = look  if not kept-here?(u, deep + 1) { return false } } }
     else { return false }
   }
   true
@@ -498,6 +566,7 @@ fn one-of-others?(x: Node, p: Node) -> Bool {
   if not (x is BLOCK-PARAM or x is COND) { return false }
   let low = origin-low
   let span = origin-span
+  ensure-made()
   look = look + 1
   looks = 0
   let so = in-another?(x, p)
@@ -509,8 +578,8 @@ fn one-of-others?(x: Node, p: Node) -> Bool {
 fn in-another?(a: Node, p: Node) -> Bool {
   let x = origin(a)
   if x is PARAM or x is SYMBOL or own?(x) { return x != p }
-  if x.made-seen == look { return true }
-  x.made-seen = look
+  if made-seen-arr[int(x)] == look { return true }
+  made-seen-arr[int(x)] = look
   looks = looks + 1
   if looks > 24 { return false }
   if x is BLOCK-PARAM { return all v in arguments(x): in-another?(v, p) }
@@ -524,6 +593,7 @@ fn own?(x: Node) -> Bool = x is SLOT or fresh?(x) or reserved?(x)
 # Round a loop it may be made from itself, which says no more than its other
 # inputs do: so one met before needs no second look, all being well so far.
 fn unrelated?(x: Node, p: Node) -> Bool {
+  ensure-made()
   look = look + 1
   looks = 0
   made-without?(x, p)
@@ -533,8 +603,8 @@ fn made-without?(x: Node, p: Node) -> Bool {
   if x is PARAM { return x != p }
   if x is SYMBOL { return not (p is SYMBOL) or x.payload != p.payload }
   if x is SLOT or x is RESULT or x is RESERVE { return x != p }
-  if x is LOAD or x is EXTERN or x is CONST or x.made-seen == look { return true }
-  x.made-seen = look
+  if x is LOAD or x is EXTERN or x is CONST or made-seen-arr[int(x)] == look { return true }
+  made-seen-arr[int(x)] = look
   looks = looks + 1
   if looks > 24 { return false }
   if x is BLOCK-PARAM { return all a in arguments(x): made-without?(a, p) }
@@ -576,15 +646,18 @@ fn out-of-reach?(o: Node) -> Bool = own?(o) and cfg.on?(49) and hidden?(o)
 # Whether call `c` surely leaves what is at address `a` as it is: all it may
 # write is in objects some of its arguments point into, and `a` is in none.
 # One that writes before it throws is as any other to who catches that.
-fn spares?(c: Node, a: Node) -> Bool {
+# Whether call `c` (whose `written-by` is precomputed as `what`) surely leaves `a` untouched.
+fn spares-with?(c: Node, a: Node, what: Int) -> Bool {
   let from = origin(a)
   if constant?(from) or (from is PARAM and alone(int(from.payload)) and (all k in 1..c.arity: unrelated?(c.in(k), from))) { return true }
   if out-of-reach?(from) and (all k in 1..c.arity: unrelated?(c.in(k), from)) { return true }
-  let what = if c.in(1) is SYMBOL then written-by(c.in(1).payload) else -1
   if what < 0 or (what >> 40 != 0 and shape-invoke(int(c.payload)) != 0) { return false }
   if (what & 2147483647) >> (c.arity - 2) != 0 { return false }
   all k in 2..c.arity: not has-bit(word(what), k - 2) or foreign?(origin(c.in(k)), from)
 }
+
+fn spares?(c: Node, a: Node) -> Bool =
+  spares-with?(c, a, if c.in(1) is SYMBOL then written-by(c.in(1).payload) else -1)
 
 # Whether `c`, in the control chain and no load or store, may write what is
 # known at address `a`, which is `value`. An atomic store writes where it says,
@@ -638,14 +711,53 @@ fn sums-apart?(a: Node, m: Int, b: Node, n: Int) -> Bool {
 fn apart?(a: Node, bytes: Int, b: Node, value: Node) -> Bool {
   let x = base(a)
   let y = base(b)
-  if x == y { return disjoint?(offset(a), bytes, offset(b), type-bytes(value.type)) }
-  if sums-apart?(a, bytes, b, type-bytes(value.type)) { return true }
-  let from-a = origin(a)
-  let from-b = origin(b)
-  foreign?(x, y) or foreign?(from-a, from-b) or constant?(from-b) or sole-way?(from-a, b) or sole-way?(from-b, a) or private?(x) or private?(y) or
-    distinct?(x, offset(a), bytes, y, offset(b), type-bytes(value.type)) or
-    fields-apart?(x, offset(a), bytes, y, offset(b), type-bytes(value.type)) or roots-apart?(a, b) or
-    has-no-room?(x, type-bytes(value.type)) or has-no-room?(y, bytes)
+  let vb = type-bytes(value.type)
+  if x == y { return disjoint?(offset(a), bytes, offset(b), vb) }
+  if foreign?(x, y) or private?(x) or private?(y) or has-no-room?(x, vb) or has-no-room?(y, bytes) { return true }
+  let xy-add = x is ADD or y is ADD
+  if xy-add and sums-apart?(a, bytes, b, vb) { return true }
+  let from-a = if x is ADD then origin(a) else x
+  let from-b = if y is ADD then origin(b) else y
+  if foreign?(from-a, from-b) or constant?(from-b) or sole-way?(from-a, b) or sole-way?(from-b, a) { return true }
+  if distinct?(x, offset(a), bytes, y, offset(b), vb) { return true }
+  if xy-add and fields-apart?(x, offset(a), bytes, y, offset(b), vb) { return true }
+  roots-apart?(a, b)
+}
+
+# Fast version of apart? with store-side base/offset/origin/privacy hoisted out of written()'s loop,
+# and root-of(address) computed lazily only when all cheaper checks fail.
+state store-ra: Node
+state store-ra-done: Bool
+
+fn apart-store?(a: Node, x: Node, aoff: Int, bytes: Int, x-priv: Bool, x-own: Bool, x-add: Bool,
+                from-a: Node, from-a-sole: Bool, b: Node, y: Node, boff: Int, value: Node) -> Bool {
+  let vb = type-bytes(value.type)
+  if x-priv or private?(y) { return true }
+  let y-own = own?(y)
+  if x-own and (y-own or y is PARAM or y is SYMBOL or one-of-others?(y, x)) { return true }
+  if y-own and (x-own or x is PARAM or x is SYMBOL or one-of-others?(x, y)) { return true }
+  if has-no-room?(x, vb) or has-no-room?(y, bytes) { return true }
+  let y-add = y is ADD
+  if (x-add or y-add) and sums-apart?(a, bytes, b, vb) { return true }
+  let from-b = if y-add then origin(b) else y
+  if (x-add or y-add) and foreign?(from-a, from-b) { return true }
+  if constant?(from-b) or (from-a-sole and unrelated?(b, from-a)) or sole-way?(from-b, a) { return true }
+  if distinct?(x, aoff, bytes, y, boff, vb) { return true }
+  if (x-add or y-add) and fields-apart?(x, aoff, bytes, y, boff, vb) { return true }
+  if not cfg.on?(49) { return false }
+  if not store-ra-done {
+    store-ra = root-of(a)
+    store-ra-done = true
+  }
+  let ra = store-ra
+  let rb = root-of(b)
+  if ra != none and rb != none {
+    if ra == rb { return false }
+    if own?(ra) and (own?(rb) or rb is PARAM or sized?(rb)) or own?(rb) and (ra is PARAM or sized?(ra)) { return true }
+    if sized?(ra) and sized?(rb) { return ra.payload != rb.payload }
+  }
+  (ra != none and (kept-nowhere?(ra) or only-way?(ra)) and unrelated?(b, ra)) or
+    (rb != none and (kept-nowhere?(rb) or only-way?(rb)) and unrelated?(a, rb))
 }
 
 # Whether object `x`, if an address is counted from one, is smaller than `bytes`: what is
@@ -719,9 +831,9 @@ fn leave(a: Node, v: Node, k: Int, from: Int, to: Int) {
 # What store `s` of `bytes` bytes leaves of the `i`th that is known, if it is written into it.
 fn note-left(s: Node, bytes: Int, i: Int) {
   let v = as[i]
-  if not cfg.on?(50) or debugging or not for-all?(i) or not integer?(v) or only-read?(i) or base(at[i]) != base(s.in(1)) { return }
+  if not cfg.on?(50) or debugging or not for-all?(i) or not integer?(v) or only-read?(i) or at-base[i] != base(s.in(1)) { return }
   let size = type-bytes(v.type)
-  let into = offset(s.in(1)) - offset(at[i])
+  let into = offset(s.in(1)) - at-off[i]
   if into >= size or into + bytes <= 0 or (into <= 0 and into + bytes >= size) { return }
   if still-at.len > 16 { return }
   from(s)
@@ -733,56 +845,86 @@ fn note-left(s: Node, bytes: Int, i: Int) {
 
 # Store `s`: what is known of memory it may have written is known no longer.
 fn written(s: Node, b: Block) {
+  if at.len == 0 { return }
   let plain = s is ATOMIC-STORE or s.payload == 0
   let address = s.in(1)
+  let addr-base = base(address)
+  let addr-off = offset(address)
+  let lb = lies-before(s)
   let bytes = type-bytes(s.in(2).type)
   let of = kind-of(s)
+  let x-priv = private?(addr-base)
+  let x-own = own?(addr-base)
+  let x-add = addr-base is ADD
+  let from-a = if x-add then origin(address) else addr-base
+  let from-a-sole = only-way?(from-a) or (from-a is SYMBOL and by-name(from-a.payload))
+  store-ra-done = false
+  let on61 = cfg.on?(61)
   var kept = 0
   still-at.clear()
   still-as.clear()
   still-kind.clear()
   for i in 0..at.len {
-    let y = base(at[i])
-    let whole = lasting?(kind[i] >> 6) or (confined?(y, b) and y != base(address)) or apart?(address, bytes, at[i], as[i]) or (lies-before(s) > 0 and has-no-room?(y, lies-before(s) + bytes))
+    let y = at-base[i]
+    let whole = lasting?(kind[i] >> 6) or (confined?(y, b) and y != addr-base) or
+      (if y == addr-base then disjoint?(addr-off, bytes, at-off[i], type-bytes(as[i].type))
+       else apart-store?(address, addr-base, addr-off, bytes, x-priv, x-own, x-add, from-a, from-a-sole, at[i], y, at-off[i], as[i])) or
+      (lb > 0 and has-no-room?(y, lb + bytes))
     let as-kind = kind[i] & 15
     let guard = if whole then 0
-      else if plain and of != 0 and as-kind != 0 and of != as-kind and not same-address?(y, base(address)) and cfg.on?(61) then BY-KIND()
+      else if plain and of != 0 and as-kind != 0 and of != as-kind and on61 and not same-address?(y, addr-base) then BY-KIND()
       else if excludes?(s, kind[i] >> 6, at[i]) then BY-ACCESS() else -1
     if guard >= 0 {
+      if guard != 0 { fact-dirty = true }
       at[kept] = at[i]
+      at-base[kept] = y
+      at-off[kept] = at-off[i]
       as[kept] = as[i]
       kind[kept] = kind[i] | guard
       kept = kept + 1
     } else if plain { note-left(s, bytes, i) }
   }
+  if kept < at.len { fact-dirty = true }
   while at.len > kept {
     at.pop()
+    at-base.pop()
+    at-off.pop()
     as.pop()
     kind.pop()
   }
+  if still-at.len > 0 { fact-dirty = true }
   for i in 0..still-at.len {
-    at.push(still-at[i])
+    let sa = still-at[i]
+    let sb = base(sa)
+    at.push(sa)
+    at-base.push(sb)
+    at-mask = at-mask | base-bit(sb)
+    at-off.push(offset(sa))
     as.push(still-as[i])
     kind.push(still-kind[i])
   }
 }
 
+state rep-users: [Node]
+state rep-slots: [Int]
+
 # `l`, a load, is value `v`: what followed it in control follows what it
 # followed, and what read it reads `v`.
 fn replace(l: Node, v: Node) {
-  var users: [Node] = []
-  var slots: [Int] = []
+  rep-users.clear()
+  rep-slots.clear()
   for e in edges(l) {
-    users.push(edge-user(e))
-    slots.push(edge-slot(e))
+    rep-users.push(edge-user(e))
+    rep-slots.push(edge-slot(e))
   }
-  for i in 0..users.len {
-    let u = users[i]
-    let k = slots[i]
+  for i in 0..rep-users.len {
+    let u = rep-users[i]
+    let k = rep-slots[i]
     if u is REGION or u is LOOP or (k == 0 and cfg.control?(u)) { set-input(u, k, l.in(0)) } else { set-dependency(u, k, v) }
   }
   becomes(l, v)
   drop(l)
+  root-epoch = root-epoch + 1
   forwarded = forwarded + 1
 }
 
@@ -843,24 +985,27 @@ fn selected?(l: Node) -> Bool {
 
 # Store `s` is written over before anything reads it: it is not made.
 fn unwrite(s: Node) {
-  var users: [Node] = []
-  var slots: [Int] = []
+  rep-users.clear()
+  rep-slots.clear()
   for e in edges(s) {
-    users.push(edge-user(e))
-    slots.push(edge-slot(e))
+    rep-users.push(edge-user(e))
+    rep-slots.push(edge-slot(e))
   }
-  for i in 0..users.len { set-input(users[i], slots[i], s.in(0)) }
+  for i in 0..rep-users.len { set-input(rep-users[i], rep-slots[i], s.in(0)) }
   drop(s)
   overwritten = overwritten + 1
 }
 
 # Load `l` stays: the stores it may read are read.
 fn reads(l: Node) {
+  if open.len == 0 { return }
+  let laddr = l.in(1)
+  let lbase = base(laddr)
   var kept = 0
   for i in 0..open.len {
     let x = base(open[i].in(1))
-    if (confined?(x, l.block-of) and x != base(l.in(1))) or
-       apart?(open[i].in(1), type-bytes(open[i].in(2).type), l.in(1), l) or kinds-apart?(open[i], l) {
+    if (confined?(x, l.block-of) and x != lbase) or
+       apart?(open[i].in(1), type-bytes(open[i].in(2).type), laddr, l) or kinds-apart?(open[i], l) {
       open[kept] = open[i]
       kept = kept + 1
     }
@@ -917,7 +1062,7 @@ fn by-known?(n: Node) -> Bool {
   k != word(0) and ((n.payload & word(1)) != word(0) or k != mask)
 }
 
-fn divides-by-known?() -> Bool = any n in Node: by-known?(n)
+fn divides-by-known?() -> Bool = rt-graph.op-seen?(graph, ir.XDIV) and (any n in Node: by-known?(n))
 
 fn divisions() {
   for n in Node {
@@ -947,41 +1092,87 @@ fn same-sum?(x: Node, y: Node, deep: Int) -> Bool {
 # reach the same address on each, and it is restricted to the readers
 # that all allow. Each list is visited once: every address in it notes
 # where it is there. A predecessor we have not visited yet gives no facts.
-column facts-met: Node -> Int
-column fact-place: Node -> Int
-state facts-joined: Int
+persist facts-met-arr: [Int32]
+persist fact-place-arr: [Int32]
+persist facts-joined: Int
 
 fn common(b: Block) {
   if not (b.head is REGION) or b.preds.len < 2 or not cfg.on?(53) { return }
-  let p = b.preds[0]
-  for i in 0..p.known-at.len {
-    at.push(p.known-at[i])
-    as.push(p.known-as[i])
-    kind.push(p.known-kind[i])
-  }
-  for j in 1..b.preds.len {
-    let q = b.preds[j]
-    facts-joined = facts-joined + 1
-    for i in 0..q.known-at.len {
-      q.known-at[i].facts-met = facts-joined
-      q.known-at[i].fact-place = i
+  var p = b.preds[0]
+  var p-len = p.known-len
+  if p-len == 0 { return }
+  var mask = p.known-mask
+  for q in b.preds {
+    let qn = q.known-len
+    if qn == 0 { return }
+    mask = mask & q.known-mask
+    if mask == word(0) { return }
+    if qn < p-len {
+      p = q
+      p-len = qn
     }
-    var kept = 0
-    for i in 0..at.len {
-      if at[i].facts-met == facts-joined {
-        let k = at[i].fact-place
-        if as[i] == q.known-as[k] and (kind[i] | BY-KIND() | BY-ACCESS()) == (q.known-kind[k] | BY-KIND() | BY-ACCESS()) {
-          at[kept] = at[i]
-          as[kept] = as[i]
-          kind[kept] = kind[i] | q.known-kind[k]
-          kept = kept + 1
+  }
+  let need = rt-graph.size(graph)
+  if need > facts-met-arr.len {
+    let sz = need + 64
+    rt-lists.zeros-i32!(mut facts-met-arr, sz)
+    rt-lists.set-len-i32!(mut fact-place-arr, sz)
+  }
+  let pf = p.known-first
+  var out-mask = word(0)
+  for i in 0..p-len {
+    let sb = saved-base[pf + i]
+    let bb = base-bit(sb)
+    if (bb & mask) != word(0) {
+      at.push(saved-at[pf + i])
+      at-base.push(sb)
+      at-off.push(saved-off[pf + i])
+      as.push(saved-as[pf + i])
+      kind.push(saved-kind[pf + i])
+      out-mask = out-mask | bb
+    }
+  }
+  if at.len == 0 { return }
+  at-mask = out-mask
+  for q in b.preds {
+    if q != p {
+      let qf = q.known-first
+      let qn = q.known-len
+      facts-joined = facts-joined + 1
+      for i in 0..qn {
+        if (base-bit(saved-base[qf + i]) & out-mask) != word(0) {
+          let qai = int(saved-at[qf + i])
+          facts-met-arr[qai] = facts-joined
+          fact-place-arr[qai] = qf + i
         }
       }
-    }
-    while at.len > kept {
-      at.pop()
-      as.pop()
-      kind.pop()
+      var kept = 0
+      var next-mask = word(0)
+      for i in 0..at.len {
+        let ai = int(at[i])
+        if facts-met-arr[ai] == facts-joined {
+          let k = fact-place-arr[ai]
+          if as[i] == saved-as[k] and (kind[i] | BY-KIND() | BY-ACCESS()) == (saved-kind[k] | BY-KIND() | BY-ACCESS()) {
+            at[kept] = at[i]
+            at-base[kept] = at-base[i]
+            at-off[kept] = at-off[i]
+            as[kept] = as[i]
+            kind[kept] = kind[i] | saved-kind[k]
+            next-mask = next-mask | base-bit(at-base[i])
+            kept = kept + 1
+          }
+        }
+      }
+      while at.len > kept {
+        at.pop()
+        at-base.pop()
+        at-off.pop()
+        as.pop()
+        kind.pop()
+      }
+      out-mask = next-mask
+      at-mask = next-mask
+      if kept == 0 { return }
     }
   }
 }
@@ -996,8 +1187,8 @@ fn only-read?(i: Int) -> Bool = as[i] is LOAD and same-address?(as[i].in(1), at[
 # does. Only what was written counts: part of what was read is as well read.
 fn covering(root: Node, at-byte: Int) -> Int {
   for i in reverse 0..at.len {
-    if for-all?(i) and base(at[i]) == root and integer?(as[i]) and not only-read?(i) {
-      let skip = at-byte - offset(at[i])
+    if for-all?(i) and at-base[i] == root and integer?(as[i]) and not only-read?(i) {
+      let skip = at-byte - at-off[i]
       if skip >= 0 and skip < type-bytes(as[i].type) { return i }
     }
   }
@@ -1014,14 +1205,14 @@ fn part-of-whole(v: Node) -> Int = if v is TRUNC and whole-of(v) != v.in(0) and 
 # `i`th that is known is some of: past it, if what comes after is more of the same.
 fn same-run(i: Int, root: Node, start: Int, size: Int) -> Int {
   let v = whole-of(as[i])
-  let origin-at = offset(at[i]) - part-of-whole(as[i])
-  var end = offset(at[i]) + type-bytes(as[i].type)
+  let origin-at = at-off[i] - part-of-whole(as[i])
+  var end = at-off[i] + type-bytes(as[i].type)
   var going = not (as[i] is CONST)
   while going and end < start + size {
     let j = covering(root, end)
-    going = j >= 0 and not (as[j] is CONST) and whole-of(as[j]) == v and offset(at[j]) - part-of-whole(as[j]) == origin-at and
-      offset(at[j]) + type-bytes(as[j].type) > end
-    if going { end = offset(at[j]) + type-bytes(as[j].type) }
+    going = j >= 0 and not (as[j] is CONST) and whole-of(as[j]) == v and at-off[j] - part-of-whole(as[j]) == origin-at and
+      at-off[j] + type-bytes(as[j].type) > end
+    if going { end = at-off[j] + type-bytes(as[j].type) }
   }
   end - start
 }
@@ -1051,10 +1242,10 @@ fn assembled(l: Node) -> Node {
   pos = 0
   while pos < size {
     let i = covering(root, start + pos)
-    var end = min(size, offset(at[i]) + type-bytes(as[i].type) - start)
+    var end = min(size, at-off[i] + type-bytes(as[i].type) - start)
     let far = min(size, same-run(i, root, start, size))
     var v = as[i]
-    var skip = start + pos - offset(at[i])
+    var skip = start + pos - at-off[i]
     if far > end {
       # All of these are what one number has next to each other.
       v = whole-of(as[i])
@@ -1101,13 +1292,18 @@ fn forget-ended() {
       let from = origin(at[i])
       if from != o and (from is SLOT or from is PARAM or from is SYMBOL or from is EXTERN) {
         at[kept] = at[i]
+        at-base[kept] = at-base[i]
+        at-off[kept] = at-off[i]
         as[kept] = as[i]
         kind[kept] = kind[i]
         kept = kept + 1
       }
     }
+    if kept < at.len { fact-dirty = true }
     while at.len > kept {
       at.pop()
+      at-base.pop()
+      at-off.pop()
       as.pop()
       kind.pop()
     }
@@ -1121,7 +1317,7 @@ fn read-only-entry(h: Block) -> Block {
   if not cfg.on?(53) or not (h.head is LOOP) or h.preds.len != 2 or h.loop-blocks.len > 12 { return none }
   let back = if cfg.dominates(h, h.preds[0]) then 0 else 1
   let entry = h.preds[1 - back]
-  if entry == h or entry.known-at.len == 0 or not cfg.dominates(entry, h) or not cfg.dominates(h, h.preds[back]) { return none }
+  if entry == h or entry.known-len == 0 or not cfg.dominates(entry, h) or not cfg.dominates(h, h.preds[back]) { return none }
   var budget = 64
   for b in h.loop-blocks {
     var c = cfg.follower(b.head)
@@ -1180,10 +1376,12 @@ fn note-lane(l: Node) {
   l.lane-in = none
   if l.bits < 8 or l.bits > 64 { return }
   let root = base(l.in(1))
+  let loff = offset(l.in(1))
+  let lbytes = type-bytes(l.type)
   for i in reverse 0..at.len {
-    if as[i].type == ir.T-V128 and for-all?(i) and base(at[i]) == root {
-      let skip = offset(l.in(1)) - offset(at[i])
-      if skip >= 0 and skip <= 16 - type-bytes(l.type) {
+    if as[i].type == ir.T-V128 and for-all?(i) and at-base[i] == root {
+      let skip = loff - at-off[i]
+      if skip >= 0 and skip <= 16 - lbytes {
         l.lane-in = as[i]
         l.lane-at = skip
         return
@@ -1197,6 +1395,7 @@ fn note-lane(l: Node) {
 fn put-in-order(l: Node) -> Node {
   if l.type != ir.T-V128 { return none }
   let root = base(l.in(1))
+  let loff = offset(l.in(1))
   picked-from = none
   picked-then = none
   picked.clear()
@@ -1204,8 +1403,8 @@ fn put-in-order(l: Node) -> Node {
     var i = at.len - 1
     var skip = -1
     while i >= 0 and skip < 0 {
-      if for-all?(i) and base(at[i]) == root and not only-read?(i) {
-        let far = offset(l.in(1)) + k - offset(at[i])
+      if for-all?(i) and at-base[i] == root and not only-read?(i) {
+        let far = loff + k - at-off[i]
         if far >= 0 and far < type-bytes(as[i].type) { skip = far }
       }
       if skip < 0 { i = i - 1 }
@@ -1246,8 +1445,8 @@ fn stored-bits(l: Node) -> Node {
   # Any intervening write that could alias has invalidated the fact.
   for i in reverse 0..at.len {
     let v = as[i]
-    if for-all?(i) and not v.float and v.bits < l.bits and base(at[i]) == root {
-      let delta = word(offset(at[i])) - off
+    if for-all?(i) and not v.float and v.bits < l.bits and at-base[i] == root {
+      let delta = word(at-off[i]) - off
       if delta <= word((l.bits - v.bits) / 8) {
         let shift = delta * word(8)
         let source = (word(1) << word(v.bits)) - word(1)
@@ -1310,10 +1509,11 @@ fn projections(l: Node) {
 
 fn copied-field(l: Node) -> Node {
   let root = base(l.in(1))
+  let loff = word(offset(l.in(1)))
   for i in reverse 0..at.len {
     let wide = as[i]
-    if for-all?(i) and wide.bits > l.bits and base(at[i]) == root {
-      let skip = int(word(offset(l.in(1))) - word(offset(at[i])))
+    if for-all?(i) and wide.bits > l.bits and at-base[i] == root {
+      let skip = int(loff - word(at-off[i]))
       let v = captured(wide, skip, l)
       if v != none { return v }
       if skip == 0 and wide.type == ir.T-V128 and l.type == ir.T-F32 {
@@ -1357,11 +1557,13 @@ fn incoming(l: Node, b: Block) -> Node {
   for p in b.preds {
     if p.succs.len != 1 or cfg.dominates(b, p) { return none }
     var v: Node = none
-    for i in 0..p.known-at.len {
-      let there = if framed then base(p.known-at[i]) == slot and offset(p.known-at[i]) == pos else same-address?(p.known-at[i], addr)
-      let w = p.known-as[i]
+    let pf = p.known-first
+    for i in 0..p.known-len {
+      let pa = saved-at[pf + i]
+      let there = if framed then base(pa) == slot and offset(pa) == pos else same-address?(pa, addr)
+      let w = saved-as[pf + i]
       let alike = w.type == l.type or (not framed and not w.float and not l.float and w.bits == l.bits)
-      if there and alike and (unrestricted?(p.known-kind[i]) or not framed) { v = w }
+      if there and alike and (unrestricted?(saved-kind[pf + i]) or not framed) { v = w }
     }
     if v == none {
       if missing >= 0 { return none }
@@ -1398,12 +1600,17 @@ fn room-for-more?() -> Bool {
   if at.len < MOST-KNOWN() { return true }
   let spare = first-spare()
   if spare < 0 { return false }
+  fact-dirty = true
   for i in spare..(at.len - 1) {
     at[i] = at[i + 1]
+    at-base[i] = at-base[i + 1]
+    at-off[i] = at-off[i + 1]
     as[i] = as[i + 1]
     kind[i] = kind[i + 1]
   }
   at.pop()
+  at-base.pop()
+  at-off.pop()
   as.pop()
   kind.pop()
   true
@@ -1414,36 +1621,86 @@ fn first-spare() -> Int {
 }
 
 fn walk(b: Block) {
+  let p = if b.preds.len == 1 then b.preds[0] else
+    if cfg.pure-choice?(b.head) then b.head.in(0).in(0).block-of else read-only-entry(b)
+  chain-now.clear()
+  let h = b.head
+  let last = b.last
+  if not last.dead and (last == h or cfg.end?(last) or cfg.follower(last) == none) {
+    if last != h {
+      var cur = if cfg.end?(last) then last.in(0) else last
+      while cur != h {
+        chain-now.push(cur)
+        cur = cur.in(0)
+      }
+    }
+  } else {
+    var cur = cfg.follower(h)
+    while cur != none and cfg.chain?(cur) {
+      chain-now.push(cur)
+      cur = cfg.follower(cur)
+    }
+    # Reverse so chain-now is always in reverse-execution order (last chain node first).
+    var lo = 0
+    var hi = chain-now.len - 1
+    while lo < hi {
+      let tmp = chain-now[lo]
+      chain-now[lo] = chain-now[hi]
+      chain-now[hi] = tmp
+      lo = lo + 1
+      hi = hi - 1
+    }
+  }
+  if chain-now.len == 0 and b.succs.len == 0 { return }
+  if p != none and p != b and not any-ends and chain-now.len == 0 {
+    b.known-first = p.known-first
+    b.known-len = p.known-len
+    b.known-mask = p.known-mask
+    return
+  }
   at.clear()
+  at-base.clear()
+  at-off.clear()
+  at-mask = word(0)
   as.clear()
   kind.clear()
   open.clear()
-  let p = if b.preds.len == 1 then b.preds[0] else
-    if cfg.pure-choice?(b.head) then b.head.in(0).in(0).block-of else read-only-entry(b)
+  fact-dirty = false
   if p != none and p != b {
-    for i in 0..p.known-at.len {
-      at.push(p.known-at[i])
-      as.push(p.known-as[i])
-      kind.push(p.known-kind[i])
+    let pf = p.known-first
+    let plen = p.known-len
+    at-mask = p.known-mask
+    for i in pf..pf + plen {
+      at.push(saved-at[i])
+      at-base.push(saved-base[i])
+      at-off.push(saved-off[i])
+      as.push(saved-as[i])
+      kind.push(saved-kind[i])
     }
-  } else { common(b) }
-  note-ends(b.head)
-  forget-ended()
-  var c = cfg.follower(b.head)
-  while c != none and cfg.chain?(c) {
-    let next = cfg.follower(c)
+  } else {
+    fact-dirty = true
+    common(b)
+  }
+  if any-ends {
+    note-ends(b.head)
+    forget-ended()
+  }
+  for ci in reverse 0..chain-now.len {
+    let c = chain-now[ci]
     # Before `c` may go, and leave what is beside it to what it followed.
-    note-ends(c)
+    if any-ends { note-ends(c) }
     if c is LOAD and c.payload == 0 {
       var found: Node = none
       # A promoted index can expose a constant element or field of a
       # read-only table. Only fold loads wholly within known bytes.
-      let root = base(c.in(1))
+      let addr = c.in(1)
+      let root = base(addr)
+      let off = offset(addr)
       if (root is SYMBOL or root is EXTERN) and (not c.float or c.bits <= 64) {
         let size = type-bytes(c.type)
-        found = constant(int(c.type), c.in(1))
+        found = constant(int(c.type), addr)
         # Or an address in one: what is called through it is then known.
-        let known = if size == 8 and not c.float then literal-address(root.payload, offset(c.in(1))) else -1
+        let known = if size == 8 and not c.float then literal-address(root.payload, off) else -1
         if known >= 0 {
           let to = literal-target(known)
           found = if literal-outside(known) then ir.extern!(mut graph, to) else ir.symbol!(mut graph, to)
@@ -1452,54 +1709,132 @@ fn walk(b: Block) {
           grow-nodes()
         }
       }
-      for i in 0..at.len {
-        if not tells?(i, c) { }
-        else if as[i].type == c.type and same-address?(at[i], c.in(1)) { found = as[i] }
-        else if at[i] == c.in(1) and as[i].bits == c.bits and not as[i].float and not c.float {
-          found = ir.bitcast!(mut graph, c.type, as[i])
-          grow-nodes()
-        }
-        # A small copy may have stored several fields in one word.
-        # A constant covering the load supplies the requested bytes.
-        else if as[i] is CONST and not as[i].float and not c.float and base(at[i]) == root {
-          let skip = offset(c.in(1)) - offset(at[i])
-          let size = type-bytes(c.type)
-          let width = type-bytes(as[i].type)
-          if skip >= 0 and skip <= width - size and width <= 8 and size > 0 {
-            let bits = as[i].payload >> word(8 * skip)
-            let mask = if size == 8 then word(-1) else (word(1) << word(8 * size)) - word(1)
-            found = ir.make-const!(mut graph, c.type, bits & mask)
+      let csize = type-bytes(c.type)
+      let cbits = c.bits
+      let ctype = c.type
+      var has-root = false
+      var has-cover = false
+      var has-wider = false
+      var has-narrower = false
+      var has-v128 = false
+      if found == none {
+        if not compound-addr?(root) {
+          if (at-mask & base-bit(root)) != word(0) {
+            for i in reverse 0..at.len {
+              if at-base[i] == root {
+                let av = as[i]
+                let aoff = at-off[i]
+                if aoff == off {
+                  if av.type == ctype and tells?(i, c) {
+                    found = av
+                    break
+                  }
+                  if at[i] == addr and av.bits == cbits and not av.float and not c.float and tells?(i, c) {
+                    found = ir.bitcast!(mut graph, ctype, av)
+                    grow-nodes()
+                    break
+                  }
+                }
+                if av is CONST and not av.float and not c.float and tells?(i, c) {
+                  let skip = off - aoff
+                  let width = type-bytes(av.type)
+                  if skip >= 0 and skip <= width - csize and width <= 8 and csize > 0 {
+                    let bits = av.payload >> word(8 * skip)
+                    let mask = if csize == 8 then word(-1) else (word(1) << word(8 * csize)) - word(1)
+                    found = ir.make-const!(mut graph, ctype, bits & mask)
+                    break
+                  }
+                }
+                has-root = true
+                if for-all?(i) {
+                  let ab = av.bits
+                  let aw = type-bytes(av.type)
+                  if off >= aoff and off < aoff + aw { has-cover = true }
+                  if ab > cbits and word(off) - word(aoff) <= word(aw - csize) { has-wider = true }
+                  if ab < cbits and not av.float and word(aoff) - word(off) <= word((cbits - ab) / 8) { has-narrower = true }
+                  if av.type == ir.T-V128 { has-v128 = true }
+                }
+              }
+            }
+          }
+        } else {
+          for i in reverse 0..at.len {
+            let av = as[i]
+            let same-root = at-base[i] == root
+            if av.type == ctype and (at[i] == addr or same-address?(at[i], addr)) and tells?(i, c) {
+              found = av
+              break
+            }
+            if at[i] == addr and av.bits == cbits and not av.float and not c.float and tells?(i, c) {
+              found = ir.bitcast!(mut graph, ctype, av)
+              grow-nodes()
+              break
+            }
+            if same-root and av is CONST and not av.float and not c.float and tells?(i, c) {
+              let skip = off - at-off[i]
+              let width = type-bytes(av.type)
+              if skip >= 0 and skip <= width - csize and width <= 8 and csize > 0 {
+                let bits = av.payload >> word(8 * skip)
+                let mask = if csize == 8 then word(-1) else (word(1) << word(8 * csize)) - word(1)
+                found = ir.make-const!(mut graph, ctype, bits & mask)
+                break
+              }
+            }
+            if same-root {
+              has-root = true
+              if for-all?(i) {
+                let ab = av.bits
+                let aoff = at-off[i]
+                let aw = type-bytes(av.type)
+                if off >= aoff and off < aoff + aw { has-cover = true }
+                if ab > cbits and word(off) - word(aoff) <= word(aw - csize) { has-wider = true }
+                if ab < cbits and not av.float and word(aoff) - word(off) <= word((cbits - ab) / 8) { has-narrower = true }
+                if av.type == ir.T-V128 { has-v128 = true }
+              }
+            }
           }
         }
       }
-      if found == none and cfg.on?(50) and not debugging { found = assembled(c) }
-      if found == none and cfg.on?(50) and not debugging and isa.LITTLE-ENDIAN != 0 { found = put-in-order(c) }
+      if found == none and has-cover and cfg.on?(50) and not debugging { found = assembled(c) }
+      if found == none and has-root and c.type == ir.T-V128 and cfg.on?(50) and not debugging and isa.LITTLE-ENDIAN != 0 { found = put-in-order(c) }
       if found == none and not debugging {
         if isa.LITTLE-ENDIAN != 0 and cfg.on?(55) {
           if c.type == ir.T-V128 { projections(c) }
-          else { found = copied-field(c) }
-          if found == none { found = stored-bits(c) }
+          else if has-wider { found = copied-field(c) }
+          if found == none and has-narrower { found = stored-bits(c) }
         }
-        if found == none and cfg.on?(53) { found = incoming(c, b) }
+        if found == none and cfg.on?(53) and b.preds.len >= 2 and b.head is REGION { found = incoming(c, b) }
       }
-      if found != none { replace(c, found) }
+      if found != none {
+        if b.last == c { b.last = c.in(0) }
+        replace(c, found)
+      }
       else {
         reads(c)
-        note-lane(c)
+        if has-v128 { note-lane(c) } else { c.lane-in = none }
         if room-for-more?() {
-          at.push(c.in(1))
+          fact-dirty = true
+          at.push(addr)
+          at-base.push(root)
+          at-mask = at-mask | base-bit(root)
+          at-off.push(off)
           as.push(c)
           kind.push(fact(c))
         }
       }
     } else if c is FRESH {
+      if at.len > 0 { fact-dirty = true }
       at.clear()
+      at-base.clear()
+      at-mask = word(0)
+      at-off.clear()
       as.clear()
       kind.clear()
       open.clear()
     } else if c is XDIV {
       simplify-divisor(c, b)
     } else if c is STORE and c.payload == 0 and not debugging and cfg.on?(50) and unchanged?(c) {
+      if b.last == c { b.last = c.in(0) }
       unwrite(c)
     } else if c is STORE {
       b.stores-here = true
@@ -1508,7 +1843,10 @@ fn walk(b: Block) {
         var kept = 0
         for i in 0..open.len {
           let s = open[i]
-          if covered?(s, c) { unwrite(s) } else {
+          if covered?(s, c) {
+            if b.last == s { b.last = s.in(0) }
+            unwrite(s)
+          } else {
             open[kept] = s
             kept = kept + 1
           }
@@ -1520,7 +1858,13 @@ fn walk(b: Block) {
       written(c, b)
       # A store for a debugger (its payload is 2) is to a home of the function's own.
       if (c.payload == 0 or c.payload == 2) and room-for-more?() {
-        at.push(c.in(1))
+        fact-dirty = true
+        let saddr = c.in(1)
+        let sbase = base(saddr)
+        at.push(saddr)
+        at-base.push(sbase)
+        at-mask = at-mask | base-bit(sbase)
+        at-off.push(offset(saddr))
         as.push(c.in(2))
         kind.push(fact(c))
       }
@@ -1531,50 +1875,111 @@ fn walk(b: Block) {
         # A plain load behind it in this thread may see just this.
         written(c, b)
         if at.len < MOST-KNOWN() {
-          at.push(c.in(1))
+          fact-dirty = true
+          let saddr = c.in(1)
+          let sbase = base(saddr)
+          at.push(saddr)
+          at-base.push(sbase)
+          at-mask = at-mask | base-bit(sbase)
+          at-off.push(offset(saddr))
           as.push(c.in(2))
           kind.push(fact(c))
         }
-      } else if c is CALL or c is LOAD or cfg.clobbers-memory?(c) {
+      } else if c is CALL {
+        if at.len > 0 {
+          let csym = c.in(1) is SYMBOL
+          let rk = if csym then routine-kind(c.in(1).payload) else 0
+          if rk != 1 and rk != 10 and rk != 11 and rk != 17 {
+            let cwrites = if csym then written-by(c.in(1).payload) else -1
+            let caid = access-id(c)
+            let on61 = cfg.on?(61)
+            var kept = 0
+            for i in 0..at.len {
+              let whole = lasting?(kind[i] >> 6) or private?(at-base[i]) or spares-with?(c, at[i], cwrites)
+              # What a call has written may be promised to be of no use to some.
+              let guard = if whole then 0 else if on61 and cannot-supply?(caid, kind[i] >> 6) then BY-ACCESS() else -1
+              if guard >= 0 {
+                if guard != 0 { fact-dirty = true }
+                at[kept] = at[i]
+                at-base[kept] = at-base[i]
+                at-off[kept] = at-off[i]
+                as[kept] = as[i]
+                kind[kept] = kind[i] | guard
+                kept = kept + 1
+              }
+            }
+            if kept < at.len { fact-dirty = true }
+            while at.len > kept {
+              at.pop()
+              at-base.pop()
+              at-off.pop()
+              as.pop()
+              kind.pop()
+            }
+          }
+        }
+      } else if c is LOAD or cfg.clobbers-memory?(c) {
         var kept = 0
         for i in 0..at.len {
-          let whole = lasting?(kind[i] >> 6) or private?(base(at[i])) or constant?(origin(at[i])) or (not (c is LOAD) and not may-write?(c, at[i], as[i])) or
-              (cfg.on?(52) and c is LOAD and distinct?(base(at[i]), offset(at[i]), type-bytes(as[i].type),
+          let whole = lasting?(kind[i] >> 6) or private?(at-base[i]) or constant?(origin(at[i])) or (not (c is LOAD) and not may-write?(c, at[i], as[i])) or
+              (cfg.on?(52) and c is LOAD and distinct?(at-base[i], at-off[i], type-bytes(as[i].type),
                                                         base(c.in(1)), offset(c.in(1)), type-bytes(c.type)))
-          # What a call has written may be promised to be of no use to some.
-          let guard = if whole then 0 else if c is CALL and cfg.on?(61) and cannot-supply?(access-id(c), kind[i] >> 6) then BY-ACCESS() else -1
-          if guard >= 0 {
+          if whole {
             at[kept] = at[i]
+            at-base[kept] = at-base[i]
+            at-off[kept] = at-off[i]
             as[kept] = as[i]
-            kind[kept] = kind[i] | guard
+            kind[kept] = kind[i]
             kept = kept + 1
           }
         }
+        if kept < at.len { fact-dirty = true }
         while at.len > kept {
           at.pop()
+          at-base.pop()
+          at-off.pop()
           as.pop()
           kind.pop()
         }
       }
     }
-    forget-ended()
-    c = next
+    if any-ends { forget-ended() }
   }
-  for i in 0..at.len {
-    b.known-at.push(at[i])
-    b.known-as.push(as[i])
-    b.known-kind.push(kind[i])
+  if b.succs.len == 0 { return }
+  if p != none and p != b and not fact-dirty {
+    b.known-first = p.known-first
+    b.known-len = p.known-len
+    b.known-mask = p.known-mask
+  } else {
+    b.known-first = saved-at.len
+    b.known-len = at.len
+    var m = word(0)
+    for i in 0..at.len {
+      saved-at.push(at[i])
+      saved-base.push(at-base[i])
+      saved-off.push(at-off[i])
+      saved-as.push(as[i])
+      saved-kind.push(kind[i])
+      m = m | base-bit(at-base[i])
+    }
+    b.known-mask = m
   }
 }
 
 fn run() {
   if not cfg.on?(10) { return }
+  root-epoch = root-epoch + 1
+  saved-at.clear()
+  saved-base.clear()
+  saved-off.clear()
+  saved-as.clear()
+  saved-kind.clear()
   lifetimes()
   # Layout may place a join before a cold predecessor. Use reverse
   # postorder so all forward paths have contributed their facts.
-  any-ends = any n in Node: n is ENDED
+  any-ends = rt-graph.op-seen?(graph, ir.ENDED)
   for i in reverse 0..post.len { walk(post[i]) }
-  if cfg.on?(6) and not debugging { for b in post { overtake(b) } }
+  if cfg.on?(6) and not debugging and rt-graph.op-seen?(graph, ir.STORE) { for b in post { overtake(b) } }
 }
 
 # ---- what every way on writes over
@@ -1602,35 +2007,62 @@ fn overtake(b: Block) {
   b.looked-over = true
   # Nothing written here, nor by all that comes next.
   if open.len == 0 and not b.stores-here { return }
-  chain-now.clear()
-  var next = cfg.follower(b.head)
-  while next != none and cfg.chain?(next) {
-    chain-now.push(next)
-    next = cfg.follower(next)
-  }
-  for i in reverse 0..chain-now.len {
-    let c = chain-now[i]
-    if c is STORE and c.payload == 0 {
-      if any t in open: covered?(c, t) {
-        unwrite(c)
-        overtaken = overtaken + 1
-      } else if open.len < MOST-OVER() { open.push(c) }
-    } else if c is LOAD and c.payload == 0 {
-      var kept = 0
-      for i in 0..open.len {
-        if apart?(open[i].in(1), type-bytes(open[i].in(2).type), c.in(1), c) {
-          open[kept] = open[i]
-          kept = kept + 1
+  let h = b.head
+  let last = b.last
+  if not last.dead and (cfg.end?(last) or cfg.follower(last) == none) {
+    var c = if cfg.end?(last) then last.in(0) else last
+    while c != h {
+      let prev = c.in(0)
+      if c is STORE and c.payload == 0 {
+        if any t in open: covered?(c, t) {
+          if b.last == c { b.last = prev }
+          unwrite(c)
+          overtaken = overtaken + 1
+        } else if open.len < MOST-OVER() { open.push(c) }
+      } else if c is LOAD and c.payload == 0 {
+        var kept = 0
+        for i in 0..open.len {
+          if apart?(open[i].in(1), type-bytes(open[i].in(2).type), c.in(1), c) {
+            open[kept] = open[i]
+            kept = kept + 1
+          }
         }
-      }
-      while open.len > kept { open.pop() }
-    } else { open.clear() }
+        while open.len > kept { open.pop() }
+      } else { open.clear() }
+      c = prev
+    }
+  } else {
+    chain-now.clear()
+    var next = cfg.follower(h)
+    while next != none and cfg.chain?(next) {
+      chain-now.push(next)
+      next = cfg.follower(next)
+    }
+    for i in reverse 0..chain-now.len {
+      let c = chain-now[i]
+      if c is STORE and c.payload == 0 {
+        if any t in open: covered?(c, t) {
+          unwrite(c)
+          overtaken = overtaken + 1
+        } else if open.len < MOST-OVER() { open.push(c) }
+      } else if c is LOAD and c.payload == 0 {
+        var kept = 0
+        for i in 0..open.len {
+          if apart?(open[i].in(1), type-bytes(open[i].in(2).type), c.in(1), c) {
+            open[kept] = open[i]
+            kept = kept + 1
+          }
+        }
+        while open.len > kept { open.pop() }
+      } else { open.clear() }
+    }
   }
   for t in open { b.over.push(t) }
 }
 
 # All lifetime-sensitive decisions are done. Only the address remains.
 fn finish-lifetimes() {
+  if not rt-graph.op-seen?(graph, ir.FRESH) { return }
   for n in Node { if n is FRESH { replace(n, n.in(1)) } }
 }
 
@@ -1725,7 +2157,7 @@ fn plan-field?(p: Node, l: Node, off: Int, depth: Int) -> Bool {
 }
 
 fn fields() {
-  if debugging or not cfg.on?(10) { return }
+  if debugging or not cfg.on?(10) or not rt-graph.op-seen?(graph, ir.BLOCK-PARAM) { return }
   for l in Node {
     if l is LOAD and l.payload == 0 {
       let p = base(l.in(1))
@@ -1842,18 +2274,19 @@ fn puts-back?(s: Node) -> Bool {
 # A load nothing reads is not made. (A whole record is read to get at one
 # field of it.) Returns how many went, since one going may leave another unread.
 fn prune() -> Int {
-  if not cfg.on?(6) { return 0 }
+  if not cfg.on?(6) or (not rt-graph.op-seen?(graph, ir.LOAD) and not rt-graph.op-seen?(graph, ir.STORE)) { return 0 }
   var gone = 0
   for n in Node {
     if n is LOAD and n.payload == 0 and unread?(n) {
       replace(n, none)
       gone = gone + 1
-    } else if n is STORE and n.payload == 0 and not debugging and cfg.on?(50) and puts-back?(n) {
+    } else if n is STORE and n.payload == 0 and n.in(2) is LOAD and not debugging and cfg.on?(50) and puts-back?(n) {
       unwrite(n)
       gone = gone + 1
-    } else if n is BITCAST and cfg.on?(55) and not debugging and float-read?(n) {
+    } else if n is BITCAST and n.float and cfg.on?(55) and not debugging and float-read?(n) {
       gone = gone + 1
-    } else if (n is TRUNC or (n is AND and not debugging)) and cfg.on?(55) and field-read?(n) {
+    } else if (n is TRUNC or (n is AND and not debugging and n.in(1) is CONST)) and cfg.on?(55) and
+              (n.in(0) is LOAD or n.in(0) is SHR or n.in(0) is SAR or n.in(0) is SEXT or n.in(0) is ZEXT) and field-read?(n) {
       gone = gone + 1
     } else if n is SLOT and not debugging and cfg.on?(48) and write-only?(n) {
       for s in pending-stores { unwrite(s) }

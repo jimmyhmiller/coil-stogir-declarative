@@ -13,6 +13,7 @@
 (import "native.cir-ops" :as cop)
 (import "native-backend.rt.graph" :as graph)
 (import "native-backend.rt.bits" :as bv)
+(import "native-backend.rt.lists" :as lists)
 
 (defn i64-of [(v u32)] (-> i64) (cast i64 v))
 
@@ -148,147 +149,193 @@
 
 ;;; While a function is looked through: by value, what its address is in, one more than an
 ;;; object or below 0 for what the function is given, or 0; and by variable (an ALLOCA) the same
-;;; of what it holds.
-(defstruct Looking [(made (ArrayList i64)) (holds (ArrayList i64)) (open (ArrayList bool)) (changed bool) (at i64)])
+;;; of what it holds. All recursion levels share three flat stack buffers to avoid per-call
+;;; malloc/free and lazy-init `holds`/`open` only when an ALLOCA actually stores a tracked address.
+(defstruct Looking
+  [(made-base i64)
+   (holds-base i64)
+   (has-holds bool)
+   (changed bool)
+   (at i64)])
 
-(defn note! [(h (mut Held)) (w (mut Looking)) (of i64) (what i64)] (-> void)
+(defstruct Pools
+  [(made (ArrayList i32))
+   (holds (ArrayList i32))
+   (open (ArrayList bool))])
+
+(defn note! :inline (Always) [(h (mut Held)) (w (mut Looking)) (of i64) (what i64)] (-> void)
   (cond (> of 0) (set! (mut (.done h)) (- of 1) (| (get (.done h) (- of 1)) what))
         (< of 0) (let [at (- (+ (.at w) (- 0 of)) 1)] (set! (mut (.given h)) at (| (get (.given h) at) what)))
         :else 0))
 
 ;;; Of two things one value may be an address in, neither is known any more to be all it is.
-(defn either [(h (mut Held)) (w (mut Looking)) (a i64) (b i64)] (-> i64)
+(defn either :inline (Always) [(h (mut Held)) (w (mut Looking)) (a i64) (b i64)] (-> i64)
   (cond (= a 0) b
         (or (= b 0) (= a b)) a
         :else (do (note! (mut h) (mut w) a KEPT) (note! (mut h) (mut w) b KEPT) a)))
 
-(defn variable? [(f (ptr cir/Func)) (at i64)] (-> bool) (= (cast i64 (.op (cir/val f (cast u32 at)))) cop/OP-ALLOCA))
+(defn variable? :inline (Always) [(f (ptr cir/Func)) (at i64)] (-> bool) (= (cast i64 (.op (cir/val f (cast u32 at)))) cop/OP-ALLOCA))
 
 ;;; What value `v` is an address in, as far as is known of what it is made from.
-(defn made-now [(h (mut Held)) (w (mut Looking)) (f (ptr cir/Func)) (v i64)] (-> i64)
+(defn made-now :inline (Always) [(h (mut Held)) (w (mut Looking)) (pools (ptr Pools)) (f (ptr cir/Func)) (v i64) (op i64)] (-> i64)
   (let [x (cir/val f (cast u32 v))
-        op (cast i64 (.op x))]
+        mb (.made-base w)]
     (cond
       (= op cop/OP-SYM)
         (let [to (.imm x)] (if (and (>= to 0) (and (< to (len (.own h))) (get (.own h) to))) (+ to 1) 0))
-      (or (= op cop/OP-ADDI) (or (= op cop/OP-PTRADD) (= op cop/OP-COPY))) (get (.made w) (i64-of (cir/operand f x 0)))
-      (= op cop/OP-ADD) (either (mut h) (mut w) (get (.made w) (i64-of (cir/operand f x 0))) (get (.made w) (i64-of (cir/operand f x 1))))
-      (= op cop/OP-LOAD) (get (.holds w) (i64-of (cir/operand f x 0)))
+      (or (= op cop/OP-ADDI) (or (= op cop/OP-PTRADD) (= op cop/OP-COPY)))
+        (cast i64 (get (.made pools) (+ mb (i64-of (cir/operand f x 0)))))
+      (= op cop/OP-ADD)
+        (either (mut h) (mut w)
+                (cast i64 (get (.made pools) (+ mb (i64-of (cir/operand f x 0)))))
+                (cast i64 (get (.made pools) (+ mb (i64-of (cir/operand f x 1))))))
+      (= op cop/OP-LOAD)
+        (if (.has-holds w) (cast i64 (get (.holds pools) (+ (.holds-base w) (i64-of (cir/operand f x 0))))) 0)
       (= op cop/OP-SELECT)
-        (let [(mut one) 0]
+        (let [(mut one) 0
+              cnt (- (len (.made pools)) mb)]
           (for [k (range 1 (i64-of (.nops x)))]
             (let [at (i64-of (cir/operand f x (cast u32 k)))]
-              (when (< at (len (.made w))) (set! one (either (mut h) (mut w) one (get (.made w) at))))))
+              (when (< at cnt) (set! one (either (mut h) (mut w) one (cast i64 (get (.made pools) (+ mb at))))))))
           one)
       :else 0)))
 
 ;;; Looks through function `symbol`, and first through those it gives an address in hand.
-(defn look! [(l (ptr graph/Literals)) (h (mut Held)) (functions (ArrayList (ptr cir/Func))) (fixed (ArrayList bool)) (symbol i64) (deep i64)] (-> void)
+(defn look! [(l (ptr graph/Literals)) (h (mut Held)) (functions (ArrayList (ptr cir/Func))) (fixed (ArrayList bool)) (symbol i64) (deep i64)
+             (pools (mut Pools))] (-> void)
   (let [f (get functions symbol)
-        heap (malloc-allocator)
         count (i64-of (cir/value-count f))
-        (mut w) (Looking :made (ArrayList::new [i64] heap) :holds (ArrayList::new [i64] heap) :open (ArrayList::new [bool] heap)
-                         :changed true :at (len (.given h)))]
+        mb (len (.made pools))
+        hb (len (.holds pools))
+        (mut w) (Looking :made-base mb :holds-base hb :has-holds false :changed true :at (len (.given h)))]
     (set! (mut (.looked h)) symbol 1)
-    (extend-zeroed! (mut (.made w)) count)
-    (extend-zeroed! (mut (.holds w)) count)
-    (extend-zeroed! (mut (.open w)) count)
-    (for [i (range 0 (cir/arg-count f))]
-      (push! (mut (.given h)) 0)
-      (set! (mut (.made w)) (i64-of (cir/arg f i)) (- -1 i)))
-    ; What each value is an address in, until nothing more is found.
-    (while (.changed w)
-      (set! (.changed w) false)
-      ; A block parameter can carry addresses from any of its edges.
-      ; Revisit every binding when an address becomes known on a backedge.
-      (for [edge (.edges f)]
-        (for [i (range 0 (i64-of (.arg-count edge)))]
-          (let [p (i64-of (cir/block-param f (.to edge) (cast u32 i)))
-                v (i64-of (get (.edge-args f) (+ (i64-of (.arg-begin edge)) i)))
-                was (get (.made w) p)
-                one (either (mut h) (mut w) was (get (.made w) v))]
-            (when (!= was one)
-              (note! (mut h) (mut w) one LOOSE)
-              (set! (mut (.made w)) p one)
-              (set! (.changed w) true)))))
-      (for [v (range 0 count)]
-        (let [x (cir/val f (cast u32 v))
-              op (cast i64 (.op x))
-              was (get (.made w) v)]
-          (when (= was 0)
-            (let [one (made-now (mut h) (mut w) f v)]
-              (when (!= one 0)
-                (when (or (= op cop/OP-LOAD) (= op cop/OP-SELECT)) (note! (mut h) (mut w) one LOOSE))
-                (set! (mut (.made w)) v one)
-                (set! (.changed w) true))))
-          (when (= op cop/OP-STORE)
-            (let [to (i64-of (cir/operand f x 0))
-                  one (get (.made w) (i64-of (cir/operand f x 1)))]
-              (when (and (!= one 0) (variable? f to))
-                (let [held (get (.holds w) to)]
-                  (when (!= held one)
-                    (note! (mut h) (mut w) one LOOSE)
-                    (either (mut h) (mut w) held one)
-                    (when (= held 0)
-                      (set! (mut (.holds w)) to one)
-                      (set! (.changed w) true))))))))))
-    ; Variables that are more than read and written where they are named.
-    (for [a (.edge-args f)]
-      (when (variable? f (i64-of a)) (set! (mut (.open w)) (i64-of a) true)))
-    (for [v (range 0 count)]
-      (let [x (cir/val f (cast u32 v))
-            op (cast i64 (.op x))]
-        (for [k (range 0 (i64-of (.nops x)))]
-          (let [at (i64-of (cir/operand f x (cast u32 k)))]
-            (when (and (< at count) (variable? f at))
-              (unless (and (= k 0) (or (= op cop/OP-LOAD) (or (= op cop/OP-STORE) (= op cop/OP-ENDED)))) (set! (mut (.open w)) at true)))))))
-    (for [v (range 0 count)]
-      (when (and (get (.open w) v) (!= (get (.holds w) v) 0)) (note! (mut h) (mut w) (get (.holds w) v) KEPT)))
-    (for [v (range 0 count)]
-      (let [x (cir/val f (cast u32 v))
-            op (cast i64 (.op x))]
-        (for [k (range 0 (i64-of (.nops x)))]
-          (let [at (i64-of (cir/operand f x (cast u32 k)))
-                one (if (< at count) (get (.made w) at) 0)]
-            (when (!= one 0) (use! l (mut h) (mut w) functions fixed symbol v k one deep))))))
+    (lists/zeros-i32! (mut (.made pools)) (+ mb count))
+    (let [(mut any-made) (> (cir/arg-count f) 0)]
+      (for [i (range 0 (cir/arg-count f))]
+        (push! (mut (.given h)) 0)
+        (set! (mut (.made pools)) (+ mb (i64-of (cir/arg f i))) (cast i32 (- -1 i))))
+      ; What each value is an address in, until nothing more is found.
+      (while (.changed w)
+        (set! (.changed w) false)
+        (for [v (range 0 count)]
+          (let [x (cir/val f (cast u32 v))
+                op (cast i64 (.op x))
+                was (cast i64 (get (.made pools) (+ mb v)))]
+            (when (= was 0)
+              (when (or (= op cop/OP-SYM) (= op cop/OP-ADDI) (= op cop/OP-PTRADD) (= op cop/OP-COPY)
+                        (= op cop/OP-ADD) (= op cop/OP-SELECT) (and (= op cop/OP-LOAD) (.has-holds w)))
+                (let [one (made-now (mut h) (mut w) (mut pools) f v op)]
+                  (when (!= one 0)
+                    (when (or (= op cop/OP-LOAD) (= op cop/OP-SELECT)) (note! (mut h) (mut w) one LOOSE))
+                    (set! (mut (.made pools)) (+ mb v) (cast i32 one))
+                    (set! any-made true)))))
+            (when (and (= op cop/OP-STORE) any-made)
+              (let [one (cast i64 (get (.made pools) (+ mb (i64-of (cir/operand f x 1)))))]
+                (when (!= one 0)
+                  (let [to (i64-of (cir/operand f x 0))]
+                    (when (variable? f to)
+                      (unless (.has-holds w)
+                        (set! (.holds-base w) (len (.holds pools)))
+                        (lists/zeros-i32! (mut (.holds pools)) (+ (.holds-base w) count))
+                        (set! (.has-holds w) true))
+                      (let [held (cast i64 (get (.holds pools) (+ (.holds-base w) to)))]
+                        (when (!= held one)
+                          (note! (mut h) (mut w) one LOOSE)
+                          (either (mut h) (mut w) held one)
+                          (when (= held 0)
+                            (set! (mut (.holds pools)) (+ (.holds-base w) to) (cast i32 one))
+                            (set! (.changed w) true)))))))))))
+        ; A block parameter can carry addresses from any of its edges.
+        ; Revisit every binding when an address becomes known on a backedge.
+        (when any-made
+          (for [edge (.edges f)]
+            (for [i (range 0 (i64-of (.arg-count edge)))]
+              (let [v (i64-of (get (.edge-args f) (+ (i64-of (.arg-begin edge)) i)))
+                    mv (cast i64 (get (.made pools) (+ mb v)))]
+                (when (!= mv 0)
+                  (let [p (i64-of (cir/block-param f (.to edge) (cast u32 i)))
+                        was (cast i64 (get (.made pools) (+ mb p)))
+                        one (either (mut h) (mut w) was mv)]
+                    (when (!= was one)
+                      (note! (mut h) (mut w) one LOOSE)
+                      (set! (mut (.made pools)) (+ mb p) (cast i32 one))
+                      (set! (.changed w) true)))))))))
+      ; Variables that are more than read and written where they are named.
+      (when (.has-holds w)
+        (let [ob (len (.open pools))
+              hhb (.holds-base w)]
+          (lists/zeros-to! (mut (.open pools)) (+ ob count))
+          (for [a (.edge-args f)]
+            (when (variable? f (i64-of a)) (set! (mut (.open pools)) (+ ob (i64-of a)) true)))
+          (for [v (range 0 count)]
+            (let [x (cir/val f (cast u32 v))
+                  op (cast i64 (.op x))
+                  nops (i64-of (.nops x))]
+              (for [k (range 0 nops)]
+                (let [at (i64-of (cir/operand f x (cast u32 k)))]
+                  (when (and (< at count) (variable? f at))
+                    (unless (and (= k 0) (or (= op cop/OP-LOAD) (or (= op cop/OP-STORE) (= op cop/OP-ENDED))))
+                      (set! (mut (.open pools)) (+ ob at) true)))))))
+          (for [v (range 0 count)]
+            (when (and (get (.open pools) (+ ob v)) (!= (get (.holds pools) (+ hhb v)) 0))
+              (note! (mut h) (mut w) (cast i64 (get (.holds pools) (+ hhb v))) KEPT)))
+          (lists/set-len! (mut (.open pools)) ob)))
+      (when any-made
+        (for [v (range 0 count)]
+          (let [x (cir/val f (cast u32 v))
+                nops (i64-of (.nops x))]
+            (when (> nops 0)
+              (for [k (range 0 nops)]
+                (let [at (i64-of (cir/operand f x (cast u32 k)))]
+                  (when (< at count)
+                    (let [one (cast i64 (get (.made pools) (+ mb at)))]
+                      (when (!= one 0) (use! l (mut h) (mut w) functions fixed symbol v k one deep (mut pools))))))))))))
     (set! (mut (.looked h)) symbol (+ 2 (.at w)))
-    (free! (mut (.made w)))
-    (free! (mut (.holds w)))
-    (free! (mut (.open w)))))
+    (lists/set-len! (mut (.made pools)) mb)
+    (when (.has-holds w) (lists/set-len! (mut (.holds pools)) (.holds-base w)))))
 
 ;;; What value `v` of the function does with its operand `k`, which is an address in `one`.
 (defn use! [(l (ptr graph/Literals)) (h (mut Held)) (w (mut Looking)) (functions (ArrayList (ptr cir/Func))) (fixed (ArrayList bool))
-            (symbol i64) (v i64) (k i64) (one i64) (deep i64)] (-> void)
+            (symbol i64) (v i64) (k i64) (one i64) (deep i64) (pools (mut Pools))] (-> void)
   (let [f (get functions symbol)
         x (cir/val f (cast u32 v))
         op (cast i64 (.op x))
-        kind (.kind (cop/memory-effect op k (.imm x) (.imm2 x) (cast i64 (.aux x))))
-        to (.imm x)]
+        mb (.made-base w)]
     (cond
       ; It goes on into the value.
-      (and (= (get (.made w) v) one)
+      (and (= (cast i64 (get (.made pools) (+ mb v))) one)
            (or (or (= op cop/OP-ADDI) (= op cop/OP-ADD)) (or (or (= op cop/OP-PTRADD) (= op cop/OP-COPY)) (= op cop/OP-SELECT)))) 0
       (= op cop/OP-ICMP) 0
-      (= kind cop/E-READ) (note! (mut h) (mut w) one READ)
-      (= kind cop/E-WRITE)
-        (let [object (- one 1)
-              whole-of (and (= op cop/OP-STORE) (and (= k 0) (and (= to 0)
-                       (and (> one 0) (and (= (whole f (cir/operand f x 0) (.own h)) object)
-                       (and (< (+ (* 2 object) 1) (len (.starts l))) (= (.imm2 x) (get (.starts l) (+ (* 2 object) 1)))))))))]
-          (note! (mut h) (mut w) one (if whole-of WRITTEN (+ WRITTEN APART)))
-          (when whole-of (push! (mut (.stored h)) (Stored :symbol symbol :v (cir/operand f x 1) :object object))))
-      (and (= op cop/OP-STORE) (variable? f (i64-of (cir/operand f x 0)))) 0
-      ; What a function of the module, the one that is surely called, does with it.
-      (and (= op cop/OP-CALL) (and (and (>= to 0) (< to (len functions)))
-           (and (!= (primitive/cast u64 (get functions to)) 0) (and (not (get fixed to)) (not (.elsewhere (get functions to)))))))
-        (let [callee (get functions to)]
-          (when (and (= (get (.looked h) to) 0) (< deep 40)) (look! l (mut h) functions fixed to (+ deep 1)))
-          (let [looked (get (.looked h) to)]
-            (note! (mut h) (mut w) one
-              (if (or (< looked 2) (>= k (cir/arg-count callee))) KEPT
-                  (let [what (get (.given h) (+ (- looked 2) k))]
-                    (| LOOSE (if (!= (& what WRITTEN) 0) (| what APART) what)))))))
-      :else (note! (mut h) (mut w) one KEPT))))
+      (= op cop/OP-LOAD)
+        (if (= k 0) (note! (mut h) (mut w) one READ) (note! (mut h) (mut w) one KEPT))
+      (= op cop/OP-STORE)
+        (if (= k 0)
+            (let [to (.imm x)
+                  object (- one 1)
+                  whole-of (and (= to 0)
+                           (and (> one 0) (and (= (whole f (cir/operand f x 0) (.own h)) object)
+                           (and (< (+ (* 2 object) 1) (len (.starts l))) (= (.imm2 x) (get (.starts l) (+ (* 2 object) 1)))))))]
+              (note! (mut h) (mut w) one (if whole-of WRITTEN (+ WRITTEN APART)))
+              (when whole-of (push! (mut (.stored h)) (Stored :symbol symbol :v (cir/operand f x 1) :object object))))
+            (if (variable? f (i64-of (cir/operand f x 0))) 0 (note! (mut h) (mut w) one KEPT)))
+      :else
+        (let [kind (.kind (cop/memory-effect op k (.imm x) (.imm2 x) (cast i64 (.aux x))))
+              to (.imm x)]
+          (cond
+            (= kind cop/E-READ) (note! (mut h) (mut w) one READ)
+            (= kind cop/E-WRITE) (note! (mut h) (mut w) one (+ WRITTEN APART))
+            ; What a function of the module, the one that is surely called, does with it.
+            (and (= op cop/OP-CALL) (and (and (>= to 0) (< to (len functions)))
+                 (and (!= (primitive/cast u64 (get functions to)) 0) (and (not (get fixed to)) (not (.elsewhere (get functions to)))))))
+              (let [callee (get functions to)]
+                (when (and (= (get (.looked h) to) 0) (< deep 40))
+                  (look! l (mut h) functions fixed to (+ deep 1) (mut pools)))
+                (let [looked (get (.looked h) to)]
+                  (note! (mut h) (mut w) one
+                    (if (or (< looked 2) (>= k (cir/arg-count callee))) KEPT
+                        (let [what (get (.given h) (+ (- looked 2) k))]
+                          (| LOOSE (if (!= (& what WRITTEN) 0) (| what APART) what)))))))
+            :else (note! (mut h) (mut w) one KEPT))))))
 
 ;;; Of the objects said to be the module's own, those stay so that no function does more with
 ;;; an address of than read and write there; and what is told of them. Of a function that is
@@ -297,6 +344,7 @@
   (let [own (len (.by-name l))]
     (when (> own 0)
       (let [heap (malloc-allocator)
+            (mut pools) (Pools :made (ArrayList::new [i32] heap) :holds (ArrayList::new [i32] heap) :open (ArrayList::new [bool] heap))
             (mut h) (Held :own (ArrayList::new [bool] heap) :done (ArrayList::new [i64] heap)
                           :most (ArrayList::new [i64] heap) :stored (ArrayList::new [Stored] heap)
                           :looked (ArrayList::new [i64] heap) :given (ArrayList::new [i64] heap))]
@@ -305,7 +353,11 @@
           (push! (mut (.done h)) 0))
         (extend-zeroed! (mut (.looked h)) (len functions))
         (for [symbol order]
-          (when (= (get (.looked h) (cast i64 symbol)) 0) (look! l (mut h) functions fixed (cast i64 symbol) 0)))
+          (when (= (get (.looked h) (cast i64 symbol)) 0)
+            (look! l (mut h) functions fixed (cast i64 symbol) 0 (mut pools))))
+        (free! (mut (.made pools)))
+        (free! (mut (.holds pools)))
+        (free! (mut (.open pools)))
         (for [object (range 0 own)]
           (push! (mut (.most h)) -1)
           (when (get (.own h) object)
