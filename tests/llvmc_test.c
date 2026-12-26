@@ -533,6 +533,62 @@ static void test_ir_parser(void) {
     printf("  [PASS] IRReader + BitReader (textual .ll & binary .bc -> MCJIT)\n");
 }
 
+/* Lanes all shifted by one number, of every width, and what is known of vectors as they are built. */
+static void test_vector_shifts(void) {
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("shifts", ctx);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
+    LLVMTypeRef params[2] = { ptr, ptr };
+    static const char *kinds[3] = { "shl", "lshr", "ashr" };
+    char name[32];
+    for (unsigned bits = 8; bits <= 64; bits *= 2) {
+        LLVMTypeRef lane = LLVMIntTypeInContext(ctx, bits), vec = LLVMVectorType(lane, 128 / bits);
+        for (unsigned by = 0; by < bits; by++) for (int k = 0; k < 3; k++) {
+            LLVMValueRef counts[16], most[16];
+            for (unsigned i = 0; i < 128 / bits; i++) { counts[i] = LLVMConstInt(lane, by, 0); most[i] = LLVMConstInt(lane, bits - 1, 0); }
+            LLVMValueRef n = LLVMConstVector(counts, 128 / bits), limit = LLVMConstVector(most, 128 / bits);
+            snprintf(name, sizeof name, "%s_%u_%u", kinds[k], bits, by);
+            LLVMValueRef fn = LLVMAddFunction(mod, name, LLVMFunctionType(LLVMVoidTypeInContext(ctx), params, 2, 0));
+            LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, fn, "entry"));
+            LLVMValueRef x = LLVMBuildLoad2(b, vec, LLVMGetParam(fn, 1), "");
+            LLVMSetAlignment(x, 1);
+            LLVMValueRef r = k == 0 ? LLVMBuildShl(b, x, n, "") : k == 1 ? LLVMBuildLShr(b, x, n, "") : LLVMBuildAShr(b, x, n, "");
+            LLVMValueRef fits = LLVMBuildICmp(b, LLVMIntULE, n, limit, "");
+            assert(LLVMIsConstant(fits));
+            LLVMValueRef all = LLVMBuildSelect(b, fits, r, x, "");
+            assert(all == r && LLVMBuildSelect(b, LLVMBuildICmp(b, LLVMIntUGT, n, limit, ""), r, x, "") == x);
+            LLVMSetAlignment(LLVMBuildStore(b, all, LLVMGetParam(fn, 0)), 1);
+            LLVMBuildRetVoid(b);
+        }
+    }
+    LLVMExecutionEngineRef ee;
+    char *err = NULL;
+    assert(LLVMCreateExecutionEngineForModule(&ee, mod, &err) == 0);
+    unsigned char in[16], out[16];
+    for (int i = 0; i < 16; i++) in[i] = (unsigned char)(i * 151 + 200);
+    for (unsigned bits = 8; bits <= 64; bits *= 2) for (unsigned by = 0; by < bits; by++) for (int k = 0; k < 3; k++) {
+        snprintf(name, sizeof name, "%s_%u_%u", kinds[k], bits, by);
+        void (*f)(void *, const void *) = (void (*)(void *, const void *))LLVMGetFunctionAddress(ee, name);
+        assert(f != NULL);
+        f(out, in);
+        uint64_t mask = bits == 64 ? ~0ull : (1ull << bits) - 1;
+        for (unsigned at = 0; at < 16; at += bits / 8) {
+            uint64_t x = 0, got = 0;
+            memcpy(&x, in + at, bits / 8);
+            memcpy(&got, out + at, bits / 8);
+            uint64_t sign = x >> (bits - 1) & 1 ? ~mask : 0;
+            uint64_t want = k == 0 ? x << by : x >> by;
+            if (k == 2) want = (uint64_t)((int64_t)(x | sign) >> by);
+            assert(got == (want & mask));
+        }
+    }
+    LLVMDisposeExecutionEngine(ee);
+    LLVMDisposeBuilder(b);
+    LLVMContextDispose(ctx);
+    printf("  [PASS] Vector shifts by one number, and folding of known lanes\n");
+}
+
 int main(int argc, char **argv) {
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
@@ -544,6 +600,7 @@ int main(int argc, char **argv) {
     test_mcjit();
     test_orc_lljit();
     test_ir_parser();
+    test_vector_shifts();
     if (argc > 1) {
         test_aot_object_emission(argv[1]);
     }
