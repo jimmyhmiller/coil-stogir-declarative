@@ -158,7 +158,10 @@ SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", 
 
 # Those of them that are built as one program, tests/together.coil, which does as the name it is run by
 # says: each has the whole optimizer in it, and to build that is most of what they take.
-TOGETHER = ["fitting", "variadic", "results", "passing", "updates", "block-args", "memory", "baseline", "guard", "link", "inline-asm"]
+TOGETHER = ["fitting", "variadic", "results", "passing", "updates", "block-args", "memory", "baseline",
+    "guard", "link", "inline-asm", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked",
+    "dynamic", "tiers", "tiers-crew", "early", "review-two", "products", "whole-products", "pressure",
+    "scheduled-notes", "located", "narrow", "shift-counts", "far", "scale", "endings", "merged"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
