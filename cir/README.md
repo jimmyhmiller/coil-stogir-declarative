@@ -339,8 +339,15 @@ the default. Neither setting weakens the checks on faults or effects.
 Saving and restoring a complete function remaps the observed site.
 An equivalent value substitution preserves the observed predicate.
 A changed entry, a different predicate or a detached projection
-invalidates the mapping. New copies
-created by inlining or loop transforms have no observations. With
+invalidates the mapping. A copy made by inlining or by a loop
+transform goes each way in the same proportion as the original, but
+has no miss samples of its own.
+
+A producer states a hint of its source language, such as C's
+`__builtin_expect`, as a profile too: any nonzero identity, 2000
+visits for the expected edge and 1 for the other. An edge taken at
+most 10 times in 1024 leads to code that is seldom reached, unless it
+is the way out of a loop. With
 `DECLARATIVE_SHOW` enabled, lines beginning with `; choice` give
 the branch and select estimates. The observed probability and miss
 rate use 1024 as their denominator and -1 for unknown.
