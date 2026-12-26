@@ -9,6 +9,7 @@
 (import "native.cir-ops" :as cop)
 (import "native-backend.module" :as mod :use [Module Symbol])
 (import "native-backend.output-target" :as target :use [Target])
+(import "native-backend.inline-asm" :as inline-asm)
 (import "native-backend.llvmc.enums" :as e)
 (import "native-backend.llvmc.ir" :as ir :use [BasicBlock TargetData Type Value])
 (import "native-backend.llvmc.datalayout" :as dl)
@@ -607,11 +608,66 @@
         (read-by! f a [0x40 0xE0 0x3B 0xD5] (: 1 u64))
       :else (panic "llvmc: no cycle counter is known of {}" (.arch target)))))
 
-;;; How often a second AArch64's is counted up: 24 MHz on all that macOS runs on, else in CNTFRQ_EL0.
-(defn cycle-rate! [(fl (ptr FnLower))] (-> u32)
-  (if (= (target/os-of (.triple (.options (.target (.stogir-mod (.lc fl)))))) "darwin") (cir/iconst! (.f fl) 24000000)
-      ; mrs x0, CNTFRQ_EL0
-      (read-by! (.f fl) (.a fl) [0x00 0xE0 0x3B 0xD5] (: 1 u64))))
+;;; Whether assembly can be given a value of type `ty`, or give one: what one register holds.
+(defn in-one-register? [(lc (ptr LowerCtx)) (ty (ptr Type))] (-> bool)
+  (let [k (.kind ty)]
+    (or (= k e/TK-POINTER) (= k e/TK-FLOAT) (= k e/TK-DOUBLE) (is-abi-vec? lc ty)
+        (and (= k e/TK-INTEGER) (<= (.bitwidth ty) (: 64 u32))))))
+(defn register-bits [(td (ptr TargetData)) (ty (ptr Type))] (-> i64)
+  (if (= (.kind ty) e/TK-INTEGER) (cast i64 (.bitwidth ty)) (* 8 (cast i64 (dl/store-size td ty)))))
+
+;;; A call of assembly: adapter/inline-asm.coil has it assembled and put in the function. What it
+;;; can't do is an error that says so; nothing is left out.
+(defn lower-assembly! [(fl (ptr FnLower)) (inst (ptr Value)) (callee (ptr Value))] (-> u32)
+  (block :done
+    (let [f (.f fl) a (.a fl) lc (.lc fl) td (.td lc) ex (ir/ensure-ext! callee) ret (.ret (.aux-type callee))
+          options (.options (.target (.stogir-mod lc)))
+          count (- (ir/op-count inst) (if (= (.opcode inst) e/OP-INVOKE) 3 1))
+          (mut values) (ArrayList::new [u32] a)
+          (mut widths) (ArrayList::new [i64] a)
+          (mut given) (ArrayList::new [(ptr Type)] a)
+          (mut outputs) (ArrayList::new [inline-asm/Output] a)]
+      (for [i (range 0 count)]
+        (let [v (ir/op-at inst i)]
+          (unless (in-one-register? lc (.ty v))
+            (unsupported! fl "inline assembly with an operand that no one register holds")
+            (return-from :done (cir/iconst! f 0)))
+          (push! (mut values) (lower-value! fl v))
+          (push! (mut widths) (register-bits td (.ty v)))))
+      (cond
+        (= (.kind ret) e/TK-VOID) (do)
+        (= (.kind ret) e/TK-STRUCT) (for [field (.fields ret)] (push! (mut given) field))
+        :else (push! (mut given) ret))
+      (for [ty given]
+        (unless (in-one-register? lc ty)
+          (unsupported! fl "inline assembly with a result that no one register holds")
+          (return-from :done (cir/iconst! f 0)))
+        (push! (mut outputs) (inline-asm/Output :ty (cir-val-type lc ty) :bits (register-bits td ty))))
+      (let [it (inline-asm/Asm :arch (.arch (.target (.stogir-mod lc))) :template (.asm-str ex) :constraints (.asm-constraints ex)
+                               :intel (= (.asm-dialect ex) (: 1 i32))      ; LLVMInlineAsmDialectIntel
+                               :format (if (= (target/os-of (.triple options)) "darwin") "macho" "elf")
+                               :widths (slice widths) :outputs (slice outputs) :throws (= (.opcode inst) e/OP-INVOKE))
+            plan (inline-asm/plan f a it (slice values))
+            (mut symbols) (ArrayList::new [u32] a)]
+        (when (!= (.problem plan) "")
+          (unsupported! fl (format a "inline assembly \"{}\", for {}," (.asm-str ex) (.problem plan)))
+          (return-from :done (cir/iconst! f 0)))
+        (for [name (inline-asm/names plan a)]
+          (let [known (mod/lookup (.stogir-mod lc) name)]
+            (when (< known 0)
+              (unsupported! fl (format a "inline assembly that names '{}', which the module has not," name))
+              (return-from :done (cir/iconst! f 0)))
+            (push! (mut symbols) (cast u32 known))))
+        (let [results (inline-asm/put! f a plan it (slice values) (slice symbols))]
+          (cond
+            (= (len given) 0) (cir/iconst! f 0)
+            (!= (.kind ret) e/TK-STRUCT) (get results 0)
+            :else
+              (let [size (cast i64 (dl/abi-size td ret))
+                    slot (cir/alloca! f (if (< size 1) 1 size) (is-pow2-align (cast i64 (dl/abi-align td ret))))]
+                (for [i (range 0 (len given))]
+                  (store-typed! fl (cir/addi! f slot (cast i64 (dl/struct-offset td ret (cast u32 i)))) (get results i) (get given i) false))
+                slot)))))))
 
 (defn lower-value! [(fl (ptr FnLower)) (v (ptr Value))] (-> u32)
   (block :done
@@ -2770,28 +2826,8 @@
           (let [nops (ir/op-count inst)
                 callee-val (ir/op-at inst (- nops 1))
                 is-direct (= (.kind callee-val) e/VK-FUNCTION)]
-            ;; Handle inline asm calls (e.g. yield / pause / cntvct_el0 / cntfrq_el0)
             (when (= (.kind callee-val) e/VK-INLINE-ASM)
-              (let [ex (.ext callee-val) astr (if (= (p/cast u64 ex) 0) "" (.asm-str ex))]
-                (cond
-                  (str-has-sub? astr "cntvct_el0")
-                    (return-from :done (cycle-counter! fl))
-                  (str-has-sub? astr "cntfrq_el0")
-                    (return-from :done (cycle-rate! fl))
-                  :else
-                    (do (cir/op0! f cop/OP-FENCE cop/T-VOID 0 0)
-                        (cond
-                          (is-ssa-vec? lc ty)
-                            (return-from :done (cir/const! f cop/T-V128 (: 0 u64) (: 0 u64)))
-                          (is-agg-type? ty)
-                            (let [asz (cast i64 (dl/abi-size td ty))
-                                  al (is-pow2-align (cast i64 (dl/abi-align td ty)))
-                                  slot (cir/alloca! f (if (< asz 1) 1 asz) al)]
-                              (when (> asz 0) (cir/op1! f cop/OP-MEMZERO cop/T-VOID slot asz 0))
-                              (return-from :done slot))
-                          :else
-                            (return-from :done (if (= (.kind ty) e/TK-VOID) (cir/iconst! f 0)
-                                                   (cir/const! f (cir-scalar-type ty) (: 0 u64) (: 0 u64)))))))))
+              (return-from :done (lower-assembly! fl inst callee-val)))
             ;; Check intrinsics first
             (when is-direct
               (match (try-lower-intrinsic! fl inst (.name callee-val))
