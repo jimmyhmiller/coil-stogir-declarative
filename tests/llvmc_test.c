@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/BitReader.h>
@@ -405,9 +406,25 @@ static void test_orc_lljit(void) {
     printf("  [PASS] ORC v2 LLJIT\n");
 }
 
+/* A thread's own number, one more each time it is asked. */
+static void add_thread_local(LLVMModuleRef mod, LLVMContextRef ctx) {
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMTypeRef word = LLVMInt64TypeInContext(ctx);
+    LLVMValueRef own = LLVMAddGlobal(mod, word, "own_number");
+    LLVMSetInitializer(own, LLVMConstInt(word, 40, 0));
+    LLVMSetThreadLocal(own, 1);
+    LLVMValueRef fn = LLVMAddFunction(mod, "thread_next", LLVMFunctionType(word, NULL, 0, 0));
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, fn, "entry"));
+    LLVMValueRef next = LLVMBuildAdd(b, LLVMBuildLoad2(b, word, own, ""), LLVMConstInt(word, 1, 0), "");
+    LLVMBuildStore(b, next, own);
+    LLVMBuildRet(b, next);
+    LLVMDisposeBuilder(b);
+}
+
 static void test_aot_object_emission(const char *obj_path) {
     LLVMContextRef ctx = LLVMContextCreate();
     LLVMModuleRef mod = build_test_module(ctx);
+    add_thread_local(mod, ctx);
 
     char *triple = LLVMGetDefaultTargetTriple();
     LLVMTargetRef target = NULL;
@@ -732,6 +749,60 @@ static void test_lane_wise(void) {
     printf("  [PASS] Lane-wise intrinsics, lanes of constants, and records of floats across a call\n");
 }
 
+/* Assembly is done, and not left out: one result, two of them, memory, and the system called. */
+static void test_assembly(void) {
+#if defined(__x86_64__)
+    const char *less = "leaq -1($1,$2), $0", *both = "leaq ($2,$3), $0\n\tmovq $2, $1", *put = "movq $1, $0";
+    const char *in = "=r,r,r,~{dirflag},~{fpsr},~{flags}", *two = "=&r,=&r,r,r,~{dirflag},~{fpsr},~{flags}", *mem = "=*m,r,~{memory}";
+#else
+    const char *less = "add $0, $1, $2\n\tsub $0, $0, #1", *both = "add $0, $2, $3\n\tmov $1, $2", *put = "str $1, $0";
+    const char *in = "=&r,r,r", *two = "=&r,=&r,r,r", *mem = "=*m,r,~{memory}";
+#endif
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("assembly", ctx);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMTypeRef word = LLVMInt64TypeInContext(ctx), words[2] = { word, word }, ptr = LLVMPointerTypeInContext(ctx, 0);
+    LLVMTypeRef takes = LLVMFunctionType(word, words, 2, 0), pair = LLVMStructTypeInContext(ctx, words, 2, 0), gives = LLVMFunctionType(pair, words, 2, 0);
+    LLVMValueRef fn = LLVMAddFunction(mod, "less_one", takes), args[2] = { LLVMGetParam(fn, 0), LLVMGetParam(fn, 1) };
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, fn, "entry"));
+    LLVMBuildRet(b, LLVMBuildCall2(b, takes, LLVMGetInlineAsm(takes, less, strlen(less), in, strlen(in), 1, 0, LLVMInlineAsmDialectATT, 0), args, 2, ""));
+    fn = LLVMAddFunction(mod, "sum_and_first", takes);
+    args[0] = LLVMGetParam(fn, 0); args[1] = LLVMGetParam(fn, 1);
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, fn, "entry"));
+    LLVMValueRef r = LLVMBuildCall2(b, gives, LLVMGetInlineAsm(gives, both, strlen(both), two, strlen(two), 1, 0, LLVMInlineAsmDialectATT, 0), args, 2, "");
+    LLVMBuildRet(b, LLVMBuildAdd(b, LLVMBuildMul(b, LLVMBuildExtractValue(b, r, 0, ""), LLVMConstInt(word, 1000, 0), ""), LLVMBuildExtractValue(b, r, 1, ""), ""));
+    LLVMTypeRef to[2] = { ptr, word }, writes = LLVMFunctionType(LLVMVoidTypeInContext(ctx), to, 2, 0);
+    fn = LLVMAddFunction(mod, "put", writes);
+    args[0] = LLVMGetParam(fn, 0); args[1] = LLVMGetParam(fn, 1);
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, fn, "entry"));
+    LLVMValueRef call = LLVMBuildCall2(b, writes, LLVMGetInlineAsm(writes, put, strlen(put), mem, strlen(mem), 1, 0, LLVMInlineAsmDialectATT, 0), args, 2, "");
+    LLVMAddCallSiteAttribute(call, 1, LLVMCreateTypeAttribute(ctx, LLVMGetEnumAttributeKindForName("elementtype", 11), word));
+    LLVMBuildRetVoid(b);
+#if defined(__linux__) && defined(__x86_64__)
+    const char *enter = "syscall", *kept = "={rax},{rax},~{rcx},~{r11},~{memory}";
+    LLVMTypeRef one = LLVMFunctionType(word, words, 1, 0);
+    fn = LLVMAddFunction(mod, "enter", one);
+    args[0] = LLVMGetParam(fn, 0);
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, fn, "entry"));
+    LLVMBuildRet(b, LLVMBuildCall2(b, one, LLVMGetInlineAsm(one, enter, strlen(enter), kept, strlen(kept), 1, 0, LLVMInlineAsmDialectATT, 0), args, 1, ""));
+#endif
+    LLVMExecutionEngineRef ee;
+    char *err = NULL;
+    assert(LLVMCreateExecutionEngineForModule(&ee, mod, &err) == 0);
+    int64_t at = 0;
+    assert(((int64_t (*)(int64_t, int64_t))LLVMGetFunctionAddress(ee, "less_one"))(30, 13) == 42);
+    assert(((int64_t (*)(int64_t, int64_t))LLVMGetFunctionAddress(ee, "sum_and_first"))(30, 13) == 43030);
+    ((void (*)(int64_t *, int64_t))LLVMGetFunctionAddress(ee, "put"))(&at, 77);
+    assert(at == 77);
+#if defined(__linux__) && defined(__x86_64__)
+    assert(((int64_t (*)(int64_t))LLVMGetFunctionAddress(ee, "enter"))(39) == getpid());
+#endif
+    LLVMDisposeExecutionEngine(ee);
+    LLVMDisposeBuilder(b);
+    LLVMContextDispose(ctx);
+    printf("  [PASS] Assembly, with one result, two, memory and a call of the system\n");
+}
+
 int main(int argc, char **argv) {
     LLVMInitializeNativeTarget();
     LLVMInitializeNativeAsmPrinter();
@@ -746,6 +817,7 @@ int main(int argc, char **argv) {
     test_vector_shifts();
     test_vector_reductions();
     test_lane_wise();
+    test_assembly();
     if (argc > 1) {
         test_aot_object_emission(argv[1]);
     }

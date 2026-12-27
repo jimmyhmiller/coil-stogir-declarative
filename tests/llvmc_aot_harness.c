@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <pthread.h>
 
 extern int64_t arith_test(int64_t a, int64_t b);
 extern int64_t fib_iter(int64_t n);
@@ -17,7 +18,20 @@ int64_t host_callback(int64_t x, int64_t y) {
     return x * 100 + y;
 }
 
+extern int64_t thread_next(void);
+
+static void *in_another(void *unused) {
+    (void)unused;
+    assert(thread_next() == 41);
+    assert(thread_next() == 42);
+    return NULL;
+}
+
 int main(void) {
+    pthread_t other;
+    assert(thread_next() == 41);
+    assert(pthread_create(&other, NULL, in_another, NULL) == 0 && pthread_join(other, NULL) == 0);
+    assert(thread_next() == 42);
     assert(arith_test(10, 7) == (10 + 7 * 3 - (10 ^ 7)));
     assert(fib_iter(0) == 0);
     assert(fib_iter(1) == 1);
