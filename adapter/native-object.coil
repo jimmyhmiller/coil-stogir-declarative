@@ -2,7 +2,7 @@
 ;;; compile one function for a JIT. Keep the CIR and assembler indices
 ;;; identical until all runtime symbols and jump tables have been appended.
 (module native-backend.native-object)
-(import "coil.alloc" :use [Allocator box!])
+(import "coil.alloc" :use [Allocator box! malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :use [format])
 (import "coil.primitive" :as primitive)
@@ -10,6 +10,7 @@
 (import "native.buf" :as buf)
 (import "native.cir" :as cir)
 (import "native-backend.cir" :as native)
+(import "native-backend.crew" :as crew :use [Shared])
 (import "native-backend.output-target" :as target)
 (import "native-backend.module" :as mod :use [Module])
 (import "native-backend.cir.ops" :as op)
@@ -110,10 +111,11 @@
 
 (defn adapt! [(m (ptr Module)) (s (ptr mod/Symbol)) (f (ptr cir/Func))] (-> void)
   (let [(mut edits) (cir/edits-new) e (cast (ptr cir/Edits) (mut edits))
-        (mut replacements) (ArrayList::new [u32] (.a m))
+        (mut replacements) (ArrayList::new [u32] (malloc-allocator))
         n (view/value-count f) own (sized m (.result-flags (.signature s)))
         signed (native/words-signed? (.arch (.target m)))]
     (defer (cir/edits-free! e))
+    (defer (free! (mut replacements)))
     (cir/edit! e f)
     (extend-zeroed! (mut replacements) n)
     (for [k (range 0 (mod/named-count f))]
@@ -230,16 +232,53 @@
             (= (.kind s) mod/DATA) (for [r (.references s)] (reach! m (mod/target-id m (.target r)) (mut visited) (mut wave)))
             :else (do)))))
 
-;;; The body of `s` as this target's machine compiles it. Options apply to this emission only: the
-;;; body's lists are shared, unless they have to change, and then they are a copy's.
-(defn fitted! [(m (ptr Module)) (s (ptr mod/Symbol)) (is-mem bool) (copied (mut (ArrayList (ptr cir/Func))))] (-> (ptr cir/Func))
-  (let [copy (adapt? m s) fp (box! (.a m) cir/Func (if copy (zeroed cir/Func) (load (.body s))))]
-    (when copy
-      (cir/copy-finished! fp (.body s))
-      (adapt! m s fp)
-      (push! (mut copied) fp))
-    (configure-func! fp s is-mem (.features (.options (.target m))))
-    fp))
+;;; The functions a module defines, by symbol in their order, to be made fit for this target's machine by
+;;; whichever thread wants one. Of the module that is only read.
+(defstruct Bodies
+  [(m (ptr Module)) (memory (ArrayList bool)) (symbols (ArrayList u32)) (insts i64)
+   ; When all are to be there at once: where, and whether each has lists of its own.
+   (shared Shared) (made (ArrayList cir/Func)) (lists (ArrayList bool))])
+(defn bodies [(m (ptr Module))] (-> Bodies)
+  (let [a (.a m) (mut b) (Bodies :m m :memory (memory-routines m) :symbols (ArrayList::new [u32] a) :insts 0 :shared (crew/shared 0)
+                                 :made (ArrayList::new [cir/Func] a) :lists (ArrayList::new [bool] a))]
+    (for [i (range 0 (len (.symbols m)))]
+      (let [s (mod/symbol m i)]
+        (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
+          (push! (mut (.symbols b)) (cast u32 i))
+          (set! (.insts b) (+ (.insts b) (len (.insts (.body s))))))))
+    b))
+
+;;; Function `at` of `bodies` as this target's machine compiles it, in `into`. Options apply to this
+;;; emission only: the body's lists are shared, unless they have to change, and then they are a
+;;; copy's. Says whether they are.
+(defn fit [(bodies (ptr i8)) (at i64) (into (ptr cir/Func))] (-> bool)
+  (let [b (primitive/claim (ptr Bodies) bodies) m (.m b) id (cast i64 (get (.symbols b) at)) s (mod/symbol m id) copy (adapt? m s)]
+    (if copy
+        (do (cir/copy-finished! into (.body s)) (adapt! m s into))
+        (primitive/store! into (load (.body s))))
+    (configure-func! into s (get (.memory b) id) (.features (.options (.target m))))
+    copy))
+
+(defn fit-some [(argument (ptr i8))] (-> (ptr i8))
+  (let [b (primitive/claim (ptr Bodies) argument)]
+    (loop
+      (let [at (crew/another-of! (field b shared))]
+        (when (= at crew/NO-TASK) (break))
+        (set! (mut (.lists b)) at (fit argument at (primitive/index (.data (.made b)) at)))))
+    argument))
+;;; All of them at once, for a compile that looks from one to another.
+(defn fit-all! [(b (ptr Bodies))] (-> void)
+  (let [m (.m b) count (len (.symbols b))]
+    ; Each is written by the thread that makes it, and none before.
+    (reserve! (mut (.made b)) count)
+    (extend-zeroed! (mut (.lists b)) count)
+    (set! (.shared b) (crew/shared count))
+    (crew/together! (.team m) (crew/worth (.threads (.options (.target m))) (.insts b) INSTS-A-THREAD) (fnptr-of fit-some) (primitive/cast (ptr i8) b))))
+(defn let-go! [(b (ptr Bodies))] (-> void)
+  (for [i (range 0 (len (.lists b)))]
+    (when (get (.lists b) i) (cir/func-free! (primitive/index (.data (.made b)) i)))))
+;;; Fewer than this are made fit sooner than a thread is started.
+(const INSTS-A-THREAD 8000)
 
 (defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (arch String)] (-> void)
   (let [opts (.options (.target m)) features (.features opts)
@@ -260,7 +299,7 @@
           (if (= (.kind s) mod/DATA)
               (asm/sym-def! ta id (data-section s) 0 (len (.bytes s)))
               (asm/sym-def! ta id asm/SEC-TEXT 0 0)))))
-    (let [memory (memory-routines m)]
+    (let [(mut functions) (bodies m)]
       (if (and (>= (.level opts) 1) (not (target/arm4? arch)))
           ;; Whole-module optimizing path: enables interprocedural inlining, effect/alias summaries,
           ;; constant propagation from immutable data, dead LOCAL elimination, and multi-threaded waves.
@@ -268,15 +307,14 @@
                 nsyms (len (.symbols m))
                 (mut opt-mod) (native/module-create arch)
                 mp (cast (ptr native/Module) (mut opt-mod))
-                (mut copied) (ArrayList::new [(ptr cir/Func)] a)
-                (mut defined-fns) (ArrayList::new [u32] a)
+                (mut next-body) 0
                 (mut root-fn) (ArrayList::new [bool] a)
                 (mut visited) (ArrayList::new [bool] a)
                 (mut wave) (ArrayList::new [u32] a)
                 (mut next-wave) (ArrayList::new [u32] a)
                 (mut refs) (ArrayList::new [u32] a)]
-            (defer (do (native/module-free! mp)
-                       (for [cf copied] (cir/func-free! cf))))
+            (defer (do (native/module-free! mp) (let-go! (mut functions))))
+            (fit-all! (mut functions))
             (extend-zeroed! (mut root-fn) nsyms)
             (extend-zeroed! (mut visited) nsyms)
             (native/module-size! mp (.size opts))
@@ -333,14 +371,14 @@
                         (.readonly s) (native/module-reads! mp (cast u32 i))
                         :else (do))
                   (unless (.imported s)
-                    (let [fp (fitted! m s (get memory i) (mut copied))]
+                    (let [fp (primitive/index (.data (.made functions)) next-body)]
                       (let [inl (.inline s)
                             never (= inl "noinline")
                             always (= inl "alwaysinline")
                             priv (and (= (.binding s) mod/LOCAL) (not (get root-fn i)))]
                         (native/module-add! mp fp (cast u32 i) never always priv)
                         (when (= inl "inlinehint") (native/module-hint! mp (cast u32 i) true false)))
-                      (push! (mut defined-fns) (cast u32 i)))))))
+                      (set! next-body (+ next-body 1)))))))
             ;; It begins with what others can name. LOCAL data is come to as LOCAL functions are, by what refers to it.
             (for [i (range 0 nsyms)]
               (let [s (mod/symbol m i)]
@@ -357,20 +395,14 @@
                     (when (< (cast i64 r) nsyms) (reach! m (mod/target-id m (cast i64 r)) (mut visited) (mut next-wave)))))
                 (clear! (mut wave))
                 (for [nw next-wave] (push! (mut wave) nw))))
-            (for [sym-id defined-fns]
+            (native/make-room! mp ta)
+            (for [sym-id (.symbols functions)]
               (if (get visited (cast i64 sym-id))
                   (native/place! mp ta sym-id)
                   (set! (.sect (asm/sym-at ta sym-id)) -1))))
           ;; Each function straight from CIR.
-          (let [a (.a m) (mut bodies) (ArrayList::new [(ptr cir/Func)] a) (mut symbols) (ArrayList::new [u32] a)
-                (mut copied) (ArrayList::new [(ptr cir/Func)] a)]
-            (defer (for [cf copied] (cir/func-free! cf)))
-            (for [i (range 0 (len (.symbols m)))]
-              (let [s (mod/symbol m i)]
-                (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
-                  (push! (mut bodies) (fitted! m s (get memory i) (mut copied)))
-                  (push! (mut symbols) (cast u32 i)))))
-            (native/compile-quickly! arch (slice bodies) (slice symbols) ta (cast i32 (.level opts)) (.size opts) (.threads opts)))))
+          (native/compile-quickly! arch (primitive/cast (ptr i8) (mut functions)) (fnptr-of fit) (slice (.symbols functions)) (.insts functions)
+                                   ta (cast i32 (.level opts)) (.size opts) (.threads opts) (.team m))))
     (place-data! m ta)
     (for [i (range 0 (len (.symbols m)))]
       (when (= (.kind (mod/symbol m i)) mod/ALIAS)
