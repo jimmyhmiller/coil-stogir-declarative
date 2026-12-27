@@ -65,6 +65,8 @@ Everything lives in `llvmc/` and is written in Coil:
 ```sh
 SDK="$(pwd)/out/llvm-c-sdk"
 
+# The cases of a switch, asked of the shared library
+python3 tests/llvmc_switch.py "$SDK/lib/libLLVM."*
 # Core compatibility test suite (DataLayout, MCJIT, ORC v2 LLJIT, AOT object emission + native link)
 cc -std=c11 $("$SDK/bin/llvm-config" --cflags) tests/llvmc_test.c \
    $("$SDK/bin/llvm-config" --libs --system-libs) -o out/llvmc_test
