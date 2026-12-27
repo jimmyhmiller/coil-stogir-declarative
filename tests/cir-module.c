@@ -254,6 +254,12 @@ static void for_a_target(CirTarget *t, CirTargetOptions options) {
     CirFunction *f = sum(t, true);
     assert(!cir_text(f) || !cir_text(f)[0]);
     cir_function_free(f);
+    /* Coverage is for the host's compiler, and is not left out without a word. */
+    CirBuilder *traced = cir_begin("traced", CIR_I64, &err);
+    cir_aim(traced, t, true);
+    cir_trace_pc(traced, cir_symbol(traced, "covered"));
+    cir_ret(traced, cir_iconst(traced, 0));
+    assert(!cir_finish(traced, &err) && strstr(err.message, "coverage"));
     CirBuilder *none = cir_begin("none", CIR_I64, &err);
     cir_aim(none, NULL, false);
     cir_ret(none, cir_iconst(none, 0));
