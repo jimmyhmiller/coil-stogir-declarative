@@ -374,6 +374,13 @@ let image = m.load(&[Binding { name: "host_less", address: host_less as *const (
   It is for the machine it runs on, on the native backend, without thread-local data.
 - An image needs neither the module nor the target. Freeing it unmaps the code: no
   thread may be in it, and no address from it may be used again.
+- A function can be finished for its target: `cir_aim(f, target, apart)` or `f.aim(&target, apart)`
+  before `finish`. All that needs no other function is then done by the thread that finishes
+  it, and at level 0 that includes compiling. With `apart` it is compiled there at every level: sooner
+  on many threads, but nothing is inlined into it or from it, so it may run slower. It fits only
+  modules of an equal target, and what it calls directly has to have C's convention and give whole
+  registers. The module says so if that is not the case. Only the code of a function that is compiled
+  this way is kept, so it has no text.
 - The first mistake stays with the module. Rust returns it from each call. In C,
   `cir_module_error` has it, and `compile` and `load` fail with it.
 
