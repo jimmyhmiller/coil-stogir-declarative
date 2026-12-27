@@ -12543,6 +12543,147 @@
       (unless (aarch64?) (set! bad (+ (load bad) (failed "bits asked for at once" (bytes-in c 0x00 0x80 0x40) 1))))
       (load bad))))
 
+;;; Low-bit mask `x & ((1 << (y & 31)) - 1)` rewritten to `~(-1 << y)` and lowered
+;;; through integer bitcasts into AArch64 `bic`.
+(defn mask-shift-bic [] (-> i64)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        t cop/T-I64]
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [x (cir/arg! fp t false)
+          y (cir/arg! fp t false)
+          m (cir/op2! fp cop/OP-AND t y (cir/iconst! fp 31) 0 0)
+          sh (cir/op2! fp cop/OP-SHL t (cir/iconst! fp 1) m 0 0)
+          mask (cir/op2! fp cop/OP-ADD t sh (cir/iconst! fp -1) 0 0)]
+      (cir/ret1! fp (cir/op2! fp cop/OP-AND t mask x 0 0)))
+    (let [c (compiled (mut f))
+          (mut bad) (if (and (aarch64?) (= (count-of c (: 0x7F200000 u32) (: 0x0A200000 u32)) 0))
+                        (do (println "optimized: mask-shift-bic: no bic emitted") 1) 0)]
+      (for [x [0 1 -1 0x123456789ABCDEF0 0xFFFFFFFF 0x80000000]]
+        (for [y [0 1 2 7 15 16 30 31 32 33 63]]
+          (let [s (& y 31)
+                want (& (& x 0xFFFFFFFF) (- (<< 1 s) 1))]
+            (set! bad (+ (load bad) (failed "mask-shift-bic" (call2 c x y) want))))))
+      (load bad))))
+
+;;; Reversed single-bit OR-tree (as an unrolled bit-reversal loop makes) recognized into BITREV (`rbit`).
+(defn bitrev-words [] (-> i64)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        t cop/T-I64]
+    (cir/set-block! fp (cir/new-block! fp))
+    (let [x (cir/arg! fp t false)
+          (mut acc) (cir/iconst! fp 0)]
+      (for [b (range 0 8)]
+        (let [bit (cir/op2! fp cop/OP-AND t (cir/op2! fp cop/OP-LSHR t x (cir/iconst! fp b) 0 0) (cir/iconst! fp 1) 0 0)
+              placed (cir/op2! fp cop/OP-SHL t bit (cir/iconst! fp (- 7 b)) 0 0)]
+          (set! acc (cir/op2! fp cop/OP-OR t (load acc) placed 0 0))))
+      (cir/ret1! fp (load acc)))
+    (let [c (compiled (mut f))
+          (mut bad) (if (and (aarch64?) (= (count-of c (: 0x7FFFFC00 u32) (: 0x5AC00000 u32)) 0))
+                        (do (println "optimized: bitrev-words: no rbit emitted") 1) 0)]
+      (for [x [0 1 2 3 0x0F 0x55 0xA3 0x80 0xFF 0x1234]]
+        (let [(mut want) (: 0 i64)]
+          (for [b (range 0 8)]
+            (when (!= (& (>> x b) 1) 0) (set! want (| (load want) (<< 1 (- 7 b))))))
+          (set! bad (+ (load bad) (failed "bitrev-words" (call1 c x) (load want))))))
+      (load bad))))
+
+;;; Arithmetic/logical op whose result is both kept and compared against zero
+;;; (including signed `< 0` / `>= 0` where AArch64 `subs`/`adds` uses `mi`/`pl`).
+(defn fused-flag-ops [] (-> i64)
+  (let [(mut bad) (: 0 i64)
+        t cop/T-I64]
+    (for [mode [0 1 2]]
+      (let [(mut f) (cir/Func::new)
+            fp (primitive/cast (ptr cir/Func) (mut f))
+            e (cir/new-block! fp) neg (cir/new-block! fp) nonneg (cir/new-block! fp)]
+        (cir/set-block! fp e)
+        (let [a (cir/arg! fp t false)
+              b (cir/arg! fp t false)
+              r (cond (= mode 0) (cir/op2! fp cop/OP-SUB t a b 0 0)
+                      (= mode 1) (cir/op2! fp cop/OP-ADD t a b 0 0)
+                      :else (cir/op2! fp cop/OP-AND t a b 0 0))]
+          (cir/condbr! fp (cir/op2! fp cop/OP-ICMP t r (cir/iconst! fp 0) cir/P-SLT 0) neg nonneg)
+          (cir/set-block! fp neg)
+          (cir/ret1! fp (cir/op2! fp cop/OP-XOR t r (cir/iconst! fp 1) 0 0))
+          (cir/set-block! fp nonneg)
+          (cir/ret1! fp (cir/op2! fp cop/OP-ADD t r (cir/iconst! fp 1) 0 0)))
+        (let [c (compiled (mut f))]
+          (for [a [0 1 -1 5 -5 0x7FFFFFFFFFFFFFFF -0x8000000000000000]]
+            (for [b [0 1 -1 5 -5 0x7FFFFFFFFFFFFFFF -0x8000000000000000]]
+              (let [r (cond (= mode 0) (- a b) (= mode 1) (+ a b) :else (& a b))
+                    want (if (< r 0) (^ r 1) (+ r 1))]
+                (set! bad (+ (load bad) (failed "fused-flag-ops" (call2 c a b) want)))))))))
+    (load bad)))
+
+;;; Clamps (`x > 0 ? x : 0`, `[0, 255]`) and unsigned saturating subtraction `x < y ? 0 : x - y`.
+(defn clamped-and-sat [] (-> i64)
+  (let [(mut bad) (: 0 i64)
+        t cop/T-I64]
+    ;; clamp(x, 0, 255) and max(x, 0)
+    (let [(mut f) (cir/Func::new)
+          fp (primitive/cast (ptr cir/Func) (mut f))]
+      (cir/set-block! fp (cir/new-block! fp))
+      (let [x (cir/arg! fp t false)
+            z (cir/iconst! fp 0)
+            hi (cir/iconst! fp 255)
+            ge0 (cir/op3! fp cop/OP-SELECT t (cir/op2! fp cop/OP-ICMP t x z cir/P-SGT 0) x z 0 0)
+            cl (cir/op3! fp cop/OP-SELECT t (cir/op2! fp cop/OP-ICMP t ge0 hi cir/P-SGT 0) hi ge0 0 0)]
+        (cir/ret1! fp cl))
+      (let [c (compiled (mut f))]
+        (for [x [-0x8000000000000000 -1000 -1 0 1 127 255 256 1000 0x7FFFFFFFFFFFFFFF]]
+          (let [want (cond (< x 0) 0 (> x 255) 255 :else x)]
+            (set! bad (+ (load bad) (failed "clamped" (call1 c x) want)))))))
+    ;; unsigned saturating sub: x <u y ? 0 : x - y
+    (let [(mut f) (cir/Func::new)
+          fp (primitive/cast (ptr cir/Func) (mut f))]
+      (cir/set-block! fp (cir/new-block! fp))
+      (let [x (cir/arg! fp t false)
+            y (cir/arg! fp t false)
+            diff (cir/op2! fp cop/OP-SUB t x y 0 0)]
+        (cir/ret1! fp (cir/op3! fp cop/OP-SELECT t (cir/op2! fp cop/OP-ICMP t x y cir/P-ULT 0) (cir/iconst! fp 0) diff 0 0)))
+      (let [c (compiled (mut f))]
+        (for [x [0 1 5 100 -1 -2]]
+          (for [y [0 1 5 100 -1 -2]]
+            (let [want (if (< (cast u64 x) (cast u64 y)) 0 (- x y))]
+              (set! bad (+ (load bad) (failed "sat-sub" (call2 c x y) want))))))))
+    (load bad)))
+
+;;; Indexed address `base + (i << 2)` folded into a loop load while also returned on exit.
+(defn indexed-address-sunk [] (-> i64)
+  (let [(mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        e (cir/new-block! fp) lp (cir/new-block! fp) body (cir/new-block! fp) done (cir/new-block! fp)
+        t cop/T-I64]
+    (cir/set-block! fp e)
+    (let [base (cir/arg! fp t false)
+          want (cir/arg! fp t false)
+          iv (cir/new-var! fp t)
+          pv (cir/new-var! fp t)]
+      (cir/def-var! fp iv (cir/iconst! fp 0))
+      (cir/def-var! fp pv base)
+      (cir/br! fp lp)
+      (cir/set-block! fp lp)
+      (let [i (cir/use-var! fp iv)
+            addr (cir/op2! fp cop/OP-ADD t base (cir/op2! fp cop/OP-SHL t i (cir/iconst! fp 2) 0 0) 0 0)
+            v (cir/load-mem! fp t addr 0 4 false)]
+        (cir/def-var! fp pv addr)
+        (cir/condbr! fp (cir/op2! fp cop/OP-ICMP t v want cir/P-EQ 0) done body)
+        (cir/set-block! fp body)
+        (cir/def-var! fp iv (cir/op2! fp cop/OP-ADD t i (cir/iconst! fp 1) 0 0))
+        (cir/br! fp lp)
+        (cir/set-block! fp done)
+        (cir/ret1! fp (cir/op2! fp cop/OP-SUB t (cir/use-var! fp pv) base 0 0))))
+    (let [c (compiled (mut f))
+          buf (primitive/cast i64 (primitive/alloc-static (array i32 8)))
+          (mut bad) (: 0 i64)]
+      (for [k (range 0 8)]
+        (primitive/store! (primitive/cast (ptr i32) (+ buf (* k 4))) (cast i32 (+ (* k 10) 7))))
+      (for [k (range 0 8)]
+        (set! bad (+ (load bad) (failed "indexed-address-sunk" (call2 c buf (+ (* k 10) 7)) (* k 4)))))
+      (load bad))))
+
 (defn main [] (-> i64)
   (module-addresses)
   (let [bad (+ (divided/check) (ends) (past-only-inside 0) (past-only-inside 1) (extended-to-128) (half-of-sum-ordered) (left-amid) (one-for-two) (idle-rounds false) (idle-rounds true) (zeros-again) (known-ways) (calls-last) (room-moved false false) (room-moved true false) (room-moved false true) (room-moved true true) (room-moved-wide false false) (room-moved-wide false true) (+ (+ (+ (+ (packed-differences) (+ (left-out false) (left-out true))) (+ (guarded-load false) (guarded-load true))) (+ (small-wrapper) (+ (constants) (cold-code)))) (+ (iterations) (+ (rounds) (+ (+ (given-back) (+ (record-results) (+ (division-paths) (product-branches)))) (+ (extended-precision) (grouped-passing) (halves-passed)))))) (+ (+ (+ (divisions) (division-widths) (negated-compare)) (+ (unordered-compare) (checked-product))) (+ (+ (+ (entered-twice) (checked-indexes)) (+ (counted-twice) (+ (joined-within) (+ (entered-past-only) (moved-by-each))))) (+ (guarded-division) (+ (shifted-compares) (checked-sums))))))]
@@ -12576,6 +12717,6 @@
                    (check-shifted-products) (check-product-tree) (check-three-products) (check-newer) (check-counted-bytes) (check-wide-pairs) (check-wide-more) (check-byte-among) (check-kept-masks) (check-signs-asked) (check-gathered-words) (check-wanted-on-two)
                    (check-repeated-xor) (check-xor-masks) (check-splats)
                    (check-shifts-and-masks) (check-turned) (check-handed-on-vectors) (check-halves-round) (check-two-counters) (check-shifted-by-lanes) (check-shifted-by-known) (check-picked-by-query) (check-words-known) (check-sum-of-two-words) (check-known-nonzero) (check-halves-of-product) (check-known-by-the-round) (check-crowded-frame) (check-mixing) (check-past-the-end) (check-constant-left) (all-widened-alike) (check-flag-tested)
-                   (asked-after-read true false) (asked-after-read true true) (asked-after-read false false) (kinds-of-words) (without-record true) (without-record false) (bits-there) (answers-joined 0) (answers-joined 1) (answers-joined 2) (fields-asked))]
+                   (asked-after-read true false) (asked-after-read true true) (asked-after-read false false) (kinds-of-words) (without-record true) (without-record false) (bits-there) (answers-joined 0) (answers-joined 1) (answers-joined 2) (fields-asked) (mask-shift-bic) (bitrev-words) (fused-flag-ops) (clamped-and-sat) (indexed-address-sunk))]
       (println "optimized: {} failures" total)
       (if (= total 0) 0 1))))
