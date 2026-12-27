@@ -61,9 +61,12 @@ state done-at: Block                   # the block that tells whether a function
 state done-way: Block                  # and where it goes then
 column usual: Block -> Block          # the way it more often goes on, as it was laid (`likely`)
 column laid: Block -> Bool            # given its place in the code
+column lay-next: Block -> Int32       # cursor into `loop-blocks` (in RPO order) while laying out a loop
+column loop-calls: Block -> Bool      # for a loop's head: whether any non-cold block in the loop contains a call
 column aside: Block -> Block          # for where a short way and an empty one meet: the empty one, to
                                       # be laid before it
 state laying: [Block]                 # the blocks given their places, in order
+state rpo-sort: [Int]                 # scratch buffer for ordering `loop-blocks` by RPO
 # For finding which function something new goes wrong in: whoever compiles
 # sets this for some functions only, and what is being tried asks it.
 setting trial: Bool
@@ -562,6 +565,11 @@ fn past-empty(s: Block) -> Block {
   x
 }
 
+# Whether `b` (or the block it forwards to past empty edges) stops the program.
+fn stop-in?(b: Block) -> Bool {
+  stop?(past-empty(b).last)
+}
+
 # Whether `b` (or the block it forwards to past empty edges) contains a call in its control chain.
 fn calls-in?(b: Block) -> Bool {
   let t = past-empty(b)
@@ -626,8 +634,8 @@ fn likely(b: Block) -> Block {
     let prob = branch-probability(b.last)
     if prob >= 0 and prob != 512 { return if (x.head is TRUE) == (prob > 512) then x else y }
     if x.cold != y.cold { return if x.cold then y else x }
-    if stop?(x.last) and not stop?(y.last) { return y }
-    if stop?(y.last) and not stop?(x.last) { return x }
+    if stop-in?(x) and not stop-in?(y) { return y }
+    if stop-in?(y) and not stop-in?(x) { return x }
     if b == done-at { return done-way }
     # A compare-exchange usually succeeds on the first try. Keep the
     # success path contiguous, even when it exits a retry loop.
@@ -661,9 +669,10 @@ fn likely(b: Block) -> Block {
       for k in 0..2 {
         let side = b.succs[k]
         let more = b.succs[1 - k]
-        if more.last is IF and more.loop-depth == b.loop-depth and side.succs.len == 1 and follower(side.head) == none {
+        let next = past-empty(more)
+        if next.last is IF and next.loop-depth == b.loop-depth and side.succs.len == 1 and follower(side.head) == none {
           let to = past-empty(side)
-          if to.preds.len >= 3 and to.rpo > b.rpo and (any s in more.succs: s.succs.len == 1 and past-empty(s) == to) { return more }
+          if to.preds.len >= 3 and to.rpo > b.rpo and (any s in next.succs: s.succs.len == 1 and past-empty(s) == to) { return more }
         }
       }
       let m0 = shared-exit?(x, y, b)
@@ -710,6 +719,40 @@ fn likely(b: Block) -> Block {
   b.succs[b.succs.len - 1]
 }
 
+# Whether block `b` lies inside loop `h` (directly or in a nested loop).
+fn in-loop?(b: Block, h: Block) -> Bool {
+  var cur = b.loop-head
+  while cur != none and cur.loop-depth >= h.loop-depth {
+    if cur == h { return true }
+    cur = cur.loop-parent
+  }
+  false
+}
+
+# The earliest unlaid block in a call-free enclosing loop of `h` that `to` is
+# leaving, so call-free loops stay contiguous before linear-scan allocation
+# without interleaving calls or sibling loops into their linear span.
+fn next-in-loop(h: Block, to: Block, cold: Bool) -> Block {
+  var cur = h
+  while cur != none and (to == none or not in-loop?(to, cur)) {
+    if not cur.loop-calls {
+      var i = cur.lay-next
+      let n = cur.loop-blocks.len
+      while i < n {
+        let x = cur.loop-blocks[i]
+        if x.laid or x.cold != cold {
+          if i == cur.lay-next { cur.lay-next = i + 1 }
+        } else if x.idom == none or x.idom.laid {
+          return x
+        }
+        i = i + 1
+      }
+    }
+    cur = cur.loop-parent
+  }
+  none
+}
+
 # The blocks that are cold, or those that are not, are given their places.
 # After a block comes the way it more often goes on, so that going on is no
 # jump; failing that another way it goes; failing that the earliest block not
@@ -727,9 +770,18 @@ fn lay(cold: Bool) {
       b.usual = to
       if to != none and (to.laid or to.cold != cold) {
         to = none
-        for s in b.succs { if not s.laid and s.cold == cold { to = s } }
+        for s in b.succs {
+          if not s.laid and s.cold == cold and
+             (to == none or (b.loop-head != none and in-loop?(s, b.loop-head) and not in-loop?(to, b.loop-head))) {
+            to = s
+          }
+        }
       }
       if to != none and to.aside != none and not to.aside.laid and to.aside.cold == cold { to = to.aside }
+      if on?(62) and not cold and b.loop-head != none and (to == none or not in-loop?(to, b.loop-head)) {
+        let stay = next-in-loop(b.loop-head, to, cold)
+        if stay != none { to = stay }
+      }
       b = to
     }
   }
@@ -755,7 +807,30 @@ fn layout() {
   }
   built-at = -1
   built-shape = -1
-  if on?(62) { find-done() }
+  if on?(62) {
+    find-done()
+    for h in loop-heads {
+      var has-call = false
+      for x in h.loop-blocks {
+        if not x.cold {
+          var c = follower(x.head)
+          while c != none {
+            if c is CALL { has-call = true  break }
+            if c == x.last { break }
+            c = follower(c)
+          }
+          if has-call { break }
+        }
+      }
+      h.loop-calls = has-call
+      if not has-call and h.loop-blocks.len > 1 {
+        rpo-sort.clear()
+        for x in h.loop-blocks { rpo-sort.push((x.rpo << 32) + int(x)) }
+        rpo-sort.sort-from(0)
+        for k in 0..rpo-sort.len { h.loop-blocks[k] = id(rpo-sort[k] & 4294967295) }
+      }
+    }
+  }
   lay(false)
   if laying.len < order.len { lay(true) }
   order.clear()
