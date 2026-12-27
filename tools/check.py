@@ -183,6 +183,11 @@ PARTS = {
 OWN = {"variadic", "passing", "direct", "optimized", "inline-asm", "tiers-crew", "far", "link", "cir-fuzz", "outputs"}
 
 
+# What building one test may take at most. A test with --debug-checks takes about 7, and a machine of CI has 16
+# for two of them: one that runs out is shut down without a word of what it did.
+BUILD_GIGABYTES = 9
+
+
 def fail(message: str) -> None:
     raise SystemExit(f"native-backend: FAIL — {message}")
 
@@ -951,11 +956,20 @@ def main() -> int:
             return exe
         exe = work / (f"{name}-checked" if checked else name if backend is None else f"{name}-{backend}-O{level}")
         flags = (["--debug-checks"] if checked else ["--release"]) + [f"-O{level}"] + (["--backend", backend] if backend else [])
-        result = subprocess.run([coil, "build", str(SOURCES / "tests" / f"{name}.coil"), *flags,
-                                 "-o", str(exe)], cwd=SOURCES / "tests", stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
-        if result.returncode != 0:
-            fail(f"tests/{name}.coil did not build:\n{result.stdout[-3000:]}")
+        with tempfile.TemporaryFile("w+") as said:
+            building = subprocess.Popen([coil, "build", str(SOURCES / "tests" / f"{name}.coil"), *flags, "-o", str(exe)],
+                                        cwd=SOURCES / "tests", stdout=said, stderr=subprocess.STDOUT, text=True)
+            _, status, used = os.wait4(building.pid, 0)
+            building.returncode = os.waitstatus_to_exitcode(status)
+            said.seek(0)
+            if building.returncode != 0:
+                fail(f"tests/{name}.coil did not build ({building.returncode}):\n{said.read()[-3000:]}")
+        # macOS counts bytes, Linux kilobytes.
+        gigabytes = used.ru_maxrss / (1e9 if sys.platform == "darwin" else 1e6)
+        print(f"     {exe.name} built with {gigabytes:.1f} GB at most")
+        if gigabytes > BUILD_GIGABYTES:
+            fail(f"building tests/{name}.coil {' '.join(flags)} took {gigabytes:.1f} GB, more than {BUILD_GIGABYTES}: "
+                 "is something long put in place wherever it is called?")
         return exe
 
     def run(argv: list, label: str, env: dict | None = None, timeout: int | None = None) -> str:
