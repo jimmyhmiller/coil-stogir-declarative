@@ -46,7 +46,9 @@ static void loop(void) {
     CirValue more = cir_icmp(f, CIR_ICMP_SLE, i, n);
     cir_condbr(f, more, cir_to(body), cir_to(done));
     cir_branch_profile(f, UINT64_MAX, 900, 100, 0, 0);
+    assert(cir_terminated(f));
     cir_at(f, body);
+    assert(!cir_terminated(f));
     CirValue next = cir_add_with(f, i, one, (CirAddOptions){.fits = 32});
     CirValue total = cir_add(f, sum, i);
     cir_br(f, CIR_EDGE(head, next, total));

@@ -6,6 +6,8 @@
 (import "coil.alloc" :use [Allocator box!])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.hashmap" :use [HashMap])
+(import "coil.primitive" :as primitive)
+(import "coil.string" :use [format])
 (import "native.cir" :as cir)
 (import "native-backend.cir-forms" :as forms)
 (import "native-backend.cir.ops" :as op)
@@ -19,10 +21,9 @@
 (defn intern! [(m (ptr Module)) (symbols (ptr forms/Symbols)) (old i64)] (-> i64)
   (match (get (.names symbols) old)
     (None [] (do (set! (.error m) "invalid function-local symbol") -1))
-    (Some [name]
-      (match (get (.by-name m) name)
-        (Some [id] id)
-        (None [] (mod/reserve! m name))))))
+    ; The function may be gone before the module.
+    (Some [name] (match (get (.by-name m) name) (Some [id] id)
+                   (None [] (mod/reserve! m (String::copy (.a m) (cast (slice u8) name))))))))
 
 ;;; Only the private copy's symbol numbers change. Operands, result IDs
 ;;; and edge arguments remain local to the function.
@@ -35,36 +36,65 @@
       (when (and (>= old 0) (or (= code op/CALL) (= code op/TAILCALL) (= code op/TLSADDR)))
         (set! (.imm (view/value f v)) (intern! m symbols old))))))
 
+;;; Where the module has `name`, defined or not.
+(defn number! [(m (ptr Module)) (name String)] (-> i64)
+  (match (get (.by-name m) name) (Some [id] id) (None [] (mod/reserve! m name))))
+
+;;; The symbol of a name that is defined now, whoever used it before.
+(defn define! [(m (ptr Module)) (name String) (kind i64)] (-> (Result (ptr mod/Symbol) String))
+  (let [id (number! m name)]
+    (if (= (.kind (mod/symbol m id)) mod/UNDEFINED) (Ok (mod/bind! m id kind mod/GLOBAL))
+        (Err (format (.a m) "duplicate definition of '{}'" name)))))
+
+;;; Put a finished function in the module: a copy of it, or if `taking` its own lists, which it then has
+;;; no more. They are the caller's to free (release!).
+(defn add! [(m (ptr Module)) (input Input) (taking bool)] (-> (Result (ptr mod/Symbol) String))
+  (block :done
+    (let [fun (.fun input) f (.f fun)]
+      (when (!= (.trace-pc f) 0) (return-from :done (Err "coverage instrumentation requires the host compiler")))
+      (match (define! m (String::copy (.a m) (cast (slice u8) (.name f))) mod/FUNCTION)
+        (Err [e] (Err e))
+        (Ok [s]
+          (let [body (box! (.a m) cir/Func (zeroed cir/Func))]
+            (if taking (do (primitive/store! body (load f)) (primitive/store! f (zeroed cir/Func))) (cir/copy-finished! body f))
+            (set! (.name body) (.name s))
+            (mod/take-body! s body)
+            (for [ty (.returns fun)] (mod/result! s ty))
+            (remap! m body (.symbols input))
+            (if (= (.error m) "") (Ok s) (Err (.error m)))))))))
+
+;;; Once all is there, say what each name is that nothing defines: its first direct call says what
+;;; function it is, and what is only an address is data. What was said before stays.
+(defn settle! [(m (ptr Module))] (-> void)
+  (for [i (range 0 (len (.symbols m)))]
+    (let [s (mod/symbol m i) f (.body s)]
+      (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
+        (for [id (.insts f)]
+          (let [v (cast i64 id) code (view/op f v) ref (view/imm f v)]
+            (when (and (>= ref 0) (or (= code op/CALL) (= code op/TAILCALL))
+                       (= (.kind (mod/symbol m ref)) mod/UNDEFINED))
+              (mod/declare-call! m s v))
+            (when (and (= code op/TLSADDR) (>= ref 0))
+              (set! (.tls (mod/symbol m ref)) true)))))
+      ; An object names all but what is its own by the names here.
+      (unless (= (.binding s) mod/GLOBAL) (when (= (.export-name s) (.name s)) (set! (.export-name s) "")))))
+  (for [i (range 0 (len (.symbols m)))]
+    (when (= (.kind (mod/symbol m i)) mod/UNDEFINED)
+      (mod/external! m i mod/DATA)))
+  (do))
+
+(defn release! [(m (ptr Module))] (-> void)
+  (for [s (.symbols m)] (when (!= (cast i64 (.body s)) 0) (cir/func-free! (.body s))))
+  (do))
+
 (defn compile [(a (dyn Allocator)) (target Target) (inputs (slice Input))] (-> (Result (slice u8) String))
   (block :done
     (when (= (len inputs) 0) (return-from :done (Err "expected at least one finished CIR function")))
-    (let [m (mod/new a target) (mut copies) (ArrayList::new [(ptr cir/Func)] a)]
-      (defer (for [f copies] (cir/func-free! f)))
-      ; Define all functions first so that forward calls and mutual
-      ; recursion use the signature on the definition.
-      (for [input inputs]
-        (let [fun (.fun input) f (.f fun) body (box! a cir/Func (zeroed cir/Func))]
-          (when (!= (.trace-pc f) 0)
-            (return-from :done (Err "coverage instrumentation requires the host compiler")))
-          (cir/copy-finished! body f)
-          (push! (mut copies) body)
-          (mod/function! m (.name f) body (slice (.returns fun)) mod/GLOBAL)))
-      (when (!= (.error m) "") (return-from :done (Err (.error m))))
-      (for [i (range 0 (len inputs))]
-        (let [s (mod/symbol m i) f (.body s)]
-          (remap! m f (.symbols (get inputs i)))
-          (when (!= (.error m) "") (return-from :done (Err (.error m))))
-          (for [id (.insts f)]
-            (let [v (cast i64 id) code (view/op f v) ref (view/imm f v)]
-              (when (and (>= ref 0) (or (= code op/CALL) (= code op/TAILCALL))
-                         (= (.kind (mod/symbol m ref)) mod/UNDEFINED))
-                (mod/declare-call! m s v))
-              (when (and (= code op/TLSADDR) (>= ref 0))
-                (set! (.tls (mod/symbol m ref)) true))))))
-      (for [i (range 0 (len (.symbols m)))]
-        (when (= (.kind (mod/symbol m i)) mod/UNDEFINED)
-          (mod/external! m i mod/DATA)))
-      (output/compile m))))
+    (let [m (mod/new a target)]
+      (defer (release! m))
+      (for [input inputs] (match (add! m input false) (Err [e] (return-from :done (Err e))) (Ok [_] (do))))
+      (settle! m)
+      (if (= (.error m) "") (output/compile m) (Err (.error m))))))
 
 ;;; The text reader interns all functions in one program-wide name space.
 ;;; Use the same relocation and signature checks as the in-memory builders.

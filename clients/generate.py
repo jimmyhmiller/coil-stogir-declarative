@@ -10,7 +10,7 @@ C_TYPES = {"int8_t": "i8", "uint8_t": "u8", "uint16_t": "u16", "uint32_t": "u32"
            "int64_t": "i64", "uint64_t": "u64", "bool": "bool", "void": "()"}
 C_KEYWORDS = set("""auto break case char const continue default do double else enum extern float
 for goto if inline int long register restrict return short signed sizeof static struct switch typedef
-union unsigned void volatile while bool true false""".split())
+union unsigned void volatile while bool true false thread_local""".split())
 RUST_KEYWORDS = set("""as break const continue crate else enum extern false fn for if impl in let loop
 match mod move mut pub ref return self Self static struct super trait true type unsafe use where while
 async await dyn try yield abstract become box do final macro override priv typeof unsized virtual""".split())
@@ -55,8 +55,7 @@ def rust_abi(header: str) -> str:
                 decl = re.fullmatch(r"\s*(.+[ *])(\w+);", member)
                 if not decl:
                     raise ValueError(f"unsupported C member {member}")
-                visibility = "pub" if name == "CirTargetSettings" else "pub(super)"
-                result.append(f"    {visibility} {decl[2]}: {ty(decl[1])},")
+                result.append(f"    pub(super) {decl[2]}: {ty(decl[1])},")
             result.append("}")
         elif m := re.fullmatch(r"(.+[ *])(cir_raw_\w+)\((.*)\);", line):
             args = [] if m[3] in ("", "void") else m[3].split(",")
@@ -260,7 +259,8 @@ def operation(c: list[str], rust: list[str], op: dict, types: dict[int, str]) ->
         end()
 
 
-def generate(schema: dict, abi: str, dest: Path) -> None:
+def generate(schema: dict, abi: str, dest: Path, builder: dict, interface: dict | None = None) -> None:
+    from interface import Interface
     schema_id = int(schema["schema_id"], 16)
     types = {t["id"]: t["name"] for t in schema["types"]}
     ops = schema["operations"]
@@ -278,9 +278,13 @@ def generate(schema: dict, abi: str, dest: Path) -> None:
         if op["arity"] < 0:
             raise ValueError(f"{op['name']} needs a variadic builder")
         operation(c, rust, op, types)
+    # Before what is written by hand, which uses it.
+    c.append(Interface(builder).c())
+    rust.append(Interface(builder).rust())
     c.append((HERE / "c" / "api.h").read_text())
-    if "cir_raw_compile_for(" in abi:
-        c.append((HERE / "c" / "targets.h").read_text())
+    if interface:
+        c.append(Interface(interface).c())
+        (dest / "module.rs").write_text("// Generated from cir/module.client.\n" + Interface(interface).rust())
     (dest / "cir.h").write_text("\n".join(c))
     (dest / "abi.rs").write_text(rust_abi(abi))
     (dest / "ops.rs").write_text("\n".join(rust))

@@ -184,6 +184,63 @@
   (set! (.bmi2 fp) (target/enabled? features "bmi2" (.bmi2 fp)))
   (set! (.sse41 fp) (target/enabled? features "sse4.1" (.sse41 fp))))
 
+;;; Where data goes: what is never written is apart from the rest, and from what the loader writes addresses in.
+(defn data-section [(s (ptr mod/Symbol))] (-> i64)
+  (cond (.writable s) asm/SEC-DATA (> (len (.references s)) 0) asm/SEC-DATA-CONST :else asm/SEC-CONST))
+
+(defn placed-data? [(s (ptr mod/Symbol))] (-> bool)
+  (and (= (.kind s) mod/DATA) (not (.imported s)) (not (.tls s))))
+
+;;; Put data symbol `i` on the list of what is needed, unless it is, or is none of the module's own data.
+(defn need-data! [(m (ptr Module)) (i i64) (needed (mut (ArrayList bool))) (found (mut (ArrayList i64)))] (-> void)
+  (let [t (mod/target-id m i)]
+    (when (and (>= t 0) (< t (len needed)) (not (get needed t)) (placed-data? (mod/symbol m t)))
+      (set! (mut needed) t true)
+      (push! (mut found) t))))
+
+;;; The module's data, after its code: a LOCAL one only if the code, or other data that is there, refers to it.
+(defn place-data! [(m (ptr Module)) (ta (ptr asm/Asm))] (-> void)
+  (let [n (len (.symbols m)) (mut needed) (ArrayList::new [bool] (.a m)) (mut found) (ArrayList::new [i64] (.a m))
+        (mut next) 0]
+    (extend-zeroed! (mut needed) n)
+    (for [i (range 0 n)]
+      (let [s (mod/symbol m i)]
+        (when (or (!= (.binding s) mod/LOCAL) (!= (.section s) "")) (need-data! m i (mut needed) (mut found)))
+        (when (.tls s) (for [r (.references s)] (need-data! m (.target r) (mut needed) (mut found))))))
+    (for [r (.relocs ta)] (need-data! m (cast i64 (.sym r)) (mut needed) (mut found)))
+    (while (< next (len found))
+      (for [r (.references (mod/symbol m (get found next)))] (need-data! m (.target r) (mut needed) (mut found)))
+      (set! next (+ next 1)))
+    (for [i (range 0 n)]
+      (let [s (mod/symbol m i) id (cast u32 i)]
+        (when (placed-data? s)
+          (if (not (get needed i)) (set! (.sect (asm/sym-at ta id)) -1)
+              (let [bytes (.bytes s) sec (data-section s)
+                    base (asm/sect-append! ta sec (data bytes) (len bytes) (.alignment s))]
+                (asm/sym-def! ta id sec base (len bytes))
+                (for [r (.references s)]
+                  (asm/reloc! ta sec (+ base (.offset r)) (cast u32 (.target r)) (pointer-kind m) (.addend r))))))))))
+
+;;; Symbol `t` is come to, if it is the module's own: a function is to be compiled, and data has what it refers to.
+(defn reach! [(m (ptr Module)) (t i64) (visited (mut (ArrayList bool))) (wave (mut (ArrayList u32)))] (-> void)
+  (when (and (>= t 0) (< t (len visited)) (not (get visited t)) (not (.imported (mod/symbol m t))))
+    (let [s (mod/symbol m t)]
+      (set! (mut visited) t true)
+      (cond (= (.kind s) mod/FUNCTION) (push! (mut wave) (cast u32 t))
+            (= (.kind s) mod/DATA) (for [r (.references s)] (reach! m (mod/target-id m (.target r)) (mut visited) (mut wave)))
+            :else (do)))))
+
+;;; The body of `s` as this target's machine compiles it. Options apply to this emission only: the
+;;; body's lists are shared, unless they have to change, and then they are a copy's.
+(defn fitted! [(m (ptr Module)) (s (ptr mod/Symbol)) (is-mem bool) (copied (mut (ArrayList (ptr cir/Func))))] (-> (ptr cir/Func))
+  (let [copy (adapt? m s) fp (box! (.a m) cir/Func (if copy (zeroed cir/Func) (load (.body s))))]
+    (when copy
+      (cir/copy-finished! fp (.body s))
+      (adapt! m s fp)
+      (push! (mut copied) fp))
+    (configure-func! fp s is-mem (.features (.options (.target m))))
+    fp))
+
 (defn assemble! [(m (ptr Module)) (ta (ptr asm/Asm)) (arch String)] (-> void)
   (let [opts (.options (.target m)) features (.features opts)
         apple-arm (and (= arch "aarch64") (= (.abi (.target m)) "darwinpcs"))]
@@ -201,14 +258,7 @@
         ; separate TLS section. Keep its symbol number in the assembler.
         (unless (or (.imported s) (.tls s))
           (if (= (.kind s) mod/DATA)
-              (let [bytes (.bytes s)
-                    sec (cond (.writable s) asm/SEC-DATA (> (len (.references s)) 0) asm/SEC-DATA-CONST
-                              :else asm/SEC-CONST)
-                    base (asm/sect-append! ta sec (data bytes) (len bytes) (.alignment s))]
-                (asm/sym-def! ta id sec base (len bytes))
-                (for [r (.references s)]
-                  (let [off (+ base (.offset r))]
-                    (asm/reloc! ta sec off (cast u32 (.target r)) (pointer-kind m) (.addend r)))))
+              (asm/sym-def! ta id (data-section s) 0 (len (.bytes s)))
               (asm/sym-def! ta id asm/SEC-TEXT 0 0)))))
     (let [memory (memory-routines m)]
       (if (and (>= (.level opts) 1) (not (target/arm4? arch)))
@@ -232,8 +282,8 @@
             (native/module-size! mp (.size opts))
             (when (.light opts) (native/module-light! mp))
             (when (.nothing-at-zero m) (native/module-nothing-at-zero! mp))
-            ;; Compute exact reachability roots: non-LOCAL functions, functions referenced by data/TLS,
-            ;; and targets of non-LOCAL aliases.
+            ;; What may be reached from elsewhere than a call that is seen: non-LOCAL functions, functions whose
+            ;; address data has, and targets of non-LOCAL aliases.
             (for [i (range 0 nsyms)]
               (let [s (mod/symbol m i)]
                 (cond
@@ -283,23 +333,19 @@
                         (.readonly s) (native/module-reads! mp (cast u32 i))
                         :else (do))
                   (unless (.imported s)
-                    (let [copy (adapt? m s)
-                          fp (box! a cir/Func (if copy (zeroed cir/Func) (load (.body s))))]
-                      (when copy
-                        (cir/copy-finished! fp (.body s))
-                        (adapt! m s fp)
-                        (push! (mut copied) fp))
-                      (configure-func! fp s (get memory i) features)
+                    (let [fp (fitted! m s (get memory i) (mut copied))]
                       (let [inl (.inline s)
                             never (= inl "noinline")
                             always (= inl "alwaysinline")
                             priv (and (= (.binding s) mod/LOCAL) (not (get root-fn i)))]
                         (native/module-add! mp fp (cast u32 i) never always priv)
                         (when (= inl "inlinehint") (native/module-hint! mp (cast u32 i) true false)))
-                      (push! (mut defined-fns) (cast u32 i))
-                      (when (get root-fn i)
-                        (set! (mut visited) i true)
-                        (push! (mut wave) (cast u32 i))))))))
+                      (push! (mut defined-fns) (cast u32 i)))))))
+            ;; It begins with what others can name. LOCAL data is come to as LOCAL functions are, by what refers to it.
+            (for [i (range 0 nsyms)]
+              (let [s (mod/symbol m i)]
+                (when (or (!= (.binding s) mod/LOCAL) (.tls s) (!= (.section s) ""))
+                  (reach! m (mod/target-id m i) (mut visited) (mut wave)))))
             (let [threads (if (< (.threads opts) 1) 1 (.threads opts))]
               (while (> (len wave) 0)
                 (native/compile-wave! mp ta (cast i32 (.level opts)) threads (slice wave))
@@ -308,34 +354,24 @@
                   (clear! (mut refs))
                   (native/references! mp sym-id (mut refs))
                   (for [r refs]
-                    (let [ri (cast i64 r)]
-                      (when (and (>= ri 0) (< ri nsyms))
-                        (let [t (mod/target-id m ri)]
-                          (when (and (>= t 0) (< t nsyms) (not (get visited t)))
-                            (let [ts (mod/symbol m t)]
-                              (when (and (= (.kind ts) mod/FUNCTION) (not (.imported ts)))
-                                (set! (mut visited) t true)
-                                (push! (mut next-wave) (cast u32 t))))))))))
+                    (when (< (cast i64 r) nsyms) (reach! m (mod/target-id m (cast i64 r)) (mut visited) (mut next-wave)))))
                 (clear! (mut wave))
                 (for [nw next-wave] (push! (mut wave) nw))))
             (for [sym-id defined-fns]
               (if (get visited (cast i64 sym-id))
                   (native/place! mp ta sym-id)
                   (set! (.sect (asm/sym-at ta sym-id)) -1))))
-          ;; Fast direct path (-O0 / -O1): compiles each function straight from CIR.
-          (let [work (native/work-create arch)]
-            (defer (native/work-free! work))
-            (native/work-size! work (.size opts))
+          ;; Each function straight from CIR.
+          (let [a (.a m) (mut bodies) (ArrayList::new [(ptr cir/Func)] a) (mut symbols) (ArrayList::new [u32] a)
+                (mut copied) (ArrayList::new [(ptr cir/Func)] a)]
+            (defer (for [cf copied] (cir/func-free! cf)))
             (for [i (range 0 (len (.symbols m)))]
               (let [s (mod/symbol m i)]
                 (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
-                  ; Options apply to this emission only. Share the read-only columns.
-                  (let [copy (adapt? m s) (mut f) (if copy (zeroed cir/Func) (load (.body s)))
-                        fp (cast (ptr cir/Func) (mut f))]
-                    (when copy (cir/copy-finished! fp (.body s)) (adapt! m s fp))
-                    (configure-func! fp s (get memory i) features)
-                    (native/compile! fp ta (cast u32 i) (cast i32 (.level opts)) work)
-                    (when copy (cir/func-free! fp)))))))))
+                  (push! (mut bodies) (fitted! m s (get memory i) (mut copied)))
+                  (push! (mut symbols) (cast u32 i)))))
+            (native/compile-quickly! arch (slice bodies) (slice symbols) ta (cast i32 (.level opts)) (.size opts) (.threads opts)))))
+    (place-data! m ta)
     (for [i (range 0 (len (.symbols m)))]
       (when (= (.kind (mod/symbol m i)) mod/ALIAS)
         (let [s (asm/sym-at ta (cast u32 (mod/target-id m i)))]
@@ -348,10 +384,14 @@
   (let [sec (asm/sect-at ta k) b (.data sec)]
     (image/Region :bytes (slice::new (.data b) (.len b)) :alignment (<< 1 (.align sec)))))
 
-(defn write [(m (ptr Module))] (-> (Result (slice u8) String))
+;;; A module's code and data laid out, with the names that are left to whoever places them.
+(defstruct Linked [(image image/Image) (info image/Metadata)])
+
+;;; `ta` is the caller's, and has some of what is given. A file has a place for data that is never written
+;;; (`apart`); in this process all data is together, and all pointers in it are the image's.
+(defn link [(m (ptr Module)) (ta (ptr asm/Asm)) (apart bool)] (-> (Result Linked String))
   (block :compile
     (let [arch (.arch (.target m)) listed (native/addends-listed? arch) pointer (pointer-kind m) a (.a m)
-          (mut assembly) (asm/Asm::new) ta (cast (ptr asm/Asm) (mut assembly))
           (mut im) (image/create a)
           (mut bases) (ArrayList::new [i64] a)
           (mut mapping) (ArrayList::new [i64] a)
@@ -365,7 +405,6 @@
           (mut addends) (ArrayList::new [i64] a)
           (mut thread-addends) (ArrayList::new [i64] a)
           (mut pointers) (ArrayList::new [i64] a)]
-      (defer (asm/asm-free! ta))
       (assemble! m ta arch)
       ; Unless the file lists it, the addend is in the pointer itself. Include the
       ; assembler's own jump tables here as well as user initializers.
@@ -377,7 +416,7 @@
                 (buf/patch32! b (.off r) (primitive/cast u32 stored))))))
       (for [k (range 0 asm/SEC-COUNT)]
         (let [sec (asm/sect-at ta k) b (.data sec) align (<< 1 (.align sec))]
-          (when (or (= k asm/SEC-CONST) (= k asm/SEC-DATA-CONST))
+          (when (and apart (or (= k asm/SEC-CONST) (= k asm/SEC-DATA-CONST)))
             (push! (mut bases) 0)
             (continue))
           (if (= k asm/SEC-TEXT)
@@ -406,7 +445,7 @@
                 (push! (mut (.names im)) name)
                 (push! (mut (.defined im)) (if (< sect 0) -1 (+ (.off entry) (get bases sect))))
                 (push! (mut (.in-data im)) (> sect asm/SEC-TEXT))
-                (push! (mut regions) (cond (= sect asm/SEC-CONST) image/CONSTANT
+                (push! (mut regions) (cond (not apart) 0 (= sect asm/SEC-CONST) image/CONSTANT
                                             (= sect asm/SEC-DATA-CONST) image/RELRO :else 0))
                 (push! (mut others) (if (.other-code entry) 1 0))
                 (push! (mut (.in-thread im)) tls)
@@ -437,7 +476,7 @@
                                     (set! (mut carrier-cache) kind op)
                                     op)))
                             (native/carrier arch kind))]
-                  (when (or (< operation 0) (and (not listed) (!= (.addend r) 0)))
+                  (when (or (< operation 0) (and apart (not listed) (!= (.addend r) 0)))
                     (return-from :compile (Err (format a "native: unrepresentable text relocation {} at {}" kind off))))
                   (push! (mut (.reloc-at im)) off)
                   (push! (mut (.reloc-symbol im)) id)
@@ -445,10 +484,10 @@
                   (push! (mut addends) (.addend r)))
                 (do (unless (= kind pointer)
                       (return-from :compile (Err (format a "native: unrepresentable data relocation {} at {}" kind off))))
-                    (cond (= (.sect r) asm/SEC-DATA-CONST)
+                    (cond (and apart (= (.sect r) asm/SEC-DATA-CONST))
                             (do (push! (mut frozen-at) off) (push! (mut frozen-to) id)
                                 (push! (mut frozen-addends) (.addend r)))
-                          (= (.sect r) asm/SEC-CONST)
+                          (and apart (= (.sect r) asm/SEC-CONST))
                             (return-from :compile (Err "native: pointer relocation in constant byte section"))
                           :else
                             (do (image/add-pointer! (mut im) off id)
@@ -459,6 +498,12 @@
                                  :thread-addends (slice thread-addends) :regions (slice regions) :others (slice others)
                                  :constants (region ta asm/SEC-CONST) :relro (region ta asm/SEC-DATA-CONST)
                                  :relocations (image/Pointers :at (slice frozen-at) :symbols (slice frozen-to)
-                                                              :addends (slice frozen-addends)))
-            bytes (native/write-object arch im info a)]
-        (Ok (slice bytes))))))
+                                                              :addends (slice frozen-addends)))]
+        (Ok (Linked :image im :info info))))))
+
+(defn write [(m (ptr Module))] (-> (Result (slice u8) String))
+  (let [(mut assembly) (asm/Asm::new) ta (cast (ptr asm/Asm) (mut assembly))]
+    (defer (asm/asm-free! ta))
+    (match (link m ta true)
+      (Err [e] (Err e))
+      (Ok [linked] (Ok (slice (native/write-object (.arch (.target m)) (.image linked) (.info linked) (.a m))))))))

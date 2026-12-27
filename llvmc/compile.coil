@@ -10,19 +10,14 @@
 (import "coil.primitive" :as p)
 (import "coil.scratch" :use [ScratchArena])
 (import "coil.string" :as str :use [format])
-(import "native.asm" :as asm)
-(import "native.buf" :as buf)
 (import "native.cir" :as cir)
-(import "native-backend.cir" :as native)
 (import "native-backend.module" :as mod)
+(import "native-backend.native-load" :as native-load)
 (import "native-backend.native-object" :as natobj)
 (import "native-backend.output" :as output)
 (import "native-backend.output-target" :as otarget)
-(import "native-backend.rt.image" :as image)
 (import "native-backend.rt.jit" :as jit)
 (import "native-backend.rt.scratch" :as scratch)
-(import "native-backend.target" :as target)
-(target/machine-import "native-backend.{}.target" :as isa)
 (import "native-backend.llvmc.enums" :as e)
 (import "native-backend.llvmc.ir" :as ir :use [MemoryBuffer Module TargetData Type Value])
 (import "native-backend.llvmc.datalayout" :as dl)
@@ -302,8 +297,6 @@
       (when (!= proc-addr (: 0 u64)) (return-from :done proc-addr)))
     (: 0 u64)))
 
-(defstruct DataFixup [(offset i64) (addend i64)])
-
 ;;; Compile and load a single LLVM Module into the ExecutionEngine's executable memory.
 (defn ee-compile-module! [(ee (ptr ExecutionEngine)) (m (ptr Module))] (-> String)
   (block :done
@@ -336,89 +329,24 @@
           (match (lower/lower-module a m resolved)
             (Err [reason] (return-from :done (String::copy heap (cast (slice u8) reason))))
             (Ok [sm]
-              (let [arch (.arch resolved)
-                    (mut assembly) (asm/Asm::new)
-                    ta (cast (ptr asm/Asm) (mut assembly))
-                    (mut im) (image/create heap)
-                    (mut bases) (ArrayList::new [i64] a)
-                    (mut mapping) (ArrayList::new [i64] a)
-                    (mut outside) (ArrayList::new [u64] a)
-                    (mut fixups) (ArrayList::new [DataFixup] a)]
-                (defer (asm/asm-free! ta))
-                (natobj/assemble! sm ta arch)
-                ;; Pack code and ALL data sections (including SEC-CONST and SEC-DATA-CONST) into im
-                (for [k (range 0 asm/SEC-COUNT)]
-                  (let [sec (asm/sect-at ta k) b (.data sec) align (<< 1 (.align sec))]
-                    (if (= k asm/SEC-TEXT)
-                        (do (push! (mut bases) 0)
-                            (set! (.code-align im) align)
-                            (extend! (mut (.code im)) (.data b) (.len b)))
-                        (do (when (and (> (.len b) 0) (> align (.data-align im))) (set! (.data-align im) align))
-                            (while (!= (& (len (.data im)) (- align 1)) 0) (push! (mut (.data im)) (: 0 u8)))
-                            (push! (mut bases) (len (.data im)))
-                            (extend! (mut (.data im)) (.data b) (.len b))))))
-                ;; Build symbol table
-                (for [k (range 0 (.nsyms ta))]
-                  (let [entry (asm/sym-at ta (cast u32 k)) sect (.sect entry)
-                        from-input (< k (len (.symbols sm)))
-                        old (if from-input -1 (mod/lookup sm (.name entry)))]
-                    (if (>= old 0)
-                        (push! (mut mapping) old)
-                        (let [name (if (= (.name entry) "") (format heap ".L.jit.{}" k)
-                                       (String::copy heap (cast (slice u8) (.name entry))))
-                              sym-idx (len (.names im))]
-                          (push! (mut mapping) sym-idx)
-                          (push! (mut (.names im)) name)
-                          (push! (mut (.defined im)) (if (< sect 0) -1 (+ (.off entry) (get bases sect))))
-                          (push! (mut (.in-data im)) (> sect asm/SEC-TEXT))
-                          (push! (mut (.in-thread im)) false)
-                          (push! (mut (.variable im)) -1)
-                          (if (< sect 0)
-                              (let [addr (ee-resolve-sym ee name)]
-                                (push! (mut outside) addr))
-                              (push! (mut outside) (: 0 u64)))))))
-                ;; Add relocations
-                (for [r (.relocs ta)]
-                  (let [kind (cast i64 (.kind r))
-                        id (get mapping (cast i64 (.sym r)))
-                        off (+ (get bases (.sect r)) (.off r))]
-                    (if (= (.sect r) asm/SEC-TEXT)
-                        (let [op (native/carrier arch kind)]
-                          (when (< op 0)
-                            (return-from :done (format heap "JIT: unsupported text relocation {}" kind)))
-                          (push! (mut (.reloc-at im)) off)
-                          (push! (mut (.reloc-symbol im)) id)
-                          (push! (mut (.reloc-op im)) op))
-                        (when (= kind asm/R-ABS64)
-                          (image/add-pointer! (mut im) off id)
-                          (when (!= (.addend r) 0)
-                            (push! (mut fixups) (DataFixup :offset off :addend (.addend r))))))))
-                ;; Check that every referenced external symbol has a non-zero address
-                (for [i (range 0 (len (.reloc-symbol im)))]
-                  (let [s (get (.reloc-symbol im) i)]
-                    (when (and (< (get (.defined im) s) 0) (= (get outside s) (: 0 u64)))
-                      (return-from :done (format heap "JIT: undefined external symbol '{}'" (get (.names im) s))))))
-                (for [i (range 0 (len (.pointer-symbol im)))]
-                  (let [s (get (.pointer-symbol im) i)]
-                    (when (and (< (get (.defined im) s) 0) (= (get outside s) (: 0 u64)))
-                      (return-from :done (format heap "JIT: undefined external symbol '{}'" (get (.names im) s))))))
-                ;; Load into executable memory!
-                (let [(mut loaded) (jit/load-image im (slice outside) (fnptr-of isa/patch))]
-                  ;; Apply non-zero data relocation addends
-                  (for [fx fixups]
-                    (let [ptr64 (p/cast (ptr i64) (p/index (.data loaded) (.offset fx)))]
-                      (p/store! ptr64 (+ (p/load ptr64) (.addend fx)))))
-                  ;; Export all defined symbols into the ExecutionEngine's symbol table
-                  (for [s (range 0 (len (.defined (.im loaded))))]
-                    (when (>= (get (.defined (.im loaded)) s) 0)
-                      (let [addr (p/cast u64 (jit/address-of loaded s))
-                            nm (get (.names (.im loaded)) s)]
-                        (when (!= nm "")
-                          (insert! (mut (.symbols ee)) (String::copy heap (cast (slice u8) nm)) addr)))))
-                  (jit/let-go-of-written! (mut loaded))
-                  (push! (mut (.units ee)) (LoadedUnit :loaded loaded :mod m))
-                  (insert! (mut (.compiled ee)) (p/cast u64 m) true)
-                  (return-from :done ""))))))))))
+              (match (native-load/link sm)
+                (Err [reason] (return-from :done (String::copy heap (cast (slice u8) reason))))
+                (Ok [made]
+                  (let [(mut l) made]
+                    (for [i (range 0 (native-load/count (mut l)))]
+                      (unless (native-load/inside? (mut l) i)
+                        (native-load/found! (mut l) i (ee-resolve-sym ee (native-load/name-of (mut l) i)))))
+                    (for [name (native-load/missing (mut l) a)]
+                      (return-from :done (format heap "JIT: undefined external symbol '{}'" name)))
+                    (let [loaded (native-load/load! (mut l))]
+                      ;; What it defines can be asked for by name, here and by modules after it.
+                      (for [i (range 0 (native-load/count (mut l)))]
+                        (let [name (native-load/name-of (mut l) i)]
+                          (when (and (native-load/inside? (mut l) i) (!= name ""))
+                            (insert! (mut (.symbols ee)) (String::copy heap (cast (slice u8) name)) (native-load/address loaded i)))))
+                      (push! (mut (.units ee)) (LoadedUnit :loaded loaded :mod m))
+                      (insert! (mut (.compiled ee)) (p/cast u64 m) true)
+                      (return-from :done ""))))))))))))
 
 (defn ee-finalize-all! [(ee (ptr ExecutionEngine))] (-> String)
   (block :done
@@ -438,7 +366,7 @@
 (defn ee-dispose! [(ee (ptr ExecutionEngine))] (-> void)
   (when (!= (p/cast u64 ee) 0)
     (for [i (range 0 (len (.units ee)))]
-      (jit/unload-whole! (field (elem (mut (.units ee)) i) loaded)))
+      (jit/unload! (.loaded (get (.units ee) i))))
     (dl/dispose-target-data! (.td ee))
     (alloc/destroy [TargetMachine] (malloc-allocator) (.tm ee))
     (alloc/destroy [ExecutionEngine] (malloc-allocator) ee)))

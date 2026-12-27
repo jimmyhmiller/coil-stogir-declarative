@@ -1,0 +1,176 @@
+;;; What cir/module.client asks for: a module put together from finished functions, data and names from
+;;; elsewhere, then made an object file or run in the process. The C side of it is all made from that file.
+(module native-backend.client-module)
+(import "coil.alloc" :use [Allocator box!])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "coil.libc" :as libc)
+(import "coil.os" :as os)
+(import "coil.primitive" :as p)
+(import "coil.string" :as str :use [StringBuilder format format!])
+(import "native-backend.cir-ffi" :as ffi)
+(import "native-backend.cir-output" :as client)
+(import "native-backend.module" :as mod :use [Symbol])
+(import "native-backend.native-load" :as native-load)
+(import "native-backend.output" :as output)
+(import "native-backend.output-target" :as target :use [Options Target])
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.rt.scratch" :as scratch)
+(import "native-backend.verify" :as verify)
+
+(defstruct Building [(m (ptr mod/Module))])
+(defstruct Artifact [(bytes (slice u8))])
+(defstruct Binding [(name String) (address u64)])
+(defstruct Image [(loaded jit/Loaded) (names (HashMap String u64))])
+
+(defn owned [(a (dyn Allocator)) (text String)] (-> String) (String::copy a (cast (slice u8) text)))
+
+(defn resolve [(a (dyn Allocator)) (o Options)] (-> (Result Target String))
+  (let [(mut mine) o]
+    (set! (.triple mine) (owned a (.triple o)))
+    (set! (.backend mine) (owned a (.backend o)))
+    (set! (.output mine) (owned a (.output o)))
+    (set! (.cpu mine) (owned a (.cpu o)))
+    (set! (.features mine) (owned a (.features o)))
+    (set! (.llvm-bin mine) (owned a (.llvm-bin o)))
+    (set! (.relocation mine) (owned a (.relocation o)))
+    (output/resolve a mine)))
+(defn info [(a (dyn Allocator)) (t (ptr Target))] (-> (ptr Target)) t)
+
+;; ---------------------------------------------------------------- putting it together
+
+;;; The target may be freed before the module.
+(defn begin [(a (dyn Allocator)) (t (ptr Target))] (-> (Result Building String))
+  (match (resolve a (.options t))
+    (Err [e] (Err e))
+    (Ok [mine] (Ok (Building :m (mod/new a mine))))))
+(defn let-go! [(b (ptr Building))] (-> void) (client/release! (.m b)))
+
+(defn input [(f (ptr ffi/CirBuilder))] (-> (Result client/Input String))
+  (if (or (not (.finished f)) (ffi/failed? f)) (Err "finish each function before compiling")
+      (Ok (client/Input :fun (.fun f) :symbols (field f symbols)))))
+
+(defn add [(a (dyn Allocator)) (b (ptr Building)) (f (ptr ffi/CirBuilder))] (-> (Result (ptr Symbol) String))
+  (match (input f) (Err [e] (Err e)) (Ok [it] (client/add! (.m b) it false))))
+(defn take [(a (dyn Allocator)) (b (ptr Building)) (f (ptr ffi/CirBuilder))] (-> (Result (ptr Symbol) String))
+  (match (input f) (Err [e] (Err e)) (Ok [it] (client/add! (.m b) it true))))
+
+(defn define! [(b (ptr Building)) (name String) (kind i64)] (-> (Result (ptr Symbol) String))
+  (if (= name "") (Err "expected a nonempty symbol name") (client/define! (.m b) (owned (.a (.m b)) name) kind)))
+
+(defn add-data [(a (dyn Allocator)) (b (ptr Building)) (name String) (bytes (slice u8))] (-> (Result (ptr Symbol) String))
+  (match (define! b name mod/DATA)
+    (Err [e] (Err e))
+    (Ok [s] (do (set! (.bytes s) (cast (slice u8) (owned-bytes (.a (.m b)) bytes))) (Ok s)))))
+(defn owned-bytes [(a (dyn Allocator)) (bytes (slice u8))] (-> (slice u8))
+  (let [(mut out) (ArrayList::new [u8] a)] (extend! (mut out) (data bytes) (len bytes)) (slice out)))
+
+;;; They may be said in any order. The writers want them by their places.
+(defn pointer [(a (dyn Allocator)) (b (ptr Building)) (name String) (offset i64) (to String) (addend i64)] (-> (Result bool String))
+  (let [m (.m b) id (mod/lookup m name)]
+    (if (or (< id 0) (!= (.kind (mod/symbol m id)) mod/DATA) (.imported (mod/symbol m id)))
+        (Err (format a "'{}' is no data defined here before its pointers" name))
+        (let [s (mod/symbol m id) target (client/number! m (owned (.a m) to)) refs (field s references)]
+          (mod/reference! s offset target addend)
+          (let [(mut i) (- (len refs) 1)]
+            (while (and (> i 0) (> (.offset (get refs (- i 1))) (.offset (get refs i))))
+              (let [x (get refs i)] (set! refs i (get refs (- i 1))) (set! refs (- i 1) x))
+              (set! i (- i 1))))
+          (Ok true)))))
+
+(defn import-function [(a (dyn Allocator)) (b (ptr Building)) (name String) (params (slice mod/Parameter)) (results (slice i64))]
+    (-> (Result (ptr Symbol) String))
+  (match (define! b name mod/FUNCTION)
+    (Err [e] (Err e))
+    (Ok [s] (do (set! (.imported s) true) (set! (.export-name s) "")
+                (for [x params] (mod/parameter! s (.ty x) (.flags x)))
+                (for [ty results] (mod/result! s ty))
+                (Ok s)))))
+(defn import-data [(a (dyn Allocator)) (b (ptr Building)) (name String)] (-> (Result bool String))
+  (match (define! b name mod/DATA)
+    (Err [e] (Err e))
+    (Ok [s] (do (set! (.imported s) true) (set! (.export-name s) "") (Ok true)))))
+(defn alias [(a (dyn Allocator)) (b (ptr Building)) (name String) (to String)] (-> (Result (ptr Symbol) String))
+  (let [target (client/number! (.m b) (owned (.a (.m b)) to))]
+    (match (define! b name mod/ALIAS)
+      (Err [e] (Err e))
+      (Ok [s] (do (set! (.alias s) target) (Ok s))))))
+
+;; ---------------------------------------------------------------- what is made of it
+
+;;; The module as it is, for one use: what that allocates goes with `tmp`.
+(defn view-of [(b (ptr Building)) (tmp (dyn Allocator))] (-> (Result mod/Module String))
+  (client/settle! (.m b))
+  (let [(mut m) (load (.m b))]
+    (set! (.a m) tmp)
+    (cond (!= (.error m) "") (Err (.error m))
+          (= (len (.symbols m)) 0) (Err "the module is empty")
+          :else (Ok m))))
+
+(defn artifact [(a (dyn Allocator)) (made (Result (slice u8) String))] (-> (Result Artifact String))
+  (match made
+    (Err [e] (Err (owned a e)))
+    (Ok [bytes] (if (= (len bytes) 0) (Err "the backend produced an empty artifact") (Ok (Artifact :bytes (owned-bytes a bytes)))))))
+
+(defn compile [(a (dyn Allocator)) (b (ptr Building))] (-> (Result Artifact String))
+  (let [tmp (scratch/open)]
+    (defer (scratch/close! tmp))
+    (match (view-of b (scratch/allocator tmp))
+      (Err [e] (Err (owned a e)))
+      (Ok [view] (let [(mut m) view] (artifact a (output/compile (mut m))))))))
+
+(defn bytes-of [(a (dyn Allocator)) (x (ptr Artifact))] (-> (slice u8)) (.bytes x))
+
+(defn compile-many [(a (dyn Allocator)) (t (ptr Target)) (functions (slice (ptr ffi/CirBuilder)))] (-> (Result Artifact String))
+  (block :done
+    (let [tmp (scratch/open) (mut inputs) (ArrayList::new [client/Input] (scratch/allocator tmp))]
+      (defer (scratch/close! tmp))
+      (for [f functions]
+        (when (= (p/cast u64 f) 0) (return-from :done (Err "missing function")))
+        (match (input f) (Err [e] (return-from :done (Err e))) (Ok [it] (push! (mut inputs) it))))
+      (artifact a (client/compile (scratch/allocator tmp) (load t) (slice inputs))))))
+(defn compile-for [(a (dyn Allocator)) (f (ptr ffi/CirBuilder)) (t (ptr Target))] (-> (Result Artifact String))
+  (let [(mut one) f] (compile-many a t (slice::new (mut one) 1))))
+
+;;; What this process has by a name: dlsym's RTLD_DEFAULT.
+(defn in-process [(a (dyn Allocator)) (name String)] (-> u64)
+  (p/cast u64 (libc/dlsym (p/cast (ptr i8) (os/os-pick (: 0 i64) (: -2 i64) (: 0 i64))) (str/to-cstr a name))))
+
+(defn load-with [(a (dyn Allocator)) (m (ptr mod/Module)) (bindings (slice Binding)) (process bool)] (-> (Result Image String))
+  (block :done
+    (let [bad (verify/validate m) tmp (.a m) (mut known) (HashMap::new [String u64] tmp)]
+      (when (!= bad "") (return-from :done (Err (owned a bad))))
+      (for [x bindings]
+        (match (insert! (mut known) (.name x) (.address x))
+          (Some [_] (return-from :done (Err (format a "'{}' is bound twice" (.name x)))))
+          (None [] (do))))
+      (match (native-load/link m)
+        (Err [e] (Err (owned a e)))
+        (Ok [made]
+          (let [(mut l) made (mut names) (HashMap::new [String u64] a)]
+            (for [i (range 0 (native-load/count (mut l)))]
+              (unless (native-load/inside? (mut l) i)
+                (let [name (native-load/name-of (mut l) i)]
+                  (native-load/found! (mut l) i
+                    (match (get known name) (Some [at] at) (None [] (if process (in-process tmp name) (: 0 u64))))))))
+            (let [missing (native-load/missing (mut l) tmp)]
+              (when (> (len missing) 0)
+                (let [(mut text) (StringBuilder::new a)]
+                  (for [name missing] (format! (mut text) "{} '{}'" (if (= (len text) 0) "nothing is bound to" ",") name))
+                  (return-from :done (Err (finish! (mut text)))))))
+            (let [loaded (native-load/load! (mut l))]
+              (for [i (range 0 (native-load/count (mut l)))]
+                (when (native-load/inside? (mut l) i)
+                  (insert! (mut names) (owned a (native-load/name-of (mut l) i)) (native-load/address loaded i))))
+              (Ok (Image :loaded loaded :names names)))))))))
+
+(defn run [(a (dyn Allocator)) (b (ptr Building)) (bindings (slice Binding)) (process bool)] (-> (Result Image String))
+  (let [tmp (scratch/open)]
+    (defer (scratch/close! tmp))
+    (match (view-of b (scratch/allocator tmp))
+      (Err [e] (Err (owned a e)))
+      (Ok [view] (let [(mut m) view] (load-with a (mut m) bindings process))))))
+
+(defn find [(a (dyn Allocator)) (x (ptr Image)) (name String)] (-> u64)
+  (match (get (.names x) name) (Some [at] at) (None [] (: 0 u64))))
+(defn unload! [(x (ptr Image))] (-> void) (jit/unload! (.loaded x)))

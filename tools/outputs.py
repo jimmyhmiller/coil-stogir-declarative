@@ -355,7 +355,7 @@ def client_targets(compiler):
     # languages. It is by far the longest compile here, so C is given those same files.
     said = run("cargo", "test", "--offline", "--features", "targets", "--manifest-path",
                ROOT / "clients/rust/Cargo.toml", "--message-format", "json-render-diagnostics",
-               "--test", "targets", "--", "--include-ignored",
+               "--test", "targets", "--test", "module", "--", "--include-ignored",
                env={"CIR_TEST_OUTPUT": str(work), "CARGO_TARGET_DIR": str(work / "cargo"),
                     "COIL": str(compiler), "PYTHON": sys.executable}, timeout=1200)
     made = [json.loads(line) for line in said.splitlines() if line.startswith("{")]
@@ -364,6 +364,17 @@ def client_targets(compiler):
     sdk = made[0]
     run("cc", "-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2", "-I", sdk,
         TESTS / "cir-targets.c", sdk / "libcir.a", "-lm", "-o", "cir-targets")
+    run("cc", "-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2", "-I", sdk,
+        TESTS / "cir-module.c", sdk / "libcir.a", "-lm", "-o", "cir-module")
+    run("cc", "-O2", "-c", TESTS / "cir-module-host.c", "-o", "module-host.o")
+    for level in LEVELS:
+        for threads in (1, 4):
+            run("./cir-module", HOST, level, threads, f"module-c-{level}-{threads}.o", env=ISOLATED)
+        one, four = (Path(f"module-c-{level}-{threads}.o") for threads in (1, 4))
+        require(one.read_bytes() == four.read_bytes(), f"O{level} module differs by its number of threads")
+        for made in [one, *Path().glob(f"module-rust-{level}.o")]:
+            run("cc", "module-host.o", made, "-o", "module")
+            run("./module")
 
     def emit(triple, backend, kind, level, *paths, expect):
         text = run("./cir-targets", triple, backend, kind, level, *paths,
