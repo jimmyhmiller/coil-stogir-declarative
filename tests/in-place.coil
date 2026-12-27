@@ -1,0 +1,165 @@
+;;; Functions kept to go in the place of their calls below -O2 (native/cir-splice.pass): one of a
+;;; block, one of several that returns from two, one that calls those and has a frame object, which
+;;; each round of a loop uses, one given a narrow number, one called with a handler, and one that
+;;; calls itself. What calls them computes the same and calls nothing, and only the last is wanted.
+(module tests.in-place)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.target" :as target)
+(target/machine-import "native-backend.machine-{}" :as machine)
+(import "native-backend.rt.jit" :as jit)
+
+(const ONE 0)      ; x * 3 + y
+(const WAYS 1)     ; two results: x < y: (y - x, 1), else (x - y, 2)
+(const NESTED 2)   ; one(ways(x, y).0, ways(x, y).1), and what it kept in its frame
+(const SELF 3)     ; x = 0: 7, else self(x - 1) + x
+(const BYTE 4)     ; what it is given of a signed byte
+(const COUNT 5)
+
+(defn symbol [(at u32) (k i64)] (-> u32) (+ at (cast u32 k)))
+(defn add! [(fp (ptr cir/Func)) (x u32) (y u32)] (-> u32) (cir/op2! fp cop/OP-ADD cop/T-I64 x y 0 0))
+(defn sub! [(fp (ptr cir/Func)) (x u32) (y u32)] (-> u32) (cir/op2! fp cop/OP-SUB cop/T-I64 x y 0 0))
+(defn mul! [(fp (ptr cir/Func)) (x u32) (k i64)] (-> u32) (cir/op2! fp cop/OP-MUL cop/T-I64 x (cir/iconst! fp k) 0 0))
+
+(defn call! [(fp (ptr cir/Func)) (symbol u32) (x u32) (y u32) (flags u32) (results i64) (action i64)] (-> u32)
+  (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut how) (ArrayList::new [u32] (malloc-allocator))
+        (mut types) (ArrayList::new [u8] (malloc-allocator))]
+    (push! (mut args) x)
+    (push! (mut how) flags)
+    (unless (= y (cir/none)) (push! (mut args) y) (push! (mut how) 0))
+    (for [_ (range 0 results)] (push! (mut types) (cast u8 cop/T-I64)))
+    (let [v (cir/call! fp symbol (cir/none) (primitive/cast (ptr (ArrayList u32)) (mut args))
+                       (primitive/cast (ptr (ArrayList u32)) (mut how)) (primitive/cast (ptr (ArrayList u8)) (mut types)) false)]
+      (set! (.imm2 (cir/val fp v)) action)
+      v)))
+(defn returned! [(fp (ptr cir/Func)) (x u32) (y u32)] (-> void)
+  (let [(mut both) (ArrayList::new [u32] (malloc-allocator))]
+    (push! (mut both) x)
+    (push! (mut both) y)
+    (cir/ret! fp (primitive/cast (ptr (ArrayList u32)) (mut both)))))
+
+(defn body! [(fp (ptr cir/Func)) (which i64) (at u32)] (-> void)
+  (cir/set-block! fp (cir/new-block! fp))
+  (let [narrow (| (cir/af-size 1) (cast u32 cir/AF-SEXT))
+        x (cir/arg-flagged! fp cop/T-I64 false (if (= which BYTE) narrow 0))
+        two (or (= which ONE) (= which WAYS) (= which NESTED))
+        y (if two (cir/arg! fp cop/T-I64 false) x)]
+    (cond
+      (= which ONE) (cir/ret1! fp (add! fp (mul! fp x 3) y))
+      (= which BYTE) (cir/ret1! fp (mul! fp x 5))
+      (= which WAYS)
+        (let [less (cir/new-block! fp) more (cir/new-block! fp)]
+          (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 x y cir/P-SLT 0) less more)
+          (cir/set-block! fp less)
+          (returned! fp (sub! fp y x) (cir/iconst! fp 1))
+          (cir/set-block! fp more)
+          (returned! fp (sub! fp x y) (cir/iconst! fp 2)))
+      (= which NESTED)
+        (let [room (cir/alloca! fp 16 8)
+              pair (call! fp (symbol at WAYS) x y 0 2 0)]
+          (cir/store-mem! fp room (cir/call-result fp pair 0) 0 8)
+          (cir/store-mem! fp room (cir/call-result fp pair 1) 8 8)
+          (let [r (call! fp (symbol at ONE) (cir/load-mem! fp cop/T-I64 room 0 8 false) (cir/load-mem! fp cop/T-I64 room 8 8 false) 0 1 0)]
+            (cir/ret1! fp r)))
+      (= which SELF)
+        (let [done (cir/new-block! fp) again (cir/new-block! fp)]
+          (cir/condbr! fp x again done)
+          (cir/set-block! fp done)
+          (cir/ret1! fp (cir/iconst! fp 7))
+          (cir/set-block! fp again)
+          (cir/ret1! fp (add! fp (call! fp (symbol at SELF) (sub! fp x (cir/iconst! fp 1)) (cir/none) 0 1 0) x)))
+      :else (panic "no such function"))))
+
+;;; The sum over i below n of nested(i, 5) and byte(i * 100), and one(n, 1) called with a
+;;; handler: its result, or 1000000 if it did not return.
+(defn outer! [(fp (ptr cir/Func)) (at u32)] (-> void)
+  (cir/set-block! fp (cir/new-block! fp))
+  (let [n (cir/arg! fp cop/T-I64 false)
+        i (cir/new-var! fp cop/T-I64)
+        sum (cir/new-var! fp cop/T-I64)
+        head (cir/new-block! fp) round (cir/new-block! fp) end (cir/new-block! fp)
+        came (cir/new-block! fp) thrown (cir/new-block! fp)
+        narrow (| (cir/af-size 1) (cast u32 cir/AF-SEXT))]
+    (cir/def-var! fp i (cir/iconst! fp 0))
+    (cir/def-var! fp sum (cir/iconst! fp 0))
+    (cir/br! fp head)
+    (cir/set-block! fp head)
+    (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 (cir/use-var! fp i) n cir/P-SLT 0) round end)
+    (cir/set-block! fp round)
+    (let [a (call! fp (symbol at NESTED) (cir/use-var! fp i) (cir/iconst! fp 5) 0 1 0)
+          b (call! fp (symbol at BYTE) (mul! fp (cir/use-var! fp i) 100) (cir/none) narrow 1 0)]
+      (cir/def-var! fp sum (add! fp (add! fp (mul! fp (cir/use-var! fp sum) 7) a) b))
+      (cir/def-var! fp i (add! fp (cir/use-var! fp i) (cir/iconst! fp 1)))
+      (cir/br! fp head))
+    (cir/set-block! fp end)
+    (let [made (call! fp (symbol at ONE) n (cir/iconst! fp 1) 0 2 1)
+          flag (cir/call-result fp made 1)]
+      (cir/condbr! fp (cir/op2! fp cop/OP-ICMP cop/T-I64 flag (cir/const! fp cop/T-I64 4294967296 0) cir/P-EQ 0) came thrown)
+      (cir/set-block! fp came)
+      (cir/ret1! fp (add! fp (cir/use-var! fp sum) made))
+      (cir/set-block! fp thrown)
+      (cir/ret1! fp (cir/iconst! fp 1000000)))))
+
+(defn as-byte [(x i64)] (-> i64) (let [low (& x 255)] (if (> low 127) (- low 256) low)))
+(defn expected [(n i64)] (-> i64)
+  (let [(mut sum) 0]
+    (for [i (range 0 n)]
+      (let [less (< i 5)
+            nested (+ (* 3 (if less (- 5 i) (- i 5))) (if less 1 2))]
+        (set! sum (+ (+ (* sum 7) nested) (* 5 (as-byte (* i 100)))))))
+    (+ sum (+ (* n 3) 1))))
+
+(defn calls-self! [(fp (ptr cir/Func)) (at u32)] (-> void)
+  (cir/set-block! fp (cir/new-block! fp))
+  (let [n (cir/arg! fp cop/T-I64 false)]
+    (cir/ret1! fp (call! fp (+ at (cast u32 SELF)) n (cir/none) 0 1 0))))
+
+(defn check [(level i32)] (-> i64)
+  (let [(mut table) (asm/Asm::new)
+        ta (primitive/cast (ptr asm/Asm) (mut table))
+        w (machine/work-create)
+        (mut f) (cir/Func::new)
+        fp (primitive/cast (ptr cir/Func) (mut f))
+        (mut bad) 0
+        at (asm/sym-add-undef! ta "one" 1)]
+    (for [name ["ways" "nested" "self" "byte" "outer" "calls-self"]] (asm/sym-add-undef! ta name 1))
+    (for [k (range 0 COUNT)]
+      (cir/reset! fp "kept")
+      (body! fp k at)
+      (cir/finish! fp)
+      (machine/work-keep! w (+ at (cast u32 k)) fp))
+    (cir/reset! fp "outer")
+    (outer! fp at)
+    (cir/finish! fp)
+    (machine/compile-one! fp ta (+ at (cast u32 COUNT)) level false w)
+    (unless (= (len (.reloc-at (.out w))) 0)
+      (println "-O{}: {} calls are left where none should be" level (len (.reloc-at (.out w))))
+      (set! bad (+ bad 1)))
+    (let [run (primitive/cast (fnptr (cc/NativeCc::C) [i64] i64) (.base (jit/map-bytes (.code (.out w)))))]
+      (for [n (range 0 12)]
+        (unless (= (run n) (expected n))
+          (println "-O{}: {} gives {} and not {}" level n (run n) (expected n))
+          (set! bad (+ bad 1)))))
+    (cir/reset! fp "calls-self")
+    (calls-self! fp at)
+    (cir/finish! fp)
+    (machine/compile-one! fp ta (+ at (cast u32 (+ COUNT 1))) level false w)
+    (for [k (range 0 COUNT)]
+      (unless (= (machine/work-wanted? w (+ at (cast u32 k))) (= k SELF))
+        (println "-O{}: function {} is wanted, or is not, and should be the other" level k)
+        (set! bad (+ bad 1))))
+    (machine/work-free! w)
+    (cir/func-free! fp)
+    (asm/asm-free! ta)
+    bad))
+
+(defn main [] (-> i64)
+  (let [bad (+ (check 0) (check 1))]
+    (when (= bad 0) (println "functions put in place of their calls at -O0 and -O1"))
+    (if (= bad 0) 0 1)))

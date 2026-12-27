@@ -1,0 +1,628 @@
+# SPDX-FileCopyrightText: 2026 Jimmy Miller
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# Functions that are to go in the place of every call of theirs, where the compile is of one
+# function at a time (-O0 and -O1; above, backend/inline.pass does this among all the others).
+#
+# `Bodies` keeps them, each as it is after finish!, by its symbol. splice! puts them in a
+# finished function: what a body has is added behind what the function has, every number in it
+# further on by as much, so nothing that was there is written again but the order of the
+# instructions. Its parameters are then the values the call was given, and the call's results
+# what it returns: at once where it is one block, and else as parameters of a block that is
+# begun for what followed the call.
+#
+# A body has its own calls replaced first, so each call is replaced once. One that comes back
+# to itself so stays a call there, as does whatever may not be moved (fits?). Those that are
+# still named by something that is compiled are `wanted?`, and whoever made them has to compile them.
+
+library declarative
+
+use "native.cir" as cir;
+use "native.cir-ops" only *;
+
+const NONE = 0;     # not one of them
+const KEPT = 1;     # as it was made
+const BUSY = 2;     # being given what it calls
+const READY = 3;
+
+record Bodies {
+  body: list[ref[cir::Func]];
+  state: list[u8];
+  wanted: list[bool];
+  # Of one that is ready: whether it may be moved at all, and whether anything can be thrown in it.
+  moves: list[bool];
+  throws: list[bool];
+  # A product and a sum may be made one, but where a function says not (can-do?).
+  contract: bool;
+}
+construct Bodies as bodies-new();
+release Bodies as bodies-free!(w);
+
+fn state-of(w: ref[Bodies], symbol: i64) -> i64 = if(symbol >= 0 and symbol < len(w.state), as[i64](w.state[symbol]), NONE);
+fn body-of(w: ref[Bodies], symbol: i64) -> ref[cir::Func] = w.body[symbol];
+fn wanted?(w: ref[Bodies], symbol: i64) -> bool = state-of(w, symbol) != NONE and w.wanted[symbol];
+fn any?(w: ref[Bodies]) -> bool = len(w.state) > 0;
+
+insert no-body!(w: ref[Bodies]) -> void inline {
+  column w.body = zero[ref[cir::Func]];
+  column w.state = as[u8](NONE);
+  column w.wanted = false;
+  column w.moves = false;
+  column w.throws = false;
+}
+sweep reach-symbol!(w: ref[Bodies], symbol: i64) {
+  rows { from i in range(len(w.state), symbol + 1); yield = i; }
+  apply = no-body!(w);
+}
+scatter set-body!(w: ref[Bodies], symbol: i64, f: ref[cir::Func]) inline {
+  write w.body at symbol = f;
+  write w.state at symbol = as[u8](KEPT);
+}
+# `f`, which is finished and stays where it is, is what `symbol` does.
+pipeline keep!(w: ref[Bodies], symbol: i64, f: ref[cir::Func]) {
+  run reach-symbol!(w, symbol);
+  run set-body!(w, symbol, f);
+}
+scatter set-state!(w: ref[Bodies], symbol: i64, state: i64) inline { write w.state at symbol = as[u8](state); }
+scatter look-at!(w: ref[Bodies], symbol: i64) {
+  let g = body-of(w, symbol);
+  write w.moves at symbol = movable?(g);
+  write w.throws at symbol = (any v in g.insts: throws?(g, v));
+}
+
+# ---- what may go where
+
+# Whether the body of `callee` may be in `caller`, by what is said of how each is compiled.
+fn can-do?(caller: ref[cir::Func], callee: ref[cir::Func], contract: bool) -> bool =
+  (not(contract) or caller.no-contract or not(callee.no-contract)) and
+  # A fill loop in the callee must not become a library call in the caller.
+  (caller.no-routines or not(callee.no-routines)) and
+  # What one instruction of FMA's does would be a call in a caller that has none.
+  (caller.has-fma or not(callee.has-fma)) and
+  (callee.needs-low & caller.needs-low) == callee.needs-low and
+  (callee.needs-high & caller.needs-high) == callee.needs-high;
+
+fn op-of(f: ref[cir::Func], v: u32) -> i64 = as[i64]((cir::val(f, v)).op);
+fn returns?(f: ref[cir::Func], b: i64) -> bool =
+  let t = f.blocks[b].term in t != cir::none() and op-of(f, t) == OP-RET;
+
+# What is of the frame or the function it is in, and not of the place it is at.
+fn own?(op: i64) -> bool = op == OP-GUARDADDR or op == OP-SAID or op == OP-MACHINE;
+fn throws?(f: ref[cir::Func], v: u32) -> bool =
+  op-of(f, v) == OP-CALL or (op-of(f, v) == OP-SHIMCALL and cir::shim-throws?(f, v));
+
+fn movable?(g: ref[cir::Func]) -> bool =
+  not(g.returns-twice or g.has-dynamic-alloca or g.has-tail-calls or g.unkept or g.pops or g.keeps-none or g.elsewhere)
+    and g.trace-pc == 0
+    and (any b in range(0, len(g.blocks)): returns?(g, b))
+    and not(any v in g.insts: own?(op-of(g, v)));
+
+# Given as itself, in a register or on the stack.
+fn itself?(flags: u32) -> bool =
+  not(cir::af-byval?(flags) or cir::af-stacked?(flags)) and
+  (flags & (as[u32](cir::AF-VARIADIC) | as[u32](cir::AF-SHOWN))) == typed[u32](0);
+fn takes?(f: ref[cir::Func], x: ref[cir::Value], g: ref[cir::Func]) -> bool =
+  cir::i64-of(x.nops) == cir::arg-count(g) and
+  not(any k in range(0, cir::i64-of(x.nops)):
+        not(itself?(f.argflags[cir::i64-of(x.opb) + k]) and itself?(g.arg-flags[k])
+              and cir::operand-type(f, x, k) == as[i64]((cir::val(g, cir::arg(g, k))).ty)));
+
+# A call that has a handler gives the first whole number returned where the exception would be,
+# and after it that it returned at all; the others follow (CALL in cir.ops).
+const HANDLED = 3;
+const HANDLED-MORE = 7;
+const RETURNED = 4294967296;
+fn handled?(x: ref[cir::Value]) -> bool = (x.imm2 & HANDLED) != 0;
+
+reduce first-whole(g: ref[cir::Func], r: ref[cir::Value]) -> i64 {
+  initial = -1;
+  rows { from k in range(0, cir::i64-of(r.nops)); where cir::operand-type(g, r, k) == T-I64; yield = k; }
+  step = if(acc < 0, row, acc);
+}
+# Which value of return `r` is result `i` of call `x`; -1 for none of them.
+fn which(g: ref[cir::Func], x: ref[cir::Value], r: ref[cir::Value], i: i64) -> i64 =
+  let first = first-whole(g, r) in choose {
+    not(handled?(x)) => i;
+    i == 0 => first;
+    i == 1 => -1;
+    first < 0 or i - 2 < first => i - 2;
+    else => i - 1;
+  };
+fn result-type(f: ref[cir::Func], c: u32, i: i64) -> i64 = as[i64]((cir::val(f, cir::call-result(f, c, i))).ty);
+fn expected(f: ref[cir::Func], c: u32) -> i64 = let x = cir::val(f, c), n = as[i64](x.aux) in
+  if(handled?(x), n - if(n > 0, 1, 0), n);
+fn gives?(f: ref[cir::Func], c: u32, g: ref[cir::Func], r: ref[cir::Value]) -> bool =
+  let x = cir::val(f, c), n = as[i64](x.aux), left = cir::i64-of(r.nops) in
+    (if(handled?(x), n >= 2 and left - (if(first-whole(g, r) < 0, 0, 1)) == n - 2
+                       and not(any k in range(0, left): cir::operand-type(g, r, k) == T-I128),
+        left == n))
+    and not(any i in range(0, n): (let k = which(g, x, r, i) in k >= 0 and cir::operand-type(g, r, k) != result-type(f, c, i)));
+
+fn fits?(w: ref[Bodies], f: ref[cir::Func], c: u32) -> bool =
+  let x = cir::val(f, c) in
+    as[i64](x.op) == OP-CALL and state-of(w, x.imm) == READY and (x.imm2 | HANDLED-MORE) == HANDLED-MORE and
+    (let g = body-of(w, x.imm) in
+      w.moves[x.imm] and can-do?(f, g, w.contract) and takes?(f, x, g)
+        and not(any b in range(0, len(g.blocks)): returns?(g, b) and not(gives?(f, c, g, cir::val(g, g.blocks[b].term))))
+        # What it calls would need the handler too.
+        and not(handled?(x) and w.throws[x.imm]));
+
+# ---- one call
+
+# Where a body goes: in `f`, for `call`, each kind of thing in it so much further on.
+record Splice {
+  f: ref[cir::Func] = f;
+  g: ref[cir::Func] = f;
+  call: u32 = cir::none();
+  here: u32;       # the block that the code goes on in
+  after: u32;      # and what followed the call, if that is another
+  values: u32;
+  operands: u32;
+  edges: u32;
+  args: u32;
+  blocks: u32;
+  params: u32;
+  cases: i64;
+  bytes: u32;
+  allocas: u32;
+  # The instructions in their new order.
+  insts: list[u32];
+  # Of what the body had in place of calls: the places as `f` has them.
+  places: list[u64];
+  # What a debugger's mark was on, until there is an instruction for it.
+  marked: u32 = cir::none();
+}
+construct Splice as splice-new(f: ref[cir::Func]);
+release Splice as splice-free!(s);
+
+scatter aim!(s: ref[Splice], g: ref[cir::Func], c: u32) {
+  let f = s.f;
+  field s.g = g;
+  field s.call = c;
+  field s.values = cir::value-count(f);
+  field s.operands = cir::u32-of(len(f.operands));
+  field s.edges = cir::u32-of(len(f.edges));
+  field s.args = cir::u32-of(len(f.edge-args));
+  field s.blocks = cir::block-count(f);
+  field s.params = cir::u32-of(len(f.params));
+  field s.cases = len(f.case-values);
+  field s.bytes = cir::u32-of(len(f.bytes));
+  field s.allocas = cir::u32-of(len(f.allocas));
+}
+
+# The first block of a body goes on where the call was; the others are new.
+fn block-to(s: ref[Splice], b: u32) -> u32 = if(b == typed[u32](0), s.here, s.blocks + b - typed[u32](1));
+fn if-any(x: u32, by: u32) -> u32 = if(x == cir::none(), x, x + by);
+
+# What is said of where an instruction is from: a number of the front end's, or that it is in
+# place of a call, and which pair of `inlined` says the number there and the place of the call.
+const IN-PLACE = typed[u64](0x8000000000000000);
+fn in-place?(place: u64) -> bool = (place & IN-PLACE) != typed[u64](0);
+insert say-word!(f: ref[cir::Func], x: u64) -> void inline { column f.inlined = x; }
+pipeline say-place!(f: ref[cir::Func], place: u64, call: u64) inline {
+  run say-word!(f, place);
+  run say-word!(f, call);
+}
+fn last-place(f: ref[cir::Func]) -> u64 = IN-PLACE | as[u64](len(f.inlined) / 2 - 1);
+fn said-last?(f: ref[cir::Func], place: u64, call: u64) -> bool =
+  let n = len(f.inlined) in n > 0 and f.inlined[n - 2] == place and f.inlined[n - 1] == call;
+rewrite own-place!(f: ref[cir::Func], place: u64, call: u64) -> u64 {
+  apply say-place!(f, place, call) when not(said-last?(f, place, call));
+  result = last-place(f);
+}
+rewrite place-to!(s: ref[Splice], place: u64) -> u64 else typed[u64](0) {
+  let call = s.f.locs[cir::i64-of(s.call)];
+  require place != typed[u64](0);
+  create there = if(in-place?(place), s.places[as[i64](place & typed[u64](0x7FFFFFFFFFFFFFFF))], own-place!(s.f, place, call));
+  result = there;
+}
+insert add-place!(s: ref[Splice], place: u64) -> void inline { column s.places = place; }
+# The place of the call a pair names comes before it in the list.
+rewrite copy-place!(s: ref[Splice], j: i64) -> void {
+  create call = place-to!(s, s.g.inlined[2 * j + 1]);
+  apply add-place!(s, own-place!(s.f, s.g.inlined[2 * j], call));
+}
+sweep copy-places!(s: ref[Splice]) {
+  rows { from j in range(0, len(s.g.inlined) / 2); yield = j; }
+  apply = copy-place!(s, row);
+}
+
+fn value-to(s: ref[Splice], x: cir::Value) -> cir::Value =
+  let op = as[i64](x.op) in make cir::Value {
+    op = x.op; ty = x.ty; aux = x.aux; nops = x.nops; imm2 = x.imm2; edge-count = x.edge-count;
+    flags = x.flags & typed[u8](0xDF);
+    edge-begin = x.edge-begin + s.edges;
+    opb = x.opb + s.operands;
+    imm = if(op == OP-SWITCH, x.imm + s.cases, x.imm);
+    block = choose {
+      op == OP-BLOCK-PARAM => block-to(s, x.block);
+      op == OP-CALLRES => x.block + s.values;
+      op == OP-SHIMCALL => x.block + s.bytes;
+      else => x.block;
+    };
+    next = if(op == OP-ALLOCA, x.next + s.allocas, x.next);
+  };
+insert append-copy!(s: ref[Splice], v: i64, place: u64) -> void inline {
+  column s.f.values = value-to(s, s.g.values[v]);
+  column s.f.fwd = cir::none();
+  column s.f.locs = place;
+}
+rewrite copy-value!(s: ref[Splice], v: i64) -> void inline {
+  create place = place-to!(s, s.g.locs[v]);
+  apply append-copy!(s, v, place);
+}
+sweep copy-values!(s: ref[Splice]) {
+  rows { from v in range(0, len(s.g.values)); yield = v; }
+  apply = copy-value!(s, row);
+}
+insert copy-operand!(s: ref[Splice], i: i64) -> void inline {
+  column s.f.operands = s.g.operands[i] + s.values;
+  column s.f.argflags = s.g.argflags[i];
+}
+sweep copy-operands!(s: ref[Splice]) {
+  rows { from i in range(0, len(s.g.operands)); yield = i; }
+  apply = copy-operand!(s, row);
+}
+insert copy-edge!(s: ref[Splice], e: cir::Edge) -> void inline {
+  column s.f.edges = make cir::Edge {
+    from = block-to(s, e.from); to = block-to(s, e.to); next = if-any(e.next, s.edges);
+    arg-begin = e.arg-begin + s.args; arg-count = e.arg-count; capacity = e.arg-count;
+  };
+}
+sweep copy-edges!(s: ref[Splice]) {
+  rows { from e in s.g.edges; yield = e; }
+  apply = copy-edge!(s, row);
+}
+insert copy-arg!(s: ref[Splice], v: u32) -> void inline { column s.f.edge-args = v + s.values; }
+sweep copy-args!(s: ref[Splice]) {
+  rows { from v in s.g.edge-args; yield = v; }
+  apply = copy-arg!(s, row);
+}
+insert copy-param!(s: ref[Splice], v: u32) -> void inline { column s.f.params = v + s.values; }
+sweep copy-params!(s: ref[Splice]) {
+  rows { from v in s.g.params; yield = v; }
+  apply = copy-param!(s, row);
+}
+insert copy-alloca!(s: ref[Splice], v: u32) -> void inline { column s.f.allocas = v + s.values; }
+sweep copy-allocas!(s: ref[Splice]) {
+  rows { from v in s.g.allocas; yield = v; }
+  apply = copy-alloca!(s, row);
+}
+insert copy-case!(s: ref[Splice], k: u64) -> void inline { column s.f.case-values = k; }
+sweep copy-cases!(s: ref[Splice]) {
+  rows { from k in s.g.case-values; yield = k; }
+  apply = copy-case!(s, row);
+}
+insert copy-byte!(s: ref[Splice], b: u8) -> void inline { column s.f.bytes = b; }
+sweep copy-bytes!(s: ref[Splice]) {
+  rows { from b in s.g.bytes; yield = b; }
+  apply = copy-byte!(s, row);
+}
+insert copy-fix!(s: ref[Splice], x: cir::CodeFix) -> void inline {
+  column s.f.code-fixes = make cir::CodeFix { at = x.at + s.bytes; kind = x.kind; symbol = x.symbol; };
+}
+sweep copy-fixes!(s: ref[Splice]) {
+  rows { from x in s.g.code-fixes; yield = x; }
+  apply = copy-fix!(s, row);
+}
+sweep copy-accesses!(s: ref[Splice]) {
+  rows { from a in s.g.accesses; yield = a; }
+  apply = carry-access!(s, row);
+}
+fn carry-access!(s: ref[Splice], a: cir::Access) -> void =
+  cir::access!(s.f, a.value + s.values, a.domain, a.group, a.path, a.bytes, a.grants);
+sweep copy-profiles!(s: ref[Splice]) {
+  rows { from p in s.g.profiles; yield = p; }
+  apply = carry-profile!(s, row);
+}
+fn carry-profile!(s: ref[Splice], p: cir::BranchProfile) -> void =
+  cir::branch-profile!(s.f, p.value + s.values, p.identity, p.yes, p.no, p.misses, p.samples);
+pipeline copy-parts!(s: ref[Splice]) {
+  run clear!(borrow(s.places));
+  run copy-places!(s);
+  run copy-values!(s);
+  run copy-operands!(s);
+  run copy-edges!(s);
+  run copy-args!(s);
+  run copy-params!(s);
+  run copy-allocas!(s);
+  run copy-cases!(s);
+  run copy-bytes!(s);
+  run copy-fixes!(s);
+  run copy-accesses!(s);
+  run copy-profiles!(s);
+}
+# What is so of the body is so of the function it is in. If it was given an address in the
+# frame, what it does with that is not looked at.
+scatter note-body!(s: ref[Splice]) {
+  let f = s.f;
+  let g = s.g;
+  let x = cir::val(f, s.call);
+  field f.has-narrow = f.has-narrow or g.has-narrow;
+  field f.has-packed = f.has-packed or g.has-packed;
+  field f.has-calls = f.has-calls or g.has-calls;
+  field f.frame-escapes = f.frame-escapes or g.frame-escapes
+    or (any k in range(0, cir::i64-of(x.nops)): cir::frame-derived?(f, cir::operand(f, x, cir::u32-of(k))));
+}
+
+# ---- the order of the instructions
+insert append-inst!(s: ref[Splice], v: u32) -> void inline { column s.insts = v; }
+scatter move-mark!(s: ref[Splice], v: u32) {
+  let f = s.f;
+  from k in range(0, len(f.mark-insts));
+  where f.mark-insts[k] == s.marked;
+  write f.mark-insts at k = v;
+}
+scatter mark-moved!(s: ref[Splice], v: u32) inline {
+  let x = cir::val(s.f, v);
+  field x.flags = x.flags | typed[u8](0x20);
+  field s.marked = cir::none();
+}
+rewrite place-inst!(s: ref[Splice], v: u32) -> void inline {
+  apply move-mark!(s, v) when s.marked != cir::none();
+  apply mark-moved!(s, v) when s.marked != cir::none();
+  apply append-inst!(s, v);
+}
+scatter begin-block!(s: ref[Splice], b: u32) inline {
+  field s.here = b;
+  field (cir::blk(s.f, b)).ibegin = cir::u32-of(len(s.insts));
+}
+scatter end-block!(s: ref[Splice], b: u32, term: u32) inline {
+  let block = cir::blk(s.f, b);
+  field block.iend = cir::u32-of(len(s.insts));
+  field block.term = term;
+}
+sweep place-body!(s: ref[Splice], b: i64, less: i64) inline {
+  rows {
+    let block = s.g.blocks[b];
+    from i in range(cir::i64-of(block.ibegin), cir::i64-of(block.iend) - less);
+    yield = s.g.insts[i];
+  }
+  apply = place-inst!(s, row + s.values);
+}
+
+# ---- what it is given
+# A whole number of fewer bytes comes with only those promised, as the front end's own
+# functions find it.
+fn part?(ty: i64, flags: u32) -> bool =
+  ty == T-I64 and (flags >> typed[u32](24) & typed[u32](7)) != typed[u32](0) and (flags >> typed[u32](16) & typed[u32](255)) == typed[u32](0);
+fn part-bits(flags: u32) -> i64 = 8 << (cir::i64-of(flags >> typed[u32](24) & typed[u32](7)) - 1);
+fn already?(f: ref[cir::Func], v: u32, op: i64, bits: i64) -> bool =
+  let x = cir::val(f, v) in as[i64](x.op) == op and x.imm == bits;
+rewrite widened!(s: ref[Splice], v: u32, flags: u32) -> u32 else v {
+  let op = if((flags & as[u32](cir::AF-SEXT)) != typed[u32](0), OP-SEXT, OP-ZEXT);
+  let bits = part-bits(flags);
+  require not(already?(s.f, v, op, bits));
+  create wide = cir::detached1!(s.f, op, T-I64, v, bits, 0);
+  apply place-inst!(s, wide);
+  result = wide;
+}
+rewrite give!(s: ref[Splice], k: i64) -> void {
+  let param = cir::arg(s.g, k) + s.values;
+  let flags = s.g.arg-flags[k];
+  let given = cir::operand(s.f, cir::val(s.f, s.call), cir::u32-of(k));
+  let ty = as[i64]((cir::val(s.f, given)).ty);
+  create v = if(part?(ty, flags), widened!(s, given, flags), given);
+  apply cir::forward-param!(s.f, param, v);
+  apply cir::retire!(s.f, param);
+}
+sweep give-all!(s: ref[Splice]) {
+  rows { from k in range(0, cir::arg-count(s.g)); yield = k; }
+  apply = give!(s, row);
+}
+
+# ---- what it gives back
+# Result `i` of the call where the body returns by `r`.
+rewrite given-back!(s: ref[Splice], r: u32, i: i64) -> u32 {
+  let k = which(s.g, cir::val(s.f, s.call), cir::val(s.g, r), i);
+  create v = if(k >= 0, cir::operand(s.g, cir::val(s.g, r), cir::u32-of(k)) + s.values,
+                cir::const!(s.f, T-I64, if(i == 1, as[u64](RETURNED), typed[u64](0)), typed[u64](0)));
+  result = v;
+}
+
+rewrite back!(s: ref[Splice], i: i64, v: u32) -> void {
+  let old = cir::call-result(s.f, s.call, i);
+  apply cir::forward-param!(s.f, old, v);
+  apply cir::retire!(s.f, old);
+}
+rewrite back-from!(s: ref[Splice], r: u32, i: i64) -> void {
+  create v = given-back!(s, r, i);
+  apply back!(s, i, v);
+}
+sweep back-all!(s: ref[Splice], r: u32) {
+  rows { from i in range(0, as[i64]((cir::val(s.f, s.call)).aux)); yield = i; }
+  apply = back-from!(s, r, row);
+}
+rewrite meet!(s: ref[Splice], i: i64) -> void {
+  create v = cir::append-param!(s.f, s.after, result-type(s.f, s.call, i));
+  apply back!(s, i, v);
+}
+sweep meet-all!(s: ref[Splice]) {
+  rows { from i in range(0, as[i64]((cir::val(s.f, s.call)).aux)); yield = i; }
+  apply = meet!(s, row);
+}
+
+# A return of a body of several blocks goes on to what followed the call.
+insert append-value-arg!(f: ref[cir::Func], v: u32) -> void inline { column f.edge-args = v; }
+rewrite pass-one-back!(s: ref[Splice], r: u32, i: i64) -> void {
+  create v = given-back!(s, r, i);
+  apply append-value-arg!(s.f, v);
+}
+sweep pass-back!(s: ref[Splice], r: u32) inline {
+  rows { from i in range(0, as[i64]((cir::val(s.f, s.call)).aux)); yield = i; }
+  apply = pass-one-back!(s, r, row);
+}
+insert append-onward!(s: ref[Splice], b: u32, count: u32) -> u32 inline {
+  column s.f.edges = make cir::Edge {
+    from = b; to = s.after; next = (cir::blk(s.f, s.after)).pred-first;
+    arg-begin = cir::u32-of(len(s.f.edge-args)); arg-count = count; capacity = count;
+  };
+}
+scatter goes-on!(f: ref[cir::Func], v: u32, e: u32) {
+  let x = cir::val(f, v);
+  field x.op = as[u8](OP-BR);
+  field x.imm = 0;
+  field x.nops = typed[u32](0);
+  field x.edge-begin = e;
+  field x.edge-count = typed[u32](1);
+}
+rewrite go-on!(s: ref[Splice], b: i64) -> void {
+  let r = s.g.blocks[b].term;
+  create e = append-onward!(s, block-to(s, cir::u32-of(b)), as[u32]((cir::val(s.f, s.call)).aux));
+  apply cir::link-predecessor!(s.f, s.after, e);
+  apply pass-back!(s, r);
+  apply goes-on!(s.f, r + s.values, e);
+}
+sweep go-on-all!(s: ref[Splice]) {
+  rows { from b in range(0, len(s.g.blocks)); where returns?(s.g, b); yield = b; }
+  apply = go-on!(s, row);
+}
+
+# ---- its blocks
+insert copy-block!(s: ref[Splice], b: cir::Block) -> void inline {
+  column s.f.blocks = make cir::Block {
+    ibegin = typed[u32](0); iend = typed[u32](0);
+    param-begin = b.param-begin + s.params; param-count = b.param-count; param-capacity = b.param-count;
+    explicit-count = b.explicit-count; term = if-any(b.term, s.values);
+    pred-first = if-any(b.pred-first, s.edges); npred = b.npred;
+    incomplete = cir::none(); sealed = true; cold = b.cold or cir::cold?(s.f, s.here); info = b.info; info2 = b.info2;
+  };
+}
+sweep copy-blocks!(s: ref[Splice]) {
+  rows { from b in range(1, len(s.g.blocks)); yield = b; }
+  apply = copy-block!(s, s.g.blocks[row]);
+}
+rewrite follow-on!(s: ref[Splice]) -> void {
+  create b = cir::new-block!(s.f);
+  apply note-after!(s, b);
+}
+scatter note-after!(s: ref[Splice], b: u32) inline {
+  let block = cir::blk(s.f, b);
+  field block.sealed = true;
+  field block.cold = cir::cold?(s.f, s.here);
+  field s.after = b;
+}
+scatter all-explicit!(s: ref[Splice]) inline {
+  let block = cir::blk(s.f, s.after);
+  field block.explicit-count = block.param-count;
+}
+rewrite place-block!(s: ref[Splice], b: i64) -> void {
+  let to = block-to(s, cir::u32-of(b));
+  let block = cir::blk(s.f, to);
+  let term = s.g.blocks[b].term + s.values;
+  apply begin-range!(s, to) when b > 0;
+  apply place-body!(s, b, 0);
+  apply end-block!(s, to, term);
+}
+scatter begin-range!(s: ref[Splice], b: u32) inline { field (cir::blk(s.f, b)).ibegin = cir::u32-of(len(s.insts)); }
+sweep place-blocks!(s: ref[Splice]) {
+  rows { from b in range(0, len(s.g.blocks)); yield = b; }
+  apply = place-block!(s, row);
+}
+
+pipeline in-line!(s: ref[Splice]) {
+  run place-body!(s, 0, 1);
+  run back-all!(s, s.g.blocks[0].term);
+  run cir::retire!(s.f, s.g.blocks[0].term + s.values);
+}
+pipeline in-blocks!(s: ref[Splice]) {
+  run copy-blocks!(s);
+  run follow-on!(s);
+  run go-on-all!(s);
+  run meet-all!(s);
+  run all-explicit!(s);
+  run place-blocks!(s);
+  run begin-block!(s, s.after);
+}
+scatter take-mark!(s: ref[Splice], c: u32) inline {
+  where cir::dbg-marked?(s.f, c);
+  field s.marked = c;
+}
+rewrite replace!(s: ref[Splice], g: ref[cir::Func], c: u32) -> void {
+  apply aim!(s, g, c);
+  apply take-mark!(s, c);
+  apply cir::set-loc!(s.f, s.f.locs[cir::i64-of(c)]);
+  apply note-body!(s);
+  apply copy-parts!(s);
+  apply give-all!(s);
+  apply in-line!(s) when len(g.blocks) == 1;
+  apply in-blocks!(s) when len(g.blocks) > 1;
+}
+
+# ---- a function
+rewrite step!(w: ref[Bodies], s: ref[Splice], v: u32) -> void else create place-inst!(s, v) {
+  require fits?(w, s.f, v);
+  apply replace!(s, body-of(w, (cir::val(s.f, v)).imm), v);
+}
+sweep steps!(w: ref[Bodies], s: ref[Splice], begin: i64, end: i64) inline {
+  rows { from i in range(begin, end); yield = s.f.insts[i]; }
+  apply = step!(w, s, row);
+}
+# The way out of a block is that of the last of what it has become.
+scatter leave-from!(s: ref[Splice], term: u32) {
+  let x = cir::val(s.f, term);
+  from k in range(0, cir::i64-of(x.edge-count));
+  field (cir::edge(s.f, x.edge-begin + cir::u32-of(k))).from = s.here;
+}
+rewrite splice-block!(w: ref[Bodies], s: ref[Splice], b: u32) -> void {
+  create block = read(cir::blk(s.f, b));
+  apply begin-block!(s, b);
+  apply steps!(w, s, cir::i64-of(block.ibegin), cir::i64-of(block.iend));
+  apply end-block!(s, s.here, block.term);
+  apply leave-from!(s, block.term) when s.here != b and block.term != cir::none();
+}
+sweep splice-blocks!(w: ref[Bodies], s: ref[Splice], count: i64) {
+  rows { from b in range(0, count); yield = cir::u32-of(b); }
+  apply = splice-block!(w, s, row);
+}
+scatter publish-insts!(s: ref[Splice]) {
+  let old = s.f.insts;
+  field s.f.insts = s.insts;
+  field s.insts = old;
+}
+scatter forward-edge-args!(f: ref[cir::Func]) {
+  from i in range(0, len(f.edge-args));
+  write f.edge-args at i = cir::resolve(f, f.edge-args[i]);
+}
+rewrite splice-calls!(w: ref[Bodies], f: ref[cir::Func]) -> void {
+  resource s = splice-new(f) release splice-free!(borrow(s));
+  apply splice-blocks!(w, borrow(s), len(f.blocks));
+  apply publish-insts!(borrow(s));
+  apply cir::rewrite-forwarded-operands!(f);
+  apply forward-edge-args!(f);
+  apply cir::verify!(f);
+}
+
+# What `f` calls is made ready first.
+sweep make-callees!(w: ref[Bodies], f: ref[cir::Func]) {
+  rows {
+    from v in f.insts;
+    let x = cir::val(f, v);
+    where as[i64](x.op) == OP-CALL and state-of(w, x.imm) == KEPT;
+    yield = x.imm;
+  }
+  apply = make-ready!(w, row);
+}
+rewrite make-ready!(w: ref[Bodies], symbol: i64) -> void {
+  require state-of(w, symbol) == KEPT;
+  apply set-state!(w, symbol, BUSY);
+  apply splice!(w, body-of(w, symbol));
+  apply look-at!(w, symbol);
+  apply set-state!(w, symbol, READY);
+}
+# The calls in `f`, which is finished, of functions that are kept and may be where the call is
+# become what those do.
+rewrite splice!(w: ref[Bodies], f: ref[cir::Func]) -> void {
+  require any?(w);
+  apply make-callees!(w, f);
+  apply splice-calls!(w, f) when any v in f.insts: fits?(w, f, v);
+}
+# `f` is compiled as it is: those it still names have to be there.
+scatter want!(w: ref[Bodies], f: ref[cir::Func]) {
+  from vi in range(0, len(f.values));
+  let x = f.values[vi];
+  let op = as[i64](x.op);
+  where op == OP-CALL or op == OP-TAILCALL or op == OP-SHIMCALL or op == OP-SYM;
+  where not(cir::dead?(f, cir::u32-of(vi))) and state-of(w, x.imm) != NONE;
+  write w.wanted at x.imm = true;
+}

@@ -25,6 +25,7 @@
 (import "coil.scratch" :as scratch)
 (import "coil.atomic" :as atomic)
 (import "native.cir" :as cir)
+(import "native.cir-splice" :as splice)
 (import "native.cir-ops" :as cop)
 (import "native-backend.native-words" :as native-words)
 (import "native.asm" :as asm)
@@ -3101,16 +3102,6 @@
       (primitive/cast (ptr in/Kept) 0)
       (elem (mut (.kept m)) symbol)))
 
-;;; Whether whatever `callee` may do can be done in `caller`, and nothing is done there
-;;; that may not be in it. `contract` is whether products and sums are made one anywhere.
-(defn can-do? [(caller (ptr cir/Func)) (callee (ptr cir/Func)) (contract bool)] (-> bool)
-  (and (or (not contract) (.no-contract caller) (not (.no-contract callee)))
-       ; A fill loop in the callee must not become a library call in the caller.
-       (or (.no-routines caller) (not (.no-routines callee)))
-       ; What one instruction of FMA's does would be a call in a caller that has none.
-       (or (.has-fma caller) (not (.has-fma callee)))
-       (= (& (.needs-low callee) (.needs-low caller)) (.needs-low callee))
-       (= (& (.needs-high callee) (.needs-high caller)) (.needs-high callee))))
 ;;; The most that `worth?` gives any call of `symbol`: the first call there was of a
 ;;; function called once, or, `copied`, a copy of that call.
 (defn most-given [(m (ptr Module)) (symbol i64) (copied bool)] (-> i64)
@@ -3205,7 +3196,7 @@
               (or (not (.fits k)) (= (.returns k) 0)) "skipped, unsupported body"
               (get (.never m) symbol) "skipped, noinline"
               (not (in/agrees? (mut g) call k)) "skipped, incompatible call"
-              (not (can-do? (.f s) (get (.functions m) symbol) (and (!= (primitive/cast u64 (.ta s)) 0) (.fp-contract (.ta s))))) "skipped, incompatible options"
+              (not (splice/can-do? (.f s) (get (.functions m) symbol) (and (!= (primitive/cast u64 (.ta s)) 0) (.fp-contract (.ta s))))) "skipped, incompatible options"
               (get (.always m) symbol) ""
               (<= enough 0) "skipped, zero budget"
               (!= (& (graph/shape-marks g (cast i64 (graph/payload g call))) graph/CALL-AGAIN) 0) "skipped, recursion"
@@ -3618,6 +3609,8 @@
    (direct-insts i64)
    ; The CIR values a debugger follows in the function being compiled.
    (track (ArrayList u32))
+   ; Functions that go in the place of their calls in every function compiled after.
+   (bodies splice/Bodies)
    (settings Settings)
    ; With DECLARATIVE_TIMES: nanoseconds in each step of the plan, then the
    ; whole of it, the look at what it takes included, then what is around it.
@@ -3653,7 +3646,29 @@
     (set! (.literals w) (graph/literals-none))
     (set! (.direct-times w) (ArrayList::new [i64] heap))
     (set! (.track w) (ArrayList::new [u32] heap))
+    (set! (.bodies w) (splice/bodies-new))
     w))
+
+;;; `f`, which is finished, is what `symbol` does, and goes in the place of every call of it that it
+;;; can in what is compiled from here on. It is not compiled itself: one that is `work-wanted?` when
+;;; all others have been, or that something else can name, has to be. All of them are to be kept
+;;; before the first function is compiled. `f` can be reset for the next.
+(defn work-keep! [(w (ptr Work)) (symbol u32) (f (ptr cir/Func))] (-> void)
+  (let [saved (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
+    (cir/copy-finished! saved f)
+    (splice/keep! (field w bodies) (i64-of symbol) saved)))
+(defn work-replaces? [(w (ptr Work))] (-> bool) (splice/any? (field w bodies)))
+(defn work-wanted? [(w (ptr Work)) (symbol u32)] (-> bool)
+  (splice/wanted? (field w bodies) (i64-of symbol)))
+(defn put-in-place! [(w (ptr Work)) (f (ptr cir/Func)) (ta (ptr asm/Asm))] (-> void)
+  (let [bodies (field w bodies)]
+    (when (splice/any? bodies)
+      (set! (.contract bodies) (.fp-contract ta))
+      (splice/splice! bodies f)
+      ; What a call gave is followed as what the body gives.
+      (for [i (range 0 (len (.track w)))]
+        (set! (mut (.track w)) i (cir/resolve f (get (.track w) i))))
+      (splice/want! bodies f))))
 
 ;;; Publish storage identity independently of immutability. Only local,
 ;;; non-interposable definitions with distinct storage are eligible. For
@@ -3737,6 +3752,11 @@
   (graph/literals-free! (field w literals))
   (free! (mut (.direct-times w)))
   (free! (mut (.track w)))
+  (for [body (.body (.bodies w))]
+    (when (!= (primitive/cast u64 body) 0)
+      (cir/func-free! body)
+      (alloc/destroy [cir/Func] (malloc-allocator) body)))
+  (splice/bodies-free! (field w bodies))
   (compiled-free! (field w out))
   (when (!= (primitive/cast u64 (.optimized w)) 0)
     (release-columns! (.optimized w)))
@@ -3817,10 +3837,13 @@
 (defn compile-one! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (debug bool) (work (ptr Work))] (-> void)
   (compile-one-in! f ta symbol level debug work asm/SEC-TEXT (aligned-to (field work literals) symbol)))
 (defn compile-one-in! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (debug bool) (work (ptr Work)) (text i64) (align i64)] (-> void)
+  (put-in-place! work f ta)
   (if (< (cast i64 level) 1)
       (compile-quick-as! work f ta (i64-of symbol) debug)
       (compile-using! (primitive/cast (ptr Module) 0) (.settings work) f ta symbol level -1 debug
                       (field work out) (optimized! work) (field work arena)))
+  ; Below -O2 nothing else is put in place of a call.
+  (extend! (mut (.inlined (.out work))) (.data (.inlined f)) (len (.inlined f)))
   (place-code-in! ta symbol (field work out) text align))
 
 (defn compile! [(f (ptr cir/Func)) (ta (ptr asm/Asm)) (symbol u32) (level i32) (work (ptr Work))] (-> void)
