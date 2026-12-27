@@ -1,0 +1,79 @@
+;;; Memory of one thread's own, for tables that grow, are given back and are asked for again as it goes
+;;; from one function to the next. It is had from the system in large pieces and only goes back with the
+;;; pool: malloc has a thread's memory grow a few pages at a time, and for each time all threads wait.
+(module native-backend.rt.pool)
+(import "coil.alloc" :as alloc :use [AllocRequest box! malloc-allocator])
+(import "coil.primitive" :as p)
+(import "native-backend.rt.pages" :as pages)
+
+;;; From here on a table has pages of its own.
+(const LARGE 262144)
+(const LEAST 32)
+;;; Four sizes between a power of two and the next, from LEAST up to LARGE.
+(const SIZES 53)
+(const FIRST 65536)
+(const PIECE 2097152)
+
+(defstruct Free [(next (ptr Free))])
+(defstruct Piece [(next (ptr Piece)) (size i64)])
+(const HEAD 16)
+(defstruct Pool [(pieces (ptr Piece)) (at i64) (end i64) (free (array (ptr Free) SIZES))])
+
+(defn new [] (-> (ptr Pool)) (box! (malloc-allocator) Pool (zeroed Pool)))
+(defn free! [(self (ptr Pool))] (-> void)
+  (let [(mut piece) (.pieces self)]
+    (while (!= (p/cast u64 piece) 0)
+      (let [size (.size piece) next (.next piece)]
+        (alloc/free-bytes (pages/pages-allocator) (slice::new (p/cast (ptr u8) piece) size) 16)
+        (set! piece next)))
+    (alloc/destroy [Pool] (malloc-allocator) self)))
+
+;;; Which of the sizes is the least that has `bytes`, and how much that is.
+(defn size-of [(bytes i64)] (-> i64)
+  (if (<= bytes LEAST) 0
+      (let [last (- bytes 1) high (- 63 (cast i64 (p/clz last)))]
+        (+ (* 4 (- high 5)) (+ (& (>> last (- high 2)) 3) 1)))))
+(defn bytes-of [(size i64)] (-> i64) (<< (+ 4 (& size 3)) (+ 3 (>> size 2))))
+
+(defn small? [(r AllocRequest)] (-> bool) (and (< (.bytes r) LARGE) (<= (.align r) 16)))
+
+(defn more! [(self (ptr Pool)) (bytes i64)] (-> bool)
+  (let [size (if (= (p/cast u64 (.pieces self)) 0) (if (< bytes (/ FIRST 2)) FIRST PIECE) PIECE)]
+    (match (alloc/alloc-bytes (pages/pages-allocator) size 16)
+      (None [] false)
+      (Some [memory]
+        (let [piece (p/claim (ptr Piece) (data memory))]
+          (when (= size PIECE) (pages/large-pages! memory))
+          (p/store! piece (Piece :next (.pieces self) :size size))
+          (set! (.pieces self) piece)
+          (set! (.at self) (+ (p/cast i64 piece) HEAD))
+          (set! (.end self) (+ (p/cast i64 piece) size))
+          true)))))
+
+(impl alloc/Allocator Pool
+  (allocate [(self (ptr Pool)) (request (ref AllocRequest))] (-> (Option (ptr i8)))
+    (let [r (load request)]
+      (if (not (small? r)) (alloc/raw-alloc (pages/pages-allocator) r)
+          (let [size (size-of (.bytes r)) bytes (bytes-of size) list (p/index (p/cast (ptr (ptr Free)) (field self free)) size) one (p/load list)]
+            (cond (!= (p/cast u64 one) 0) (do (p/store! list (.next one)) (Some (p/cast (ptr i8) one)))
+                  (or (<= (+ (.at self) bytes) (.end self)) (more! self bytes))
+                    (let [at (.at self)] (set! (.at self) (+ at bytes)) (Some (p/cast (ptr i8) at)))
+                  :else (None))))))
+  (resize [(self (ptr Pool)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
+    (let [from (load old) to (load new)]
+      (cond (and (small? from) (small? to)) (= (size-of (.bytes from)) (size-of (.bytes to)))
+            (or (small? from) (small? to)) false
+            :else (alloc/raw-resize (pages/pages-allocator) memory from to))))
+  (remap [(self (ptr Pool)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> (Option (ptr i8)))
+    (let [from (load old) to (load new)]
+      (cond (and (small? from) (small? to)) (if (= (size-of (.bytes from)) (size-of (.bytes to))) (Some memory) (None))
+            (or (small? from) (small? to)) (None)
+            :else (alloc/raw-remap (pages/pages-allocator) memory from to))))
+  (deallocate [(self (ptr Pool)) (memory (ptr i8)) (request (ref AllocRequest))] (-> i64)
+    (let [r (load request)]
+      (if (not (small? r)) (alloc/raw-free (pages/pages-allocator) memory r)
+          (let [list (p/index (p/cast (ptr (ptr Free)) (field self free)) (size-of (.bytes r))) one (p/claim (ptr Free) memory)]
+            (p/store! one (Free :next (p/load list)))
+            (p/store! list one)
+            0)))))
+(defn allocator [(self (ptr Pool))] (-> (dyn alloc/Allocator)) (p/make-dyn alloc/Allocator self))

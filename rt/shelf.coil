@@ -1,0 +1,111 @@
+;;; Memory for what is made whole and then only read, and is let go of at once: a finished function, a
+;;; graph that is kept, a function's code. Each is a parcel: whatever is asked of its allocator lies one
+;;; after another on a shelf, which has many parcels. Whoever fills a shelf fills it alone. A parcel may be
+;;; let go of by any thread, and a shelf is gone once all on it is, or filled again if its owner has it still.
+;;; So such a thing costs neither a piece of malloc's for each of its lists nor the same again to free
+;;; them, and threads that make them do not all wait for the system's memory a few pages at a time.
+(module native-backend.rt.shelf)
+(import "coil.alloc" :as alloc :use [AllocRequest])
+(import "coil.atomic" :as atomic)
+(import "coil.primitive" :as p)
+(import "native-backend.rt.pages" :as pages)
+
+;;; The first shelf is for who has little to put there.
+(const FIRST 65536)
+(const SHELF 2097152)
+;;; `users` is how many parcels are on it, and one more while it is being filled.
+(defstruct Shelf [(users i64) (used i64) (size i64)])
+;;; Who fills shelves has this, which begins as `none`.
+(defn none [] (-> (ptr Shelf)) (p/cast (ptr Shelf) 0))
+(defn none? [(s (ptr Shelf))] (-> bool) (= (p/cast u64 s) 0))
+(defn rounded [(bytes i64)] (-> i64) (& (+ bytes 15) -16))
+(const HEAD (comptime (rounded (p/sizeof Shelf))))
+
+;;; `at` is whose shelf it is put on, until it is sealed. It has a part of `shelf`, and of those `more` tells of.
+(defstruct Parcel [(at (ptr (ptr Shelf))) (shelf (ptr Shelf)) (more (ptr Part))])
+(defstruct Part [(shelf (ptr Shelf)) (next (ptr Part))])
+(const PARCEL (comptime (rounded (p/sizeof Parcel))))
+(const PART (comptime (rounded (p/sizeof Part))))
+
+(defn new-shelf [(size i64)] (-> (ptr Shelf))
+  (match (alloc/alloc-bytes (pages/pages-allocator) size 16)
+    (None [] (panic "native backend: no memory for {} bytes" size))
+    (Some [bytes]
+      (let [s (p/claim (ptr Shelf) (data bytes))]
+        (when (>= size SHELF) (pages/large-pages! bytes))
+        (p/store! s (Shelf :users 1 :used HEAD :size size))
+        s))))
+(defn let-go! [(s (ptr Shelf))] (-> void)
+  (when (and (not (none? s)) (= (atomic/sub (field s users) 1) 1))
+    (alloc/free-bytes (pages/pages-allocator) (slice::new (p/cast (ptr u8) s) (.size s)) 16))
+  (do))
+
+(defn place! [(s (ptr Shelf)) (bytes i64)] (-> (ptr u8))
+  (let [from (.used s)]
+    (set! (.used s) (+ from bytes))
+    (p/index (p/cast (ptr u8) s) from)))
+;;; That one more parcel is on it.
+(defn joined! [(s (ptr Shelf))] (-> (ptr Shelf)) (atomic/add (field s users) 1) s)
+;;; The shelf `at` if it has room for `bytes`, or else another, which `at` then is.
+(defn with-room! [(at (ptr (ptr Shelf))) (bytes i64)] (-> (ptr Shelf))
+  (let [now (p/load at)]
+    ; All that was on it is gone, and only who fills it could put more there.
+    (when (and (not (none? now)) (= (atomic/read (field now users)) 1)) (set! (.used now) HEAD))
+    (when (or (none? now) (> (+ (.used now) bytes) (.size now)))
+      (let-go! now)
+      (p/store! at (new-shelf (if (none? now) FIRST SHELF))))
+    (p/load at)))
+
+(defn parcel! [(at (ptr (ptr Shelf)))] (-> (ptr Parcel))
+  (let [s (joined! (with-room! at PARCEL)) p (p/claim (ptr Parcel) (place! s PARCEL))]
+    (p/store! p (Parcel :at at :shelf s :more (p/cast (ptr Part) 0)))
+    p))
+;;; Nothing more is put in it.
+(defn seal! [(p (ptr Parcel))] (-> void) (set! (.at p) (p/cast (ptr (ptr Shelf)) 0)))
+(defn give-back! [(p (ptr Parcel))] (-> void)
+  (let [first (.shelf p) (mut more) (.more p)]
+    ; Each part lies on the shelf it tells of.
+    (while (!= (p/cast u64 more) 0)
+      (let [part (load more)]
+        (set! more (.next part))
+        (let-go! (.shelf part))))
+    (let-go! first)))
+
+(defn part! [(p (ptr Parcel)) (s (ptr Shelf))] (-> (ptr Shelf))
+  (let [part (p/claim (ptr Part) (place! s PART))]
+    (p/store! part (Part :shelf (joined! s) :next (.more p)))
+    (set! (.more p) part)
+    s))
+
+(impl alloc/Allocator Parcel
+  (allocate [(self (ptr Parcel)) (request (ref AllocRequest))] (-> (Option (ptr i8)))
+    (let [r (load request) bytes (rounded (.bytes r)) at (.at self)]
+      (when (= (p/cast u64 at) 0) (panic "native backend: what is only kept does not grow"))
+      (when (> (.align r) 16) (panic "native backend: a shelf has nothing aligned to {} bytes" (.align r)))
+      ; What would leave much of a shelf empty has one to itself. It is not the last then, for more to go on.
+      (let [s (if (> bytes (/ SHELF 8))
+                  (let [own (new-shelf (+ (+ HEAD PART) bytes))] (part! self own) (let-go! own) own)
+                  (let [now (p/load at)]
+                    (if (and (not (none? now)) (<= (+ (.used now) bytes) (.size now)) (on? self now)) now
+                        (part! self (with-room! at (+ PART bytes))))))]
+        (Some (p/cast (ptr i8) (place! s bytes))))))
+  (resize [(self (ptr Parcel)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> bool)
+    ; What was put there last can have more.
+    (let [at (.at self) from (.bytes (load old)) to (.bytes (load new))]
+      (if (<= to from) true
+          (and (!= (p/cast u64 at) 0)
+               (let [s (p/load at) start (- (p/cast i64 memory) (p/cast i64 s))]
+                 (and (= (+ start (rounded from)) (.used s)) (>= start HEAD) (<= (+ start (rounded to)) (.size s))
+                      (do (set! (.used s) (+ start (rounded to))) true)))))))
+  (remap [(self (ptr Parcel)) (memory (ptr i8)) (old (ref AllocRequest)) (new (ref AllocRequest))] (-> (Option (ptr i8)))
+    (if (alloc/raw-resize (allocator self) memory (load old) (load new)) (Some memory) (None)))
+  ; It goes with all of the parcel.
+  (deallocate [(self (ptr Parcel)) (memory (ptr i8)) (request (ref AllocRequest))] (-> i64) 0))
+;;; Whether the parcel has a part of the shelf already.
+(defn on? [(p (ptr Parcel)) (s (ptr Shelf))] (-> bool)
+  (let [(mut more) (.more p) (mut found) (= (p/cast u64 (.shelf p)) (p/cast u64 s))]
+    (while (and (not found) (!= (p/cast u64 more) 0))
+      (set! found (= (p/cast u64 (.shelf more)) (p/cast u64 s)))
+      (set! more (.next more)))
+    found))
+(defn allocator [(p (ptr Parcel))] (-> (dyn alloc/Allocator)) (p/make-dyn alloc/Allocator p))
