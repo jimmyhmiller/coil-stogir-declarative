@@ -329,7 +329,7 @@ fn remakable?(v: Vreg) -> Bool {
   if incoming?(v) { return true }
   if not constant?(v) { return false }
   let n = v.source-node
-  if not n.kept { return false }
+  if not n.kept and not (n is CONST or n is SLOT or n is GUARDADDR) { return false }
   if not (n is CONST) { return true }
   if n.float { return room.steps(n) == 1 }        # (another needs a register of the other kind to make)
   if isa.CONSTANT-STEPS <= 2 or v.across { return true }
@@ -349,7 +349,7 @@ fn halfwords-not(k: Word, fill: Word) -> Int {
 # with a name or in the frame.
 fn constant?(v: Vreg) -> Bool {
   let n = v.source-node
-  n != none and not n.dead and (n is CONST and n.bits <= 64 or n is SYMBOL or n is EXTERN or n is TABLE or (n is ADD and n.kept and n.in(0) is SLOT))
+  n != none and not n.dead and (n is CONST and n.bits <= 64 or n is SYMBOL or n is EXTERN or n is TABLE or n is SLOT or n is GUARDADDR or (n is ADD and n.kept and n.in(0) is SLOT))
 }
 
 fn reg-kind?(kind: Int) -> Bool = kind == isa.K-DEF or kind == isa.K-USE or kind == isa.K-MOD
@@ -363,7 +363,9 @@ fn writes?(kind: Int) -> Bool = kind == isa.K-DEF or kind == isa.K-MOD
 # calls. The direct emitter still reserves it, as does AArch64, whose
 # frame loads and stores can introduce new scratch uses after allocation.
 fn allocatable?(r: Int) -> Bool =
-  (isa.in-set?(isa.ALLOCATABLE, r) or (borrow-frame and r == abi.FRAME) or (isa.BORROW-SCRATCH1 == 1 and r == isa.SCRATCH1 and cfg.on?(34))) and
+  (isa.in-set?(isa.ALLOCATABLE, r) or (borrow-frame and r == abi.FRAME) or
+   (isa.BORROW-SCRATCH1 == 1 and r == isa.SCRATCH1 and cfg.on?(34)) or
+   (isa.BORROW-SCRATCH2 == 1 and r == isa.SCRATCH2 and cfg.on?(34))) and
   not has-bit(word(fixed-registers), r) and not (dynamic and r == frames.anchor())
 
 fn init-phys() {
@@ -450,6 +452,21 @@ fn returns(p: Piece) -> Int {
   count
 }
 
+# Whether `r` crosses a call in the function's entry block: every invocation
+# opens a frame and executes that call anyway, so keeping a live value in a
+# callee-saved register avoids a critical-path spill/reload without adding
+# prologue cost to any call-free fast path.
+fn over-entry-call?(r: Range) -> Bool {
+  let entry = cfg.entry()
+  var q = r
+  while q != none {
+    let low = call-from(q.from)
+    if low < call-at.len and 2 * call-at[low] + 2 <= q.to and id(call-at[low]).home == entry { return true }
+    q = q.next-range
+  }
+  false
+}
+
 state dear-piece: Piece
 state dear-ok: Bool
 
@@ -457,7 +474,8 @@ fn dear?(p: Piece, r: Int) -> Bool {
   if not cfg.on?(45) or cfg.small?() or not has-bit(preserved-mask, r) or isa.in-set?(used, r) or p.owner.weight >= 8 { return false }
   if p != dear-piece {
     dear-piece = p
-    dear-ok = over-call?(p.ranges) and returns(p) < 2
+    let ret = returns(p)
+    dear-ok = over-call?(p.ranges) and (ret == 0 or (ret < 2 and not over-entry-call?(p.ranges)))
   }
   dear-ok
 }
@@ -798,6 +816,12 @@ fn occurrences() {
     if t < vreg-map.len and vreg-map[t] != 0 {
       let v: Vreg = id(vreg-map[t])
       v.wide = true
+    }
+  }
+  for k in 0..local-regs.len {
+    let t = local-regs[k]
+    if t < vreg-map.len and vreg-map[t] != 0 {
+      id(vreg-map[t]).source-node = local-nodes[k]
     }
   }
   next-vreg = Vreg.count
@@ -1241,7 +1265,7 @@ fn joinable?(v: Vreg) -> Bool {
   if v.first-piece == none { return false }
   let n = v.source-node
   if n == none { return true }
-  not (n is CONST or n is SYMBOL or n is EXTERN or n is TABLE)
+  not (n is CONST or n is SYMBOL or n is EXTERN or n is TABLE or n is SLOT or n is GUARDADDR)
 }
 
 # The last of `p`'s ranges that is over where `at` begins, or none. Copies are
@@ -1957,7 +1981,11 @@ fn try-whole(p: Piece) -> Bool {
       return true
     }
     if v.across { return false }
-    let maybe-dear = not cfg.small?() and v.weight < 8 and over-call?(p.ranges) and returns(p) < 2
+    var maybe-dear = false
+    if not cfg.small?() and v.weight < 8 and over-call?(p.ranges) {
+      let ret = returns(p)
+      maybe-dear = ret == 0 or (ret < 2 and not over-entry-call?(p.ranges))
+    }
     for r in (if is-gpr then gpr-cal-phys else simd-cal-phys) {
       let reg = int(r) - 1
       if reg != want and r.live == none and not (wide-called and isa.in-set?(isa.CALLEE-SAVED, reg)) and not (maybe-dear and not isa.in-set?(used, reg)) {
@@ -2812,15 +2840,38 @@ fn stow(p: Piece) {
   if q != none and not q.in-frame and q.reg != 0 and not still-there?(p) { id(at).stowed.push(q) }
 }
 
+fn still-in-frame-at?(v: Vreg, pos: Int) -> Bool {
+  let fp = piece-at(v, pos)
+  fp != none and fp.in-frame and fp.pstart <= pos and fp.pend > pos
+}
+
+fn still-there-in?(q: Piece, b: Block, until: Int) -> Bool {
+  if q.owner.late and not b.cold { return false }
+  if q.pstart > 2 * b.first-inst {
+    let first = q.prev-piece
+    if first == none or not first.in-frame or first.pstart >= first.pend { return false }
+    return not (any at in q.owner.writes: 2 * at + 1 >= first.pend and at >= b.first-inst and 2 * at + 1 <= until)
+  }
+  if q.pstart == 2 * b.first-inst and b.preds.len > 0 and not (frame-at != none and b.opens) {
+    let v = q.owner
+    if all pred in b.preds: still-in-frame-at?(v, 2 * pred.last-inst + 1) {
+      return not (any at in v.writes: at >= b.first-inst and 2 * at + 1 <= until)
+    }
+  }
+  false
+}
+
 # Whether the value of `p`, which begins to wait inside a block, is in the frame from when it last
-# waited: it was brought back from there in this block, and nothing has written it since.
+# waited: it was brought back from there in this block (or on every edge into it), and nothing has written it since.
 fn still-there?(p: Piece) -> Bool {
   let q = p.prev-piece
   if q == none or q.in-frame { return false }
-  let first = q.prev-piece
-  let b = id(p.pstart / 2).home
-  if first == none or not first.in-frame or first.pstart >= first.pend or q.pstart <= 2 * b.first-inst { return false }
-  not (any at in p.owner.writes: 2 * at + 1 >= first.pend and at >= b.first-inst and 2 * at + 1 <= p.pstart)
+  still-there-in?(q, id(p.pstart / 2).home, p.pstart)
+}
+
+fn still-there-end?(q: Piece, b: Block) -> Bool {
+  if q == none or q.in-frame { return false }
+  still-there-in?(q, b, 2 * b.last-inst + 1)
 }
 
 # What calls show has a place in the frame.
@@ -2856,7 +2907,7 @@ fn delay-stores() {
       let s = b.succs[k]
       let first = changes-at(b, s)
       for i in first..first + changes-count(b, s) {
-        if change-to[i].in-frame and not change-from[i].in-frame {
+        if change-to[i].in-frame and not change-from[i].in-frame and not still-there-end?(change-from[i], b) {
           let vi = int(change-to[i].owner)
           exit-stores-arr[vi] = exit-stores-arr[vi] + room-cost() + (if s.cold then 0 else layout.goes-often(b, k))
         }
