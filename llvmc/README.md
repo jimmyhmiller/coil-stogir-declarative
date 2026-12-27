@@ -55,7 +55,7 @@ Everything lives in `llvmc/` and is written in Coil:
 | `api_core.coil` | `Core.h` context, module, type, value, constant, global, function, basic block, attribute, metadata, memory buffer, and pass manager exports |
 | `api_builder.coil` | `LLVMBuild*` IRBuilder exports with constant folding and both opaque-pointer (`*2`) and legacy typed-pointer support |
 | `api_target.coil` | `Target.h`, `TargetMachine.h`, `Analysis.h`, `Transforms/PassBuilder.h`, `Linker.h`, `Comdat.h`, `Error.h`, `Support.h`, `BitWriter.h`, and all 20 target initializers |
-| `api_jit.coil` | `ExecutionEngine.h`, `Orc.h`, and `LLJIT.h` exports including `IRTransformLayer` callbacks |
+| `api_jit.coil` | `ExecutionEngine.h`, `Orc.h`, and `LLJIT.h` exports including `IRTransformLayer` callbacks, resource trackers and custom definition generators. `STOGIR_JIT_LEVEL=0\|1\|2` in the environment sets the level of everything that is JIT-compiled |
 | `api_debug.coil` | `DebugInfo.h` (`DIBuilder`) exports |
 | `api_compat.coil` | Extended `Core.h`, `DebugInfo.h`, `BitReader.h`, `IRReader.h`, `Orc.h`, `OrcEE.h`, `Object.h`, `Disassembler.h`, and `Remarks.h` exports completing 100% LLVM 23 C API symbol coverage |
 | `lib.coil` | Library entry module exporting all symbols |

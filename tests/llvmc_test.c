@@ -1,6 +1,9 @@
 /* Comprehensive end-to-end compatibility test for Stogir's LLVM-C interface.
  * Compiled directly against standard llvm-c headers and linked against
- * either real LLVM or Stogir's Coil-built libLLVM.a for 1:1 parity! */
+ * either real LLVM or Stogir's Coil-built libLLVM.a for 1:1 parity!
+ * Two tests are of Stogir alone: test_jit_level, and test_orc_trackers_and_generators,
+ * as a module is compiled when it is added and says then what is wrong. */
+#define _GNU_SOURCE
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -404,6 +407,143 @@ static void test_orc_lljit(void) {
     LLVMOrcDisposeLLJIT(jit);
     LLVMOrcDisposeThreadSafeContext(tsctx);
     printf("  [PASS] ORC v2 LLJIT\n");
+}
+
+/* A module of `name`, which gives what `callee` does and `more`, or only `more`. */
+static LLVMOrcThreadSafeModuleRef orc_module(LLVMOrcThreadSafeContextRef tsctx, LLVMContextRef ctx, const char *name,
+                                             const char *callee, int64_t more) {
+    LLVMModuleRef mod = LLVMModuleCreateWithNameInContext(name, ctx);
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx), ft = LLVMFunctionType(i64, NULL, 0, 0);
+    LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, LLVMAddFunction(mod, name, ft), "entry"));
+    /* Nobody asks for what is there, so it is not read. */
+    LLVMBuildLoad2(b, i64, LLVMConstNull(LLVMPointerTypeInContext(ctx, 0)), "dead");
+    LLVMValueRef sum = LLVMConstInt(i64, (uint64_t)more, 1);
+    if (callee) sum = LLVMBuildAdd(b, LLVMBuildCall2(b, ft, LLVMAddFunction(mod, callee, ft), NULL, 0, "c"), sum, "s");
+    LLVMBuildRet(b, sum);
+    LLVMDisposeBuilder(b);
+    return LLVMOrcCreateNewThreadSafeModule(mod, tsctx);
+}
+
+/* What the symbol gives, -1 if there is none. */
+static int64_t orc_ask(LLVMOrcLLJITRef jit, const char *name) {
+    LLVMOrcExecutorAddress at = 0;
+    LLVMErrorRef err = LLVMOrcLLJITLookup(jit, &at, name);
+    if (err) { LLVMConsumeError(err); return -1; }
+    return ((int64_t (*)(void))at)();
+}
+
+static int64_t from_host(void) { return 400; }
+typedef struct { int asked, disposed; } Asked;
+
+static LLVMErrorRef orc_generate(LLVMOrcDefinitionGeneratorRef g, void *ctx, LLVMOrcLookupStateRef *state, LLVMOrcLookupKind kind,
+                                 LLVMOrcJITDylibRef jd, LLVMOrcJITDylibLookupFlags flags, LLVMOrcCLookupSet set, size_t n) {
+    ((Asked *)ctx)->asked++;
+    for (size_t i = 0; i < n; i++) {
+        const char *name = LLVMOrcSymbolStringPoolEntryStr(set[i].Name);
+        if (strstr(name, "refused_name")) return LLVMCreateStringError("the host refuses");
+        if (!strstr(name, "only_the_host_has")) continue;
+        LLVMOrcRetainSymbolStringPoolEntry(set[i].Name);
+        LLVMOrcCSymbolMapPair pair = { set[i].Name, { (LLVMOrcExecutorAddress)from_host, { LLVMJITSymbolGenericFlagsExported, 0 } } };
+        LLVMErrorRef err = LLVMOrcJITDylibDefine(jd, LLVMOrcAbsoluteSymbols(&pair, 1));
+        if (err) return err;
+    }
+    return LLVMErrorSuccess;
+}
+static void orc_disposed(void *ctx) { ((Asked *)ctx)->disposed++; }
+
+/* STOGIR_JIT_LEVEL is the level whatever the program asks for, and what is no level is refused. */
+static void test_jit_level(void) {
+    const char *levels[] = { "0", "1", "2", "fast" };
+    const char *before = getenv("STOGIR_JIT_LEVEL");
+    char *kept = before ? strdup(before) : NULL;
+    for (int i = 0; i < 4; i++) {
+        setenv("STOGIR_JIT_LEVEL", levels[i], 1);
+        LLVMContextRef ctx = LLVMContextCreate();
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
+        LLVMModuleRef mod = LLVMModuleCreateWithNameInContext("level", ctx);
+        LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+        LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, LLVMAddFunction(mod, "level_fn", LLVMFunctionType(i64, NULL, 0, 0)), "entry"));
+        LLVMBuildRet(b, LLVMConstInt(i64, 11, 0));
+        LLVMDisposeBuilder(b);
+        LLVMExecutionEngineRef ee = NULL;
+        char *message = NULL;
+        int bad = LLVMCreateExecutionEngineForModule(&ee, mod, &message);
+        if (i < 3) {
+            assert(!bad && ((int64_t (*)(void))LLVMGetFunctionAddress(ee, "level_fn"))() == 11);
+            LLVMDisposeExecutionEngine(ee);
+        } else {
+            assert(bad && strstr(message, "STOGIR_JIT_LEVEL must be 0, 1 or 2"));
+            LLVMDisposeMessage(message);
+        }
+        LLVMContextDispose(ctx);
+    }
+    if (kept) setenv("STOGIR_JIT_LEVEL", kept, 1); else unsetenv("STOGIR_JIT_LEVEL");
+    free(kept);
+    printf("  [PASS] STOGIR_JIT_LEVEL\n");
+}
+
+static void test_orc_trackers_and_generators(void) {
+    LLVMOrcLLJITRef jit = NULL;
+    assert(!LLVMOrcCreateLLJIT(&jit, NULL));
+    LLVMContextRef ctx = LLVMContextCreate();
+    LLVMOrcThreadSafeContextRef tsctx = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(ctx);
+    LLVMOrcJITDylibRef jd = LLVMOrcLLJITGetMainJITDylib(jit);
+
+    /* What was loaded for one tracker goes with it, and nothing else does. */
+    LLVMOrcResourceTrackerRef one = LLVMOrcJITDylibCreateResourceTracker(jd), two = LLVMOrcJITDylibCreateResourceTracker(jd);
+    assert(!LLVMOrcLLJITAddLLVMIRModuleWithRT(jit, one, orc_module(tsctx, ctx, "tracked_a", NULL, 10)));
+    assert(!LLVMOrcLLJITAddLLVMIRModuleWithRT(jit, two, orc_module(tsctx, ctx, "tracked_b", NULL, 20)));
+    assert(!LLVMOrcLLJITAddLLVMIRModule(jit, jd, orc_module(tsctx, ctx, "tracked_c", NULL, 30)));
+    assert(orc_ask(jit, "tracked_a") == 10 && orc_ask(jit, "tracked_b") == 20 && orc_ask(jit, "tracked_c") == 30);
+    assert(!LLVMOrcResourceTrackerRemove(one));
+    assert(orc_ask(jit, "tracked_a") == -1 && orc_ask(jit, "tracked_b") == 20 && orc_ask(jit, "tracked_c") == 30);
+    assert(!LLVMOrcLLJITAddLLVMIRModuleWithRT(jit, one, orc_module(tsctx, ctx, "tracked_a", "tracked_b", 1)));
+    assert(orc_ask(jit, "tracked_a") == 21);
+
+    /* What is handed over goes with the other, and what the dylib itself has with its own. */
+    LLVMOrcResourceTrackerTransferTo(one, two);
+    assert(!LLVMOrcResourceTrackerRemove(one));
+    assert(orc_ask(jit, "tracked_a") == 21);
+    assert(!LLVMOrcResourceTrackerRemove(two));
+    assert(orc_ask(jit, "tracked_a") == -1 && orc_ask(jit, "tracked_b") == -1 && orc_ask(jit, "tracked_c") == 30);
+    LLVMOrcResourceTrackerRef own = LLVMOrcJITDylibGetDefaultResourceTracker(jd);
+    assert(!LLVMOrcResourceTrackerRemove(own));
+    assert(orc_ask(jit, "tracked_c") == -1);
+    LLVMOrcReleaseResourceTracker(one);
+    LLVMOrcReleaseResourceTracker(two);
+    LLVMOrcReleaseResourceTracker(own);
+
+    /* The program is asked for what nothing has, and what it says is wrong is in the error. */
+    Asked asked = { 0, 0 }, unused = { 0, 0 };
+    LLVMOrcDisposeDefinitionGenerator(LLVMOrcCreateCustomCAPIDefinitionGenerator(orc_generate, &unused, orc_disposed));
+    assert(unused.disposed == 1);
+    LLVMOrcJITDylibAddGenerator(jd, LLVMOrcCreateCustomCAPIDefinitionGenerator(orc_generate, &asked, orc_disposed));
+    assert(!LLVMOrcLLJITAddLLVMIRModule(jit, jd, orc_module(tsctx, ctx, "asks_host", "only_the_host_has", 5)));
+    assert(asked.asked == 1 && orc_ask(jit, "asks_host") == 405);
+    assert(orc_ask(jit, "only_the_host_has") == 400 && asked.asked == 1);
+    LLVMErrorRef err = LLVMOrcLLJITAddLLVMIRModule(jit, jd, orc_module(tsctx, ctx, "asks_too_much", "refused_name", 0));
+    assert(err);
+    char *message = LLVMGetErrorMessage(err);
+    assert(strstr(message, "refused_name") && strstr(message, "the host refuses"));
+    LLVMDisposeErrorMessage(message);
+    LLVMOrcExecutorAddress at = 0;
+    err = LLVMOrcLLJITLookup(jit, &at, "refused_name");
+    assert(err);
+    message = LLVMGetErrorMessage(err);
+    assert(strstr(message, "refused_name") && strstr(message, "the host refuses"));
+    LLVMDisposeErrorMessage(message);
+    err = LLVMOrcLLJITAddLLVMIRModule(jit, jd, orc_module(tsctx, ctx, "asks_nobody", "nobody_has_this", 0));
+    assert(err);
+    message = LLVMGetErrorMessage(err);
+    assert(strstr(message, "nobody_has_this") && !strstr(message, "the host refuses"));
+    LLVMDisposeErrorMessage(message);
+
+    assert(asked.disposed == 0);
+    LLVMOrcDisposeLLJIT(jit);
+    assert(asked.disposed == 1);
+    LLVMOrcDisposeThreadSafeContext(tsctx);
+    printf("  [PASS] ORC resource trackers, definition generators and unused loads\n");
 }
 
 /* A thread's own number, one more each time it is asked. */
@@ -813,6 +953,8 @@ int main(int argc, char **argv) {
     test_types_and_datalayout();
     test_mcjit();
     test_orc_lljit();
+    test_orc_trackers_and_generators();
+    test_jit_level();
     test_ir_parser();
     test_vector_shifts();
     test_vector_reductions();

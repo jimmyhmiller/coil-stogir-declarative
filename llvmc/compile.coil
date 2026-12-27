@@ -19,7 +19,7 @@
 (import "native-backend.rt.jit" :as jit)
 (import "native-backend.rt.scratch" :as scratch)
 (import "native-backend.llvmc.enums" :as e)
-(import "native-backend.llvmc.ir" :as ir :use [MemoryBuffer Module TargetData Type Value])
+(import "native-backend.llvmc.ir" :as ir :use [ErrorObj MemoryBuffer Module TargetData Type Value])
 (import "native-backend.llvmc.datalayout" :as dl)
 (import "native-backend.llvmc.lower" :as lower)
 (import "native-backend.llvmc.print" :as irprint)
@@ -253,9 +253,20 @@
    (ptr-val (ptr u8))
    (fp-val f64)])
 
+;;; What a program gave to be asked for symbols that nothing defines (LLVMOrcCAPIDefinitionGeneratorTryToGenerateFunction),
+;;; for the dylib `jd`. `dispose` is told of `ctx` when the engine goes; either can be null.
+(defstruct Generator [(call (ptr u8)) (ctx (ptr u8)) (dispose (ptr u8)) (jd (ptr u8))])
+;;; A name as a program is given it (LLVMOrcSymbolStringPoolEntryRef), and one of those it is asked for.
+(defstruct SymbolEntry [(name String) (name-c (ptr i8))])
+(defstruct Wanted [(sym (ptr SymbolEntry)) (flags i32)])
+
+(defstruct UnitSymbol [(name String) (at u64)])
+;;; `tracker` is the number of the resource tracker it belongs to, 0 for the dylib's own.
 (defstruct LoadedUnit
   [(loaded jit/Loaded)
-   (mod (ptr Module))])
+   (mod (ptr Module))
+   (tracker u64)
+   (defines (ArrayList UnitSymbol))])
 
 (defstruct ExecutionEngine
   [(opt-level i32)
@@ -266,6 +277,8 @@
    (units (ArrayList LoadedUnit))
    (symbols (HashMap String u64))
    (global-map (HashMap u64 u64))   ; LLVMValueRef -> host address
+   (generators (ArrayList Generator))
+   (trackers u64)                   ; how many there have been
    (last-error String)])
 
 (defn create-execution-engine [(m (ptr Module)) (opt-level i32)] (-> (ptr ExecutionEngine))
@@ -285,20 +298,62 @@
     (set! (.units ee) (ArrayList::new [LoadedUnit] a))
     (set! (.symbols ee) (HashMap::new [String u64] a))
     (set! (.global-map ee) (HashMap::new [u64 u64] a))
+    (set! (.generators ee) (ArrayList::new [Generator] a))
     (when (!= (p/cast u64 m) 0) (push! (mut (.modules ee)) m))
     ee))
 
-(defn ee-resolve-sym [(ee (ptr ExecutionEngine)) (name String)] (-> u64)
+;;; The engine's names are its own.
+(defn define! [(ee (ptr ExecutionEngine)) (name String) (at u64)] (-> void)
+  (let [slot (get-or-put! (mut (.symbols ee)) name)]
+    (unless (.found slot) (p/store! (.key slot) (String::copy (malloc-allocator) (cast (slice u8) name))))
+    (p/store! (.value slot) at)))
+;;; `name` is no longer what is at `at`; it may be something else since.
+(defn forget! [(ee (ptr ExecutionEngine)) (name String) (at u64)] (-> void)
+  (match (get (.symbols ee) name)
+    (Some [now]
+      (when (= now at)
+        (match (get-key (.symbols ee) name)
+          (Some [key] (let [owned (load key)] (remove! (mut (.symbols ee)) name) (String::free! (malloc-allocator) owned)))
+          (None [] (do)))))
+    (None [] (do))))
+(defn defined-at [(ee (ptr ExecutionEngine)) (name String)] (-> u64)
+  (match (get (.symbols ee) name) (Some [at] at) (None [] (: 0 u64))))
+
+;;; Asks what the program gave, one after another, until one of them has defined `name`. What goes wrong in one
+;;; is the engine's last error.
+(defn generate! [(ee (ptr ExecutionEngine)) (name String)] (-> u64)
   (block :done
-    (match (get (.symbols ee) name)
-      (Some [addr] (when (!= addr (: 0 u64)) (return-from :done addr)))
-      (None [] (do)))
-    (let [proc-addr (lookup-process-symbol name)]
-      (when (!= proc-addr (: 0 u64)) (return-from :done proc-addr)))
+    (when (= (len (.generators ee)) 0) (return-from :done (: 0 u64)))
+    ; The program may keep the entry, as it may any from the pool, which nothing is taken from.
+    (let [heap (malloc-allocator) mangled (os/os-pick (format heap "{}" name) (format heap "_{}" name) (format heap "{}" name))
+          entry (box! heap SymbolEntry (SymbolEntry :name mangled :name-c (ir/alloc-cstr mangled)))]
+      (for [g (.generators ee)]
+        (let [ask (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) (ptr u8) (ptr (ptr u8)) i32 (ptr u8) i32 (ptr Wanted) usize] (ptr ErrorObj)) (.call g))
+              (mut wanted) (Wanted :sym entry :flags (: 0 i32)) (mut state) (p/cast (ptr u8) 0)
+              bad (ask (p/cast (ptr u8) 0) (.ctx g) (mut state) (: 0 i32) (.jd g) (: 0 i32) (mut wanted) (: 1 usize))]
+          (when (!= (p/cast u64 bad) 0)
+            (set! (.last-error ee) (String::copy heap (cast (slice u8) (.msg bad))))
+            (return-from :done (: 0 u64)))
+          (let [at (defined-at ee name)] (when (!= at 0) (return-from :done at))))))
     (: 0 u64)))
 
-;;; Compile and load a single LLVM Module into the ExecutionEngine's executable memory.
-(defn ee-compile-module! [(ee (ptr ExecutionEngine)) (m (ptr Module))] (-> String)
+(defn ee-resolve-sym [(ee (ptr ExecutionEngine)) (name String)] (-> u64)
+  (let [own (defined-at ee name)]
+    (if (!= own 0) own
+        (let [process (lookup-process-symbol name)]
+          (if (!= process 0) process (generate! ee name))))))
+
+(const NO-LEVEL "STOGIR_JIT_LEVEL must be 0, 1 or 2")
+;;; The level that STOGIR_JIT_LEVEL asks for whatever the program does, -1 if it is not set, -2 if it is no level.
+(defn asked-level [] (-> i64)
+  (match (os/get-env (malloc-allocator) "STOGIR_JIT_LEVEL")
+    (Ok [(Some [text])] (cond (= text "0") 0 (= text "1") 1 (= text "2") 2 :else -2))
+    (Ok [(None)] -1)
+    ; It is set, but to no text.
+    (Err [_] -2)))
+
+;;; Compile and load a single LLVM Module into the ExecutionEngine's executable memory, for a resource tracker.
+(defn ee-compile-module! [(ee (ptr ExecutionEngine)) (m (ptr Module)) (tracker u64)] (-> String)
   (block :done
     (match (get (.compiled ee) (p/cast u64 m))
       (Some [_] (return-from :done ""))
@@ -307,21 +362,24 @@
     (let [(mut g) (.first-global m)]
       (while (!= (p/cast u64 g) 0)
         (match (get (.global-map ee) (p/cast u64 g))
-          (Some [addr] (insert! (mut (.symbols ee)) (String::copy (malloc-allocator) (cast (slice u8) (.name g))) addr))
+          (Some [addr] (define! ee (.name g) addr))
           (None [] (do)))
         (set! g (.next g))))
     (let [(mut fn-v) (.first-func m)]
       (while (!= (p/cast u64 fn-v) 0)
         (match (get (.global-map ee) (p/cast u64 fn-v))
-          (Some [addr] (insert! (mut (.symbols ee)) (String::copy (malloc-allocator) (cast (slice u8) (.name fn-v))) addr))
+          (Some [addr] (define! ee (.name fn-v) addr))
           (None [] (do)))
         (set! fn-v (.next fn-v))))
     (let [arena (scratch/open) a (scratch/allocator arena)
           heap (malloc-allocator)
           triple (normalize-triple (ir/host-triple))
-          (mut opts) (otarget/options triple)]
+          (mut opts) (otarget/options triple)
+          asked (asked-level) most (if (> (.opt-level m) (.opt-level ee)) (.opt-level m) (.opt-level ee))]
       (defer (scratch/close! arena))
-      (set! (.level opts) (cast i64 (cond (<= (.opt-level ee) 0) 0 (= (.opt-level ee) 1) 1 :else 2)))
+      (when (= asked -2) (return-from :done (String::copy heap (cast (slice u8) NO-LEVEL))))
+      (set! (.level opts) (cond (>= asked 0) asked (<= most 0) 0 (= most 1) 1 :else 2))
+      (set! (.light opts) (= (.level opts) 1))
       (set! (.backend opts) "native")
       (match (output/resolve a opts)
         (Err [reason] (return-from :done (String::copy heap (cast (slice u8) reason))))
@@ -329,30 +387,61 @@
           (match (lower/lower-module a m resolved)
             (Err [reason] (return-from :done (String::copy heap (cast (slice u8) reason))))
             (Ok [sm]
+              (defer (free-stogir-funcs! sm))
               (match (native-load/link sm)
                 (Err [reason] (return-from :done (String::copy heap (cast (slice u8) reason))))
                 (Ok [made]
-                  (let [(mut l) made]
+                  (let [(mut l) made (mut defines) (ArrayList::new [UnitSymbol] heap)]
+                    (set! (.last-error ee) "")
                     (for [i (range 0 (native-load/count (mut l)))]
                       (unless (native-load/inside? (mut l) i)
                         (native-load/found! (mut l) i (ee-resolve-sym ee (native-load/name-of (mut l) i)))))
                     (for [name (native-load/missing (mut l) a)]
                       (native-load/let-go! (mut l))
-                      (return-from :done (format heap "JIT: undefined external symbol '{}'" name)))
+                      (free! (mut defines))
+                      (return-from :done (if (= (.last-error ee) "") (format heap "JIT: undefined external symbol '{}'" name)
+                                             (format heap "JIT: undefined external symbol '{}': {}" name (.last-error ee)))))
                     (let [loaded (native-load/load! (mut l))]
                       ;; What it defines can be asked for by name, here and by modules after it.
                       (for [i (range 0 (native-load/count (mut l)))]
                         (let [name (native-load/name-of (mut l) i)]
                           (when (and (native-load/inside? (mut l) i) (!= name ""))
-                            (insert! (mut (.symbols ee)) (String::copy heap (cast (slice u8) name)) (native-load/address loaded i)))))
-                      (push! (mut (.units ee)) (LoadedUnit :loaded loaded :mod m))
+                            (define! ee name (native-load/address loaded i))
+                            (push! (mut defines) (UnitSymbol :name (String::copy heap (cast (slice u8) name)) :at (native-load/address loaded i))))))
+                      (push! (mut (.units ee)) (LoadedUnit :loaded loaded :mod m :tracker tracker :defines defines))
                       (insert! (mut (.compiled ee)) (p/cast u64 m) true)
                       (return-from :done ""))))))))))))
+
+;;; Another resource tracker's number.
+(defn another-tracker! [(ee (ptr ExecutionEngine))] (-> u64)
+  (set! (.trackers ee) (+ (.trackers ee) 1))
+  (.trackers ee))
+;;; All that was loaded for a tracker goes: its code, its names, and that its module was compiled, as another may
+;;; come to lie where that was.
+(defn ee-remove-tracker! [(ee (ptr ExecutionEngine)) (tracker u64)] (-> void)
+  (let [(mut kept) 0]
+    (for [i (range 0 (len (.units ee)))]
+      (let [u (get (.units ee) i)]
+        (if (= (.tracker u) tracker)
+            (do (for [s (.defines u)] (forget! ee (.name s) (.at s)))
+                (remove! (mut (.compiled ee)) (p/cast u64 (.mod u)))
+                (release-unit! u))
+            (do (set! (mut (.units ee)) kept u) (set! kept (+ kept 1))))))
+    (while (> (len (.units ee)) kept) (pop! (mut (.units ee))))))
+(defn release-unit! [(u LoadedUnit)] (-> void)
+  (let [(mut defines) (.defines u)]
+    (for [s defines] (String::free! (malloc-allocator) (.name s)))
+    (free! (mut defines)))
+  (jit/unload! (.loaded u)))
+(defn ee-transfer-tracker! [(ee (ptr ExecutionEngine)) (from u64) (to u64)] (-> void)
+  (for [i (range 0 (len (.units ee)))]
+    (let [u (elem (mut (.units ee)) i)]
+      (when (= (.tracker u) from) (set! (.tracker u) to)))))
 
 (defn ee-finalize-all! [(ee (ptr ExecutionEngine))] (-> String)
   (block :done
     (for [m (.modules ee)]
-      (let [err (ee-compile-module! ee m)]
+      (let [err (ee-compile-module! ee m (: 0 u64))]
         (when (!= err "")
           (set! (.last-error ee) err)
           (return-from :done err))))
@@ -360,14 +449,15 @@
 
 (defn ee-lookup [(ee (ptr ExecutionEngine)) (name String)] (-> u64)
   (ee-finalize-all! ee)
-  (match (get (.symbols ee) name)
-    (Some [addr] addr)
-    (None [] (lookup-process-symbol name))))
+  (ee-resolve-sym ee name))
 
 (defn ee-dispose! [(ee (ptr ExecutionEngine))] (-> void)
   (when (!= (p/cast u64 ee) 0)
     (for [i (range 0 (len (.units ee)))]
-      (jit/unload! (.loaded (get (.units ee) i))))
+      (release-unit! (get (.units ee) i)))
+    (for [g (.generators ee)]
+      (when (!= (p/cast u64 (.dispose g)) 0)
+        (let [dispose (p/cast (fnptr (cc/NativeCc::C) [(ptr u8)] void) (.dispose g))] (dispose (.ctx g)))))
     (dl/dispose-target-data! (.td ee))
     (alloc/destroy [TargetMachine] (malloc-allocator) (.tm ee))
     (alloc/destroy [ExecutionEngine] (malloc-allocator) ee)))
