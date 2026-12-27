@@ -25,8 +25,8 @@ fn main() {
         "targets",
         "clients/build.py",
         "clients/generate.py",
+        "clients/interface.py",
         "clients/c/api.h",
-        "clients/c/targets.h",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }

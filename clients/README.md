@@ -198,7 +198,8 @@ source language's alias rules.
 - `cir_text`, `cir_sexp` and `cir_object` return buffers owned by the
   finished function. They remain valid until `cir_function_free`. Rust
   exposes the same data as `to_cir()`, `to_scir()` and `compile()?`.
-  Keep each builder and its function on one thread.
+  Use each builder and its function on one thread at a time. Different
+  threads can build different functions at once.
 
 The default build uses the direct backend and emits one host object per function.
 The object writer supports arm64 Mach-O on macOS and AArch64 or x86-64 ELF
@@ -207,6 +208,9 @@ target ABI, including register flags and instruction-specific promises.
 The checker validates the CIR structure. The target may still reject it.
 The object API reports unsupported `tlsaddr` and coverage
 instrumentation. These functions can still be built and printed.
+`cir_trace_pc(f, symbol)` or `f.trace_pc(symbol)?` asks for that
+instrumentation. `cir_terminated(f)` or `f.terminated()?` says whether the
+current block has its terminator.
 
 ## Inline assembly
 
@@ -241,8 +245,8 @@ Read the size and alignment separately. An ATmega328P has two-byte
 data pointers with one-byte alignment. LLVM puts its functions in
 program address space 1. MSP430 data pointers are also two bytes,
 with two-byte alignment and functions in address space 0. The C field
-`cir_target_info(target).program_space` and Rust method
-`target.program_space()` report that address space.
+`cir_target_info(target).program_space` and Rust's
+`target.info().program_space` report that address space.
 
 For example, given a finished function
 `fn` and a destination file `file`, a C caller can write a Wasm module
@@ -274,7 +278,7 @@ fn compile_rv32(functions: &[&cir::Function]) -> cir::Result<cir::Artifact> {
     options.features = "+m";
     options.settings.level = 2;
     let target = options.resolve()?;
-    assert_eq!(target.pointer_bytes(), 4);
+    assert_eq!(target.info().pointer_bytes, 4);
     target.compile(functions)
 }
 ```
@@ -294,10 +298,10 @@ request an object and link it with `wasm-ld`. Neither direct backend
 needs LLVM.
 
 Initialize options with the constructors above. `level` accepts 0 through 3.
-To omit the name section and prune unused private functions in a
-standalone Wasm module, use `cir_resolve_with_strip(options, true, err)`
-in C or `options.resolve_with_strip(true)?` in Rust. The usual resolvers
-keep names. Stripping is an error for object and LLVM IR output.
+`threads` is how many the module is checked and the native backend compiles on, at
+any level. It changes nothing in what is made. `light` is its quicker plan at level 2. Set `strip` to omit the
+name section and prune unused private functions in a standalone Wasm module. It
+is an error for object and LLVM IR output.
 
 The other settings control the LLVM subprocess timeout, Wasm stack, memory,
 table and exports. Set `single_thread` only if memory is private to one
@@ -308,11 +312,8 @@ units and defaults.
   the target. `cir_compile_many(target, functions, count, err)` accepts an
   array of finished functions. In Rust, use `function.compile_for(&target)`
   for a single function or `target.compile(&[&f, &g])` for several.
-- Each definition has global linkage. A call can reference another definition
-  by name in any order. The first direct call supplies the signature of an
-  imported function. Other uses must agree. A symbol referenced only as an
-  address is external data. Use the [module API](../adapter/module.coil)
-  for explicit declarations, data definitions, aliases and custom linkage.
+- Each of those functions has global linkage. For data, private functions,
+  aliases and declarations, [make a module](#a-whole-module).
   Host coverage instrumentation needs a separate machine-specific adapter.
 - Compilation borrows the inputs. Both the target and the functions can be
   reused after an error. Result bytes live until `cir_artifact_free` or Rust
@@ -323,6 +324,71 @@ units and defaults.
 show independent symbol tables, multi-function output and error handling.
 `python3 tools/check.py "$(command -v coil)" --clients --outputs` also links
 and executes their artifacts.
+
+## A whole module
+
+A module holds functions, data and what is said of names from elsewhere. What is
+in it refers to the rest by name, in any order. It copies all it is given, so
+functions and buffers can be freed at once. A function that is not needed any more is
+better given away, with `cir_module_take` or `take`: nothing is copied and the module
+frees it. It can be compiled to an object,
+loaded into this process, or both, as often as you like.
+
+```c
+int64_t host_less(int64_t x) { return x - 24; }
+
+int64_t run(CirTarget *target, CirFunction *entry, CirFunction *helper, CirError *err) {
+    CirModule *m = cir_module(target, err);
+    if (!m) return -1;
+    cir_module_add(m, entry, (CirDefinitionOptions){0});
+    cir_module_add(m, helper, (CirDefinitionOptions){.linkage = CIR_LINKAGE_LOCAL});
+    cir_module_data(m, "text", "A\0B", 3, (CirDataOptions){.linkage = CIR_LINKAGE_LOCAL, .align = 16});
+    CirBinding host = {"host_less", (uintptr_t)host_less};
+    CirImage *image = cir_module_load(m, &host, 1, false, err);
+    cir_module_free(m);
+    if (!image) return -1;
+    int64_t (*fn)(void) = (int64_t (*)(void))cir_image_find(image, "entry");
+    int64_t answer = fn();
+    cir_image_free(image);
+    return answer;
+}
+```
+
+```rust
+let mut m = target.module()?;
+m.add(&entry, DefinitionOptions::default())?;
+m.add(&helper, DefinitionOptions { linkage: Linkage::Local, ..Default::default() })?;
+m.data("text", b"A\0B", DataOptions { linkage: Linkage::Local, align: 16, ..Default::default() })?;
+let object = m.compile()?;
+let image = m.load(&[Binding { name: "host_less", address: host_less as *const () as usize }], false)?;
+```
+
+- `{0}` or `Default::default()` is global, C's convention, nothing promised.
+- `module_pointer` puts the address of a symbol in data that is defined already.
+  `module_alias` gives another name. `module_import` says what a function from elsewhere
+  is. Without it the first direct call does, and a name used only as an address is data.
+- Private data that nothing refers to is left out, and so are private functions from
+  level 1 on. `image_find` gives 0 or `None` for them.
+- `load` takes the module's own definitions, then the bindings, then, if `process` is true,
+  what the process has. If a name is still missing it says all that are, and nothing is loaded.
+  It is for the machine it runs on, on the native backend, without thread-local data.
+- An image needs neither the module nor the target. Freeing it unmaps the code: no
+  thread may be in it, and no address from it may be used again.
+- The first mistake stays with the module. Rust returns it from each call. In C,
+  `cir_module_error` has it, and `compile` and `load` fail with it.
+
+[The C test](../tests/cir-module.c) and [the Rust test](rust/tests/module.rs) use all of this.
+
+## Adding to this interface
+
+All that a client can choose, put in a module and load is said in
+[module.client](../cir/module.client), a small language that
+[its reader](../lang/client.coil) explains. The library's entry points, the header and
+the crate's bindings are made from it. Defaults and numbers are read from the records of
+the backend that it names. A new option is one line there. A new function is one line there and the
+function itself in [client-module.coil](../adapter/client-module.coil). The plain helpers of
+a builder are described the same way, in [builder.client](../cir/builder.client). A header and a library that
+were not built together are refused by `cir_resolve`.
 
 ## Adding an operation
 

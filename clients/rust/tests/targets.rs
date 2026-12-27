@@ -26,11 +26,9 @@ fn functions() -> cir::Result<(Function, Function)> {
 #[test]
 fn resolve_errors() {
     let mut o = TargetOptions::new("wasm32-unknown-unknown");
-    assert!(o
-        .resolve_with_strip(true)
-        .unwrap_err()
-        .to_string()
-        .contains("stripping requires"));
+    o.settings.strip = true;
+    assert!(o.resolve().unwrap_err().to_string().contains("stripping requires"));
+    o.settings.strip = false;
     o.backend = Backend::Native;
     assert!(o.resolve().is_err());
     o.backend = Backend::Wasm;
@@ -49,17 +47,19 @@ fn multi_function_wasm() -> cir::Result<()> {
             let mut options = TargetOptions::new(&triple);
             options.settings.level = 2;
             options.output = Output::Wasm;
-            (options.resolve()?, options.resolve_with_strip(true)?)
+            let target = options.resolve()?;
+            options.settings.strip = true;
+            (target, options.resolve()?)
         };
-        assert_eq!(target.backend(), "wasm");
-        assert_eq!(target.arch(), arch);
-        assert_eq!(target.abi(), "wasm");
-        assert!(target.layout().starts_with("e-"));
-        assert_eq!(target.pointer_bytes(), size);
-        assert_eq!(target.pointer_align(), size);
-        assert_eq!(target.program_space(), 0);
-        assert!(target.little_endian());
-        assert_eq!(target.llvm_major(), None);
+        assert_eq!(target.info().backend, "wasm");
+        assert_eq!(target.info().arch, arch);
+        assert_eq!(target.info().abi, "wasm");
+        assert!(target.info().layout.starts_with("e-"));
+        assert_eq!(target.info().pointer_bytes, size);
+        assert_eq!(target.info().pointer_align, size);
+        assert_eq!(target.info().program_space, 0);
+        assert!(target.info().little_endian);
+        assert_eq!(target.info().llvm_major, 0);
         let (artifact, stripped) = {
             let (f, g) = functions()?;
             let original = f.to_cir().to_owned();
@@ -109,14 +109,14 @@ fn native_and_llvm() -> cir::Result<()> {
     for backend in [Backend::Native, Backend::Llvm] {
         options.backend = backend;
         let t = options.resolve()?;
-        assert_eq!(t.llvm_major().is_some(), backend == Backend::Llvm);
+        assert_eq!(t.info().llvm_major > 0, backend == Backend::Llvm);
         let obj = t.compile(&[&f, &g])?;
-        std::fs::write(dir.join(format!("rust-{}.o", t.backend())), obj).unwrap();
+        std::fs::write(dir.join(format!("rust-{}.o", t.info().backend)), obj).unwrap();
     }
     options.backend = Backend::Auto;
     options.output = Output::LlvmIr;
     let target = options.resolve()?;
-    assert_eq!(target.backend(), "llvm");
+    assert_eq!(target.info().backend, "llvm");
     let ir = target.compile(&[&f, &g])?;
     assert!(std::str::from_utf8(&ir).unwrap().contains("dispatch"));
     std::fs::write(dir.join("rust.ll"), ir).unwrap();
@@ -128,12 +128,12 @@ fn native_and_llvm() -> cir::Result<()> {
         options.cpu = cpu;
         options.settings.level = 2;
         let target = options.resolve()?;
-        assert_eq!(target.backend(), "llvm");
-        assert_eq!(target.pointer_bytes(), 2);
-        assert_eq!(target.pointer_align(), align);
-        assert_eq!(target.program_space(), space);
+        assert_eq!(target.info().backend, "llvm");
+        assert_eq!(target.info().pointer_bytes, 2);
+        assert_eq!(target.info().pointer_align, align);
+        assert_eq!(target.info().program_space, space);
         let object = target.compile(&[&f, &g])?;
-        std::fs::write(dir.join(format!("rust-{}.o", target.arch())), object).unwrap();
+        std::fs::write(dir.join(format!("rust-{}.o", target.info().arch)), object).unwrap();
     }
     Ok(())
 }

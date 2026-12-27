@@ -27,11 +27,9 @@ mod ffi {
 }
 
 #[cfg(feature = "targets")]
-mod targets;
+mod module;
 #[cfg(feature = "targets")]
-pub use ffi::CirTargetSettings as TargetSettings;
-#[cfg(feature = "targets")]
-pub use targets::{Artifact, Backend, Output, Target, TargetOptions};
+pub use module::*;
 
 pub use ffi::{CirBlock as Block, CirSymbol as Symbol, CirValue as Value};
 include!(concat!(env!("OUT_DIR"), "/ops.rs"));
@@ -49,8 +47,12 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn c_name(name: &str) -> Result<CString> {
-    CString::new(name).map_err(|_| Error("symbol name contains a NUL byte".into()))
+/// The texts that are lent to one call.
+type Keep = Vec<CString>;
+
+fn text(value: &str, keep: &mut Keep) -> Result<*mut i8> {
+    keep.push(CString::new(value).map_err(|_| Error("text contains a NUL byte".into()))?);
+    Ok(keep[keep.len() - 1].as_ptr().cast_mut().cast())
 }
 
 // Coil declares input pointers without const. Only output buffers explicitly
@@ -139,32 +141,6 @@ impl fmt::Display for Function {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone)]
-pub struct FunctionOptions {
-    pub trace_pc: Option<Symbol>,
-    pub needs_low: u64,
-    pub needs_high: u64,
-    pub frame_escapes: bool,
-    pub returns_twice: bool,
-    pub unkept: bool,
-    pub elsewhere: bool,
-    pub no_routines: bool,
-    pub no_contract: bool,
-    pub no_lzcnt: bool,
-    pub no_updates: bool,
-    pub no_tzcnt: bool,
-    pub no_popcnt: bool,
-    pub no_rounding: bool,
-    /// It takes its room for arguments with it as it returns, as LLVM's tailcc has it.
-    pub pops: bool,
-    /// The x86-64 this is for has the instructions of FMA.
-    pub has_fma: bool,
-    pub sse41: bool,
-    pub avx: bool,
-    pub avx2: bool,
-    pub bmi2: bool,
-}
-
 impl Builder {
     /// Build a function with positional arguments and a single result, or VOID.
     pub fn new<const N: usize>(
@@ -191,12 +167,13 @@ impl Builder {
 
     /// Start a dynamic signature. Add each argument before the first instruction.
     pub fn start(name: &str, results: &[Type]) -> Result<Self> {
-        let name = c_name(name)?;
+        let mut keep = Keep::new();
+        let name = text(name, &mut keep)?;
         // SAFETY: Type has i64 representation. start copies the input name and types.
         let ptr = unsafe {
             ffi::cir_raw_start(
                 SCHEMA_ID,
-                name.as_ptr().cast_mut().cast(),
+                name,
                 input(results).cast(),
                 results.len() as i64,
             )
@@ -208,48 +185,8 @@ impl Builder {
         Ok(Self(handle))
     }
 
-    pub fn configure(&mut self, x: FunctionOptions) -> Result<()> {
-        let options = ffi::CirFunctionOptions {
-            trace_pc: x.trace_pc.unwrap_or(NO_SYMBOL),
-            needs_low: x.needs_low,
-            needs_high: x.needs_high,
-            frame_escapes: x.frame_escapes,
-            returns_twice: x.returns_twice,
-            unkept: x.unkept,
-            elsewhere: x.elsewhere,
-            no_routines: x.no_routines,
-            no_contract: x.no_contract,
-            no_lzcnt: x.no_lzcnt,
-            no_updates: x.no_updates,
-            no_tzcnt: x.no_tzcnt,
-            no_popcnt: x.no_popcnt,
-            no_rounding: x.no_rounding,
-            pops: x.pops,
-            has_fma: x.has_fma,
-            sse41: x.sse41,
-            avx: x.avx,
-            avx2: x.avx2,
-            bmi2: x.bmi2,
-        };
-        unsafe { ffi::cir_raw_configure(self.0.ptr(), options) };
-        self.0.check()
-    }
-
     pub fn arg(&mut self, ty: Type) -> Result<Value> {
         self.arg_with(ty, 0, false)
-    }
-
-    pub fn arg_with(&mut self, ty: Type, flags: u32, sret: bool) -> Result<Value> {
-        let value = unsafe { ffi::cir_raw_arg(self.0.ptr(), ty as i64, flags, sret) };
-        self.0.check()?;
-        Ok(value)
-    }
-
-    pub fn symbol(&mut self, name: &str) -> Result<Symbol> {
-        let name = c_name(name)?;
-        let symbol = unsafe { ffi::cir_raw_symbol(self.0.ptr(), name.as_ptr().cast_mut().cast()) };
-        self.0.check()?;
-        Ok(symbol)
     }
 
     pub fn iconst(&mut self, n: i64) -> Result<Value> {
@@ -336,49 +273,6 @@ impl Builder {
         Ok((b, values))
     }
 
-    pub fn create_block(&mut self) -> Result<Block> {
-        let block = unsafe { ffi::cir_raw_block(self.0.ptr()) };
-        self.0.check()?;
-        Ok(block)
-    }
-
-    pub fn param(&mut self, block: Block, ty: Type) -> Result<Value> {
-        let value = unsafe { ffi::cir_raw_param(self.0.ptr(), block, ty as i64) };
-        self.0.check()?;
-        Ok(value)
-    }
-
-    pub fn at(&mut self, block: Block) -> Result<()> {
-        unsafe { ffi::cir_raw_at(self.0.ptr(), block) };
-        self.0.check()
-    }
-
-    pub fn cold(&mut self, block: Block) -> Result<()> {
-        unsafe { ffi::cir_raw_cold(self.0.ptr(), block) };
-        self.0.check()
-    }
-
-    /// Promise that the address the preceding load or store touches is at a multiple of as many bytes as it touches,
-    /// or of a register's if that is less.
-    pub fn aligned(&mut self) -> Result<()> {
-        unsafe { ffi::cir_raw_aligned(self.0.ptr()) };
-        self.0.check()
-    }
-
-    /// Certify the preceding ordinary load or store. Bit 0 covers reads,
-    /// bit 1 writes. See clients/README.md for the producer's obligations.
-    pub fn access(
-        &mut self,
-        domain: u32,
-        group: u32,
-        path: u32,
-        bytes: u32,
-        grants: u32,
-    ) -> Result<()> {
-        unsafe { ffi::cir_raw_access(self.0.ptr(), domain, group, path, bytes, grants) };
-        self.0.check()
-    }
-
     pub fn br(&mut self, dest: impl Into<Edge>) -> Result<()> {
         self.branch(Opcode::Br, NO_VALUE, &dest.into(), &[])
     }
@@ -386,20 +280,6 @@ impl Builder {
     pub fn condbr(&mut self, cond: Value, yes: impl Into<Edge>, no: impl Into<Edge>) -> Result<()> {
         let no = no.into();
         self.branch(Opcode::Condbr, cond, &yes.into(), &[no.raw(0)])
-    }
-
-    /// Attach observations to the preceding conditional branch. Supply a nonzero
-    /// site identity and at least one edge count or a hardware sample count.
-    pub fn branch_profile(
-        &mut self,
-        identity: u64,
-        yes: u64,
-        no: u64,
-        misses: u64,
-        samples: u64,
-    ) -> Result<()> {
-        unsafe { ffi::cir_raw_branch_profile(self.0.ptr(), identity, yes, no, misses, samples) };
-        self.0.check()
     }
 
     pub fn switch(
@@ -448,12 +328,6 @@ impl Builder {
     pub fn ret_with(&mut self, values: &[Value], halves: u64) -> Result<()> {
         self.emit(Opcode::Ret, -1, values, &[halves], [false; 2], None)?;
         Ok(())
-    }
-
-    /// Set the current source location and mark the next instruction.
-    pub fn location(&mut self, loc: u64, marks: u16) -> Result<()> {
-        unsafe { ffi::cir_raw_location(self.0.ptr(), loc, marks) };
-        self.0.check()
     }
 
     pub fn said(&mut self, what: u64, of: u64) -> Result<()> {

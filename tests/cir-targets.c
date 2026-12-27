@@ -58,10 +58,12 @@ int main(int argc, char **argv) {
     assert(!cir_resolve(bad, &err) && strstr(err.message, "UTF-8"));
 
     bad = cir_target_options("wasm32-unknown-unknown");
-    assert(!cir_resolve_with_strip(bad, true, &err) && strstr(err.message, "stripping requires"));
-    CirTarget *t = strip ? cir_resolve_with_strip(opts, true, &err) : cir_resolve(opts, &err);
+    bad.settings.strip = true;
+    assert(!cir_resolve(bad, &err) && strstr(err.message, "stripping requires"));
+    opts.settings.strip = strip;
+    CirTarget *t = cir_resolve(opts, &err);
     if (!t) { fprintf(stderr, "%s\n", err.message); return 1; }
-    CirTargetDescription info = cir_target_info(t);
+    CirTargetInfo info = cir_target_info(t);
     assert(*info.backend && *info.arch && *info.abi && *info.layout);
     bool avr = strcmp(info.arch, "avr") == 0;
     assert(info.pointer_align == (avr ? 1 : info.pointer_bytes));

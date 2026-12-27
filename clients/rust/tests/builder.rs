@@ -142,9 +142,10 @@ fn signature_fields_and_metadata() -> cir::Result<()> {
     let trace = f.symbol("coverage")?;
     f.configure(FunctionOptions {
         no_contract: true,
-        trace_pc: Some(trace),
         ..Default::default()
     })?;
+    f.trace_pc(trace)?;
+    assert!(!f.terminated()?);
     let a = f.arg_with(I64, 16, true)?;
     let p = f.arg(I64)?;
     let ptr = f.ptradd(p, a, 4, -8)?;
@@ -364,6 +365,13 @@ fn typed_diagnostics_and_terminators() -> cir::Result<()> {
     let (mut f, [x, y]) = Builder::new("bad", [I64, F32], I64)?;
     error(f.add(x, y), "does not accept f32");
     error(f.ret(x), "does not accept f32");
+    let (mut f, [x]) = Builder::new("ended", [I64], I64)?;
+    f.ret(x)?;
+    assert!(f.terminated()?);
+    let next = f.create_block()?;
+    f.at(next)?;
+    assert!(!f.terminated()?);
+    error(f.trace_pc(Builder::start("other", &[])?.symbol("x")?), "before emitting");
     let (mut f, [x]) = Builder::new("bad", [I64], I64)?;
     error(f.caught(x), "must come from a call");
     let (mut f, [x]) = Builder::new("bad", [I64], I64)?;

@@ -69,35 +69,8 @@ static inline const uint8_t *cir_object(CirFunction *fn, size_t *size, CirError 
     return bytes;
 }
 
-static inline void cir_configure(CirBuilder *f, CirFunctionOptions options) {
-    cir_raw_configure(f, options);
-}
-
-static inline CirSymbol cir_symbol(CirBuilder *f, const char *name) {
-    return cir_raw_symbol(f, (int8_t *)name);
-}
-
-static inline CirValue cir_arg_with(CirBuilder *f, CirType ty, uint32_t flags, bool sret) {
-    return cir_raw_arg(f, ty, flags, sret);
-}
-
 static inline CirValue cir_arg(CirBuilder *f, CirType ty) { return cir_arg_with(f, ty, 0, false); }
 static inline CirValue cir_iconst(CirBuilder *f, int64_t n) { return cir_const(f, CIR_I64, (uint64_t)n, 0); }
-static inline CirBlock cir_block(CirBuilder *f) { return cir_raw_block(f); }
-static inline CirValue cir_param(CirBuilder *f, CirBlock b, CirType ty) { return cir_raw_param(f, b, ty); }
-static inline void cir_at(CirBuilder *f, CirBlock b) { cir_raw_at(f, b); }
-static inline void cir_cold(CirBuilder *f, CirBlock b) { cir_raw_cold(f, b); }
-
-/* Certify the preceding ordinary load or store. Bit 0 covers reads,
- * bit 1 writes. See clients/README.md for the producer's obligations. */
-static inline void cir_access(CirBuilder *f, uint32_t domain, uint32_t group, uint32_t path,
-                              uint32_t bytes, uint32_t grants) {
-    cir_raw_access(f, domain, group, path, bytes, grants);
-}
-
-/* Promise that the address the preceding load or store touches is at a multiple of
- * as many bytes as it touches, or of a register's if that is less. */
-static inline void cir_aligned(CirBuilder *f) { cir_raw_aligned(f); }
 
 /* Edge arguments live until the branch call returns. Use cir_to for no arguments. */
 static inline CirEdge cir_edge(CirBlock b, const CirValue *args, size_t n) {
@@ -119,13 +92,6 @@ static inline void cir_br(CirBuilder *f, CirEdge dest) {
 
 static inline void cir_condbr(CirBuilder *f, CirValue cond, CirEdge yes, CirEdge no) {
     cir_raw_branch(f, CIR_OP_CONDBR, cond, yes, &no, 1);
-}
-
-/* Annotate the preceding conditional branch. The identity must be
- * nonzero. Use zero for both members of an unobserved pair. */
-static inline void cir_branch_profile(CirBuilder *f, uint64_t identity, uint64_t yes, uint64_t no,
-                                      uint64_t misses, uint64_t samples) {
-    cir_raw_branch_profile(f, identity, yes, no, misses, samples);
 }
 
 static inline void cir_switch(CirBuilder *f, CirValue selector, CirEdge fallback, const CirEdge *cases, size_t n) {
@@ -201,10 +167,6 @@ static inline void cir_asm_goto(CirBuilder *f, CirAsm it, CirValue *out, CirValu
 }
 
 static inline void cir_asm(CirBuilder *f, CirAsm it, CirValue *out) { cir_asm_goto(f, it, out, NULL); }
-
-static inline void cir_location(CirBuilder *f, uint64_t loc, uint16_t marks) {
-    cir_raw_location(f, loc, marks);
-}
 
 static inline void cir_said(CirBuilder *f, uint64_t what, uint64_t of) {
     cir_raw_emit(f, CIR_OP_SAID, -1, NULL, 0, (uint64_t[]){what, of}, 2, false, false, (CirValue){0});

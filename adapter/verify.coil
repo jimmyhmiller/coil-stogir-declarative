@@ -8,6 +8,7 @@
 (import "coil.string" :use [format])
 (import "coil.primitive" :as primitive)
 (import "coil.scratch" :use [ScratchArena])
+(import "native-backend.crew" :as crew :use [Shared])
 (import "native-backend.rt.scratch" :as scratch)
 (import "native.cir" :as cir)
 (import "native-backend.cir.ops" :as op)
@@ -524,15 +525,26 @@
   (let [role (op/role opcode)]
     (and (>= role op/ROLE-TAILCALL) (<= role op/ROLE-TRAP))))
 
-(defn instruction-error [(a (dyn Allocator)) (m (ptr Module)) (s (ptr Symbol)) (v i64)] (-> String)
+;;; What is wrong with each operation and each type on this target, whatever it is used for: asked
+;;; once, and not of every instruction.
+(defstruct Refused [(ops (ArrayList String)) (types (ArrayList String))])
+(defn refused [(a (dyn Allocator)) (t Target)] (-> Refused)
+  (let [(mut r) (Refused :ops (ArrayList::new [String] a) :types (ArrayList::new [String] a))]
+    ; Both are a byte of a CIR value.
+    (for [x (range 0 256)]
+      (push! (mut (.ops r)) (capability t x))
+      (push! (mut (.types r)) (type-error t x)))
+    r))
+
+(defn instruction-error [(a (dyn Allocator)) (m (ptr Module)) (refused (ptr Refused)) (s (ptr Symbol)) (v i64)] (-> String)
   (block :check
     (let [f (.body s) code (view/op f v) ty (view/ty f v)
           n (view/nops f v) targets (view/targets f v)
           start (cast i64 (.opb (view/value f v)))
-          required (op/arity code) problem (capability (.target m) code)]
-      (when (!= problem "") (return-from :check problem))
-      (let [pattern (policy/shape code) bad (type-error (.target m) ty) (mut first) op/T-VOID]
-        (when (!= bad "") (return-from :check bad))
+          required (op/arity code) problem (get (.ops refused) code)]
+      (when (> (len problem) 0) (return-from :check problem))
+      (let [pattern (policy/shape code) bad (get (.types refused) ty) (mut first) op/T-VOID]
+        (when (> (len bad) 0) (return-from :check bad))
         (when (> (+ start n) (len (.operands f)))
           (return-from :check "invalid operand range"))
         (when (> (+ (cast i64 (.edge-begin (view/value f v))) targets) (len (.edges f)))
@@ -555,7 +567,8 @@
                 (return-from :check "operand type does not match the operation")))))
         (when (and (cir/narrow? ty) (not (.has-narrow f)))
           (return-from :check "unmarked narrow CIR value"))
-        (unless (cir/valid-widths? f (cast u32 v))
+        ; Without narrow values only TRUNC, which gives one, can be wrong in this.
+        (unless (or (and (not (.has-narrow f)) (!= code op/TRUNC)) (cir/valid-widths? f (cast u32 v)))
           (return-from :check "invalid narrow integer operation"))
         (for [i (range 0 targets)]
           (unless (contains-id? (view/block-count f) (view/target f v i))
@@ -630,7 +643,7 @@
 
 ;;; OWNER is block + 1, -1 for globally available values, 0 for an
 ;;; unplaced instruction. POS is the instruction index + 1 (zero for parameters).
-(defn body-error [(a (dyn Allocator)) (m (ptr Module)) (s (ptr Symbol))] (-> String)
+(defn body-error [(a (dyn Allocator)) (m (ptr Module)) (refused (ptr Refused)) (s (ptr Symbol))] (-> String)
   (block :check
     (let [f (.body s)]
       (when (= (cast i64 f) 0) (return-from :check "missing function body"))
@@ -697,8 +710,8 @@
         (for [exists used] (unless exists (return-from :check "instruction outside every block")))
         (for [v (range 0 n)]
           (when (!= (get owner v) 0)
-            (let [bad (instruction-error a m s v)]
-              (when (!= bad "") (return-from :check (format (.a m) "value {} ({}): {}" v (op/name (view/op f v)) bad))))))
+            (let [bad (instruction-error a m refused s v)]
+              (when (> (len bad) 0) (return-from :check (format a "value {} ({}): {}" v (op/name (view/op f v)) bad))))))
         (let [bad (edge-error a f)] (when (!= bad "") (return-from :check bad)))
         (let [(mut analysis) (flow/analyze f) g (cast (ptr flow/Analysis) (mut analysis))]
           (defer (flow/release! g))
@@ -721,7 +734,7 @@
                                        (if (= (- def 1) b) (>= (get pos x) (get pos v))
                                            (and (flow/reachable? g b) (not (flow/dominates? g (- def 1) b))))))
                           (return-from :check
-                            (format (.a m) "value {} does not dominate {} {} of {}"
+                            (format a "value {} does not dominate {} {} of {}"
                                     x (if (< k 0) "operand" "edge argument") j v))))))))))
           (if (target/wasm? (.arch (.target m))) (tail/required-error m s g) ""))))))
 
@@ -747,6 +760,44 @@
 
 ;;; The empty string means success. Reuse scratch after the export names
 ;;; and after each body.
+;;; What the threads that look at bodies share: which functions there are, and by function whether
+;;; anything is wrong with it. `m` is only read.
+(defstruct Bodies [(m (ptr Module)) (refused Refused) (shared Shared) (functions (ArrayList (ptr Symbol))) (bad (ArrayList bool))])
+
+(defn look [(argument (ptr i8))] (-> (ptr i8))
+  (let [x (primitive/claim (ptr Bodies) argument) work (scratch/open)]
+    (defer (scratch/close! work))
+    (loop
+      (let [at (crew/another-of! (field x shared))]
+        (when (= at crew/NO-TASK) (break))
+        (ScratchArena::recycle! work)
+        (when (!= (body-error (scratch/allocator work) (.m x) (field x refused) (get (.functions x) at)) "")
+          (set! (mut (.bad x)) at true))))
+    argument))
+
+;;; What is wrong with the first function, by symbol, that anything is wrong with. As many threads
+;;; look as the module may be compiled on, and which of them finds it changes nothing.
+(defn bodies-error [(m (ptr Module))] (-> String)
+  (block :check
+    (let [a (.a m) (mut values) 0 work (scratch/open)
+          (mut x) (Bodies :m m :refused (refused a (.target m)) :shared (crew/shared 0) :functions (ArrayList::new [(ptr Symbol)] a) :bad (ArrayList::new [bool] a))]
+      (defer (scratch/close! work))
+      (for [s (.symbols m)]
+        (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
+          (push! (mut (.functions x)) s)
+          (when (!= (cast i64 (.body s)) 0) (set! values (+ values (view/value-count (.body s)))))))
+      (extend-zeroed! (mut (.bad x)) (len (.functions x)))
+      (set! (.shared x) (crew/shared (len (.functions x))))
+      (crew/together! (crew/worth (.threads (.options (.target m))) values VALUES-A-THREAD)
+                      (fnptr-of look) (primitive/cast (ptr i8) (mut x)))
+      (for [i (range 0 (len (.functions x)))]
+        (when (get (.bad x) i)
+          (let [s (get (.functions x) i)]
+            (return-from :check (format a "{}: {}" (.name s) (body-error (scratch/allocator work) m (field (mut x) refused) s))))))
+      "")))
+;;; Fewer than this are looked at sooner than a thread is started.
+(const VALUES-A-THREAD 4000)
+
 (defn validate [(m (ptr Module))] (-> String)
   (block :check
     (when (!= (.error m) "") (return-from :check (.error m)))
@@ -778,9 +829,4 @@
       (when (target/wasm? (.arch t))
         (let [bad (export-error (scratch/allocator work) m)]
           (unless (= bad "") (return-from :check bad))))
-      (for [s (.symbols m)]
-        (when (and (= (.kind s) mod/FUNCTION) (not (.imported s)))
-          (ScratchArena::recycle! work)
-          (let [bad (body-error (scratch/allocator work) m s)]
-            (when (!= bad "") (return-from :check (format a "{}: {}" (.name s) bad))))))
-      "")))
+      (bodies-error m))))
