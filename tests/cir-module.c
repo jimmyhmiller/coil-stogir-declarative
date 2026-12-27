@@ -10,6 +10,17 @@ static int64_t less_elsewhere(int64_t x) { return x - 60; }
 typedef int64_t (*Nullary)(void);
 typedef int64_t (*Unary)(int64_t);
 
+/* A result of which only the low byte means anything. */
+enum { ONE_BYTE = 1 << 24 };
+
+/* What functions are finished for, if anything: all of them, or every other one. */
+static CirTarget *aim;
+static bool aim_apart, aim_some;
+static void aimed(CirBuilder *f) {
+    static int nth;
+    if (aim && !(aim_some && nth++ % 2)) cir_aim(f, aim, aim_apart);
+}
+
 /* The byte at an offset of a symbol. */
 static CirFunction *byte_of(const char *name, const char *data, int64_t offset) {
     CirError err;
@@ -22,6 +33,7 @@ static CirFunction *byte_of(const char *name, const char *data, int64_t offset) 
         CirValue at = cir_add(f, cir_sym(f, cir_symbol(f, data)), cir_iconst(f, offset));
         cir_ret(f, cir_load(f, CIR_I64, at, 1));
     }
+    aimed(f);
     CirFunction *fn = cir_finish(f, &err);
     if (!fn) fprintf(stderr, "%s\n", err.message);
     assert(fn);
@@ -36,6 +48,7 @@ static CirFunction *caller(const char *name, const char *callee, const char *the
     CirValue x = cir_call(f, cir_direct(cir_symbol(f, callee), NULL, 0), CIR_I64);
     if (then) x = cir_call(f, cir_direct(cir_symbol(f, then), &x, 1), CIR_I64);
     cir_ret(f, x);
+    aimed(f);
     CirFunction *fn = cir_finish(f, &err);
     assert(fn);
     return fn;
@@ -48,6 +61,7 @@ static CirFunction *through_table(void) {
     assert(f);
     CirValue slot = cir_add(f, cir_sym(f, cir_symbol(f, "table")), cir_iconst(f, 8));
     cir_ret(f, cir_load(f, CIR_I64, cir_load(f, CIR_I64, slot, 8), 1));
+    aimed(f);
     CirFunction *fn = cir_finish(f, &err);
     assert(fn);
     return fn;
@@ -178,6 +192,74 @@ static void mistakes(CirTarget *t) {
     cir_image_free(NULL);
 }
 
+/* It calls itself, and gives the sum of the numbers up to its argument. */
+static CirFunction *sum(CirTarget *t, bool apart) {
+    CirError err;
+    CirBuilder *f = cir_begin("sum", CIR_I64, &err);
+    cir_aim(f, t, apart);
+    CirValue n = cir_arg(f, CIR_I64);
+    CirBlock more = cir_block(f), end = cir_block(f);
+    cir_condbr(f, n, cir_edge(more, NULL, 0), cir_edge(end, NULL, 0));
+    cir_at(f, more);
+    CirValue less = cir_sub(f, n, cir_iconst(f, 1));
+    cir_ret(f, cir_add(f, n, cir_call(f, cir_direct(cir_symbol(f, "sum"), &less, 1), CIR_I64)));
+    cir_at(f, end);
+    cir_ret(f, cir_iconst(f, 0));
+    CirFunction *fn = cir_finish(f, &err);
+    if (!fn) fprintf(stderr, "%s\n", err.message);
+    assert(fn);
+    return fn;
+}
+
+/* A module of `f` alone, or why there is none. */
+static CirImage *alone(CirTarget *t, CirFunction *f, CirDefinitionOptions options, CirError *err) {
+    CirModule *m = cir_module(t, err);
+    cir_module_add(m, f, options);
+    CirImage *image = cir_module_load(m, NULL, 0, true, err);
+    cir_module_free(m);
+    return image;
+}
+
+/* Finished for a target: one function in many modules, and all that has to be as it was taken to be. */
+static void for_a_target(CirTarget *t, CirTargetOptions options) {
+    CirError err;
+    for (int apart = 0; apart < 2; apart++) {
+        CirFunction *f = sum(t, apart);
+        CirImage *first = alone(t, f, (CirDefinitionOptions){0}, &err), *second = alone(t, f, (CirDefinitionOptions){0}, &err);
+        assert(first && second);
+        assert(((Unary)cir_image_find(first, "sum"))(100) == 5050 && ((Unary)cir_image_find(second, "sum"))(4) == 10);
+        cir_image_free(first);
+        cir_image_free(second);
+        /* Who calls it gets a byte only, which its code does not see to. */
+        assert(!alone(t, f, (CirDefinitionOptions){.result_flags = ONE_BYTE}, &err));
+        assert(strstr(err.message, "sum: it was finished for this target"));
+        options.settings.level = options.settings.level ? 0 : 2;
+        CirTarget *other = cir_resolve(options, &err);
+        assert(other && !alone(other, f, (CirDefinitionOptions){0}, &err) && strstr(err.message, "another target"));
+        cir_target_free(other);
+        options.settings.level = options.settings.level ? 0 : 2;
+        cir_function_free(f);
+        /* What it calls turns out to give a byte. */
+        aim = t, aim_apart = apart;
+        f = caller("ask", "a_byte", NULL);
+        CirModule *m = cir_module(t, &err);
+        CirType word = CIR_I64;
+        cir_module_import(m, "a_byte", NULL, 0, &word, 1, (CirImportOptions){.result_flags = ONE_BYTE});
+        cir_module_take(m, f, (CirDefinitionOptions){0});
+        assert(!cir_module_compile(m, &err) && strstr(err.message, "gives less than a register"));
+        cir_module_free(m);
+        aim = NULL;
+    }
+    /* Only the code is kept of one that is apart. */
+    CirFunction *f = sum(t, true);
+    assert(!cir_text(f) || !cir_text(f)[0]);
+    cir_function_free(f);
+    CirBuilder *none = cir_begin("none", CIR_I64, &err);
+    cir_aim(none, NULL, false);
+    cir_ret(none, cir_iconst(none, 0));
+    assert(!cir_finish(none, &err) && strstr(err.message, "missing target"));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 5);
     CirError err;
@@ -188,6 +270,19 @@ int main(int argc, char **argv) {
     CirTarget *t = cir_resolve(options, &err);
     if (!t) { fprintf(stderr, "%s\n", err.message); return 1; }
     mistakes(t);
+    for_a_target(t, options);
+    for (int way = 1; way < 5; way++) {
+        CirTarget *same = cir_resolve(options, &err);
+        aim = same, aim_apart = way > 2, aim_some = way % 2;
+        CirModule *m = program(same);
+        CirArtifact *object = cir_module_compile(m, &err);
+        if (!object) fprintf(stderr, "%s\n", err.message);
+        assert(object && has(object, "xyz") && !has(object, "nobody wants"));
+        assert(!options.settings.level || !has(object, "never_called"));
+        cir_artifact_free(object);
+        in_process(m, same);
+        aim = NULL;
+    }
     CirModule *m = program(t);
     CirArtifact *object = cir_module_compile(m, &err);
     if (!object) { fprintf(stderr, "%s\n", err.message); return 1; }

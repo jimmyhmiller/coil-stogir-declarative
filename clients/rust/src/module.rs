@@ -1,5 +1,5 @@
 //! Targets, modules, artifacts and images. All that is public here is made from cir/module.client.
-use super::{ffi, input, text, Error, Function, Keep, Result, Type};
+use super::{ffi, input, text, Builder, Error, Function, Keep, Result, Type};
 use std::{
     ffi::CStr,
     mem::ManuallyDrop,

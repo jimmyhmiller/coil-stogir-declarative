@@ -115,3 +115,33 @@ fn the_first_mistake_stays() -> cir::Result<()> {
     assert!(module.compile().unwrap_err().to_string().contains("'nothing'"));
     Ok(())
 }
+
+/// Finished for a target that is gone by then, and put in a module of the same.
+#[test]
+fn finished_for_a_target() -> cir::Result<()> {
+    for (level, apart) in [(0, false), (2, false), (2, true)] {
+        let (mut f, [n]) = Builder::new("sum", [I64], I64)?;
+        f.aim(&target(level, 1)?, apart)?;
+        let ((more, []), (end, [])) = (f.block([])?, f.block([])?);
+        f.condbr(n, more, end)?;
+        f.at(more)?;
+        let (one, sum) = (f.iconst(1)?, f.symbol("sum")?);
+        let less = f.sub(n, one)?;
+        let [rest] = f.call(sum, &[less], [I64])?;
+        let all = f.add(n, rest)?;
+        f.ret(all)?;
+        f.at(end)?;
+        let zero = f.iconst(0)?;
+        f.ret(zero)?;
+        let sum = f.finish()?;
+        let mut module = target(level, 1)?.module()?;
+        module.add(&sum, DefinitionOptions::default())?;
+        let image = module.load(&[], false)?;
+        let at = image.find("sum")?.unwrap();
+        // SAFETY: it takes a word and gives one.
+        assert_eq!(unsafe { std::mem::transmute::<usize, extern "C" fn(i64) -> i64>(at)(100) }, 5050);
+        let other = target(2 - level, 1)?.module()?.take(sum, DefinitionOptions::default());
+        assert!(other.unwrap_err().to_string().contains("another target"));
+    }
+    Ok(())
+}
