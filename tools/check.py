@@ -154,14 +154,14 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two", "guard", "inline-asm"]
+SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two", "guard", "inline-asm", "in-place"]
 
 # Those of them that are built as one program, tests/together.coil, which does as the name it is run by
 # says: each has the whole optimizer in it, and to build that is most of what they take.
 TOGETHER = ["fitting", "variadic", "results", "passing", "updates", "block-args", "memory", "baseline",
     "guard", "link", "inline-asm", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked",
     "dynamic", "tiers", "tiers-crew", "early", "review-two", "products", "whole-products", "pressure",
-    "scheduled-notes", "located", "narrow", "shift-counts", "far", "scale", "endings", "merged"]
+    "scheduled-notes", "located", "narrow", "shift-counts", "far", "scale", "endings", "merged", "in-place"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
 # Each check is in one of them, by the name it is begun with in main; one in none stops every run.
@@ -170,7 +170,7 @@ PARTS = {
         "machine-boundary", "stack-rules", "simulator", "machines", "cir-text"],
     "code": ["soft", "rules", "baseline", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic",
         "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args",
-        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "guard", "link", "inline-asm", "assembler"],
+        "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "guard", "link", "inline-asm", "in-place", "assembler"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
         "tiers-crew", "early", "review-two"],
     "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts",
