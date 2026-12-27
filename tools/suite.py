@@ -27,7 +27,8 @@ Run = collections.namedtuple("Run", "cycles instructions status output")
 
 
 def words(text):
-    return [a or b for a, b in re.findall(r'"([^"]*)"|([^\s"]+)', text)]
+    """Quotes around a whole word are CMake's; those inside one, as in -DNAME="x", are the program's."""
+    return [a or b for a, b in re.findall(r'"([^"]*)"|((?:[^\s"]|"[^"]*")+)', text)]
 
 
 def holds(test):
@@ -78,23 +79,25 @@ def settings(path, root, known):
             known["CFLAGS"] = known.get("CFLAGS", []) + ["-I" + filled(x) for x in given if x not in ("BEFORE", "SYSTEM")]
         elif name == "llvm_multisource" and given:
             known["multisource"] = [filled(x) for x in given[1:]]
+        elif name == "set_property" and "C_STANDARD" in given:
+            targets = given[given.index("TARGET") + 1:given.index("PROPERTY")]
+            known["standard"] = [given[given.index("C_STANDARD") + 1], *targets]
     return known
 
 
 def flags(known):
     asked = known.get("CFLAGS", []) + known.get("CPPFLAGS", [])
-    out = []
+    out = ["-std=gnu" + x for x in known.get("standard", [])[:1]]
     at = 0
     while at < len(asked):
         x = asked[at]
         if x in ("-I", "-D", "-include"):
             out += asked[at:at + 2]
             at += 1
-        elif x[:2] in ("-D", "-I", "-U") or x.startswith("-std") or x in ("-fcommon", "-ffp-contract=off"):
+        elif x[:2] in ("-D", "-I", "-U", "-W") or x.startswith("-std") or x in ("-fcommon", "-ffp-contract=off", "-pthread"):
             out.append(x)
         at += 1
-    # FreeBench's macros are strings, whose quotes `words` takes off.
-    return [re.sub(r"^-D(VERSION|COMPDATE|CFLAGS|HOSTNAME)=.*", r'-D\1="x"', x) for x in out if x != "-DPOLYBENCH_DUMP_ARRAYS"]
+    return [x for x in out if x != "-DPOLYBENCH_DUMP_ARRAYS"]
 
 
 def program(name, where, sources, known):
@@ -114,12 +117,15 @@ def programs(root):
     found = []
 
     def walk(where, known):
-        known = settings(where / "CMakeLists.txt", root, {k: v for k, v in known.items() if k not in ("Source", "multisource")})
+        known = settings(where / "CMakeLists.txt", root, {k: v for k, v in known.items() if k not in ("Source", "multisource", "standard")})
         names = sorted(os.listdir(where))
         mine = [n for n in names if n.endswith(".c")]
         name = str(where.relative_to(root)).replace("SingleSource/Benchmarks/", "").replace("MultiSource/Benchmarks/", "")
         if mine and "SingleSource" in where.parts:
-            found.extend(program(f"{name}/{n[:-2]}", where, [n], known) for n in mine)
+            for n in mine:
+                # Each source is a program there, and a target of its own.
+                own = {n[:-2], f"{where.name}-{n[:-2]}"} & set(known.get("standard", [])[1:])
+                found.append(program(f"{name}/{n[:-2]}", where, [n], known if own else {**known, "standard": []}))
         elif mine and not any(n.endswith((".cpp", ".cc", ".C")) for n in names):
             listed = [x for x in known.get("multisource") or known.get("Source") or [] if x.endswith(".c")]
             found.append(program(name, where, listed or mine, known))
