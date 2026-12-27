@@ -1,0 +1,186 @@
+;;; A function finished for one target (cir/module.client, `aim`): what only depends on the target is
+;;; done where the function was built, on the thread that built it, in lists that are there already. It
+;;; is checked, and made fit for the machine. At -O0, and at any level if it is to be `apart`, it is
+;;; compiled as well, and then its code is kept in place of its body.
+;;;
+;;; What it calls is not known yet. So it is taken for a C function that gives whole registers, and a
+;;; module it is put in says so if it is not (native-object.coil, `mistaken`). For that, and for the names, a digest is kept:
+;;; a function with its parameters, the first call of each kind of each symbol, and a value for each
+;;; symbol whose address it has.
+(module native-backend.ahead)
+(import "coil.alloc" :as alloc :use [Allocator box! malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.scratch" :as scratch :use [ScratchArena])
+(import "native.asm" :as asm)
+(import "native.cir" :as cir)
+(import "native-backend.cir" :as native)
+(import "native-backend.cir-ffi" :as ffi :use [CirBuilder Room])
+(import "native-backend.cir.ops" :as op)
+(import "native-backend.memory-names" :as memory)
+(import "native-backend.module" :as mod :use [Module Symbol])
+(import "native-backend.native-object" :as object)
+(import "native-backend.output" :as output)
+(import "native-backend.output-target" :as target :use [Target Options])
+(import "native-backend.rt.shelf" :as shelf)
+(import "native-backend.verify" :as verify)
+(import "native-backend.view" :as view)
+
+;;; What a room has for the target it last built for.
+(defstruct Maker
+  [(arena ScratchArena) (stamp u64)
+   (m (ptr Module))                ; of no symbols (Module.alone)
+   (refused verify/Refused)
+   (ta (ptr asm/Asm))
+   (work (ptr native/Work))        ; or null where nothing is compiled ahead
+   (digest cir/Func)
+   (seen (ArrayList i32))])        ; by symbol, the value of its first call in the digest, plus one
+
+(defn stamped [(h u64) (text String)] (-> u64)
+  (let [(mut x) (p/imul (^ h (cast u64 (len text))) (: 0x9E3779B97F4A7C15 u64))]
+    (for [b (cast (slice u8) text)] (set! x (p/imul (^ x (cast u64 b)) (: 0x100000001B3 u64))))
+    x))
+;;; Of all that what is made here depends on.
+(defn stamp [(t (ptr Target))] (-> u64)
+  (let [o (field t options) (mut h) (: 1469598103934665603 u64)]
+    (for [text [(.triple o) (.backend t) (.arch t) (.abi t) (.cpu o) (.features o) (.relocation o)]] (set! h (stamped h text)))
+    (p/imul (^ h (cast u64 (+ (* (.level o) 4) (.size o)))) (: 0x9E3779B97F4A7C15 u64))))
+
+(defn maker [(t (ptr Target)) (is u64)] (-> (ptr Maker))
+  (let [k (box! (malloc-allocator) Maker (zeroed Maker))]
+    (ScratchArena::init-with-capacity (field k arena) (malloc-allocator) 16384)
+    (let [a (ScratchArena::allocator (field k arena)) ta (box! a asm/Asm (asm/Asm::new))
+          mine (match (output/resolve a (target/copied a (.options t))) (Ok [it] it) (Err [e] (panic "native backend: {}" e)))]
+      (set! (.stamp k) is)
+      (set! (.m k) (mod/new a mine))
+      (set! (.alone (.m k)) true)
+      (set! (.refused k) (verify/refused a mine))
+      (object/machine! ta mine)
+      (set! (.ta k) ta)
+      (set! (.digest k) (cir/Func::new))
+      (set! (.seen k) (ArrayList::new [i32] (malloc-allocator)))
+      (when (native/ahead? (.arch mine))
+        (set! (.work k) (native/work-create (.arch mine)))
+        (native/work-size! (.work k) (.size (.options mine))))
+      k)))
+(defn free-maker! [(it (ptr i8))] (-> (ptr i8))
+  (let [k (p/claim (ptr Maker) it)]
+    (when (!= (p/cast u64 (.work k)) 0) (native/work-free! (.work k)))
+    (asm/asm-free! (.ta k))
+    (cir/func-free! (field k digest))
+    (free! (mut (.seen k)))
+    (ScratchArena::close! (field k arena))
+    (alloc/destroy [Maker] (malloc-allocator) k)
+    it))
+(defn maker-of [(room (ptr Room)) (t (ptr Target))] (-> (ptr Maker))
+  (let [is (stamp t) now (p/claim (ptr Maker) (.maker room))]
+    (if (and (!= (p/cast u64 now) 0) (= (.stamp now) is)) now
+        (do
+          (when (!= (p/cast u64 now) 0) (free-maker! (.maker room)) (do))
+          (let [new (maker t is)]
+            (set! (.maker room) (p/cast (ptr i8) new))
+            (set! (.free-maker room) (fnptr-of free-maker!))
+            new)))))
+
+;;; Value `v` of `f` in the digest, with stand-ins for its operands.
+(defn note-call! [(d (ptr cir/Func)) (f (ptr cir/Func)) (v i64)] (-> i64)
+  (let [x (load (view/value f v)) (mut operands) (ArrayList::new [u32] (malloc-allocator))]
+    (defer (free! (mut operands)))
+    (for [i (range 0 (view/nops f v))]
+      (push! (mut operands) (cir/append-value! d op/CONST (view/ty f (view/operand f v i)) 0 0)))
+    (let [id (cir/append-value! d (view/op f v) (view/ty f v) (.imm x) (.imm2 x)) to (cir/val d id) from (len (.operands d))]
+      (for [i (range 0 (len operands))] (cir/push-operand! d (get operands i) (cast u32 (view/operand-flags f v i))))
+      (set! (.opb to) (cast u32 from))
+      (set! (.nops to) (.nops x))
+      (set! (.aux to) (.aux x))
+      (set! (.flags to) (.flags x))
+      (for [k (range 1 (view/aux f v))]
+        (cir/append-value! d (view/op f (+ v k)) (view/ty f (+ v k)) (view/imm f (+ v k)) 0)
+        (set! (.block (cir/val d (cast u32 (+ (cast i64 id) k)))) id))
+      (cir/append-instruction! d id)
+      (cast i64 id))))
+(defn same-call? [(d (ptr cir/Func)) (at i64) (f (ptr cir/Func)) (v i64)] (-> bool)
+  (block :same
+    (unless (and (= (view/op d at) (view/op f v)) (= (view/ty d at) (view/ty f v)) (= (view/imm2 d at) (view/imm2 f v))
+                 (= (view/aux d at) (view/aux f v)) (= (view/nops d at) (view/nops f v)))
+      (return-from :same false))
+    (for [k (range 1 (view/aux f v))]
+      (unless (= (view/ty d (+ at k)) (view/ty f (+ v k))) (return-from :same false)))
+    (for [i (range 0 (view/nops f v))]
+      (unless (and (= (view/operand-flags d at i) (view/operand-flags f v i))
+                   (= (view/ty d (view/operand d at i)) (view/ty f (view/operand f v i))))
+        (return-from :same false)))
+    true))
+;;; Says whether all it has of symbols is in it: machine code of the client's names them in ways of its own.
+(defn digest! [(k (ptr Maker)) (f (ptr cir/Func)) (symbols i64)] (-> bool)
+  (let [d (field k digest) seen (field k seen) (mut all) (= (len (.code-fixes f)) 0)]
+    (cir/reset! d (.name f))
+    (clear! seen)
+    (extend-zeroed! seen symbols)
+    (for [i (range 0 (view/arg-count f))]
+      (cir/arg-flagged! d (view/ty f (view/arg f i)) (get (.arg-sret f) i) (get (.arg-flags f) i)))
+    (cir/new-block! d)
+    (set! (.pops d) (.pops f))
+    (set! (.returns-twice d) (.returns-twice f))
+    (set! (.memory-routine d) (.memory-routine f))
+    (for [id (.insts f)]
+      (let [v (cast i64 id) code (view/op f v) of (view/imm f v)]
+        (cond
+          (= code op/SHIMCALL) (set! all false)
+          (or (= code op/CALL) (= code op/TAILCALL))
+            (when (>= of 0)
+              (let [first (- (cast i64 (get seen of)) 1)]
+                (if (< first 0) (set! seen of (cast i32 (+ (note-call! d f v) 1)))
+                    (unless (same-call? d first f v) (note-call! d f v) (do)))))
+          (= code op/TLSADDR) (do (set! all false) (cir/append-instruction! d (cir/append-value! d code (view/ty f v) of 0)))
+          :else (do))))
+    ; One that is called is named already, and one is enough of an address.
+    (for [v (range 0 (view/value-count f))]
+      (when (= (view/op f v) op/SYM)
+        (let [of (view/imm f v)]
+          (when (= (get seen of) 0)
+            (set! seen of 1)
+            (cir/append-value! d op/SYM op/T-I64 of 0)
+            (do)))))
+    all))
+
+;;; Of what a function names nothing is known, not even the names: each may be anywhere.
+(defn name-symbols! [(ta (ptr asm/Asm)) (count i64)] (-> void)
+  (for [_ (range (cast i64 (asm/sym-count ta)) count)] (asm/sym-add-undef! ta "" asm/BIND-GLOBAL) (do)))
+
+;;; What is wrong with it on this target, or the empty string once the builder has what is kept of it.
+(defn make! [(s (ptr CirBuilder))] (-> void)
+  (let [t (p/claim (ptr Target) (.aim s))]
+    (if (!= (.backend t) "native") (ffi/keep! s)
+        (let [room (.room s) k (maker-of room t) f (.f s) m (.m k) a (.a s) as (mod/new-symbol a (.name f))
+              routine (or (.memory-routine f) (memory/routine-name? (.name f)))]
+          (mod/take-body! as f)
+          (for [ty (.returns (.fun s))] (mod/result! as ty))
+          (let [bad (verify/built-error a m (field k refused) as)]
+            (if (!= bad "") (ffi/fail! s bad)
+                (let [whole (digest! k f (.next (.symbols s)))]
+                  (when (object/adapt? m as) (object/adapt! m as f))
+                  (object/configure-func! f as routine (.features (.options t)))
+                  (let [parcel (shelf/parcel! (field room shelf)) room-for (shelf/allocator parcel)
+                        digest (box! room-for cir/Func (zeroed cir/Func))]
+                    (cir/pack-finished! digest (field k digest) room-for)
+                    ; What copies and fills memory for all others has to know who else does.
+                    (if (and whole (not routine) (or (.apart s) (= (.level (.options t)) 0)) (!= (p/cast u64 (.work k)) 0))
+                        (do
+                          (name-symbols! (.ta k) (.next (.symbols s)))
+                          (set! (.code s) (native/ahead! (.work k) f (.ta k) (.level (.options t)) (.light (.options t)) room-for))
+                          (ffi/kept! s parcel digest))
+                        (let [body (box! room-for cir/Func (zeroed cir/Func))]
+                          (cir/pack-finished! body f room-for)
+                          (ffi/kept! s parcel body)))
+                    (set! (.name digest) (.name (.f s)))
+                    (set! (.digest s) digest)
+                    (set! (.stamp s) (.stamp k))))))))))
+
+(defn aim! [(s (ptr CirBuilder)) (t (ptr Target)) (apart bool)] (-> void)
+  (when (and (ffi/open? s) (= (p/cast u64 t) 0)) (ffi/fail! s "missing target"))
+  (when (ffi/open? s)
+    (set! (.aim s) (p/cast (ptr i8) t))
+    (set! (.apart s) apart)
+    (set! (.make s) (fnptr-of make-it!))))
+(defn make-it! [(s (ptr i8))] (-> (ptr i8)) (make! (p/claim (ptr CirBuilder) s)) s)

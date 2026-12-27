@@ -3894,6 +3894,17 @@
   (clear! (mut (.track work)))
   (compile-one! f ta symbol level false work))
 
+;;; A function's code for a module that is not there yet (ahead.coil), in memory of `a`'s. It is what
+;;; `Compiled` is of this machine only, which `compile-quickly!` puts in place.
+(def COMPILES-AHEAD true)
+;;; With a `level` it is optimized, by itself: nothing goes in place of a call.
+(defn ahead! [(w (ptr Work)) (f (ptr cir/Func)) (ta (ptr asm/Asm)) (level i64) (light bool) (a (dyn Allocator))] (-> (ptr i8))
+  (if (< level 1) (compile-quick-as! w f ta -1 false)
+      (do (set! (.light (.settings w)) light)
+          (compile-using! (primitive/cast (ptr Module) 0) (.settings w) f ta 0 (cast i32 level) -1 false
+                          (field w out) (optimized! w) (field w arena))))
+  (ahead-of a (field w out)))
+
 ;;; Functions that have nothing to do with each other, compiled straight from CIR on several
 ;;; threads. Each has its code apart until all are there: they are placed in the order given,
 ;;; so that how many threads there were cannot be told from what comes out. Function `at` is what
@@ -3902,6 +3913,7 @@
   [(shared Shared)
    (fit (fnptr (cc/NativeCc::C) [(ptr i8) i64 (ptr cir/Func)] bool))
    (functions (ptr i8))
+   (ahead (slice (ptr i8)))        ; the code of those that have it already
    (symbols (slice u32))
    (ta (ptr asm/Asm))              ; only read until all are compiled
    (size i64)
@@ -3914,6 +3926,7 @@
     (loop
       (let [at (crew/another-of! (field q shared))]
         (when (= at crew/NO-TASK) (break))
+        (when (!= (primitive/cast u64 (get (.ahead q) at)) 0) (continue))
         (let [(mut f) (zeroed cir/Func) fit (.fit q) lists (fit (.functions q) at (mut f))]
           (compile-quick-as! w (mut f) (.ta q) (i64-of (get (.symbols q) at)) false)
           (when lists (cir/func-free! (mut f))))
@@ -3921,30 +3934,41 @@
         (set! (.out w) (compiled-none))))
     argument))
 
-(defn compile-quickly! [(functions (ptr i8)) (fit (fnptr (cc/NativeCc::C) [(ptr i8) i64 (ptr cir/Func)] bool)) (symbols (slice u32)) (insts i64)
+(defn compile-quickly! [(functions (ptr i8)) (fit (fnptr (cc/NativeCc::C) [(ptr i8) i64 (ptr cir/Func)] bool)) (ahead (slice (ptr i8))) (numbers (slice (slice i64)))
+                         (symbols (slice u32)) (insts i64)
                          (ta (ptr asm/Asm)) (level i32) (size i64) (threads i64) (team (ptr crew/Team))] (-> void)
   (when (> level 0) (panic "native backend: functions are compiled apart from each other at level 0 only, not at {}" level))
   (let [heap (malloc-allocator) settings (work-settings) count (len symbols) (mut literals) (graph/literals-none)
         showing (or (!= (primitive/cast u64 (.show settings)) 0) (trace/asked?))
         allowed (cond showing 1 (> (.threads settings) 0) (.threads settings) :else threads)
-        (mut q) (Quickly :shared (crew/shared count) :fit fit :functions functions :symbols symbols :ta ta :size size
+        (mut q) (Quickly :shared (crew/shared count) :fit fit :functions functions :ahead ahead :symbols symbols :ta ta :size size
                          :out (ArrayList::new [Compiled] heap))]
     (extend-zeroed! (mut (.out q)) count)
     (crew/together! team (crew/worth allowed insts INSTS-A-THREAD) (fnptr-of quick-work) (primitive/cast (ptr i8) (mut q)))
-    (make-room! ta (.out q))
-    (for [i (range 0 count)]
-      (let [c (elem (mut (.out q)) i)]
-        (place-code! ta (get symbols i) c (mut literals))
-        (compiled-free! c)))
+    (make-room! ta (.out q) ahead)
+    (let [(mut made) (compiled-none)]
+      (for [i (range 0 count)]
+        (let [c (elem (mut (.out q)) i) code (get ahead i)]
+          (if (= (primitive/cast u64 code) 0)
+              (do (place-code! ta (get symbols i) c (mut literals)) (compiled-free! c))
+              (do (from-ahead! code (get numbers i) (mut made))
+                  (place-code! ta (get symbols i) (mut made) (mut literals))))))
+      ; The rest of it is what was compiled ahead.
+      (free! (mut (.reloc-symbol made))))
     (graph/literals-free! (mut literals))
     (free! (mut (.out q)))))
 ;;; Room for the code of all, so that the assembler's need not grow, and be copied, as they are placed.
-(defn make-room! [(ta (ptr asm/Asm)) (all (ArrayList Compiled))] (-> void)
+(defn make-room! [(ta (ptr asm/Asm)) (all (ArrayList Compiled)) (ahead (slice (ptr i8)))] (-> void)
   (let [(mut bytes) 0 (mut relocations) 0 text (asm/sect-buf ta asm/SEC-TEXT)]
     (for [i (range 0 (len all))]
       (let [c (primitive/index (.data all) i)]
         (set! bytes (+ bytes (+ (len (.code c)) CODE-ALIGN)))
         (set! relocations (+ relocations (len (.reloc-at c))))))
+    (for [it ahead]
+      (when (!= (primitive/cast u64 it) 0)
+        (let [x (primitive/claim (ptr Ahead) it)]
+          (set! bytes (+ bytes (+ (len (.code x)) CODE-ALIGN)))
+          (set! relocations (+ relocations (len (.reloc-at x)))))))
     (buf/buf-reserve! text bytes)
     (reserve! (mut (.relocs ta)) (+ (len (.relocs ta)) relocations))))
 (const CODE-ALIGN 16)
@@ -4538,9 +4562,15 @@
         (when (and (< named RUNTIME) (< kind TABLE-ENTRY) (!= kind asm/R-LOCAL32))
           (push! (mut out) (cast u32 named)))))))
 
-(defn make-module-room! [(m (ptr Module)) (ta (ptr asm/Asm))] (-> void) (make-room! ta (.compiled m)))
+(defn make-module-room! [(m (ptr Module)) (ta (ptr asm/Asm)) (ahead (slice (ptr i8)))] (-> void) (make-room! ta (.compiled m) ahead))
 
 ;;; Puts the compiled function `symbol` of the module in the assembler's text.
+;;; One that was compiled ahead, with the assembler's `numbers` for its symbols.
+(defn place-ahead! [(m (ptr Module)) (ta (ptr asm/Asm)) (symbol u32) (code (ptr i8)) (numbers (slice i64))] (-> void)
+  (let [(mut c) (compiled-none)]
+    (from-ahead! code numbers (mut c))
+    (place-code! ta symbol (mut c) (field m literals))
+    (free! (mut (.reloc-symbol c)))))
 (defn place! [(m (ptr Module)) (ta (ptr asm/Asm)) (symbol u32)] (-> void)
   (let [c (elem (mut (.compiled m)) (cast i64 symbol))]
     (place-code! ta symbol c (field m literals))

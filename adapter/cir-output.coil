@@ -18,8 +18,9 @@
 (import "native-backend.output-target" :use [Target])
 (import "native-backend.view" :as view)
 
-;;; A function, what it returns, and the names of its symbols by their number in it.
-(defstruct Input [(fun (ptr forms/Function)) (names (slice String))])
+;;; A function, what it returns, and the names of its symbols by their number in it. `digest` and `code` are
+;;; null but for one that was finished for a target (module.coil, Symbol): with code, `fun` has no body.
+(defstruct Input [(fun (ptr forms/Function)) (names (slice String)) (digest (ptr cir/Func)) (code (ptr i8))])
 
 ;;; A module that functions are put in one after another. What it takes to make a function's symbols
 ;;; the module's waits until it is asked for, and is done for many at a time (settle!). Until then
@@ -47,12 +48,16 @@
 ;;; released, and if it is the module's `own`, be used for nothing else.
 (defn add! [(j (ptr Joined)) (input Input) (own bool)] (-> (Result (ptr mod/Symbol) String))
   (block :done
-    (let [m (.m j) fun (.fun input) f (.f fun)]
+    (let [m (.m j) fun (.fun input) aimed (!= (primitive/cast u64 (.digest input)) 0) f (if aimed (.digest input) (.f fun))]
       (when (!= (.trace-pc f) 0) (return-from :done (Err "coverage instrumentation requires the host compiler")))
       (match (define! m (String::copy (.a m) (cast (slice u8) (.name f))) mod/FUNCTION)
         (Err [e] (Err e))
         (Ok [s]
           (mod/take-body! s f)
+          (when aimed
+            (set! (.digest s) f)
+            (set! (.code s) (.code input))
+            (set! (.body s) (if (= (primitive/cast u64 (.code s)) 0) (.f fun) (primitive/cast (ptr cir/Func) 0))))
           (for [ty (.returns fun)] (mod/result! s ty))
           (push! (mut (.parts j)) (Part :symbol s :names (.names input) :own own :links (ArrayList::new [Link] (malloc-allocator))))
           (Ok s))))))
@@ -77,6 +82,25 @@
 (defn empty-places! [(places (mut (ArrayList i64))) (links (ArrayList Link))] (-> void)
   (for [link links] (set! (mut places) (.of link) -1)))
 
+;;; Its body and its digest, as far as it has either.
+(defn bodies [(s (ptr mod/Symbol))] (-> (array (ptr cir/Func) 2)) [(.body s) (.digest s)])
+;;; What says how it calls.
+(defn known [(s (ptr mod/Symbol))] (-> (ptr cir/Func)) (if (= (primitive/cast u64 (.digest s)) 0) (.body s) (.digest s)))
+
+;;; A link for each symbol that `f` names. Says whether the function has all those numbers.
+(defn note-names! [(f (ptr cir/Func)) (places (mut (ArrayList i64))) (links (ptr (ArrayList Link))) (count i64)] (-> bool)
+  (let [(mut good) true]
+    (for [k (range 0 (view/value-count f))]
+      (let [code (view/op f k) of (view/imm f k)]
+        (when (names-symbol? code)
+          (if (and (>= of 0) (< of count)) (do (place! (mut places) links of) (do))
+              ; A call that names nothing is of a value, or of its own code.
+              (when (or (>= of 0) (= code op/SYM) (= code op/TLSADDR)) (set! good false))))))
+    (for [fix (.code-fixes f)]
+      (let [of (cast i64 (.symbol fix))]
+        (if (< of count) (do (place! (mut places) links of) (do)) (set! good false))))
+    good))
+
 ;;; What each function names and where the module has that already. The module's names are only read.
 (defn look-up [(argument (ptr i8))] (-> (ptr i8))
   (let [x (primitive/claim (ptr Settling) argument) (mut places) (ArrayList::new [i64] (malloc-allocator))]
@@ -84,17 +108,11 @@
     (loop
       (let [at (crew/another-of! (field x shared))]
         (when (= at crew/NO-TASK) (break))
-        (let [p (primitive/index (data (.parts x)) at) names (.names p) links (field p links) f (.body (.symbol p)) count (len names)]
+        (let [p (primitive/index (data (.parts x)) at) names (.names p) links (field p links) s (.symbol p) f (known s) count (len names)]
           (make-places! (mut places) count)
-          (for [k (range 0 (view/value-count f))]
-            (let [code (view/op f k) of (view/imm f k)]
-              (when (names-symbol? code)
-                (if (and (>= of 0) (< of count)) (do (place! (mut places) links of) (do))
-                    ; A call that names nothing is of a value, or of its own code.
-                    (when (or (>= of 0) (= code op/SYM) (= code op/TLSADDR)) (set! (.bad x) true))))))
-          (for [fix (.code-fixes f)]
-            (let [of (cast i64 (.symbol fix))]
-              (if (< of count) (do (place! (mut places) links of) (do)) (set! (.bad x) true))))
+          (for [body (bodies s)]
+            (when (!= (primitive/cast u64 body) 0)
+              (unless (note-names! body (mut places) links count) (set! (.bad x) true))))
           (for [id (.insts f)]
             (let [v (cast i64 id) code (view/op f v) of (view/imm f v)]
               (when (and (>= of 0) (< of count))
@@ -116,19 +134,33 @@
         (when (= at crew/NO-TASK) (break))
         (let [p (primitive/index (data (.parts x)) at) s (.symbol p)]
           (unless (.own p)
-            (let [body (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
-              (cir/copy-finished! body (.body s))
-              (set! (.body s) body)))
+            (set! (.body s) (copied (.body s)))
+            (set! (.digest s) (copied (.digest s))))
           (make-places! (mut to) (len (.names p)))
           (for [link (.links p)] (set! (mut to) (.of link) (.to link)))
-          (let [f (.body s) fixes (field f code-fixes)]
-            (set! (.name f) (.name s))
-            (for [k (range 0 (view/value-count f))]
-              (let [of (view/imm f k)]
-                (when (and (>= of 0) (names-symbol? (view/op f k))) (set! (.imm (view/value f k)) (get to of)))))
-            (for [i (range 0 (len fixes))]
-              (let [fix (elem fixes i)] (set! (.symbol fix) (cast u32 (get to (cast i64 (.symbol fix)))))))))))
+          (when (!= (primitive/cast u64 (.code s)) 0)
+            (let [(mut numbers) (ArrayList::new [i64] (malloc-allocator))]
+              (extend! (mut numbers) (.data to) (len (.names p)))
+              (set! (.numbers s) (slice numbers))))
+          (for [f (bodies s)]
+            (when (!= (primitive/cast u64 f) 0)
+              (set! (.name f) (.name s))
+              (renumber-one! f (slice to)))))))
     argument))
+(defn renumber-one! [(f (ptr cir/Func)) (to (slice i64))] (-> void)
+  (let [fixes (field f code-fixes)]
+    (for [k (range 0 (view/value-count f))]
+      (let [of (view/imm f k)]
+        (when (and (>= of 0) (names-symbol? (view/op f k))) (set! (.imm (view/value f k)) (get to of)))))
+    (for [i (range 0 (len fixes))]
+      (let [fix (elem fixes i)] (set! (.symbol fix) (cast u32 (get to (cast i64 (.symbol fix)))))))))
+(defn copied [(f (ptr cir/Func))] (-> (ptr cir/Func))
+  (if (= (primitive/cast u64 f) 0) f
+      (let [body (box! (malloc-allocator) cir/Func (zeroed cir/Func))] (cir/copy-finished! body f) body)))
+(defn free-copy! [(f (ptr cir/Func))] (-> void)
+  (when (!= (primitive/cast u64 f) 0)
+    (cir/func-free! f)
+    (alloc/destroy [cir/Func] (malloc-allocator) f)))
 
 ;;; Make the functions put in since the last time the module's: each has the module's numbers for its
 ;;; symbols, and if it is not the module's own, is a copy.
@@ -137,7 +169,7 @@
 (defn settle! [(j (ptr Joined))] (-> void)
   (let [m (.m j) all (slice (.parts j)) parts (subslice all (.settled j) (len all)) (mut values) 0
         (mut x) (Settling :m m :parts parts :shared (crew/shared (len parts)) :bad false)]
-    (for [p parts] (set! values (+ values (view/value-count (.body (.symbol p))))))
+    (for [p parts] (set! values (+ values (view/value-count (known (.symbol p))))))
     (let [threads (crew/worth (.threads (.options (.target m))) values VALUES-A-THREAD)]
       (crew/together! (.team m) threads (fnptr-of look-up) (primitive/cast (ptr i8) (mut x)))
       (if (.bad x)
@@ -159,7 +191,7 @@
             (for [p parts]
               (for [link (.links p)]
                 (when (and (>= (.call link) 0) (= (.kind (mod/symbol m (.to link))) mod/UNDEFINED))
-                  (mod/declare-call! m (.symbol p) (.call link)))
+                  (mod/declare-call! m (mod/told (.a m) (.symbol p)) (.call link)))
                 (when (.thread-local link) (set! (.tls (mod/symbol m (.to link))) true)))))))
     (for [i (range 0 (len parts))] (free! (mut (.links (primitive/index (data parts) i)))))
     (for [i (range 0 (len (.symbols m)))]
@@ -176,8 +208,9 @@
   (for [i (range 0 (.settled j))]
     (let [p (get (.parts j) i)]
       (unless (.own p)
-        (cir/func-free! (.body (.symbol p)))
-        (alloc/destroy [cir/Func] (malloc-allocator) (.body (.symbol p))))))
+        (free-copy! (.body (.symbol p)))
+        (free-copy! (.digest (.symbol p))))
+      (alloc/free [i64] (malloc-allocator) (.numbers (.symbol p)))))
   (do))
 
 (defn compile [(a (dyn Allocator)) (target Target) (inputs (slice Input))] (-> (Result (slice u8) String))
@@ -196,10 +229,11 @@
 (defn compile-program [(a (dyn Allocator)) (target Target) (program forms/Program)]
     (-> (Result (slice u8) String))
   (let [(mut inputs) (ArrayList::new [Input] a) (mut names) (ArrayList::new [String] a)
-        (mut functions) (.functions program) symbols (.symbols program)]
+        (mut functions) (.functions program) symbols (.symbols program)
+        none (primitive/cast (ptr cir/Func) 0)]
     (for [i (range 0 (.next symbols))]
       (push! (mut names) (match (get (.names symbols) i) (Some [name] name) (None [] (unnamed i)))))
     (for [i (range 0 (len functions))]
-      (push! (mut inputs) (Input :fun (elem (mut functions) i) :names (slice names))))
+      (push! (mut inputs) (Input :fun (elem (mut functions) i) :names (slice names) :digest none :code (primitive/cast (ptr i8) 0))))
     (compile a target (slice inputs))))
 (defn unnamed [(i i64)] (-> never) (panic "native backend: symbol {} of a program has no name" i))
