@@ -1094,8 +1094,8 @@ def main() -> int:
         chunks = [(start, min(CHUNK, args.count + 1 - start)) for start in range(1, args.count + 1, CHUNK)]
         # Ways through a loop are parted in one program of some thousands: that one is in the short run too.
         # (Of most, the tests are passed by before the loops are looked at: thread.pass.)
-        if args.count < 4011:
-            chunks.append((4011, 1))
+        if args.count < 10918:
+            chunks.append((10918, 1))
 
         def chunk(part: tuple[int, int]) -> tuple[bool, str]:
             try:
