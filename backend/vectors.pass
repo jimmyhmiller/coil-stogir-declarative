@@ -1443,7 +1443,7 @@ fn find-field-sum(g: Int, c: Int, count: Int) {
   }
 }
 
-fn take-fields(g: Int) {
+fn take-fields(g: Int, retain: Bool) {
   let m = herds[g]
   if within != none or down or changed-order { return }
   let by = goes(m.in(1))
@@ -1486,7 +1486,7 @@ fn take-fields(g: Int) {
   if reads == 1 and touched-class(m) == 3 and simd.reads-lanes?() and (writes == 0 or partial) { return }
   # Sparse records need fewer transfers when loaded lane by lane.
   # Charge for bandwidth spent bringing in whole unused vectors.
-  if count > 2 and writes == 0 and reads < count and field-parts(touched-class(m)) == 1 and may-jump?(m) and
+  if not retain and count > 2 and writes == 0 and reads < count and field-parts(touched-class(m)) == 1 and may-jump?(m) and
      reads * simd.lanes-price(touched-class(m), false) < simd.fields-price(count, touched-class(m)) + count - reads { return }
   # The next record bounds the padding after this one. In its absence the
   # last field need not be accessible. Include the padding in alias checks.
@@ -2588,7 +2588,8 @@ fn other-of(m: Node) -> Node {
 
 # Whether all that go by two elements can be done so, or if not, lane by lane.
 fn strides-fit?() -> Bool {
-  for g in 0..herds.len { take-fields(g) }
+  retained-cost = retained-price()
+  for g in 0..herds.len { take-fields(g, retained-cost >= 0) }
   for m in memory-nodes {
     let by = goes(m.in(1))
     if by != 0 and not jumps?(m) and field-count(m) == 0 and by != size-of(m) and by != 0 - size-of(m) and not by-two?(m) {
@@ -2701,6 +2702,113 @@ fn write-periodic(m: Node, c: Int, x: Int) {
     }
     grow-nodes()
   }
+}
+
+# If every input has the same gaps as the output, a lane-wise
+# calculation commutes with extracting the selected fields. Keep
+# the other fields in the registers until the final lane stores.
+# Only operations independent of every other lane qualify. A float
+# in a discarded field may raise an exception even when all the
+# fields being copied are finite.
+fn retained-op(n: Node) -> Int {
+  if not n.float { return whole-op(n) }
+  if flags-unseen and (n is FADD or n is FSUB or n is FMUL) { return float-op(n) }
+  -1
+}
+
+fn retained-work(n: Node, c: Int, deep: Int) -> Int {
+  if n.bits < (8 << c) or (n.float and n.bits != (8 << c)) { return -1 }
+  if n is LOAD { return if any m in memory-nodes: m == n then 0 else -1 }
+  if n is CONST { return 0 }
+  let op = retained-op(n)
+  if op < 0 or deep == 0 or not pure?(n) { return -1 }
+  let each = simd.price(op, c)
+  if each != 1 { return -1 }
+  let a = retained-work(low-of(n.in(0), c), c, deep - 1)
+  if a < 0 { return -1 }
+  let b = retained-work(low-of(n.in(1), c), c, deep - 1)
+  if b < 0 then -1 else a + b + each
+}
+
+state retained-cost: Int                # per vector, including all streams, or -1
+
+# A single sparse output and only reads of the first field of
+# each input record. take-fields still proves the bounds of every
+# load and reserves a final round for any incomplete record.
+fn retained-price() -> Int {
+  if not sse41 or isa.WIDE-VECTORS == 0 or avx512 or within != none or down or changed-order or
+     sum-params.len != 0 or bringers.len != 0 or memory-nodes.len < 2 { return -1 }
+  let last = memory-nodes.len - 1
+  let s = memory-nodes[last]
+  if not (s is STORE) or when(s) != none { return -1 }
+  let c = touched-class(s)
+  let by = goes(s.in(1))
+  # At a stride over 16 bytes, some loads would not contribute
+  # even one lane. Leave those to the individual load path.
+  if by <= size-of(s) or by > 16 or by > 4 * size-of(s) or by % size-of(s) != 0 { return -1 }
+  let step = by / size-of(s)
+  for i in 0..last {
+    let m = memory-nodes[i]
+    if not (m is LOAD) or size-of(m) != size-of(s) or goes(m.in(1)) != by or
+       when(m) != none or m.herd-off != herd-low[m.herd-of] { return -1 }
+  }
+  let work = retained-work(low-of(s.in(2), c), c, 4)
+  if work < 0 or (step - 1) * work > last * (simd.fields-price(step, c) - step) { return -1 }
+  last + work
+}
+
+fn retained-value(n: Node, c: Int, part: Int, width: Int) -> Node {
+  if n is LOAD { return vecs[have(n, c) + part] }
+  if n is CONST { return all-parts(width, spread(n, c)) }
+  let a = retained-value(low-of(n.in(0), c), c, part, width)
+  let b = retained-value(low-of(n.in(1), c), c, part, width)
+  simd.packed(width, retained-op(n), c, a, b)
+}
+
+fn keep-fields?() -> Bool {
+  if retained-cost < 0 or jumpers.len != 1 or not (jumpers[0] is STORE) { return false }
+  let s = jumpers[0]
+  let c = touched-class(s)
+  let step = goes(s.in(1)) / size-of(s)
+  if any m in memory-nodes: m != s and field-count(m) != step { return false }
+  let parts = step * many(c)
+  let width = register-parts(parts)
+  let regs = (parts + width - 1) / width
+  cost = cost + retained-cost * regs + many(c) * simd.lanes-price(c, true)
+  if not making { return true }
+  for m in memory-nodes {
+    let was = make-for(m)
+    if m is LOAD {
+      let at = vecs.len
+      for i in 0..regs {
+        let addr = windows.plus(herd-at[m.herd-of], 16 * width * i)
+        chain = ir.load-node!(mut graph, if width == 2 and 2 * i + 1 < parts then ir.T-V256 else ir.T-V128, word(0), chain, addr)
+        vecs.push(chain)
+      }
+      grow-nodes()
+      known-as(m, c, at)
+    } else {
+      let lanes = 16 >> c
+      let at = vecs.len
+      for i in 0..regs {
+        let n = min(width, parts - i * width)
+        split-parts(retained-value(low-of(s.in(2), c), c, i, n), n)
+      }
+      for p in 0..parts {
+        let v = vecs[at + p]
+        var lane = (step - p * lanes % step) % step
+        while lane < lanes {
+          let i = (p * lanes + lane) / step
+          let value = one-lane(c, lane, v, s.in(2))
+          chain = ir.store-node!(mut graph, word(0), chain, lane-place(s, i / lanes, i % lanes), value)
+          grow-nodes()
+          lane = lane + step
+        }
+      }
+    }
+    make-for-again(was)
+  }
+  true
 }
 
 fn write-jumps(m: Node, c: Int) {
@@ -4040,6 +4148,10 @@ fn extend-lanes(a: Node, from: Int, c: Int, signed: Bool) -> Int {
   resize(x, from, c, signed)
 }
 
+fn whole-op(n: Node) -> Int =
+  if n is ADD then simd.ADDS() else if n is SUB then simd.SUBS() else if n is MUL then simd.MULS()
+    else if n is AND then simd.ANDS() else if n is OR then simd.ORS() else if n is XOR then simd.XORS() else -1
+
 fn whole-value(n: Node, c: Int) -> Int {
   if wider?(n, c) { return give-up(n) }
   if n is TRUNC { return if n.bits == 1 then give-up(n) else vec(n.in(0), c) }
@@ -4173,8 +4285,7 @@ fn whole-value(n: Node, c: Int) -> Int {
     let sort = whole-sort(n, c)
     if sort >= 0 and simd.whole-price(c, sort == 1) >= 0 { return whole-products(n, c, sort == 1, -1) }
   }
-  let op = if n is ADD then simd.ADDS() else if n is SUB then simd.SUBS() else if n is MUL then simd.MULS()
-    else if n is AND then simd.ANDS() else if n is OR then simd.ORS() else if n is XOR then simd.XORS() else -1
+  let op = whole-op(n)
   if op < 0 { return give-up(n) }
   let x = vec(n.in(0), c)
   do-two(op, c, x, vec(n.in(1), c))
@@ -5433,6 +5544,7 @@ fn room-for?(many: Int) -> Bool {
 
 # One time over the body: the loads, the stores and the sums, with all they are made of.
 fn body() {
+  if keep-fields?() { return }
   if within == none { accesses(0, memory-nodes.len) }
   else {
     accesses(0, within-from)
@@ -5925,6 +6037,7 @@ fn forget() {
 
 # None yet, nor anything said by which of them it is of.
 fn no-herds() {
+  retained-cost = -1
   masked-reads.clear()
   jumpers.clear()
   leave-one = false
@@ -6357,7 +6470,8 @@ fn pack-one(hn: Node) {
   # as it has lanes. Bound those too.
   while fine and n > 16 >> least and (in-pairs() > simd.REGISTERS() * 3 / 4 or
         (any m in herds: m.fields * many(touched-class(m)) > 8 * (if m.fields > 4 and not block-columns?(m.fields, touched-class(m)) then 1 else field-parts(touched-class(m)))) or
-        (n > 8 and ((any m in jumpers: m is STORE and not spaced-store?(m) and not periodic-store?(m)) or
+        (n > 8 and (((retained-cost < 0 or n > 32 >> least) and
+                    (any m in jumpers: m is STORE and not spaced-store?(m) and not periodic-store?(m))) or
                     (any m in some-rounds: m is STORE and not simd.masked?(touched-class(m)) and
                       not (simd.reads-lanes?() and not jumps?(m) and goes(m.in(2)) == 0))))) {
     n = n / 2

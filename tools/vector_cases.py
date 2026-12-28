@@ -1242,6 +1242,17 @@ def stress_cases():
                 yield Case(f"update_gap_{stride}_{field}_{t}", "strided",
                            f"{LOOP} d[{stride}*i+{field}] = d[{stride}*i+{src}] + b[i]; return 0;", t, t, t,
                            extent=(1, stride, 1), extra=(0, max(field, src) + 1 - stride, 0))
+                # Keep only the selected fields. Unused inputs and the last
+                # gap may be right against an inaccessible page.
+                j = stride - 1 - field
+                ends = (field + 1 - stride, src + 1 - stride, j + 1 - stride)
+                for alias in (False, True):
+                    yield Case(f"same_gaps_{stride}_{field}_{int(alias)}_{t}", "strided",
+                               f"{LOOP} d[{stride}*i+{src}] = a[{stride}*i+{field}] - b[{stride}*i+{j}]; return 0;",
+                               t, t, t, extent=(stride, stride, stride), extra=ends, overlap=alias)
+                yield Case(f"same_gap_update_{stride}_{field}_{t}", "strided",
+                           f"{LOOP} d[{stride}*i+{field}] = (d[{stride}*i+{src}] + b[{stride}*i+{j}]) * 3; return 0;",
+                           t, t, t, extent=(1, stride, stride), extra=(0, max(field, src) + 1 - stride, ends[2]))
                 for alias in (False, True):
                     yield Case(f"gap_{stride}_{field}_{int(alias)}_{t}", "strided",
                                f"{LOOP} d[{stride}*i+{field}] = a[i] - b[i]; return 0;", t, t, t,
