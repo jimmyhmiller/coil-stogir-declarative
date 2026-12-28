@@ -480,6 +480,31 @@ def stress_cases():
     """Cross products checked separately to keep timing weights meaningful."""
     from itertools import permutations, product
 
+    # Two or more independent reductions must keep their own
+    # partial values and initial seeds. Odd factors keep low bits
+    # of the products live even across several complete groups.
+    for t in ("u8", "u16", "u32", "u64"):
+        for result in (t, "u64") if t != "u64" else (t,):
+            for left, right in product(("+", "*", "^"), repeat=2):
+                for same in (False, True):
+                    x = "a[i]"
+                    y = "a[i]" if same else "b[i]"
+                    if left == "*":
+                        x = "(a[i] | 1ULL)"
+                    if right == "*":
+                        y = f"({y} | 1ULL)"
+                    names = {"+": "add", "*": "mul", "^": "xor"}
+                    name = f"folds_{names[left]}_{names[right]}_{int(same)}_{t}_{result}"
+                    code = (f"{result} p = k | 1u, q = 19; {LOOP} {{ p {left}= {x}; q {right}= {y}; }} "
+                            "return (u64)p * 31 + q;")
+                    yield Case(name, "reduction", code, t, t, t)
+            for count in (3, 4, 5):
+                start = ", ".join(f"p{j} = k + {2*j+1}u" for j in range(count))
+                updates = " ".join(f"p{j} += (u64)a[i] * (b[i] ^ {3*j+7}u);" for j in range(count))
+                total = " ^ ".join(f"(u64)p{j} * {2*j+3}u" for j in range(count))
+                yield Case(f"folds_{count}_{t}_{result}", "reduction",
+                           f"{result} {start}; {LOOP} {{ {updates} }} return {total};", t, t, t)
+
     # Probe both sides of exact binary32 integer conversion. A set
     # bit that has been truncated away cannot prove a divisor nonzero.
     for tag, t, first, den in (
