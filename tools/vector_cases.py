@@ -1000,6 +1000,30 @@ def stress_cases():
                 yield Case(f"short_{tag}_{length}_{t}", "fixed loops", code, t, t, t, fixed=length,
                            overlap=tag == "alias", extra=(int(tag == "window"), 0, 0))
 
+    # Compact stores may never touch anything past the last winner.
+    # The guard can follow even the first byte of a mostly empty group.
+    for bits in (8, 16, 32, 64):
+        for t in (f"u{bits}", f"i{bits}"):
+            for limit in range(512 // bits + 2):
+                body = f"u64 j=0; {LOOP} if (a[i] > b[i]) d[j++] = a[i]; return j;"
+                yield Case(f"pack_exact_{limit}_{t}", "compaction", body, t, t, t,
+                           extent=(1, 0, 1), extra=(0, limit, 0), inputs="guarded_compact")
+            for tag, test, value in (("lt", "a[i] < b[i]", "b[i]"), ("ge", "a[i] >= b[i]", "a[i]"),
+                                     ("eq", "a[i] == b[i]", "a[i]"), ("ne", "a[i] != b[i]", "b[i]"),
+                                     ("const", "a[i] > 7", "a[i]"), ("key", f"a[i] != ({t})k", "a[i]")):
+                for alias in (False, True):
+                    body = f"u64 j=1; {LOOP} if ({test}) d[j++] = {value}; return j;"
+                    yield Case(f"pack_{tag}_{int(alias)}_{t}", "compaction", body, t, t, t,
+                               overlap=alias, extra=(0, 1, 0))
+            for tag, body in (
+                ("twice", "if (a[i] > b[i]) { d[j]=a[i]; j+=2; }"),
+                ("strided", "if (a[i] > b[i]) d[2*j++]=a[i];"),
+                ("wrong_arm", "if (a[i] > b[i]) d[j]=a[i]; else ++j;"),
+                ("volatile", f"if (a[i] > b[i]) ((volatile {t}*)d)[j++]=a[i];"),
+            ):
+                yield Case(f"pack_{tag}_{t}", "compaction", f"u64 j=0; {LOOP} {{ {body} }} return j;",
+                           t, t, t, extent=(1, 2, 1))
+
     # Both comparison orders, which arm of the select each tested input
     # supplies, and which comparison is on the left of the conjunction.
     for bits in (8, 16, 32, 64):

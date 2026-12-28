@@ -13,7 +13,7 @@ typedef unsigned long long u64;
 typedef unsigned int u32;
 typedef u64 kernel(void *, const void *, const void *, u64, u32);
 
-enum inputs { ordinary, positive, search, equal, guarded_mask, reset_first, min_number, max_number };
+enum inputs { ordinary, positive, search, equal, guarded_mask, guarded_compact, reset_first, min_number, max_number };
 struct array {
     unsigned size, step;
     int extra;
@@ -129,6 +129,20 @@ static void initialize(const struct test *t, struct data p, size_t n, u32 key,
         for (size_t i = 0; i < n; ++i) {
             u64 bit = i && (edges || (random_word(&seed) & 3));
             memcpy(p.a + i * t->a.size, &bit, t->a.size);
+        }
+    }
+    if (t->inputs == guarded_compact) {
+        /* Exactly as many winners as there is space in d. Include
+           empty, consecutive, scattered and high-lane selections. */
+        size_t remaining = bytes(t->d, n) / t->d.size;
+        if (remaining > n) remaining = n;
+        for (size_t i = 0; i < n; ++i) {
+            int take = edges ? (remaining != 0) : (random_word(&seed) % (n - i) < remaining);
+            size_t lane = (key & 1) ? n - i - 1 : i;
+            u64 value = 2 + lane % 119, threshold = take ? 1 : 127;
+            remaining -= take;
+            memcpy(p.a + lane * t->a.size, &value, t->a.size);
+            memcpy(p.b + lane * t->b.size, &threshold, t->b.size);
         }
     }
     if (t->inputs == guarded_mask) {
