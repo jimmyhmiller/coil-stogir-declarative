@@ -524,6 +524,23 @@ def stress_cases():
                     "d[n+1]=x; return i;")
             yield Case(f"do_bound_{name}_{t}", "post-tested loop", code, t, t, t, extra=(1, 2, 1))
 
+    # Only the values read in each loop may be carried through its
+    # new test. The other loop, the trailing load and the guarded
+    # division are observable only after the corresponding exit.
+    for t in ("u8", "u16", "u32", "u64"):
+        for label,limit in (("short", "1"), ("full", "n"), ("half", "n/2+1")):
+            body = (f"u64 i=0, j=0; {t} x=0, y=0; "
+                    f"do {{ x=a[i]; d[i]=x+k; }} while (++i < {limit}); ")
+            for name, tail in (
+                ("loops", "do { y=b[j]; d[j]+=y; } while (++j < n); "
+                 "return (x ^ (y*371u)) + i + j;"),
+                ("loaded", "return ((x + i) ^ b[n]) + (x ^ d[i-1]);"),
+                ("quotient", "return x ? (k + i) / x : 99;"),
+                ("distance", "return i > 1 ? (k + x) / (i-1) : x;"),
+            ):
+                yield Case(f"do_exit_{label}_{name}_{t}", "post-tested loop", body + tail, t, t, t,
+                           extra=(1, 1, 1), overlap=True)
+
     # Each stream may advance independently. Test reversing the
     # output alone and reversing either input, including aliases
     # that must fall back to the original order.

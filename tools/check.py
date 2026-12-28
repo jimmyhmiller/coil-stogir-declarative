@@ -1061,8 +1061,9 @@ def main() -> int:
         # A value brought back before a loop kept its register past a call after the loop; a loop
         # whose body goes round within was gone through without end; a choice that depends on
         # itself was followed without end; what only a block argument reads was taken to be read
-        # past a test it comes before.
-        for seed in (5255, 5605, 6551, 37970):
+        # past a test it comes before. Seed 290 combines results of two
+        # consecutive bottom-tested loops after both have finished.
+        for seed in (290, 5255, 5605, 6551, 37970):
             if args.count < seed:
                 run([cir_fuzz, 1, seed], f"cir-fuzz seed {seed}", timeout=60)
         print(f"ok   cir-fuzz: {args.count} CIR programs, 0 failed")
