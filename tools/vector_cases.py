@@ -488,6 +488,19 @@ def stress_cases():
                    f"u64 x = k, y = 7; {LOOP} {{ x += (u64)a[i] * b[i]; y += (u64)b[i] * b[i]; }}"
                    " return x ^ y;", left, "u64", right)
 
+    # Signed and unsigned word products require different extensions.
+    # A mixed pair can require all 64 bits of the widened multiply.
+    for left, right in product(("u16", "i16", "u32", "i32"), repeat=2):
+        term = "(u64)a[i] * (u64)b[i]"
+        for op, body in (
+            ("store", f"{LOOP} d[i] = {term}; return 0;"),
+            ("add", f"u64 s = k; {LOOP} s += {term}; return s;"),
+            ("high", f"{LOOP} d[i] = ({term}) >> 32; return 0;"),
+            ("bias", f"{LOOP} d[i] = ((u64)a[i] + k) * b[i]; return 0;"),
+        ):
+            yield Case(f"full_product_{op}_{left}_{right}", "widening",
+                       body, left, "u64", right)
+
     # A widened signed sum or difference at a lane boundary. Only
     # strict overflow and its complement can compare with a saturated
     # threshold. Exercise equality and one-off bounds as well.
