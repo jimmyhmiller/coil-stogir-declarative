@@ -1486,8 +1486,14 @@ fn take-fields(g: Int, retain: Bool) {
   if reads == 1 and touched-class(m) == 3 and simd.reads-lanes?() and (writes == 0 or partial) { return }
   # Sparse records need fewer transfers when loaded lane by lane.
   # Charge for bandwidth spent bringing in whole unused vectors.
-  if not retain and count > 2 and writes == 0 and reads < count and field-parts(touched-class(m)) == 1 and may-jump?(m) and
-     reads * simd.lanes-price(touched-class(m), false) < simd.fields-price(count, touched-class(m)) + count - reads { return }
+  let c = touched-class(m)
+  if not retain and count > 2 and writes == 0 and reads < count and field-parts(c) == 1 and may-jump?(m) {
+    let width = transfer-parts(count, c)
+    let align = if width == 2 then many(c) / 2 else 0
+    let unused = (count - reads) * many(c) / width
+    let packed = selected-cost(count, c, covered)
+    if reads * (many(c) * simd.lanes-price(c, false) + align) < packed + unused { return }
+  }
   # The next record bounds the padding after this one. In its absence the
   # last field need not be accessible. Include the padding in alias checks.
   if herd-high[g] - herd-low[g] < by {
@@ -1754,11 +1760,40 @@ fn field-parts(c: Int) -> Int {
   if many(c) >= 4 then 4 else if many(c) >= 2 then 2 else 1
 }
 
+fn paired-fields?(c: Int) -> Bool =
+  avx2 and isa.WIDE-VECTORS != 0 and (not avx512 or (c == 0 and not avx512vbmi))
+
+# Keep the number of live registers and the sparse-load decision
+# in step with the width at which the transfer will be split.
+fn transfer-parts(count: Int, c: Int) -> Int =
+  if count >= 2 and count <= 4 and paired-fields?(c) and many(c) >= 2 then 2 else field-parts(c)
+
 fn transfer-cost(count: Int, c: Int, price: Int) -> Int {
   let width = field-parts(c)
+  if paired-fields?(c) and many(c) >= 2 {
+    let pairs = if c >= 2 then 4 else 6
+    let operations = if count == 2 then pairs else if count == 3 then (if c >= 2 then 9 else 18)
+                     else if c == 3 then 8 else if c == 2 then 12 else 4 * pairs
+    return (many(c) / 2) * (count + operations)
+  }
   if width == 1 { return many(c) * price }
   let shuffles = if count == 2 then 2 else if count == 3 then 6 else 8
   (many(c) / width) * (count + shuffles)
+}
+
+# Unused outputs of a structure load need no permutations. For
+# four doublewords two adjacent outputs share both quarter moves.
+fn selected-cost(count: Int, c: Int, mask: Int) -> Int {
+  if paired-fields?(c) and many(c) >= 2 and c >= 2 {
+    var used = 0
+    for i in 0..count { if mask & (1 << i) != 0 { used = used + 1 } }
+    if count == 3 { return (3 + 3 * used) * many(c) / 2 }
+    if count == 4 and c == 3 {
+      let moves = if mask & 3 == 0 or mask & 12 == 0 then 2 else 4
+      return (4 + moves + used) * many(c) / 2
+    }
+  }
+  transfer-cost(count, c, simd.fields-price(count, c))
 }
 
 # Add vectors within a row first. Once each row fits in one vector,
@@ -1814,7 +1849,14 @@ fn read-fields(m: Node, c: Int) -> Int {
     else if bundles(count, c) > 0 { bundled-columns(g, c, count, at, bundles(count, c)) }
     else { table-columns(g, c, count, at) }
   } else {
-    cost = cost + transfer-cost(count, c, simd.fields-price(count, c))
+    var mask = (1 << count) - 1
+    if count > 2 and c >= 2 and paired-fields?(c) and many(c) >= 2 {
+      mask = 0
+      for o in memory-nodes {
+        if o is LOAD and goes(o.in(1)) != 0 and o.herd-of == g { mask = mask | (1 << field-index(o)) }
+      }
+    }
+    cost = cost + selected-cost(count, c, mask)
     if making {
       for k in 0..many(c) {
         chain = ir.read-fields!(mut graph, word(4 * count + c), chain, field-place(g, k), 0)
@@ -1860,7 +1902,7 @@ fn writing-cost(m: Node, c: Int, count: Int) -> Int {
   if not simd.split-fields?() { return transfer }
   let g = m.herd-of
   let x = m.in(2)
-  let width = max(field-parts(c), min(2, register-parts(many(c))))
+  let width = transfer-parts(count, c)
   if all o in memory-nodes: not (o is STORE and o.herd-of == g) or o.in(2) == x {
     # One shuffle and one write per output. With lane-local byte
     # shuffles, align the two halves of the source first.
@@ -1869,13 +1911,13 @@ fn writing-cost(m: Node, c: Int, count: Int) -> Int {
   }
   if field-parts(c) > 1 { return transfer }
   if record-copy?(g, count, x) {
-    if count != 3 { return max(0, many(c) * 3 * count - transfer) }
+    if count != 3 { return many(c) / width * 3 * count - transfer }
     # Each of three results draws from at most two neighbours:
     # seven shuffles and four merges. Subtract the original read.
     let work = if c == 3 and width == 1 then 9 else if c < 2 and width == 2 then 23 else 17
     return (many(c) / width) * work - transfer
   }
-  if count != 3 { return many(c) * (if count == 2 then 4 else 12) }
+  if count != 3 and width == 1 { return many(c) * (if count == 2 then 4 else 12) }
   transfer
 }
 
@@ -2102,20 +2144,6 @@ fn table-of(permute: Int, start: Int, c: Int, width: Int, count: Int, out: Int, 
 fn field-table(c: Int, width: Int, count: Int, out: Int, writing: Bool, a: Node, b: Node, third: Bool) -> Node =
   table-of(-1, 0, c, width, count, out, writing, a, b, third)
 
-fn wide-field(parts: [Node], c: Int, width: Int, out: Int, writing: Bool) -> Node {
-  if parts.len == 2 { return field-table(c, width, 2, out, writing, parts[0], parts[1], false) }
-  if parts.len == 3 {
-    let first = field-table(c, width, 3, out, writing, parts[0], parts[1], false)
-    return field-table(c, width, 3, out, writing, first, parts[2], true)
-  }
-  # Factor four-way permutations into two stages of two-way ones.
-  let u = if writing then out / 2 else out % 2
-  let v = if writing then out % 2 else out / 2
-  let a = field-table(c, width, 2, u, writing, parts[0], parts[if writing then 2 else 1], false)
-  let b = field-table(c, width, 2, u, writing, parts[if writing then 1 else 2], parts[3], false)
-  field-table(c, width, 2, v, writing, a, b, false)
-}
-
 # Consecutive copies of each input lane can be selected from one
 # register, even when a record crosses the boundary between outputs.
 fn replicated-field(a: Node, c: Int, width: Int, count: Int, out: Int) -> Node {
@@ -2154,6 +2182,153 @@ fn can-combine?(ops: [Node], at: Int, width: Int) -> Bool {
   true
 }
 
+fn merge-lanes(c: Int, take: Int, a: Node, b: Node) -> Node {
+  if a == b { return a }
+  picked-from = a
+  picked-then = b
+  picked.clear()
+  for i in 0..32 { picked.push(if (take & (1 << (i >> c))) != 0 then i + 32 else i) }
+  simd.put-picked()
+}
+
+# Each 128-bit half of the result comes from one of the inputs.
+fn combine-halves(a: Node, high: Bool, b: Node, upper: Bool) -> Node =
+  ir.wsimd2!(mut graph, word(simd.crossing-code(high, upper)), a, b)
+
+# Byte shuffles are local to each 128-bit half. Put like positions
+# in two groups of three halves side by side. Interleaving needs
+# the inverse transform. A permutation of whole records needs both.
+fn local-triples(parts: [Node], c: Int, order: Int, writing: Bool) -> Int {
+  var aligned: [Node] = []
+  for i in 0..3 {
+    if writing { aligned.push(parts[i]) }
+    else { aligned.push(combine-halves(parts[i / 2], i % 2 == 1, parts[(i + 3) / 2], i % 2 == 0)) }
+  }
+  var outputs: [Node] = []
+  for i in 0..3 { outputs.push(shuffle-three(order, aligned, c, i, writing)) }
+  let start = vecs.len
+  for i in 0..3 {
+    if writing or order >= 0 { vecs.push(combine-halves(outputs[2 * i % 3], i >= 2, outputs[(2 * i + 1) % 3], i >= 1)) }
+    else { vecs.push(outputs[i]) }
+  }
+  start
+}
+
+# The lane count is a power of two, so 3*i+field visits each
+# position exactly once modulo the lane count. On a read, blend
+# the three inputs in place and permute once. On a write, invert
+# the permutation on each input before blending the outputs.
+fn triple-permutation(a: Node, c: Int, field: Int, writing: Bool) -> Node {
+  # Three is its own inverse modulo four and eight. VPERMD uses
+  # only the low three bits of each index.
+  let start = if writing then (8 - field) % 8 else field * 3
+  if c == 2 { return ir.wtable!(mut graph, word(2), a, offsets(2, 2, 3, start), a) }
+  var order = 0
+  for i in 0..4 { order = order | (((i + start) * 3 % 4) << (2 * i)) }
+  simd.four-fields(order, a)
+}
+
+fn triple-fields(parts: [Node], c: Int, writing: Bool) -> Int {
+  let lanes = 32 >> c
+  var inputs: [Node] = []
+  for i in 0..3 {
+    inputs.push(if writing then triple-permutation(parts[i], c, i, true) else parts[i])
+  }
+  let at = vecs.len
+  for i in 0..3 {
+    var a = inputs[0]
+    for j in 1..3 {
+      let reg = if writing then i else j
+      let field = if writing then j else i
+      var take = 0
+      for k in 0..lanes {
+        if (reg * lanes + k) % 3 == field { take = take | (1 << k) }
+      }
+      a = merge-lanes(c, take, a, inputs[j])
+    }
+    vecs.push(if writing then a else triple-permutation(a, c, i, false))
+  }
+  at
+}
+
+# Unpacking inside the halves leaves the middle two doublewords
+# exchanged. Align before the unpacks on a write, after on a read.
+fn paired-field(c: Int, second: Bool, a: Node, b: Node, writing: Bool) -> Node {
+  if writing { return simd.in-pairs(c, second, simd.four-fields(0xD8, a), simd.four-fields(0xD8, b)) }
+  simd.four-fields(0xD8, simd.of-pairs(c, second, a, b))
+}
+
+# Transpose four rows. For 32-bit lanes the halves hold alternate
+# rows of each pair. The final permutation orders them on reads,
+# and its inverse separates them before a write.
+fn four-columns(parts: [Node], c: Int, writing: Bool) -> Int {
+  var inputs: [Node] = []
+  var indices: Node = none
+  if c == 2 {
+    let lo = if writing then masks.constant-lanes(word(0x200000000), word(0x600000004))
+             else masks.constant-lanes(word(0x400000000), word(0x500000001))
+    let hi = if writing then masks.constant-lanes(word(0x300000001), word(0x700000005))
+             else masks.constant-lanes(word(0x600000002), word(0x700000003))
+    indices = ir.wjoin!(mut graph, lo, hi)
+  }
+  for x in parts {
+    inputs.push(if c == 2 and writing then ir.wtable!(mut graph, word(2), x, indices, x) else x)
+  }
+  var pairs: [Node] = []
+  for i in 0..4 {
+    let j = 2 * (i / 2)
+    if c == 3 {
+      pairs.push(combine-halves(inputs[i % 2], i >= 2, inputs[2 + i % 2], i >= 2))
+    } else { pairs.push(simd.in-pairs(c, i % 2 == 1, inputs[j], inputs[j + 1])) }
+  }
+  let at = vecs.len
+  for i in 0..4 {
+    if c == 3 {
+      let j = 2 * (i / 2)
+      vecs.push(simd.in-pairs(c, i % 2 == 1, pairs[j], pairs[j + 1]))
+    }
+    else {
+      let x = simd.in-pairs(3, i % 2 == 1, pairs[i / 2], pairs[2 + i / 2])
+      vecs.push(if writing then x else ir.wtable!(mut graph, word(2), x, indices, x))
+    }
+  }
+  at
+}
+
+fn wide-field-pair(c: Int, width: Int, out: Int, writing: Bool, a: Node, b: Node) -> Node {
+  if paired-fields?(c) { return paired-field(c, out == 1, a, b, writing) }
+  field-table(c, width, 2, out, writing, a, b, false)
+}
+
+fn wide-fields(parts: [Node], c: Int, width: Int, writing: Bool) -> Int {
+  if paired-fields?(c) {
+    if parts.len == 3 {
+      if c < 2 { return local-triples(parts, c, -1, writing) }
+      return triple-fields(parts, c, writing)
+    }
+    if parts.len == 4 and c >= 2 { return four-columns(parts, c, writing) }
+  }
+  var values: [Node] = []
+  for i in 0..parts.len {
+    if parts.len == 2 {
+      values.push(wide-field-pair(c, width, i, writing, parts[0], parts[1]))
+    } else if parts.len == 3 {
+      let first = field-table(c, width, 3, i, writing, parts[0], parts[1], false)
+      values.push(field-table(c, width, 3, i, writing, first, parts[2], true))
+    } else {
+      # Factor a four-way permutation into two stages of pairs.
+      let u = if writing then i / 2 else i % 2
+      let v = if writing then i % 2 else i / 2
+      let a = wide-field-pair(c, width, u, writing, parts[0], parts[if writing then 2 else 1])
+      let b = wide-field-pair(c, width, u, writing, parts[if writing then 1 else 2], parts[3])
+      values.push(wide-field-pair(c, width, v, writing, a, b))
+    }
+  }
+  let start = vecs.len
+  for x in values { vecs.push(x) }
+  start
+}
+
 # With one-table permutations, select the contributing lanes of
 # each source separately. Use an immediate blend only for those
 # destinations that actually straddle a register boundary.
@@ -2176,14 +2351,7 @@ fn rearrange-parts(s: Int, inputs: [Node], c: Int, out: Int) -> Node {
       let a = inputs[j]
       let part = if same then a else if c == 3 then simd.four-fields(order, a)
                  else table-of(s, 0, c, 2, 3, out, false, a, a, false)
-      if result == none { result = part }
-      else {
-        picked-from = result
-        picked-then = part
-        picked.clear()
-        for i in 0..32 { picked.push(if (take & (1 << (i >> c))) != 0 then i + 32 else i) }
-        result = simd.put-picked()
-      }
+      result = if result == none then part else merge-lanes(c, take, result, part)
     }
   }
   result
@@ -2248,19 +2416,9 @@ fn wide-records(ops: [Node], at: Int, width: Int) -> Bool {
   from(s)
   var chain = s.in(0)
   let order = field-order(s)
-  let halves = c < 2 and (not avx512 or (c == 0 and not avx512vbmi))
-  if halves {
-    # Byte shuffles are local to each 128-bit half. Put like
-    # positions in the two groups of three halves side by side.
-    var aligned: [Node] = []
-    for i in 0..3 {
-      aligned.push(ir.wsimd2!(mut graph, word(simd.crossing-code(i % 2 == 1, i % 2 == 0)), inputs[i / 2], inputs[(i + 3) / 2]))
-    }
-    for i in 0..3 { inputs[i] = shuffle-three(order, aligned, c, i, false) }
-  }
+  let local = if c < 2 and paired-fields?(c) then local-triples(inputs, c, order, false) else -1
   for i in 0..3 {
-    let v = if halves then ir.wsimd2!(mut graph, word(simd.crossing-code(i >= 2, i >= 1)), inputs[2 * i % 3], inputs[(2 * i + 1) % 3])
-            else rearrange(order, inputs, c, width, i)
+    let v = if local >= 0 then vecs[local + i] else rearrange(order, inputs, c, width, i)
     chain = ir.store-node!(mut graph, word(0), chain, windows.plus(s.in(1), 16 * width * i), v)
   }
   grow-nodes()
@@ -2300,8 +2458,9 @@ fn wide-transfer(ops: [Node], at: Int, width: Int) {
       next = ir.load-node!(mut graph, if width == 4 then ir.T-V512 else ir.T-V256, word(0), next, windows.plus(n.in(1), 16 * width * i))
       inputs.push(next)
     }
+    let start = wide-fields(inputs, c, width, false)
     for i in 0..count {
-      let value = wide-field(inputs, c, width, i, false)
+      let value = vecs[start + i]
       let first = vecs.len
       split-parts(value, width)
       grow-nodes()
@@ -2331,8 +2490,9 @@ fn wide-transfer(ops: [Node], at: Int, width: Int) {
       for j in 0..width { vecs.push(ops[at + j].in(2 + i)) }
       inputs.push(join-parts(first, width))
     }
+    let start = wide-fields(inputs, c, width, true)
     for i in 0..count {
-      let value = wide-field(inputs, c, width, i, true)
+      let value = vecs[start + i]
       next = ir.store-node!(mut graph, word(0), next, windows.plus(n.in(1), 16 * width * i), value)
     }
   }
@@ -2437,12 +2597,20 @@ fn map-records(order: Int, c: Int, width: Int, count: Int, reads: [Node], at: In
       parts.push(join-parts(begin, width))
     }
     var selected: [Node] = []
-    for i in 0..count { selected.push(rearrange(order, parts, c, width, i)) }
+    let local = if c < 2 and paired-fields?(c) then local-triples(parts, c, order, false) else -1
+    for i in 0..count {
+      selected.push(if local >= 0 then vecs[local + i] else rearrange(order, parts, c, width, i))
+    }
     let first = vecs.len
     for v in selected { split-parts(v, width) }
     return first
   }
-  if count == 3 and c != 3 {
+  if count == 4 and c == 3 and width >= 2 {
+    for i in 0..count * width / 2 {
+      let a = ir.wjoin!(mut graph, reads[at + 2 * i], reads[at + 2 * i + 1])
+      split-parts(simd.four-fields(order, a), 2)
+    }
+  } else if count == 3 and c != 3 {
     var parts: [Node] = []
     for i in 0..count { parts.push(reads[at + i]) }
     for i in 0..count { vecs.push(shuffle-three(order, parts, c, i, false)) }
@@ -2602,12 +2770,12 @@ fn corresponding(ops: [Node], at: Int, width: Int) -> Bool {
       }
       parts.push(join-parts(begin, width))
     }
-    var selected: [Node] = []
-    for i in 0..count {
-      selected.push(if width == 1 then separate-field(parts, c, i) else wide-field(parts, c, width, i, false))
-    }
+    let values = if width > 1 then wide-fields(parts, c, width, false) else -1
     let first = vecs.len
-    for v in selected { split-parts(v, width) }
+    for i in 0..count {
+      let v = if width == 1 then separate-field(parts, c, i) else vecs[values + i]
+      split-parts(v, width)
+    }
     grow-nodes()
     for k in 0..width {
       for j in 0..count {
@@ -2637,8 +2805,7 @@ fn split-transfers(ops: [Node]) {
         if can-combine?(ops, i, 4) { width = 4 }
         else if can-combine?(ops, i, 2) { width = 2 }
       }
-      if width == 1 and avx2 and isa.WIDE-VECTORS != 0 and replicating?(n) and
-         can-combine?(ops, i, 2) and replicating?(ops[i + 1]) { width = 2 }
+      if paired-fields?(int(n.payload) & 3) and can-combine?(ops, i, 2) { width = 2 }
       let run = n.field-run
       if n is READ-FIELDS and corresponding(ops, i, width) { width = 2 * run }
       else if width == 1 { split-transfer(n) } else { wide-transfer(ops, i, width) }
@@ -5754,7 +5921,7 @@ fn need-at-once(n: Node) -> Int {
 fn in-pairs() -> Int {
   var held-now = 0
   for m in memory-nodes { if m is LOAD and goes(m.in(1)) != 0 and (paired?(m) or field-count(m) != 0) {
-    held-now = held-now + many(touched-class(m)) / field-parts(touched-class(m))
+    held-now = held-now + many(touched-class(m)) / transfer-parts(field-count(m), touched-class(m))
   } }
   held-now
 }
@@ -6701,7 +6868,7 @@ fn pack-one(hn: Node) {
   # A conditional or sparse write can take as many branches or stores
   # as it has lanes. Bound those too.
   while fine and n > 16 >> least and (in-pairs() > simd.REGISTERS() * 3 / 4 or
-        (any m in herds: m.fields * many(touched-class(m)) > 8 * (if m.fields > 4 and not block-columns?(m.fields, touched-class(m)) then 1 else field-parts(touched-class(m)))) or
+        (any m in herds: m.fields * many(touched-class(m)) > 8 * (if m.fields > 4 and not block-columns?(m.fields, touched-class(m)) then 1 else transfer-parts(m.fields, touched-class(m)))) or
         (n > 8 and (((retained-cost < 0 or n > 32 >> least) and
                     (any m in jumpers: m is STORE and not spaced-store?(m) and not periodic-store?(m))) or
                     (any m in some-rounds: m is STORE and not simd.masked?(touched-class(m)) and
