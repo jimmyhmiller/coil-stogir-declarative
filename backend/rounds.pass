@@ -9,6 +9,8 @@ use vectors as vectors
 use searches as searches
 use windows as windows
 use answers as answers
+use forward as forward
+use simd as simd
 
 tally abreast-made: Int
 
@@ -16,23 +18,185 @@ tally abreast-made: Int
 # few lines of instructions.
 fn at-once(size: Int) -> Int = if size <= 8 then 4 else if size <= 20 then 2 else 1
 
-# Whether a round of the loop in hand writes to one place after another, or reads where no step leads.
-fn steps?() -> Bool = (count m in memory-nodes: (m is STORE and not loops.steady?(m.in(1))) or (m is LOAD and vectors.goes(m.in(1)) == vectors.no-way())) > 0
+# Does a round write successive places, or read through a table, on a
+# condition, or where every read has to be done separately?
+fn steps?() -> Bool =
+  any m in memory-nodes: m.payload != 0 or (m is STORE and not loops.steady?(m.in(1))) or
+    (m is LOAD and (not vectors.every?(m.block-of) or vectors.goes(m.in(1)) == vectors.no-way()))
+
+# A final result may itself be part of an expression after the loop.
+# Follow it to the blocks which consume it. Stop at another parameter,
+# including an argument on the back edge of this very loop.
+fn after-only?(n: Node, except: Node, depth: Int) -> Bool {
+  if depth == 0 or n.uses > 4 { return false }
+  for e in edges(n) {
+    let u = edge-user(e)
+    if u != except {
+      if loops.pinned?(u) {
+        let b = loops.use-block(u, edge-slot(e))
+        if b == none or unroll.inside?(b) { return false }
+      } else if not after-only?(u, none, depth - 1) { return false }
+    }
+  }
+  true
+}
+
+# A product modulo a power of two, whose intermediate values nobody
+# observes. Splitting its chain is worthwhile even where there is no
+# instruction for multiplication of lanes that wide.
+fn product?(p: Node) -> Bool {
+  let x = p.arg(1)
+  if p.float or p.bits != 64 or not (x is MUL) or x.uses != 1 or x.in(0) == x.in(1) or
+     (x.in(0) != p and x.in(1) != p) { return false }
+  after-only?(p, x, 5)
+}
+
+# Each round in the group gets a product of its own. Only the first
+# starts from the given seed. Recombine once, on leaving the group loop.
+fn products(head: Node, q: Node, last: Node, count: Int, side: Int) -> Node {
+  var terms: [Node] = []
+  var x = last
+  for i in 0..count {
+    let prev = x.in(side)
+    terms.push(x)
+    if i == count - 1 { pass-arg(q, 1, x) }
+    else {
+      let acc = ir.block-param!(mut graph, q.type, head)
+      let one = ir.make-const!(mut graph, q.type, word(1))
+      grow-nodes()
+      pass-arg(acc, 0, one)
+      pass-arg(acc, 1, x)
+      set-input(x, side, acc)
+    }
+    x = prev
+  }
+  var left = count
+  while left > 1 {
+    for i in 0..left / 2 { terms[i] = ir.mul!(mut graph, q.type, terms[2 * i], terms[2 * i + 1]) }
+    left = left / 2
+  }
+  grow-nodes()
+  terms[0]
+}
+
+# Two arrays can be fields of the same allocation. Bounds on *all*
+# iterations of their subscripts allow comparison across different
+# trips only when their common base stays fixed throughout this loop.
+fn separate?(a: Node, b: Node) -> Bool {
+  if forward.never-met?(a.in(1), b.in(1)) { return true }
+  let base = forward.ranged-origin(a.in(1), true)
+  let low = origin-low
+  let span = origin-span
+  forward.ranged-origin(b.in(1), true) == base and vectors.still?(base) and
+    forward.disjoint?(low, span + vectors.size-of(a), origin-low, origin-span + vectors.size-of(b))
+}
+
+# A load supplied by a store one to four rounds back. Before the
+# first store, all reads precede any possible clobber in that round.
+# For longer distances also rule out stores in intervening rounds,
+# including ones overlapping part of one element.
+fn previous(s: Node, h: Block) -> Node {
+  if s == none or s.block-of == h or not vectors.every?(s.block-of) or
+     (any m in memory-nodes: m.payload != 0) { return none }
+  let by = vectors.goes(s.in(1))
+  if by == vectors.no-way() or (by < vectors.size-of(s) and by > 0 - vectors.size-of(s)) { return none }
+  for l in memory-nodes {
+    if l == s { break }
+    if l.type == s.in(2).type and l.block-of != h and vectors.every?(l.block-of) and vectors.goes(l.in(1)) == by {
+      let gap = vectors.gap(l.in(1), s.in(1))
+      if gap != vectors.no-way() and gap % by == 0 and gap / by >= 1 and gap / by <= 4 {
+        for m in memory-nodes {
+          if m is STORE and m != s and not separate?(s, m) {
+            if vectors.goes(m.in(1)) != by { return none }
+            let far = vectors.gap(s.in(1), m.in(1))
+            if far == vectors.no-way() or (any j in 0..gap / by: vectors.meets?(far + j * by, s, m)) { return none }
+          }
+        }
+        return l
+      }
+    }
+  }
+  none
+}
+
+# If the only read of each store is the one carried into the next
+# round, and that round always replaces it, only the final value needs
+# to reach memory. Its address is distinct from that of the replacement
+# in its own round, as checked in `previous`.
+fn replaced-next?(s: Node, l: Node, h: Block) -> Bool {
+  if l == none or vectors.gap(l.in(1), s.in(1)) != vectors.goes(s.in(1)) { return false }
+  var replaced = false
+  for m in memory-nodes {
+    if m != l and m != s and not separate?(s, m) {
+      if not (m is STORE) or m.block-of == h or not vectors.every?(m.block-of) or
+         m.in(1) != l.in(1) or vectors.size-of(m) != vectors.size-of(s) { return false }
+      replaced = true
+    }
+  }
+  replaced
+}
+
+# Recognize d[i] = d[i-lag] op a[i]. The two loads and one store
+# comprise the entire body. The header and its live-outs must depend
+# only on simple counters, so the old loop can handle the tail.
+fn scan-input(h: Block, s: Node, l: Node) -> Node {
+  if l == none or h.loop-blocks.len != 2 or memory-nodes.len != 3 or
+     cfg.follower(h.head) != h.last or memory-nodes[2] != s or l.uses != 2 { return none }
+  let term = if memory-nodes[0] == l then memory-nodes[1] else memory-nodes[0]
+  let x = s.in(2)
+  if x.arity != 2 or x.uses != 1 or not (term is LOAD) or term.type != l.type or term.uses != 2 or
+     not ((x.in(0) == l and x.in(1) == term) or (x.in(0) == term and x.in(1) == l)) { return none }
+  let by = vectors.goes(s.in(1))
+  if (by != vectors.size-of(s) and by != 0 - vectors.size-of(s)) or vectors.goes(term.in(1)) != by { return none }
+  for p in head-params {
+    if p.float or p.bits > 64 or not (p.arg(1) is ADD) or vectors.goes(p) == vectors.no-way() { return none }
+  }
+  if held.len > 0 or divisors.len > 0 { return none }
+  term
+}
+
+fn scan?(h: Block, s: Node, l: Node, term: Node) -> Bool {
+  if term == none or l.float { return false }
+  let x = s.in(2)
+  let kind = vectors.accumulation(x)
+  let c = vectors.touched-class(s)
+  if kind < 0 or (x is SUB and x.in(0) != l) or simd.price(kind, c) != 1 { return false }
+  let lag = vectors.gap(l.in(1), s.in(1)) / vectors.goes(s.in(1))
+  if (lag != 1 and lag != 2 and lag != 4) or (lag << c) >= 16 { return false }
+  if tracing { print("; vectors: loop {}: prefix of {} streams in {} lanes", int(h.head), lag, 16 >> c) }
+  vectors.scan(h, s, l, term, kind, lag, separate?(s, term))
+  true
+}
 
 # Loop `hn`, left only where its head tests for it, has another before it that does `count`
 # rounds of it after that test is made once for all of them.
 fn several(hn: Node) {
   let h = hn.block-of
   if h == none or h.cold or not unroll.look(h) or ways-out.len != 1 { return }
-  let count = at-once(round-size)
   let known = exit-count
-  if count < 2 or (exit-count >= 0 and exit-count < 2 * count) or not vectors.take-up(hn, false, false) or vectors.divides-by-the-same?() { return }
-  # (How many rounds there are is not to be read anew in each.) One that writes nothing, or the
-  # same place all the time, is a sum: what looks at it with the loop around it (guards.pass)
-  # may yet do several of that at once, but not where it reads through a table, which is at no
-  # step. Nor is it where a round calls.
-  if held.len > 0 or (any n in changing: answers.answer?(n)) or
-     not steps?() {
+  if round-size > 20 or not vectors.take-up(hn, false, false) or vectors.divides-by-the-same?() { return }
+  let store = first m in memory-nodes: m is STORE
+  var load = previous(store, h)
+  let term = scan-input(h, store, load)
+  if scan?(h, store, load, term) {
+    vectors.clean()
+    return
+  }
+  let replace-next = replaced-next?(store, load, h)
+  var split: [Node] = []
+  for p in head-params { if split.len < 2 and product?(p) { split.push(p) } }
+  # Four independent rounds give paired loads and stores even where
+  # the arithmetic (for instance a doubleword multiply) must be scalar.
+  let straight = memory-nodes.len >= 2 and h.loop-blocks.len == 2
+  let indexed = straight and (any m in memory-nodes: m is LOAD and vectors.goes(m.in(1)) == vectors.no-way())
+  let guarded = memory-nodes.len <= 3 and h.loop-blocks.len <= 6 and
+    (any m in memory-nodes: m is LOAD and not vectors.every?(m.block-of)) and
+    (any m in memory-nodes: m is STORE and vectors.every?(m.block-of))
+  let count = if replace-next or (round-size <= 12 and (straight or load != none or split.len > 0 or guarded)) or (indexed and round-size <= 16) then 4 else at-once(round-size)
+  # Leave a plain sum for what looks at it with the loop around it
+  # (guards.pass). Never move a call, or read a loop bound anew.
+  if (known >= 0 and known < 2 * count) or (split.len == 0 and not steps?()) or
+     held.len > 0 or (any n in changing: answers.answer?(n)) {
     vectors.clean()
     return
   }
@@ -41,7 +205,28 @@ fn several(hn: Node) {
   var byes: [Int] = []
   if known >= 0 { for p in head-params { byes.push(vectors.goes(p)) } }
   let n = vectors.enter(h, count, count)
-  let before = chain
+  # In a descending doubleword stream keep the pairs aligned with the
+  # low end of the array even for ordered floating point operations.
+  let front = if term != none and known < 0 and vectors.goes(store.in(1)) == -8 and
+      (store.in(2) is FADD or store.in(2) is FSUB or store.in(2) is FMUL or vectors.accumulation(store.in(2)) >= 0)
+    then vectors.scan-leading(store, load, term, 3) else none
+  # No read before the count and span guards. The first few
+  # loads see the initial values, then the loop carries them.
+  var before = chain
+  var seeds: [Node] = []
+  if load != none {
+    let by = vectors.goes(load.in(1))
+    let lag = vectors.gap(load.in(1), store.in(1)) / by
+    if lag > count { load = none }
+    else {
+      let start = vectors.past-leading(vectors.at-first(load.in(1)), front, 3)
+      for j in 0..lag {
+        before = ir.load-node!(mut graph, load.type, word(0), before, windows.plus(start, j * by))
+        seeds.push(before)
+      }
+      grow-nodes()
+    }
+  }
   if not unroll.look(h) { panic("rounds: a loop that could be written out no longer can") }
   let head = ir.loop!(mut graph, 2)
   let index = ir.block-param!(mut graph, ir.T-PTR, head)
@@ -52,10 +237,14 @@ fn several(hn: Node) {
   for p in head-params {
     let q = ir.block-param!(mut graph, p.type, head)
     grow-nodes()
-    pass-arg(q, 0, p.arg(0))
+    pass-arg(q, 0, if front == none then p.arg(0) else vectors.after(p, front))
     params.push(q)
   }
   left-value.clear()
+  if load != none {
+    left-value.push(load)
+    left-value.push(store)
+  }
   unroll.write-out(h, count, head, params)
   # A round of a group is one that the loop has: the test of it is made already.
   for way in ways-twin {
@@ -79,11 +268,19 @@ fn several(hn: Node) {
   if way-denied != none { set-input(tail, 2, way-denied) }
   for i in 0..head-params.len {
     let p = head-params[i]
-    pass-arg(params[i], 1, head-now[i])
-    # (Where how many rounds there are is known, so is what a counter is after these.)
     var after = head-now[i]
+    if any s in split: s == p {
+      after = products(head, params[i], after, count, if p.arg(1).in(0) == p then 0 else 1)
+    } else { pass-arg(params[i], 1, after) }
+    # (Where how many rounds there are is known, so is what a counter is after these.)
     if known >= 0 and byes[i] != vectors.no-way() and not p.float and (p.bits == 64 or p.bits == 32) {
       after = ir.add!(mut graph, p.type, p.arg(0), ir.make-const!(mut graph, p.type, unroll.mask(word(byes[i] * (known / count * count)), p.bits)))
+      grow-nodes()
+    } else if known < 0 and p.bits == 64 and not p.float and p.arg(1) is ADD and p.arg(1).in(0) == p and
+              p.arg(1).in(1) is CONST and p.arg(1).in(1).payload == word(1) {
+      # The entry guard already worked out the number of whole rounds. Using
+      # it here lets the loop dispense with an index used only for addresses.
+      after = ir.add!(mut graph, p.type, params[i].arg(0), n)
       grow-nodes()
     }
     let resume = ir.block-param!(mut graph, p.type, tail)
@@ -92,6 +289,28 @@ fn several(hn: Node) {
     pass-arg(resume, 1, after)
     if way-denied != none { pass-arg(resume, 2, p.arg(0)) }
     pass-arg(p, 0, resume)
+  }
+  if load != none {
+    let lag = seeds.len
+    var prior: [Node] = []
+    for j in 0..lag {
+      let q = ir.block-param!(mut graph, load.type, head)
+      grow-nodes()
+      pass-arg(q, 0, seeds[j])
+      prior.push(q)
+    }
+    for i in 0..count {
+      let value = if i < lag then prior[i] else left-twin[2 * (i - lag) + 1].in(2)
+      forward.replace(left-twin[2 * i], value)
+    }
+    for j in 0..lag { pass-arg(prior[j], 1, left-twin[2 * (count - lag + j) + 1].in(2)) }
+    if replace-next {
+      let last = left-twin[2 * count - 1]
+      let done = ir.store-node!(mut graph, word(0), tail.in(1), last.in(1), last.in(2))
+      grow-nodes()
+      set-input(tail, 1, done)
+      for i in 0..count { forward.unwrite(left-twin[2 * i + 1]) }
+    }
   }
   set-input(hn, 0, tail)
   not-again.push(head)
@@ -125,7 +344,12 @@ fn run() -> Int {
         # rounds waits for the one before, those of the loop around it need not.
         let around = vectors.one-around(h)
         if around != none and (not vectors.straight-on?(h) or (vectors.adds-in-turn?(h) and vectors.straight-around?(around))) { vectors.pack(around, true) }
-        if vectored == before { vectors.pack(hopeful[i], false) } else { not-again.push(around) }
+        if vectored == before {
+          vectors.pack(hopeful[i], false)
+          # When unit stride was only a guess, the scalar loop may
+          # still do all the work. Group its rounds in order too.
+          if vectored == before + 1 and assumptions.len > 0 and plain-cost <= 12 { several(hopeful[i]) }
+        } else { not-again.push(around) }
       }
     }
     if vectored == before and not vectors.again?(hopeful[i]) {

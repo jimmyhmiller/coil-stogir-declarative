@@ -106,6 +106,8 @@ COIL and run:
     that are not there then, and an object that a call moves;
   - whole-products: sums and stores of products twice as wide as what is multiplied, from
     vectors, at both levels;
+  - vector-lanes: shifts, bit operations, casts and interleaved transfers, including AVX2
+    on hosts with it, against the scalar loop and selected instruction encodings.
   - tiers, tiers-crew: what the tiers (jit/tier.coil) promise a client: letting go, giving up,
     naming, several threads and forks, each in a process that may not hang
   - dynamic: random programs in a small dynamic language, interpreted and compiled in
@@ -154,13 +156,13 @@ PROJECT_VARIABLES = (
     "COIL_CORE_PROVIDERS", "COIL_META_JIT", "COIL_PROJECT_CHILD",
 )
 CHUNK = 250
-SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two", "guard", "inline-asm", "in-place"]
+SINGLES = ["soft", "rules", "arm-words", "thumb-words", "overflows", "fitting", "policy", "toy", "translate", "variadic", "results", "passing", "updates", "cir-interp", "dominance", "direct", "block-args", "trace-machines", "optimized", "sharing", "kept", "loaded", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers", "tiers-crew", "memory", "products", "whole-products", "vector-lanes", "choices", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts", "baseline", "far", "scale", "endings", "merged", "early", "review-two", "guard", "inline-asm", "in-place"]
 
 # Those of them that are built as one program, tests/together.coil, which does as the name it is run by
 # says: each has the whole optimizer in it, and to build that is most of what they take.
 TOGETHER = ["fitting", "variadic", "results", "passing", "updates", "block-args", "memory", "baseline",
     "guard", "link", "inline-asm", "maps", "rounds", "wraps", "places", "counted", "leaving", "stacked",
-    "dynamic", "tiers", "tiers-crew", "early", "review-two", "products", "whole-products", "pressure",
+    "dynamic", "tiers", "tiers-crew", "early", "review-two", "products", "whole-products", "vector-lanes", "pressure",
     "scheduled-notes", "located", "narrow", "shift-counts", "far", "scale", "endings", "merged", "in-place"]
 
 # The parts of the checks that can run on machines of their own (--part), of about the same length.
@@ -173,7 +175,7 @@ PARTS = {
         "trace-machines", "optimized", "sharing", "kept", "loaded", "memory", "choices", "guard", "link", "inline-asm", "in-place", "assembler"],
     "loops": ["maps", "rounds", "wraps", "places", "counted", "leaving", "stacked", "dynamic", "tiers",
         "tiers-crew", "early", "review-two"],
-    "fuzz": ["products", "whole-products", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts",
+    "fuzz": ["products", "whole-products", "vector-lanes", "pressure", "scheduled-notes", "located", "retold", "narrow", "shift-counts",
         "far", "scale", "endings", "merged", "cir-fuzz", "fuzz", "riscv64", "csmith"],
     "outputs": ["outputs"],
 }

@@ -1,0 +1,247 @@
+;;; Compare scalar and optimized CIR for shifts with unrestricted counts, lane
+;;; operations, float conversion (including infinities and NaNs), and transfers
+;;; of interleaved records. Check the bytes left untouched at either end too.
+(module tests.vector-lanes)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as cop)
+(import "native-backend.jit.code" :as code)
+(import "native-backend.target" :as target)
+(import "tests.newer" :as here)
+
+(extern memory :as "malloc" :cc (cc/NativeCc::C) [i64] (-> (ptr u8)))
+(extern release :as "free" :cc (cc/NativeCc::C) [(ptr u8)] (-> void))
+(extern compare :as "memcmp" :cc (cc/NativeCc::C) [(ptr u8) (ptr u8) i64] (-> i32))
+(const MOST 139)
+(const SPACE (* 32 (+ MOST 1)))
+
+(defn integer [(bytes i64)] (-> i64)
+  (cond (= bytes 1) cop/T-I8 (= bytes 2) cop/T-I16 (= bytes 4) cop/T-I32 :else cop/T-I64))
+(defn lane! [(f (ptr cir/Func)) (base u32) (i u32) (bytes i64)] (-> u32)
+  (cir/op2! f cop/OP-PTRADD cop/T-I64 base i bytes 0))
+(defn shift? [(op i64)] (-> bool)
+  (or (= op cop/OP-SHL) (= op cop/OP-LSHR) (= op cop/OP-ASHR) (= op cop/OP-ROTL) (= op cop/OP-ROTR)))
+(defn convert? [(op i64)] (-> bool) (or (= op cop/OP-FPTOSI) (= op cop/OP-FPTOUI)))
+
+;;; The same loop over a, b and out. With fields > 1, reverse the order
+;;; and write each record. op=0 copies just the first field of each.
+;;; op=2 adds one to each field as well.
+;;; With one field, OP-ADD computes an inclusive scan. The preceding
+;;; element fits in the eight-byte prefix reserved by go.
+(defn make-loop! [(f (ptr cir/Func)) (op i64) (bytes i64) (out-bytes i64) (fields i64) (avx2 bool)] (-> void)
+  (cir/reset! f "vector-lanes")
+  (set! (.avx2 f) avx2)
+  (set! (.avx f) avx2)
+  (cir/set-block! f (cir/new-block! f))
+  (let [a (cir/arg! f cop/T-I64 false) b (cir/arg! f cop/T-I64 false)
+        n (cir/arg! f cop/T-I64 false) out (cir/arg! f cop/T-I64 false)
+        i (cir/new-var! f cop/T-I64)
+        head (cir/new-block! f) body (cir/new-block! f) done (cir/new-block! f)]
+    (cir/def-var! f i (cir/iconst! f 0))
+    (cir/br! f head)
+    (cir/set-block! f head)
+    (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 (cir/use-var! f i) n cir/P-ULT 0) body done)
+    (cir/set-block! f body)
+    (let [at (cir/use-var! f i)
+          count (if (= op 0) 1 fields)
+          from (if (= fields 1) at (cir/op2! f cop/OP-MUL cop/T-I64 at (cir/iconst! f fields) 0 0))
+          src (lane! f a from bytes) dst (lane! f out (if (= count 1) at from) out-bytes)
+          ty (integer bytes) bits (* bytes 8)]
+      (for [j (range 0 count)]
+        (let [off (* bytes (- (- count 1) j))
+              x (cir/load-mem! f (if (convert? op) (if (= bytes 4) cop/T-F32 cop/T-F64) cop/T-I64) src off bytes false)
+              v (cond (and (> fields 1) (= op 2)) (cir/op2! f cop/OP-ADD cop/T-I64 x (cir/iconst! f 1) 0 0)
+                      (> fields 1) x
+                      (= op cop/OP-ADD)
+                        (let [old (cir/load-mem! f cop/T-I64 dst (- 0 bytes) bytes false)]
+                          (cir/op2! f cop/OP-ADD cop/T-I64 old x 0 0))
+                      (convert? op) (cir/op1-inst! f op cop/T-I64 x (* 8 out-bytes) 0)
+                      (shift? op)
+                        (let [y (cir/load-mem! f cop/T-I64 (lane! f b at bytes) 0 bytes false)
+                              left (if (= bytes 8) x (cir/op1! f cop/OP-TRUNC ty x 0 0))
+                              rotate (or (= op cop/OP-ROTL) (= op cop/OP-ROTR))
+                              z (if rotate (cir/op2! f op cop/T-I64 x y bits 0) (cir/op2! f op ty left y 0 0))]
+                          (if (or rotate (= bytes 8)) z (cir/op1! f cop/OP-ZEXT cop/T-I64 z bits 0)))
+                      :else (cir/op1-inst! f op cop/T-I64 x bits 0))]
+          (cir/store-mem! f dst v (* out-bytes j) out-bytes)))
+      (cir/def-var! f i (cir/op2! f cop/OP-ADD cop/T-I64 at (cir/iconst! f 1) 0 0)))
+    (cir/br! f head)
+    (cir/set-block! f done)
+    (cir/ret1! f (cir/use-var! f i))
+    (cir/finish! f)))
+
+(defn go [(c (ptr code/Made)) (a (ptr u8)) (b (ptr u8)) (n i64) (out (ptr u8))] (-> i64)
+  (let [run (p/cast (fnptr (cc/NativeCc::C) [(ptr u8) (ptr u8) i64 (ptr u8)] i64) (p/cast (ptr u8) (.at c)))]
+    (run a b n (p/index out 8))))
+
+(defn has-word? [(c (ptr code/Made)) (mask u32) (value u32)] (-> bool)
+  (let [(mut found) false]
+    (for [k (range 0 (/ (cast i64 (.size c)) 4))]
+      (let [w (p/load (p/index (p/cast (ptr u32) (.at c)) k))]
+        (when (= (& w mask) value) (set! found true))))
+    found))
+
+(defn byte [(c (ptr code/Made)) (k i64)] (-> i64)
+  (cast i64 (p/load (p/index (p/cast (ptr u8) (.at c)) k))))
+
+(defn has-shift? [(c (ptr code/Made)) (op i64) (bytes i64)] (-> bool)
+  (let [(mut found) false
+        opcode (cond (= op cop/OP-SHL) 0x47 (= op cop/OP-ASHR) 0x46 :else 0x45)]
+    (for [k (range 0 (- (cast i64 (.size c)) 4))]
+      (when (and (= (byte c k) 0xc4) (= (& (byte c (+ k 1)) 31) 2)
+                 (= (& (byte c (+ k 2)) 129) (if (= bytes 8) 129 1))
+                 (= (byte c (+ k 3)) opcode))
+        (set! found true)))
+    found))
+
+(defn shape? [(c (ptr code/Made)) (op i64) (bytes i64) (out-bytes i64) (fields i64) (avx2 bool)] (-> bool)
+  (target/machine-pick
+    a64 (cond
+          ; Load two sparse doublewords directly into the same register.
+          (and (= op 0) (= bytes 8) (> fields 1))
+            (has-word? c (: 0xfffffc00 u32) (: 0x4d408400 u32))
+          ; From only one side of a pair take alternate lanes of two reads.
+          (and (= op 0) (= fields 2))
+            (let [lane (cond (= bytes 1) 0 (= bytes 2) 0x400000 (= bytes 4) 0x800000 :else 0xc00000)]
+              (has-word? c (: 0xffe0fc00 u32) (cast u32 (+ 0x4e001800 lane))))
+          (and (= op 0) (= bytes 4) (= fields 4))
+            (has-word? c (: 0xffe0fc00 u32) (: 0x4e803800 u32))
+          (and (= op 1) (= fields 3) (= bytes 8))
+            (has-word? c (: 0xffe0fc00 u32) (: 0x6e004400 u32))
+          ; Three narrower channels straddle registers. Keep a contiguous
+          ; LD1 of the full three-register table, then select bytes with TBL.
+          (and (= op 1) (= fields 3))
+            (and (has-word? c (: 0xfffffc00 u32) (: 0x4c406000 u32))
+                 (has-word? c (: 0xffe0fc00 u32) (: 0x4e004000 u32)))
+          (and (> fields 1) (= op 1) (!= fields 3))
+            (let [size (* bytes fields)]
+              (if (>= size 16)
+                (has-word? c (: 0xffe0fc00 u32) (: 0x6e004000 u32))
+                (let [rev (cond (= size 2) 0x4e201800 (= size 4) 0x6e200800 :else 0x4e200800)
+                      lane (cond (= bytes 1) 0 (= bytes 2) 0x400000 :else 0x800000)]
+                  (has-word? c (: 0xfffffc00 u32) (cast u32 (+ rev lane))))))
+          (> fields 1)
+            (let [which (cond (= fields 2) 0x8000 (= fields 3) 0x4000 :else 0)
+                  lane (cond (= bytes 1) 0 (= bytes 2) 1024 (= bytes 4) 2048 :else 3072)
+                  layout (cast u32 (+ which lane))]
+              (and (has-word? c (: 0xffe0fc00 u32) (| (: 0x4c400000 u32) layout))
+                   (or (= op 0) (has-word? c (: 0xffe0fc00 u32) (| (: 0x4c000000 u32) layout)))))
+          (= op cop/OP-ADD)
+            (has-word? c (: 0xffe0fc00 u32) (cast u32 (+ 0x6e000000 (* 2048 (- 16 bytes)))))
+          (= op cop/OP-POPCNT) (has-word? c (: 0xfffffc00 u32) (: 0x4e205800 u32))
+          (and (= bytes 4) (= op cop/OP-SHL)) (has-word? c (: 0xffe0fc00 u32) (: 0x6ea04400 u32))
+          (and (= bytes 4) (= out-bytes 4) (= op cop/OP-FPTOSI))
+            (has-word? c (: 0xfffffc00 u32) (: 0x4ea1b800 u32))
+          :else true)
+    x64 (if (and avx2 (>= bytes 4)
+                 (or (= op cop/OP-SHL) (= op cop/OP-LSHR) (and (= op cop/OP-ASHR) (= bytes 4))))
+            (has-shift? c op bytes) true)))
+
+(defn check [(m (ptr code/Maker)) (f (ptr cir/Func)) (a (ptr u8)) (b (ptr u8)) (one (ptr u8)) (two (ptr u8))
+             (op i64) (bytes i64) (out-bytes i64) (fields i64) (avx2 bool)] (-> i64)
+  (make-loop! f op bytes out-bytes fields false)
+  (code/mapping! m f 0)
+  (let [(mut plain) (code/make! m f 0)]
+    (make-loop! f op bytes out-bytes fields avx2)
+    (code/mapping! m f 2)
+    (let [(mut fast) (code/make! m f 2)
+          (mut errors) 0]
+      (when (not (shape? (mut fast) op bytes out-bytes fields avx2))
+        (println "missing instruction, op={} bytes={} to={} fields={} avx2={}" op bytes out-bytes fields avx2)
+        (set! errors 1))
+      (for [n (range 0 MOST)]
+        (for [k (range 0 SPACE)] (do (p/store! (p/index one k) (: 0xa5 u8)) (p/store! (p/index two k) (: 0xa5 u8))))
+        (let [expected (go (mut plain) a b n one)
+              got (go (mut fast) a b n two)]
+          (when (or (!= expected n) (!= got n) (!= (compare one two SPACE) 0))
+            (when (< (load errors) 3)
+              (println "mismatch, op={} bytes={} to={} fields={} avx2={} n={}" op bytes out-bytes fields avx2 n))
+            (set! errors (+ (load errors) 1)))))
+      (code/free-code! (mut fast))
+      (code/free-code! (mut plain))
+      errors)))
+
+;;; Two unrolled iterations of a coupled recurrence. Packing both pairs of
+;;; writes and supplying the second input from the first result would form
+;;; a cycle. Test the numeric values directly, including the final lane.
+(defn coupled [(m (ptr code/Maker)) (f (ptr cir/Func)) (data (ptr u8))] (-> i64)
+  (cir/reset! f "coupled-recurrence")
+  (cir/set-block! f (cir/new-block! f))
+  (let [base (cir/arg! f cop/T-I64 false)
+        cursor (cir/new-var! f cop/T-I64)
+        body (cir/new-block! f) done (cir/new-block! f)
+        values (p/cast (ptr f64) data)]
+    (cir/def-var! f cursor base)
+    (cir/br! f body)
+    (cir/set-block! f body)
+    (p/store! (p/index values 12) 0.0)
+    (for [i (range 0 12)]
+      (p/store! (p/index values i) (cast f64 (get [0 0 1 0 0 0 2 5 3 6 4 7] i))))
+    (for [i (range 0 2)]
+      (let [ptr (cir/use-var! f cursor) at (* 8 i)
+            prior (cir/load-mem! f cop/T-F64 ptr (+ 16 at) 8 false)
+            c (cir/load-mem! f cop/T-F64 ptr (+ 48 at) 8 false)
+            d (cir/load-mem! f cop/T-F64 ptr (+ 64 at) 8 false)
+            x (cir/op2! f cop/OP-FADD cop/T-F64 prior (cir/op2! f cop/OP-FMUL cop/T-F64 c d 0 0) 0 0)]
+        (cir/store-mem! f ptr x at 8)
+        (let [e (cir/load-mem! f cop/T-F64 ptr (+ 80 at) 8 false)
+              y (cir/op2! f cop/OP-FADD cop/T-F64 x (cir/op2! f cop/OP-FMUL cop/T-F64 c e 0 0) 0 0)]
+          (cir/store-mem! f ptr y (+ 24 at) 8))))
+    (let [ptr (cir/use-var! f cursor)
+          more (cir/load-mem! f cop/T-I64 ptr 96 8 false)]
+      (cir/def-var! f cursor (cir/op2! f cop/OP-ADD cop/T-I64 ptr (cir/iconst! f 104) 0 0))
+      (cir/condbr! f (cir/op2! f cop/OP-ICMP cop/T-I64 more (cir/iconst! f 0) cir/P-NE 0) body done))
+    (cir/set-block! f done)
+    (cir/ret1! f (cir/iconst! f 0))
+    (cir/finish! f)
+    (code/mapping! m f 2)
+    (let [(mut fast) (code/make! m f 2)
+          run (p/cast (fnptr (cc/NativeCc::C) [(ptr u8)] i64) (p/cast (ptr u8) (.at (mut fast))))
+          (mut errors) 0]
+      (run data)
+      (code/free-code! (mut fast))
+      (for [i (range 0 5)]
+        (when (!= (p/load (p/index values i)) (cast f64 (get [7 45 1 15 80] i)))
+          (println "coupled recurrence mismatch at {}" i)
+          (set! errors (+ (load errors) 1))))
+      errors)))
+
+(defn main [] (-> i64)
+  (let [m (code/maker)
+        (mut func) (cir/Func::new) f (p/cast (ptr cir/Func) (mut func))
+        a (memory SPACE) b (memory SPACE) one (memory SPACE) two (memory SPACE)
+        avx2 (target/machine-pick a64 false x64 (here/avx2?))
+        (mut state) (: 0x9e3779b97f4a7c15 u64)
+        (mut failures) 0]
+    (set! failures (coupled m f one))
+    (for [k (range 0 (/ SPACE 8))]
+      (set! state (p/iadd (p/imul (load state) (: 6364136223846793005 u64)) (: 1442695040888963407 u64)))
+      (let [value (cond (= (% k 11) 0) (: 0 u64) (= (% k 11) 1) (: 0xffffffffffffffff u64)
+                        (= (% k 11) 2) (: 0x8000000000000000 u64) :else (load state))
+            amount (if (= (% k 4) 3) (load state) (cast u64 (get [0 1 7 8 15 16 31 32 63 64 65 127 128 255 256] (% k 15))))]
+        (p/store! (p/index (p/cast (ptr u64) a) k) value)
+        (p/store! (p/index (p/cast (ptr u64) b) k) amount)))
+    (for [bytes [1 2 4 8]]
+      (for [op [cop/OP-ADD cop/OP-SHL cop/OP-LSHR cop/OP-ASHR cop/OP-ROTL cop/OP-ROTR
+                cop/OP-POPCNT cop/OP-CLZ cop/OP-CTZ cop/OP-BITREV cop/OP-BSWAP]]
+        (when (or (!= bytes 1) (!= op cop/OP-BSWAP))
+          (set! failures (+ (load failures) (check m f a b one two op bytes bytes 1 false)))
+          (when (and avx2 (shift? op))
+            (set! failures (+ (load failures) (check m f a b one two op bytes bytes 1 true))))))
+      (for [fields [2 3 4]]
+        (for [op [0 1 2]]
+          (set! failures (+ (load failures) (check m f a b one two op bytes bytes fields false))))))
+    ; Positive and negative infinity, quiet NaNs, and the bounds of integer conversion.
+    (for [i (range 0 8)]
+      (p/store! (p/index (p/cast (ptr u64) a) i)
+        (get [(: 0x7ff0000000000000 u64) (: 0xfff0000000000000 u64) (: 0x7ff8000000000001 u64)
+              (: 0x41e0000000000000 u64) (: 0xc1e0000000000000 u64) (: 0x43f0000000000000 u64)
+              (: 0xff8000007f800000 u64) (: 0x7fc000004f000000 u64)] i)))
+    (for [bytes [4 8]] (for [out-bytes [4 8]] (for [op [cop/OP-FPTOSI cop/OP-FPTOUI]]
+      (set! failures (+ (load failures) (check m f a b one two op bytes out-bytes 1 false))))))
+    (release a) (release b) (release one) (release two)
+    (println "vector lanes, avx2={}, {} failures" avx2 failures)
+    (if (= failures 0) 0 1)))
