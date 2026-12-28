@@ -583,6 +583,19 @@ def stress_cases():
             yield Case(f"full_product_{op}_{left}_{right}", "widening",
                        body, left, "u64", right)
 
+    # The count of trailing zeros needs the original element width,
+    # even if byte counts are combined across lanes for a reduction.
+    for t, acc in product(("u8", "u16", "u32", "u64"), ("u16", "u32", "u64")):
+        bits = int(t[1:])
+        for name, value in (("single", "a[i]"), ("mixed", "a[i] ^ b[i]"), ("bias", "(u64)a[i] + k")):
+            v = f"((u64)({value}))"
+            for op, expr in (("pop", f"__builtin_popcountll({v})"),
+                             ("tz", f"__builtin_ctzll({v} | (1ULL << {bits - 1}))"),
+                             ("full", f"__builtin_ctzll({v} | (1ULL << 63))"),
+                             ("zero", f"{v} ? __builtin_ctzll({v}) : 64")):
+                yield Case(f"count_sum_{op}_{name}_{t}_{acc}", "bits",
+                           f"{acc} s = ({acc})~k; {LOOP} s += {expr}; return s;", t, acc, t)
+
     # Unsigned carries may compare the sum with either input.
     # Check also cases where the fallback is not a saturation limit,
     # and a subtraction whose threshold differs by one.
