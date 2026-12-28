@@ -1526,16 +1526,16 @@ fn table-columns(g: Int, c: Int, count: Int, at: Int) {
   }
 }
 
-# Eight overlapping 64-byte loads cover a full register of complete
-# records. Each pair covers a quarter of the rows. The first shuffle
-# puts one field from those rows into each 128-bit block. After that
-# only block shuffles are needed, with no more index vectors.
+# Group a register of complete records into four sets of rows.
+# A table permutation puts one field from the set into each
+# 128-bit block. Block shuffles then join sets without more indices.
 fn block-columns?(count: Int, c: Int) -> Bool =
   count > 4 and count <= 8 and avx512 and isa.WIDE-VECTORS != 0 and
   (c > 0 or avx512vbmi) and many(c) == 4
 
-fn column-order(count: Int, c: Int, first: Int, shift: Int) -> Node {
+fn column-order(count: Int, c: Int, first: Int, skip: Int) -> Node {
   let at = vecs.len
+  let halfway = (8 * count + (if count == 7 then 16 else 0)) >> c
   for i in 0..4 {
     # No output uses a block beyond the last field.
     let field = min(first + i, count - 1)
@@ -1543,47 +1543,81 @@ fn column-order(count: Int, c: Int, first: Int, shift: Int) -> Node {
     var right = word(0)
     for j in 0..(8 >> c) {
       let offset = word(j << (c + 3))
-      let lane = j * count + field
+      let lane = j * count + field + skip
       left = left | (word(lane) << offset)
-      right = right | (word(lane + (64 >> c) + shift) << offset)
+      right = right | (word(lane + halfway) << offset)
     }
     vecs.push(masks.constant-lanes(left, right))
   }
   join-parts(at, 4)
 }
 
-fn block-columns(g: Int, c: Int, count: Int, at: Int) {
-  # Eight loads, eight table permutations sharing each first input,
-  # two block shuffles per pair of fields, and one per result.
-  cost = cost + 20 + 2 * ((count + 1) / 2) + count
-  if not making { return }
-  var pairs: [Node] = []
-  var orders: [Node] = []
+# For a single remaining field it takes fewer permutations to
+# combine two pairs of registers and then the final register.
+fn fifth-order(c: Int, last: Bool) -> Node {
+  let at = vecs.len
+  let lanes = 64 >> c
   for k in 0..4 {
-    let start = field-place(g, k)
-    # A load normally begins on a row boundary halfway through
-    # the group. End the final one exactly at the last field and
-    # adjust its indices by the number of leading lanes.
-    let shift = if k == 3 then 64 - 8 * count else 0
-    let address = windows.plus(start, 8 * count - shift)
-    let a = ir.load-node!(mut graph, ir.T-V512, word(0), chain, start)
-    chain = ir.load-node!(mut graph, ir.T-V512, word(0), a, address)
+    var parts: [Word] = []
     for h in 0..2 {
-      if k == 0 { orders.push(column-order(count, c, 4 * h, 0)) }
-      let order = if shift == 0 then orders[h] else column-order(count, c, 4 * h, shift >> c)
-      pairs.push(ir.ztable!(mut graph, word(c), a, order, chain))
+      var v = word(0)
+      for j in 0..(8 >> c) {
+        let i = ((16 * k + 8 * h) >> c) + j
+        let src = 5 * i + 4
+        let index = if last then (if src < 4 * lanes then i else src - 3 * lanes)
+                    else if src < 2 * lanes then i else i + lanes
+        v = v | (word(index) << word(j << (c + 3)))
+      }
+      parts.push(v)
+    }
+    vecs.push(masks.constant-lanes(parts[0], parts[1]))
+  }
+  join-parts(at, 4)
+}
+
+fn store-column(at: Int, column: Int, output: Node) {
+  let temp = vecs.len
+  split-parts(output, 4)
+  for j in 0..4 { vecs[at + column * 4 + j] = vecs[temp + j] }
+}
+
+fn block-columns(g: Int, c: Int, count: Int, at: Int) {
+  let columns = if count == 5 then 4 else count
+  let loads = if count == 7 then 8 else count
+  cost = cost + loads + 12 + 2 * ((columns + 1) / 2) + columns
+  if not making { return }
+  var pieces: [Node] = []
+  for k in 0..loads {
+    # A quarter of seven-field rows can span three registers.
+    # Overlap the two loads by 16 bytes to keep it in two.
+    let bytes = if count == 7 then 112 * (k / 2) + 48 * (k % 2) else 64 * k
+    chain = ir.load-node!(mut graph, ir.T-V512, word(0), chain, windows.plus(field-place(g, 0), bytes))
+    pieces.push(chain)
+  }
+  var pairs: [Node] = []
+  for k in 0..4 {
+    let start = if count == 7 then 2 * k else count * k / 4
+    let skip = if count == 7 then 0 else (count * k % 4) * (16 >> c)
+    for h in 0..(columns + 3) / 4 {
+      let order = column-order(count, c, 4 * h, skip)
+      pairs.push(ir.ztable!(mut graph, word(c), pieces[start], order, pieces[start + 1]))
     }
   }
-  for p in 0..(count + 1) / 2 {
+  if count == 5 {
+    let a = field-table(c, 4, 5, 4, false, pieces[0], pieces[1], false)
+    let b = field-table(c, 4, 5, 4, false, pieces[2], pieces[3], false)
+    let both = ir.ztable!(mut graph, word(c), a, fifth-order(c, false), b)
+    store-column(at, 4, ir.ztable!(mut graph, word(c), both, fifth-order(c, true), pieces[4]))
+  }
+  let step = (columns + 3) / 4
+  for p in 0..(columns + 1) / 2 {
     let i = p / 2
     let order = if p % 2 == 0 then word(0x44) else word(0xEE)
-    let a = ir.zblocks!(mut graph, order, pairs[i], pairs[i + 2])
-    let b = ir.zblocks!(mut graph, order, pairs[i + 4], pairs[i + 6])
+    let a = ir.zblocks!(mut graph, order, pairs[i], pairs[i + step])
+    let b = ir.zblocks!(mut graph, order, pairs[i + 2 * step], pairs[i + 3 * step])
     for which in 0..min(2, count - 2 * p) {
       let output = ir.zblocks!(mut graph, if which == 0 then word(0x88) else word(0xDD), a, b)
-      let temp = vecs.len
-      split-parts(output, 4)
-      for j in 0..4 { vecs[at + (2 * p + which) * 4 + j] = vecs[temp + j] }
+      store-column(at, 2 * p + which, output)
     }
   }
   grow-nodes()
