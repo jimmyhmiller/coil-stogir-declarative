@@ -1000,6 +1000,28 @@ def stress_cases():
                 yield Case(f"short_{tag}_{length}_{t}", "fixed loops", code, t, t, t, fixed=length,
                            overlap=tag == "alias", extra=(int(tag == "window"), 0, 0))
 
+    # A final vector may repeat assignments only if they cannot influence
+    # any of the loads. Vary the alignment, count and alias displacement.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for tag, statement in (
+            ("induction", f"d[i] = a[i] + ({t})i;"),
+            ("window", "d[i] = a[i] + a[i+1];"),
+            ("in_place", "d[i] += b[i];"),
+            ("alias", "d[i] = a[i] + b[i];"),
+            ("predicated", "d[i] = a[i] > 7 && b[i] < 11 ? a[i] : b[i];"),
+            ("conditional", "if (a[i] < b[i]) d[i] += b[i];"),
+            ("volatile", f"((volatile {t} *)d)[i] = a[i] + b[i];"),
+        ):
+            body = f"u64 i; for (i=0; i<n; ++i) {{ {statement} }} return i;"
+            yield Case(f"finish_{tag}_{t}", "dynamic tails", body, t, t, t,
+                       overlap=tag == "alias", extra=(int(tag == "window"), 0, 0))
+        for stride in (2, 3, 4):
+            for update in (False, True):
+                fields = " ".join(f"d[{stride}*i+{j}] {'+=' if update else '='} a[{stride}*i+{stride-1-j}] + b[i];"
+                                  for j in range(stride))
+                yield Case(f"finish_row_{stride}_{int(update)}_{t}", "dynamic tails",
+                           f"{LOOP} {{ {fields} }} return n;", t, t, t, extent=(stride, stride, 1))
+
     # Every possible page boundary through a 512-bit vector, including
     # masks with no accessible input or output lanes at all.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
