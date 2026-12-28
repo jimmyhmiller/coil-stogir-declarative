@@ -1234,6 +1234,13 @@ def stress_cases():
                                inputs="ordinary" if start else "reset_first",
                                overlap=bool(start) and gate == "positive" and name == "subtract")
 
+        for label, comparison in (("ne", "a[i] != 1"), ("eq", "a[i] == 0"),
+                                  ("lt", "a[i] < 3"), ("ge", "a[i] >= 1"),
+                                  ("not_lt", "!(a[i] < 3)"), ("not_ge", "!(a[i] >= -1)")):
+            yield Case(f"segment_test_{label}_{t}", "segmented prefix",
+                       f"for (u64 i=1; i<n; ++i) if ({comparison}) d[i]=d[i-1]+b[i]; return 0;",
+                       t, t, t, overlap=True)
+
         for limit in range(2 + 512 // int(t[1:])):
             yield Case(f"segment_end_{t}_{limit}", "segmented prefix",
                        "for (u64 i=1; i<n; ++i) if (a[i]) d[i]=b[i]-d[i-1]; return 0;", u, t, t,
