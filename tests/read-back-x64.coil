@@ -31,14 +31,52 @@
 ;;; Numbers of 80 bits, which have no cost: the simulator stops at what computes with them.
 (defn unknown? [(name String)] (-> bool) (starts-with? name "x87-"))
 
+;;; The opcode fields of an instruction are not arbitrary immediates.
+;;; Exercise actual choices of the selector, drawing registers, addresses,
+;;; element sizes, vector lengths and shift amounts independently.
+(defn lane-compare [(c i64)] (-> i64)
+  (| (if (< c 2) 0x193E 0x191E) (<< (& c 1) 21)))
+
+(defn packed-immediate [(op i64) (i i64) (drawn i64)] (-> i64)
+  (let [c (& drawn 3)
+        width (% drawn 3)]
+    (cond
+      (and (= op isa/EXTENDED-BY) (= i 1)) (+ 2 (* width 2))
+      (and (= op isa/EXTENDED-BY) (= i 2)) width
+      (and (= op isa/CONVERT-AT) (= i 1)) (if (= c 0) 4 9)
+      (and (= op isa/COMPARE-LANES) (= i 1)) (+ (* width 4) c)
+      (and (= i 1) (or (= op isa/EXTENDED1) (= op isa/EXTENDED2) (= op isa/EXTENDED-ON) (= op isa/NARROW-TO))) width
+      (!= i 0) -1
+      (or (= op isa/LOAD-MASKED) (= op isa/STORE-MASKED) (= op isa/MERGE-MASKED)) (% drawn 12)
+      (= op isa/COMPARE-LANES) (lane-compare c)
+      (or (= op isa/COMPARE-LOAD) (= op isa/COMPARE-MERGE)) (| (lane-compare c) (| (<< width 24) (<< c 22)))
+      (= op isa/EXTENDED-BY) (| 0x1172 (<< (& drawn 31) 13))
+      (or (= op isa/EXTENDED1) (= op isa/ZFROM-ONE) (= op isa/EFROM-ONE)) (get [0x544 0x554 0x20051F 0x200555] c)
+      (or (= op isa/EXTENDED2) (= op isa/ZFROM) (= op isa/EFROM)) (get [0x1FE 0x2001D4 0x200540 0x9950] c)
+      (or (= op isa/EXTENDED-ON) (= op isa/ZFROM-ON) (= op isa/EFROM-ON)) (get [0x5B8 0x550 0x57D 0x20057E] c)
+      (= op isa/NARROW-TO) (get [0x630 0x633 0x625 0x611] c)
+      (or (= op isa/WEXPAND-AT) (= op isa/CONVERT-AT)) (get [0x530 0x523 0x535 0x520] c)
+      (= op isa/WFROM) (get [0x1FE 0x1D4 0x540 0x59] c)
+      (= op isa/WFROM-ONE) (get [0x51E 0x151 0x1E6 0x1170] c)
+      (= op isa/VEX-ONE) (get [0x1170 0x28 0x27E 0x25B] c)
+      (or (= op isa/VEX-FETCH) (= op isa/VEX-NEAR)) (get [0x10 0x210 0x310 0x28] c)
+      (= op isa/VEX-WRITE) (get [0x11 0x211 0x311] width)
+      (or (= op isa/VEX-CMP) (= op isa/VEX-CMP-NEAR)) (get [0x2E 0x12E 0x2F 0x12F] c)
+      (= op isa/VEX-READ) (get [0x1D7 0x50 0x150 0x20032C] c)
+      (= op isa/VEX-TAKE) (get [0x17E 0x20017E 0x1916 0x203916] c)
+      (= op isa/VEX-INSERT) (get [0x1922 0x22A 0x20022A 0x32A] c)
+      :else -1)))
+
 ;;; Something operand `i` of `op` can be. No register is the stack pointer, which cannot be
 ;;; an index; a number is as often a small one.
 (defn operand! [(seed (mut i64)) (op i64) (i i64)] (-> i64)
   (let [kind (isa/operand-kind op i)
         bits (isa/operand-bits op i)
         drawn (next! (mut seed))
-        small (= (& (next! (mut seed)) 1) 1)]
-    (cond (register? kind)
+        small (= (& (next! (mut seed)) 1) 1)
+        packed (packed-immediate op i drawn)]
+    (cond (>= packed 0) packed
+          (register? kind)
             (let [r (& drawn 15)]
               (+ (* 32 (isa/operand-class op i)) (if (and (= r 4) (= (isa/operand-class op i) 0)) 3 r)))
           (= (isa/name op) "lea-stride") (+ 1 (% drawn 3))
@@ -81,6 +119,51 @@
           (+ (sized "vmovdqu ymm1, [rax+r9]" (size-of isa/WLOADX (+ v 1) 0 9 0 0) 6)
              (sized "vmovdqu ymm1, [r8+rcx]" (size-of isa/WLOADX (+ v 1) 8 1 0 0) 6))))))
 
+;;; Compressed EVEX displacements are multiples of the memory tuple.
+;;; A merging load reads the destination, a zeroing load has no such
+;;; dependency, and each consumes the mask made by the preceding move.
+(defn check-memory [] (-> i64)
+  (let [(mut cpu) (zen5/describe)
+        parts (decode/parts-of (mut cpu))
+        (mut none) (objects/Objects::new)
+        (mut bad) 0
+        dst (+ model/REG-FP0 9)
+        mask (+ model/REG-FP0 12)
+        k (+ model/REG-MASK0 1)]
+    (for [op [isa/LOAD-MASKED isa/MERGE-MASKED isa/STORE-MASKED isa/CONVERT-AT isa/ZLOADX]]
+      (for [offset [-8192 -2048 -64 -1 0 16 32 64 193 8128 8192]]
+        (for [width (range 0 3)]
+          (let [(mut bytes) (ArrayList::new [u8] (malloc-allocator))
+                (mut f) (model/SimFunc::new)
+                (mut at) 0
+                indexed (= op isa/ZLOADX)
+                converting (= op isa/CONVERT-AT)
+                masked (not (or indexed converting))
+                merging (= op isa/MERGE-MASKED)
+                store (= op isa/STORE-MASKED)
+                length (if indexed 64 (if converting (if (= width 1) 32 16) (<< 16 width)))]
+            (cond indexed (isa/encode! (mut bytes) op dst 11 10 2 offset)
+                  converting (isa/encode! (mut bytes) op (if (= width 2) 0x531 0x530) (get [4 9 8] width) dst 11 offset)
+                  :else (isa/encode! (mut bytes) op (* width 5) dst mask 11 offset))
+            (let [text (decode/Text :start 0 :length (len bytes) :address 0 :near 0)]
+              (while (< at (len bytes))
+                (let [r (decode/read-one (mut bytes) (mut none) text at)]
+                  (when (< (.line r) 0) (panic "EVEX memory instruction not decoded"))
+                  (decode/add! (mut cpu) parts (mut f) r at)
+                  (set! at (+ at (.length r))))))
+            (let [si (get (.insts f) (if masked 1 0))
+                  first (get (.insts f) 0)]
+              (when (or (!= (.mem-size si) length) (!= (.mem-off si) offset) (!= (.mem-base si) 11)
+                        (and indexed (or (!= (.mem-index si) 10) (!= (.mem-scale si) 2)))
+                        (and masked (or (!= (.d0 first) k) (!= (.u0 first) mask)
+                                        (!= (.d0 si) (if store -1 dst))
+                                        (!= (.u0 si) (if store dst k))
+                                        (!= (.u1 si) (if store k (if merging dst -1))))))
+                (println "{}: wrong mask, address or tuple at offset {} for {} bytes" (isa/name op) offset length)
+                (set! bad (+ bad 1))))
+            (model/sim-func-free! (mut f))))))
+    (load bad)))
+
 (defn main [] (-> i64)
   (let [(mut seed) 1
         (mut wrong) 0
@@ -115,6 +198,11 @@
                         (mut unread) -1
                         (mut does) (: 0 u64)
                         (mut takes) (: 0 u64)]
+                    ; Equal-register copies are intentionally elided by the encoder.
+                    (when (and (or (= op isa/WMOVE) (= op isa/ZMOVE)) (= (get args 0) (get args 1)))
+                      (set! wrong (+ wrong (sized (isa/name op) size 0)))
+                      (set! reads (: 0 u64))
+                      (set! writes (: 0 u64)))
                     (while (and (< at size) (< unread 0))
                       (let [one (decode/read-one (mut bytes) (mut none) text at)]
                         (if (< (.line one) 0)
@@ -145,5 +233,5 @@
                       (println ""))
                     (model/sim-func-free! (mut f))))))))))
     (println "{} instructions written and read, {} wrongly" written wrong)
-    (set! wrong (+ wrong (check-short)))
+    (set! wrong (+ wrong (check-short) (check-memory)))
     (if (= wrong 0) 0 1)))
