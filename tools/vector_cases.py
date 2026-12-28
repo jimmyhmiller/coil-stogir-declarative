@@ -934,10 +934,18 @@ def stress_cases():
                         f"d[i]=a[i] ? d[i-1] {op} b[i] : b[i];")
                 yield Case(f"segment_start_{label}_{int(skip)}_{t}", "segmented prefix",
                            f"for (i64 i=0; i<(i64)n; ++i) {body} return 0;", t, t, t, inputs="reset_first")
-        for limit in range(2 + 512 // int(t[1:])):
+        lanes = 512 // int(t[1:])
+        # Exercise the transition between complete and partial groups
+        # even if the last live value is far short of the flag count.
+        for limit in (*range(lanes + 2), *(k * lanes + j for k in (2, 3, 5) for j in (-1, 0, 1))):
             yield Case(f"segment_end_{t}_{limit}", "segmented prefix",
                        "for (u64 i=1; i<n; ++i) if (a[i]) d[i]=d[i-1]+b[i]; return 0;", t, t, t,
                        extent=(1, 0, 0), extra=(0, limit, limit), inputs="guarded_mask")
+        for limit in (0, 1, lanes - 1, lanes, lanes + 1, 2 * lanes - 1, 2 * lanes, 2 * lanes + 1):
+            # Padding compares true. No lane beyond n can read d or b.
+            yield Case(f"segment_inverted_end_{t}_{limit}", "segmented prefix",
+                       "for (u64 i=1; i<n; ++i) if (!a[i]) d[i]=d[i-1]^b[i]; return 0;", t, t, t,
+                       extent=(1, 0, 0), extra=(0, limit, limit), inputs="guarded_zero")
         for label, statement in (("other", "d[i] = a[i] ? d[i-1]+b[i] : b[i+1];"),
                                  ("gap", "if (a[i]) d[i] = d[i-2]+b[i];"),
                                  ("overwrite", "if (a[i]) d[i] = d[i-1]+b[i]; d[i-1] = b[i];"),

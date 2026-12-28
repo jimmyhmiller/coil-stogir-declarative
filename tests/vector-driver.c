@@ -13,7 +13,7 @@ typedef unsigned long long u64;
 typedef unsigned int u32;
 typedef u64 kernel(void *, const void *, const void *, u64, u32);
 
-enum inputs { ordinary, positive, search, equal, guarded_mask, guarded_compact, reset_first, min_number, max_number };
+enum inputs { ordinary, positive, search, equal, guarded_mask, guarded_zero, guarded_compact, reset_first, min_number, max_number };
 struct array {
     unsigned size, step;
     int extra;
@@ -145,12 +145,13 @@ static void initialize(const struct test *t, struct data p, size_t n, u32 key,
             memcpy(p.b + lane * t->b.size, &threshold, t->b.size);
         }
     }
-    if (t->inputs == guarded_mask) {
+    if (t->inputs == guarded_mask || t->inputs == guarded_zero) {
         /* Only the enabled lanes have to exist. Sweep a prefix of all ones
            and irregular bits ending at the very last accessible element. */
         size_t allowed = b / t->b.size;
         for (size_t i = 0; i < n; ++i) {
             u64 bit = i < allowed && (edges || i + 1 == allowed || (random_word(&seed) & 1));
+            if (t->inputs == guarded_zero) bit = !bit;
             memcpy(p.a + i * t->a.size, &bit, t->a.size);
         }
     }
