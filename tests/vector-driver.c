@@ -19,7 +19,7 @@ struct array {
     int extra;
     int floating;
 };
-enum predicate { unconstrained, below_zero, below_key, left_less, right_less, above_two, inside_interval, new_maximum };
+enum predicate { unconstrained, below_zero, below_key, left_less, right_less, above_two, inside_interval, new_maximum, float_ties, float_zeros, quiet_nan };
 struct scenario {
     const char *name;
     u32 key;
@@ -105,6 +105,13 @@ static void fill(unsigned char *p, struct array type, size_t len, u64 seed,
 }
 
 struct data { unsigned char *a, *d, *b; };
+
+static void zero_pair(unsigned char *a, unsigned char *b, unsigned size, size_t i) {
+    u64 sign = 1ULL << (8 * size - 1);
+    u64 x = (i & 1) ? sign : 0, y = (i & 2) ? sign : 0;
+    memcpy(a, &x, size);
+    memcpy(b, &y, size);
+}
 static struct data buffers(size_t size) {
     return (struct data){guarded(size), guarded(size), guarded(size)};
 }
@@ -118,12 +125,8 @@ static void initialize(const struct test *t, struct data p, size_t n, u32 key,
     if (edges && (key & 1) && (t->inputs == min_number || t->inputs == max_number)) {
         /* All four zero pairs in both full vectors and the scalar tail. */
         unsigned size = t->a.size;
-        u64 sign = 1ULL << (8 * size - 1);
-        for (size_t i = 0; i < n; ++i) {
-            u64 x = (i & 1) ? sign : 0, y = (i & 2) ? sign : 0;
-            memcpy(p.a + i * size, &x, size);
-            memcpy(p.b + i * size, &y, size);
-        }
+        for (size_t i = 0; i < n; ++i)
+            zero_pair(p.a + i * size, p.b + i * size, size, i);
     }
     if (t->inputs == reset_first) {
         for (size_t i = 0; i < n; ++i) {
@@ -232,6 +235,19 @@ static void prepare(const struct test *t, struct data p, size_t n, const struct 
         } else if (s->density == 10) {
             if (!(random_word(&state) >> 61)) cluster ^= 1;
             take = cluster;
+        }
+        if (s->predicate == float_ties || s->predicate == float_zeros || s->predicate == quiet_nan) {
+            unsigned size = t->a.size;
+            unsigned char *a = p.a + i * size, *b = p.b + i * size;
+            if (s->predicate == float_ties && take) memcpy(b, a, size);
+            if (s->predicate == float_zeros) zero_pair(a, b, size, i);
+            if (s->predicate == quiet_nan && take) {
+                /* Exactly one quiet NaN. The required answer is a
+                   number for both compilers regardless of payload. */
+                u64 nan = size == 4 ? 0x7fc00001 : 0x7ff8000000000001ULL;
+                memcpy(random_word(&state) >> 63 ? a : b, &nan, size);
+            }
+            continue;
         }
         if (s->predicate == new_maximum) {
             /* Increasing values cross the sign bit. In descending

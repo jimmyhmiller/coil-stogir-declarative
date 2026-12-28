@@ -1422,6 +1422,12 @@ def scenarios(case, expanded):
         yield Scenario("shift_zero", key=0)
         yield Scenario("shift_max", key=int(case.a[1:]) - 1)
 
+    if case.inputs in ("min_number", "max_number"):
+        yield Scenario("equal_values", predicate="float_ties", density=1)
+        yield Scenario("occasional_ties", predicate="float_ties", density=6)
+        yield Scenario("signed_zeros", predicate="float_zeros")
+        yield Scenario("occasional_nan", predicate="quiet_nan", density=6)
+        yield Scenario("frequent_nan", predicate="quiet_nan", density=4)
     if name == "running_max" and case.a in ("u32", "u64"):
         for i, kind in enumerate(("descending", "ascending", "alternating", "sparse")):
             yield Scenario(f"records_{kind}", predicate="new_maximum", density=i)
