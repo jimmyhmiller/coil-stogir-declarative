@@ -2261,8 +2261,11 @@ fn turned-shifts(n: Node, c: Int) -> Int {
      first.in(1).payload != word(bits - 1) or last.in(1).payload != word(bits - 1) { return -1 }
   let u = low-of(first.in(0), 0)
   let v = low-of(last.in(0), 0)
-  if u is NEG and low-of(u.in(0), 0) == v { return turn-lanes(c, vec(x, c), false, 0, vec(last, c)) }
-  if v is NEG and low-of(v.in(0), 0) == u { return turn-lanes(c, vec(x, c), true, 0, vec(first, c)) }
+  # Native rotates and double shifts mask their own counts.
+  # The byte emulation with wider shifts still needs the mask.
+  let masked = avx512 and c > 0
+  if u is NEG and low-of(u.in(0), 0) == v { return turn-lanes(c, vec(x, c), false, 0, vec(if masked then last.in(0) else last, c)) }
+  if v is NEG and low-of(v.in(0), 0) == u { return turn-lanes(c, vec(x, c), true, 0, vec(if masked then first.in(0) else first, c)) }
   -1
 }
 
@@ -2281,7 +2284,7 @@ fn rotated(n: Node, c: Int) -> Int {
     b = do-shift(simd.SHRS(), w, n.bits - left, x)
   } else {
     if simd.rotate-price(w, false) >= 0 {
-      let k = if w >= 2 then vec(by, w) else shift-counts(n, w)
+      let k = if w >= 2 or (w == 1 and avx512vbmi2) then vec(by, w) else shift-counts(n, w)
       return resize(turn-lanes(w, x, n is ROL, 0, k), w, c, false)
     }
     let k = shift-counts(n, w)
@@ -3200,6 +3203,26 @@ fn trailing-class(a: Node) -> Int {
   class-of(a.bits)
 }
 
+# When two 64-bit counts are put in each 128-bit register just
+# to be narrowed later, unzip four high and four low words instead.
+# A word contributes only if all more significant bits were zero.
+fn leading-words(x: Int) -> Int {
+  cost = cost + many(2) * (simd.pairs-price(2) + 2 * simd.price(simd.LEADING(), 2) + 3)
+  let at = vecs.len
+  for k in 0..many(2) {
+    if making and not failed {
+      let a = vecs[x + k * 2]
+      let b = vecs[x + k * 2 + 1]
+      let lo = simd.of-pairs(2, false, a, b)
+      let hi = simd.of-pairs(2, true, a, b)
+      let zero = simd.two(simd.SAME(), 2, hi, simd.zeros())
+      let extra = simd.two(simd.ANDS(), 2, zero, simd.one(simd.LEADING(), 2, lo))
+      vecs.push(simd.two(simd.ADDS(), 2, simd.one(simd.LEADING(), 2, hi), extra))
+    } else { vecs.push(none) }
+  }
+  at
+}
+
 fn whole-value(n: Node, c: Int) -> Int {
   if wider?(n, c) { return give-up(n) }
   if n is TRUNC { return if n.bits == 1 then give-up(n) else vec(n.in(0), c) }
@@ -3263,6 +3286,10 @@ fn whole-value(n: Node, c: Int) -> Int {
     # the same trailing zeros only when we can rule out an all-zero lane.
     let w = if n is CTZ then trailing-class(a) else fits(a)
     let op = if n is POPCNT then simd.COUNTS() else if n is CLZ then simd.LEADING() else simd.TRAILING()
+    if n is CLZ and w == 3 and c <= 2 and many(2) > 0 and simd.price(op, 3) >= 5 and
+       simd.price(op, 2) == 1 and simd.pairs-price(2) == 2 {
+      return resize(leading-words(vec(a, 3)), 2, c, false)
+    }
     # VPLZCNTD can be cheaper than a separate pair of table
     # lookups per halfword, even with the extension to words.
     if n is CLZ and w < 2 and (w == 1 or c >= 2) and n.bits >= 32 and simd.price(op, w) > 2 and simd.price(op, 2) == 1 {
@@ -4044,15 +4071,23 @@ state by-lanes: Bool                        # the sum in hand is kept or not lan
 # original lane boundaries. Add the byte counts directly into the
 # accumulators. When several registers feed one, combine them in
 # bytes first, only while even eight bits set per byte cannot overflow.
-fn with-counts(a: Node, c: Int, x: Int) -> Int {
+fn with-counts(when: Node, c: Int, x: Int) -> Int {
+  let a = when.in(0)
   if simd.price(simd.COUNTS(), 0) < 0 or simd.gather-price(c, 0, false) < 0 { return -1 }
-  let w = fits(a)
+  let w = if when is CTZ then class-of(when.bits) else fits(a)
   let count = many(w)
   let parts = min(count, if c == 3 then max(1, many(c) / 2) else many(c))
   if parts == 0 or count / parts > 31 { return -1 }
   let kind = if simd.dots-price(2) == 1 and simd.dots-price(0) != 1 then 2 else 0
   let dot = c == 2 and simd.dots-price(kind) >= 0
-  let input = vec(a, w)
+  var input = vec(a, w)
+  if when is CTZ {
+    # Each trailing zero corresponds to one set bit of (a-1)&~a.
+    # Keep the subtraction in the original lanes. The byte counts
+    # can then go straight to the sum without three widenings.
+    let before = do-two(simd.ADDS(), w, input, repeated(-1, w))
+    input = do-two(simd.ANDS(), w, before, do-one(simd.NOTS(), w, input))
+  }
   let at = vecs.len
   let ones = if making and dot then spread(windows.constant(1), 0) else none
   cost = cost + count * simd.price(simd.COUNTS(), 0) + (count - parts) * simd.price(simd.ADDS(), 0) +
@@ -4077,6 +4112,11 @@ fn with-pairs(n: Node, c: Int, x: Int) -> Int {
   if by-lanes or n.type == ir.T-BOOL { return -1 }
   let signed = fits(n) >= c
   let when = low-of(n, c)
+  if c >= 2 and when is CTZ and when.bits == 64 and trailing-class(when.in(0)) == 3 and
+     simd.price(simd.TRAILING(), 3) >= 6 and simd.price(simd.COUNTS(), 0) == 1 {
+    let counted = with-counts(when, c, x)
+    if counted >= 0 { return counted }
+  }
   # A native count as wide as the running total is already in
   # the right lanes. Packing it to bytes would have to be undone.
   if c >= 2 and (when is CLZ or when is CTZ or when is POPCNT) and fits(when.in(0)) >= c {
@@ -4085,7 +4125,7 @@ fn with-pairs(n: Node, c: Int, x: Int) -> Int {
   if c == 2 and when is CLZ and when.bits == 32 and simd.price(simd.LEADING(), 2) == 1 and
      simd.price(simd.LEADING(), fits(when.in(0))) > 2 { return -1 }
   if when is POPCNT {
-    let counted = with-counts(when.in(0), c, x)
+    let counted = with-counts(when, c, x)
     if counted >= 0 { return counted }
   }
   # (Whether something is so is told in lanes of the size of what is compared.)
@@ -5932,9 +5972,13 @@ fn segmented(h: Block, s: Node, prior: Node, input: Node, gate: Node, test: Node
 
 fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separate: Bool) {
   let c = touched-class(s)
-  let lanes = 16 >> c
   let group = c + (if lag == 1 then 0 else if lag == 2 then 1 else 2)
   let backwards = goes(s.in(1)) < 0
+  # A vector containing only two steps spends much of its work
+  # advancing pointers and counting down. Keep four local prefixes
+  # in flight with one carry operation between each pair.
+  let blocks = if group == 3 and not backwards then 4 else 1
+  let lanes = (16 * blocks) >> c
   save-parameters(h.head)
   no-herds()
   abreast = lanes
@@ -5945,8 +5989,8 @@ fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separa
   let offset = if backwards then (1 << c) - 16 else 0
   let src = windows.plus(at-first(input.in(1)), offset)
   let dst = windows.plus(at-first(s.in(1)), offset)
-  # All inputs in a group are read before any output. Only a store
-  # overlapping a later read in that same group can change the answer.
+  # Each 16-byte block reads before it writes and precedes the
+  # next block in memory order. Check dependence within a block.
   if not separate {
     let safe = if backwards then not-between(src, dst, 0, 16) else not-between(dst, src, 0, 16)
     let test = ir.if!(mut graph, chain, safe)
@@ -5968,20 +6012,34 @@ fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separa
   set-input(head, 0, chain)
   pass-arg(left, 0, n)
   pass-arg(carry, 0, seed)
-  let a = scan-pointer(head, past-leading(src, front, c), if backwards then -16 else 16)
-  let d = scan-pointer(head, past-leading(dst, front, c), if backwards then -16 else 16)
-  chain = ir.load-node!(mut graph, ir.T-V128, word(0), head, a)
-  var x = if s.in(2) is SUB then simd.two(simd.SUBS(), c, simd.zeros(), chain) else chain
-  let blank = identity-for(kind, c)
-  var distance = 1 << group
-  while distance < 16 {
-    let previous = if backwards then simd.across-two(distance, x, blank) else simd.across-two(16 - distance, blank, x)
-    x = simd.two(kind, c, x, previous)
-    distance = distance * 2
+  let stride = if backwards then -16 else 16
+  let a = scan-pointer(head, past-leading(src, front, c), blocks * stride)
+  let d = scan-pointer(head, past-leading(dst, front, c), blocks * stride)
+  let apply = if s.in(2) is SUB then simd.SUBS() else kind
+  var next = carry
+  chain = head
+  for k in 0..blocks {
+    chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(a, stride * k))
+    var x = chain
+    var total: Node = none
+    if group == 3 {
+      total = simd.two(kind, c, x, ir.vswap64!(mut graph, x))
+      x = if backwards then simd.in-pairs(3, true, total, x) else simd.in-pairs(3, false, x, total)
+    } else {
+      let blank = identity-for(kind, c)
+      var distance = 1 << group
+      while distance < 16 {
+        let previous = if backwards then simd.across-two(distance, x, blank) else simd.across-two(16 - distance, blank, x)
+        x = simd.two(kind, c, x, previous)
+        distance = distance * 2
+      }
+      total = simd.repeat-end(group, backwards, x)
+    }
+    # A chain of subtractions subtracts each prefix of the sum.
+    let result = simd.two(apply, c, next, x)
+    next = simd.two(apply, c, next, total)
+    chain = ir.store-node!(mut graph, word(0), chain, windows.plus(d, stride * k), result)
   }
-  let result = simd.two(kind, c, carry, x)
-  let next = simd.two(kind, c, carry, simd.repeat-end(group, backwards, x))
-  chain = ir.store-node!(mut graph, word(0), chain, d, result)
   let step = windows.plus(left, 0 - lanes)
   let again = ir.if!(mut graph, chain, ir.ne!(mut graph, step, windows.constant(0)))
   grow-nodes()
