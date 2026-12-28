@@ -542,6 +542,44 @@ def stress_cases():
                 yield Case(f"unrolled_{variant}_{step}_{t}", "loop form", code, t, t, t,
                            fixed=bound, overlap=variant == "alias")
 
+    # Combining operations before deinterleaving must preserve the pairing
+    # of corresponding fields and the original order of every subtraction.
+    # One differing field, a repeated input or another user can invalidate it.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for count in (2, 3, 4):
+            left = [f"a[{count}*i+{j}]" for j in range(count)]
+            right = [f"b[{count}*i+{j}]" for j in range(count)]
+            for name in ("diff", "square", "sum", "other", "reverse", "rotate", "reuse", "duplicate"):
+                terms = []
+                cast = "(u32)" if t in ("u8", "u16") else ""
+                for j, x in enumerate(left):
+                    y = right[(j + 1) % count] if name == "rotate" else right[j]
+                    if name == "duplicate" and j == count - 1:
+                        y = right[0]
+                    if name == "reverse" and j == 1:
+                        x, y = y, x
+                    op = "+" if name == "sum" or (name == "other" and j == 1) else "-"
+                    v = f"({cast}{x} {op} {y})"
+                    terms.append(f"{v} * {v}" if name == "square" else v)
+                if name == "reuse":
+                    terms.append(left[0])
+                expr = " + ".join(terms)
+                yield Case(f"fields_{name}_{count}_{t}", "interleaved",
+                           f"{LOOP} d[i] = {expr}; return 0;", t, t, t,
+                           extent=(count, 1, count), overlap=name in ("diff", "sum"))
+
+    # The input records can have different field orders. Keep a noncommutative
+    # operator so interchanging the streams or any pair of fields is visible.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for count in (2, 3, 4):
+            for index, order in enumerate(permutations(range(count))):
+                for step in (0, 1):
+                    terms = " ".join(f"d[{count}*i+{j}] = a[{count}*i+{x}] - b[{count}*i+{(j+step)%count}];"
+                                     for j, x in enumerate(order))
+                    yield Case(f"fields_store_{count}_{index}_{step}_{t}", "interleaved",
+                               f"{LOOP} {{ {terms} }} return 0;", t, t, t,
+                               extent=(count, count, count), overlap=index == 1)
+
     # A four-field shuffle selects any input for each output.
     # Include repeated fields and every order of in-place loads.
     for order in product(range(4), repeat=4):
