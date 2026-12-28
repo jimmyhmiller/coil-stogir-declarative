@@ -173,8 +173,28 @@ fn latest(from: Int, many: Int) -> Node {
   last
 }
 
-fn next-to?(a: Node, b: Node, by: Int) -> Bool =
-  forward.base(a) == forward.base(b) and forward.offset(b) - forward.offset(a) == by
+# An unrolled access can be base + (index + displacement) as well
+# as (base + index) + displacement. Reassociate only pointer-width
+# arithmetic, never across a truncation or an extension.
+fn next-to?(a: Node, b: Node, by: Int) -> Bool {
+  let x = forward.base(a)
+  let y = forward.base(b)
+  if x == y { return word(forward.offset(b)) - word(forward.offset(a)) == word(by) }
+  if not (x is ADD and y is ADD) or x.bits != 64 or y.bits != 64 { return false }
+  for k in 0..2 {
+    for j in 0..2 {
+      if x.in(k) == y.in(j) {
+        let p = x.in(1 - k)
+        let q = y.in(1 - j)
+        if p.bits == 64 and q.bits == 64 and forward.base(p) == forward.base(q) and
+            word(forward.offset(b)) + word(forward.offset(q)) - word(forward.offset(a)) - word(forward.offset(p)) == word(by) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
 
 fn together?(from: Int, many: Int) -> Bool {
   let l = each-lane[from]
@@ -542,10 +562,10 @@ fn group(many: Int, c: Int, deep: Int, for-product: Bool) -> Int {
       return g
     }
   }
-  if n is LOAD and simd.reads-lanes?() and in-turn?(from, many, c) {
-    # One memory operation per lane, plus forming the addresses
-    # the machine cannot fold into a lane load.
-    takes(2 * many - 1)
+  if n is LOAD and (simd.reads-lanes?() or (avx2 and isa.WIDE-VECTORS != 0)) and in-turn?(from, many, c) {
+    # AVX inserts can fold a scaled index into the memory operand.
+    # On NEON later lanes can need separate address arithmetic.
+    takes(if simd.reads-lanes?() then 2 * many - 1 else many * costs(n))
     return new-group(many, c, DOES-LANES(), 0)
   }
   # One by one.
@@ -648,6 +668,14 @@ fn of-two(a: Node, b: Node) -> Node {
   v
 }
 
+fn read-whole(at: Node, addr: Node, bytes: Int) -> Node {
+  let t = if bytes == 16 then ir.T-V128 else if bytes == 8 then ir.T-F64 else ir.T-F32
+  let l = ir.load-node!(mut graph, id(t), word(0), at.in(0), addr)
+  grow-nodes()
+  set-input(at, 0, l)
+  if bytes == 16 then l else if bytes == 8 then ir.vany64!(mut graph, l) else ir.vany32!(mut graph, l)
+}
+
 fn make(g: Int) -> Node {
   if g-made[g] != none { return g-made[g] }
   let from = g-from[g]
@@ -663,16 +691,13 @@ fn make(g: Int) -> Node {
   } else if does == DOES-LOAD() {
     let first = earliest(from, many)
     let at = if upwards?(from, many, first) then first else latest(from, many)
-    let bytes = many << c
-    let t = if bytes == 16 then ir.T-V128 else if bytes == 8 then ir.T-F64 else ir.T-F32
-    let l = ir.load-node!(mut graph, id(t), word(0), at.in(0), n.in(1))
-    grow-nodes()
-    set-input(at, 0, l)
-    v = if bytes == 16 then l else if bytes == 8 then ir.vany64!(mut graph, l) else ir.vany32!(mut graph, l)
+    v = read-whole(at, n.in(1), many << c)
   } else if does == DOES-LANES() {
     for i in 0..many {
       let m = each-lane[from + i]
-      v = if i == 0 then ir.read-low!(mut graph, word(1 << c), m.in(0), m.in(1))
+      # The first byte or halfword also uses an insert on AVX.
+      if i == 0 and not simd.reads-lanes?() and c < 2 { v = simd.zeros() }
+      v = if v == none then ir.read-low!(mut graph, word(1 << c), m.in(0), m.in(1))
           else ir.read-lane!(mut graph, word(c * 16 + (i << c)), m.in(0), m.in(1), v)
       grow-nodes()
       set-input(m, 0, v)
@@ -1357,12 +1382,66 @@ fn forget-groups() {
   lanes-from = 0
 }
 
+# A scatter can share the input load even when its destinations
+# coincide. Keep every store at its original position and only move
+# reads proven independent of the stores they cross.
+fn scatter(writes: [Node], c: Int) {
+  let start = each-lane.len
+  for t in writes { each-lane.push(t.in(2)) }
+  let first = writes[0].in(2)
+  let last = writes[writes.len - 1].in(2)
+  if in-turn?(start, writes.len, c) and
+     line-at-arr[int(last)] - line-at-arr[int(first)] <= FARTHEST() and upwards?(start, writes.len, first) {
+    from(first)
+    let v = read-whole(first, first.in(1), writes.len << c)
+    for i in 0..writes.len {
+      let one = vectors.lane-value(c, i, v, first)
+      grow-nodes()
+      set-input(writes[i], 2, one)
+    }
+    from(none)
+    straightened = straightened + 1
+  }
+  while each-lane.len > start { each-lane.pop() }
+}
+
+fn scattered-copies() {
+  var writes: [Node] = []
+  for s in line {
+    if s is STORE {
+      let x = s.in(2)
+      if not (x is LOAD) or x.uses != 2 or x.payload != 0 or x.bits < 8 or x.bits > 32 or
+         line-of-arr[int(x)] != lines {
+        writes.clear()
+      } else {
+        let c = vectors.class-of(x.bits)
+        let offset = writes.len << c
+        if writes.len != 0 {
+          let first = writes[0]
+          if first.in(2).type != x.type or not next-to?(first.in(2).in(1), x.in(1), offset) or
+             next-to?(first.in(1), s.in(1), offset) { writes.clear() }
+        }
+        writes.push(s)
+        if writes.len == min(8, 16 >> c) {
+          scatter(writes, c)
+          writes.clear()
+        }
+      }
+    }
+  }
+}
+
 fn take-line(last: Node, bytes: Int) {
   forget-groups()
-  if number(last) < 2 { return }
+  let count = number(last)
+  if count < 2 { return }
+  let before = straightened
   for i in 0..line.len {
     let s = line[i]
     if not s.dead and s is STORE and size-in(s) <= 8 and s.in(2).type != ir.T-BOOL { runs(s, bytes) }
+  }
+  if bytes == 8 and avx2 and isa.WIDE-VECTORS != 0 and count >= 4 and before == straightened {
+    scattered-copies()
   }
 }
 

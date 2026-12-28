@@ -1052,6 +1052,23 @@ def stress_cases():
             body = f"for (u64 i=n; i>{lag}; --i) d[i-1-{lag}]=d[i-1]+a[i-1]; return 0;"
             yield Case(f"backward_{lag}_{t}", "carried", body, t, t, t, overlap=True)
 
+        # An unrolled scatter must preserve duplicate-store order and
+        # may not hoist a source read across a possibly aliasing store.
+        for alias in (False, True):
+            for mask in (1, 7, 255):
+                rhs = t if alias else "u32"
+                index = f"(b[i] & {mask})" if rhs.startswith("u") else f"((k+i*3) & {mask})"
+                for tag, left, right, extent, extra in (
+                        ("write", index, "i", (1, 0, 1), (0, mask+1, 0)),
+                        ("read", "i", index, (0, 1, 1), (mask+1, 0, 0))):
+                    body = f"{LOOP} d[{left}] = a[{right}]; return 0;"
+                    yield Case(f"indirect_{tag}_{int(alias)}_{mask}_{t}", "indirect", body,
+                               t, t, rhs, extent=extent, extra=extra, overlap=alias)
+            # Address formation can wrap before promotion. Two low
+            # subscripts that differ by one need not select neighbors.
+            body = " ".join(f"d[{i}] = a[(u8)(k+{i})] + b[{i}];" for i in range(8))
+            yield Case(f"indexed_wrap_{int(alias)}_{t}", "indexed", body+" return 0;", t, t, t,
+                       extent=(0, 1, 1), extra=(256, 0, 0), fixed=8, overlap=alias)
         for name, step in (("dynamic", "1+(k%7)"), ("choice", "(k&1) ? 1 : 4"), ("zero", "(k&1) ? 0 : 3")):
             body = f"u64 step={step}; {LOOP} d[i]=a[step*i]+b[i]; return 0;"
             yield Case(f"stride_alias_{name}_{t}", "alias", body, t, t, t, extent=(7, 7, 7), overlap=True)
