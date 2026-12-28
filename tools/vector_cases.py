@@ -480,6 +480,34 @@ def stress_cases():
     """Cross products checked separately to keep timing weights meaningful."""
     from itertools import permutations, product
 
+    # Vary the destination so we exercise intermediate packs and shifts
+    # on both sides of the last bit that can be discarded.
+    for bits in (16, 32, 64):
+        for small in (8, 16, 32):
+            if small >= bits:
+                continue
+            for prefix in ("i", "u"):
+                t, dst = f"{prefix}{bits}", f"{prefix}{small}"
+                for step in (bits - small - 1, bits - small, bits - small + 1):
+                    body = f"{LOOP} d[i] = (a[i] >> {step}) ^ (b[i] >> {step}); return 0;"
+                    yield Case(f"truncate_{dst}_{t}_{step}", "narrowing", body, t, dst, t)
+                limit = 1 << (small - (prefix == "i"))
+                for diff in (-1, 0, 1):
+                    top = f"{limit - 1 + diff}LL"
+                    expr = f"v > {top} ? {top} : v"
+                    if prefix == "i":
+                        expr = f"v < -{limit}LL ? -{limit}LL : {expr}"
+                    for form, val in (("source", "a[i]"), ("mix", "a[i] ^ b[i]")):
+                        body = f"{LOOP} {{ {t} v = {val}; d[i] = ({dst})({expr}); }} return 0;"
+                        name = f"clamped_{form}_{t}_{dst}_{diff+1}"
+                        yield Case(name, "saturation", body, t, dst, t)
+    for t in ("i8", "u8"):
+        for form, val in (("direct", "a[i]"), ("reverse", "a[n-i-1]"),
+                          ("xor", "(u64)a[i] ^ b[i]"), ("sum", "(u64)a[i] + (u64)a[i+1]"),
+                          ("when", "b[i] ? (u64)a[i] : 0"), ("both", "(u64)a[i] + (u8)a[i]")):
+            body = f"{LOOP} d[i] = {val}; return 0;"
+            yield Case(f"quad_{t}_{form}", "widening", body, t, "u64", "u64", extra=(int(form == "sum"), 0, 0))
+
     # Two or more independent reductions must keep their own
     # partial values and initial seeds. Odd factors keep low bits
     # of the products live even across several complete groups.
