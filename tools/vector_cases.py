@@ -1252,5 +1252,5 @@ def scenarios(case, expanded):
     if name in ("masked", "masked_const", "masked_calc", "masked_partial"):
         predicate = "left_less"
     if predicate:
-        for i, kind in enumerate(("never", "always", "alternating", "sparse")):
+        for i, kind in enumerate(("never", "always", "alternating", "sparse", "random", "runs")):
             yield Scenario(f"branch_{kind}", predicate=predicate, density=i)

@@ -216,10 +216,13 @@ static void set_number(unsigned char *p, struct array a, int x) {
 static void prepare(const struct test *t, struct data p, size_t n, const struct scenario *s) {
     initialize(t, p, n, s->key, 431, 0, s->hit);
     if (s->predicate == unconstrained) return;
+    u64 state = 0xb7906fd5f5dfc48bULL;
     if (s->predicate == new_maximum && n) set_number(p.d, t->d, 0);
     for (size_t i = 0; i < n; ++i) {
         int take = s->density == 1 || (s->density == 2 && (i & 1)) ||
-                   (s->density == 3 && i % 16 == 0);
+                   (s->density == 3 && i % 16 == 0) ||
+                   (s->density == 4 && (random_word(&state) >> 63)) ||
+                   (s->density == 5 && i % 11 < 6);
         if (s->predicate == new_maximum) {
             /* Increasing values cross the sign bit. In descending
                order only the first input sets a new record. */
