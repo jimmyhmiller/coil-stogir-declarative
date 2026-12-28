@@ -2,6 +2,7 @@
 # for a repeated comparison on the sole fallthrough edge from its predecessor.
 pass in native-backend.backend.optimizer.unit
 use mach as mach
+use frames as frames
 import target as isa
 import abi as abi
 
@@ -562,13 +563,19 @@ fn shift-number(i: Inst) -> Int {
   0
 }
 
+fn shift-digit(i: Inst) -> Int {
+  let op = i.inst-op
+  if op == isa.SIMD-BY then i.a1 else if op == isa.VSHL64 or op == isa.VSHL32 then 6
+  else if op == isa.VSHR64 or op == isa.VLSHR32 then 2 else 4
+}
+
 # A copy that is written over by what follows is not made where AVX is: it writes there itself.
 fn join-copy(at: Int, first: Int) {
   let i = id(at)
   var k = at - 1
   while k > first and id(k).inst-op == isa.COMPILER-BARRIER { k = k - 1 }
   # (All of 32 bytes is copied as well where some values are of so many. What follows is of 16, and leaves nothing above them.)
-  if k < first or (id(k).inst-op != isa.MOVAPS and id(k).inst-op != isa.WMOVE) { return }
+  if k < first or (id(k).inst-op != isa.MOVAPS and id(k).inst-op != isa.WMOVE and id(k).inst-op != isa.ZMOVE) { return }
   let p = id(k)
   let to = p.a0
   let op = i.inst-op
@@ -581,8 +588,7 @@ fn join-copy(at: Int, first: Int) {
   let shift = shift-number(i)
   if shift != 0 {
     if (if op == isa.SIMD-BY then i.a2 else i.a0) != to { return }
-    let digit = if op == isa.SIMD-BY then i.a1 else if op == isa.VSHL64 or op == isa.VSHL32 then 6
-                else if op == isa.VSHR64 or op == isa.VLSHR32 then 2 else 4
+    let digit = shift-digit(i)
     i.inst-op = isa.SIMD-OF-BY
     i.a0 = shift
     i.a1 = digit
@@ -730,6 +736,131 @@ fn read-in-place(p: Inst, i: Inst) -> Bool {
   true
 }
 
+# Mixing legacy SSE with YMM/ZMM operations can cause an upper-state
+# transition on each iteration. Convert the remaining narrow operations
+# after the memory and copy folds, which look for the original opcodes.
+# Wide values have their own copies, spills and reloads. Nothing relies
+# on a definition of a narrow value preserving the bits above bit 127.
+fn vex-reg(i: Inst, op: Int, code: Int, dst: Int, src: Int) {
+  i.inst-op = op
+  i.a0 = code
+  i.a1 = dst
+  i.a2 = src
+}
+
+fn vex-binary(i: Inst, code: Int, dst: Int, x: Int, y: Int) {
+  vex-reg(i, isa.SIMD-OF, code, dst, x)
+  i.a3 = y
+}
+
+fn use-vex(i: Inst) {
+  let op = i.inst-op
+  let a = i.a0
+  let b = i.a1
+  let c = i.a2
+  let d = i.a3
+  let scalar = 0x200 | ((a & 1) << 8)
+  if op == isa.LOADV or op == isa.STOREV or op == isa.FCVT-PAIR-MEM {
+    vex-reg(i, if op == isa.STOREV then isa.VEX-WRITE else isa.VEX-FETCH,
+            if op == isa.STOREV then 0x11 else if op == isa.LOADV then 0x10 else 0x5A, a, b)
+    i.a3 = c
+    return
+  }
+  if op == isa.LOADV-NEAR { vex-reg(i, isa.VEX-NEAR, 0x28, a, b) return }
+  if op == isa.LOADF-NEAR { i.inst-op = isa.VEX-NEAR i.a0 = scalar | 0x10 return }
+  if op == isa.LOADF { i.inst-op = isa.VEX-FETCH i.a0 = scalar | 0x10 return }
+  if op == isa.STOREF { i.inst-op = isa.VEX-WRITE i.a0 = scalar | 0x11 return }
+  if op == isa.LOADVX { i.inst-op = isa.VEX-LOADVX return }
+  if op == isa.STOREVX { i.inst-op = isa.VEX-STOREVX return }
+  if op == isa.LOADFX32 { i.inst-op = isa.VEX-LOADFX32 return }
+  if op == isa.LOADFX64 { i.inst-op = isa.VEX-LOADFX64 return }
+  if op == isa.STOREFX32 { i.inst-op = isa.VEX-STOREFX32 return }
+  if op == isa.STOREFX64 { i.inst-op = isa.VEX-STOREFX64 return }
+  if op == isa.ADDF-MEMX32 { i.inst-op = isa.VEX-ADDF-MEMX32 return }
+  if op == isa.ADDF-MEMX64 { i.inst-op = isa.VEX-ADDF-MEMX64 return }
+  if op == isa.SUBF-MEMX32 { i.inst-op = isa.VEX-SUBF-MEMX32 return }
+  if op == isa.SUBF-MEMX64 { i.inst-op = isa.VEX-SUBF-MEMX64 return }
+  if op == isa.MULF-MEMX32 { i.inst-op = isa.VEX-MULF-MEMX32 return }
+  if op == isa.MULF-MEMX64 { i.inst-op = isa.VEX-MULF-MEMX64 return }
+  if op == isa.LOADHF {
+    vex-reg(i, isa.SIMD-OF-MEM, 0x116, a, a)
+    i.a3 = b
+    i.a4 = c
+    return
+  }
+  if op == isa.ADDF-MEM or op == isa.SUBF-MEM or op == isa.MULF-MEM or op == isa.DIVF-MEM {
+    let code = if op == isa.ADDF-MEM then 0x58 else if op == isa.SUBF-MEM then 0x5C else if op == isa.MULF-MEM then 0x59 else 0x5E
+    vex-reg(i, isa.SIMD-OF-MEM, scalar | code, b, b)
+    i.a3 = c
+    i.a4 = d
+    return
+  }
+  if op == isa.ADDF-NEAR or op == isa.SUBF-NEAR or op == isa.MULF-NEAR or op == isa.DIVF-NEAR {
+    let code = if op == isa.ADDF-NEAR then 0x58 else if op == isa.SUBF-NEAR then 0x5C else if op == isa.MULF-NEAR then 0x59 else 0x5E
+    vex-reg(i, isa.SIMD-OF-NEAR, scalar | code, b, b)
+    i.a3 = c
+    return
+  }
+  if op == isa.ANDF-NEAR or op == isa.XORF-NEAR {
+    vex-reg(i, isa.SIMD-OF-NEAR, if op == isa.ANDF-NEAR then 0x54 else 0x57, a, a)
+    i.a3 = b
+    return
+  }
+  if op == isa.CMPF or op == isa.CMPF-S or op == isa.CMPF-NEAR or op == isa.CMPF-S-NEAR {
+    i.inst-op = if op == isa.CMPF or op == isa.CMPF-S then isa.VEX-CMP else isa.VEX-CMP-NEAR
+    i.a0 = (a << 8) | (if op == isa.CMPF or op == isa.CMPF-NEAR then 0x2E else 0x2F)
+    return
+  }
+  if op == isa.ZERO-VECTOR or op == isa.ONES-VECTOR {
+    vex-binary(i, if op == isa.ZERO-VECTOR then 0x1EF else 0x176, a, a, a)
+    return
+  }
+  if op == isa.SPLAT32 or op == isa.SPLAT64 { vex-binary(i, if op == isa.SPLAT32 then 0x10C6 else 0x114, a, a, a) return }
+  if op == isa.SHUFFLE32 or op == isa.SWAP-HALVES {
+    vex-reg(i, isa.VEX-ONE, 0x1170 | ((if op == isa.SHUFFLE32 then c else 0x4E) << 13), a, b)
+    return
+  }
+  if op == isa.BITS-TO-FLOAT { i.inst-op = isa.VEX-BITS return }
+  if op == isa.FLOAT-TO-BITS { vex-reg(i, isa.VEX-TAKE, 0x17E | a << 21, b, c) return }
+  if op == isa.TAKE-WORD { vex-reg(i, isa.VEX-TAKE, 0x1916 | c << 13, a, b) return }
+  if op == isa.TAKE-HIGH { vex-reg(i, isa.VEX-TAKE, 0x203916, a, b) return }
+  if op == isa.PUT-WORD { vex-reg(i, isa.VEX-INSERT, 0x1922 | c << 13, a, b) return }
+  if op == isa.BYTE-SIGNS { vex-reg(i, isa.VEX-READ, 0x1D7, a, b) return }
+  if op == isa.FLOAT-SIGNS { vex-reg(i, isa.VEX-READ, 0x50 | a << 8, b, c) return }
+  if op == isa.SQRTF { vex-binary(i, scalar | 0x51, b, c, c) return }
+  if op == isa.ROUNDF { vex-binary(i, 0x190A | a | ((8 | b) << 13), c, d, d) return }
+  if op == isa.SINGLE-TO-DOUBLE or op == isa.DOUBLE-TO-SINGLE {
+    vex-binary(i, if op == isa.SINGLE-TO-DOUBLE then 0x25A else 0x35A, a, b, b)
+    return
+  }
+  if op == isa.LOW-FLOAT { vex-binary(i, 0x210, a, a, b) return }
+  if op == isa.INT-TO-FLOAT { vex-reg(i, isa.VEX-INSERT, 0x22A | b << 8 | a << 21, c, d) return }
+  if op == isa.FLOAT-TO-INT or op == isa.FLOAT-TO-CURRENT {
+    vex-reg(i, isa.VEX-READ, (if op == isa.FLOAT-TO-INT then 0x22C else 0x22D) | b << 8 | a << 21, c, d)
+    return
+  }
+  if op == isa.MOVAPS { vex-reg(i, isa.VEX-ONE, 0x28, a, b) return }
+  if op == isa.LOW-DOUBLE { vex-reg(i, isa.VEX-ONE, 0x27E, a, b) return }
+  if op == isa.DOUBLES-TO-WORDS { vex-reg(i, isa.VEX-ONE, 0x1E6, a, b) return }
+  if op == isa.WORDS-TO-DOUBLES { vex-reg(i, isa.VEX-ONE, 0x2E6, a, b) return }
+  if op == isa.FLOATS-TO-WORDS { vex-reg(i, isa.VEX-ONE, 0x25B, a, b) return }
+  if op == isa.FCVT-PAIR { vex-reg(i, isa.VEX-ONE, 0x5A, a, b) return }
+  if op == isa.INT-VECTOR-TO-FLOAT { vex-reg(i, isa.VEX-ONE, 0x5B, a, b) return }
+  if op == isa.SIMD1 and in-both?(a) { i.inst-op = isa.VEX-ONE return }
+  let shift = shift-number(i)
+  if shift != 0 {
+    let dst = if op == isa.SIMD-BY then c else a
+    vex-reg(i, isa.SIMD-OF-BY, shift, shift-digit(i), dst)
+    i.a3 = dst
+    return
+  }
+  let code = number-of(i)
+  if code != 0 {
+    if first-vector(op) == 1 { vex-binary(i, code, b, b, c) }
+    else { vex-binary(i, code, a, a, b) }
+  }
+}
+
 fn run(first: Int, follow: Bool, live-out: Word) {
   for at in first..Inst.count + 1 {
     let i = id(at)
@@ -796,6 +927,7 @@ fn run(first: Int, follow: Bool, live-out: Word) {
     if avx { join-copy(at, first) }
     if bmi2 { join-turn(at, first) }
   }
+  if avx and frames.whole?() { for at in first..Inst.count + 1 { use-vex(id(at)) } }
 }
 
 

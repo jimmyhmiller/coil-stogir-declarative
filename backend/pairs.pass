@@ -1,4 +1,6 @@
 # Two vectors of sixteen bytes done alike, done as one of thirty-two.
+# Pair the results once more where the machine has 64-byte vectors.
+# Each step checks adjacency, use costs and target instruction legality.
 #
 # A front end that has vectors of 32 bytes and a machine of 16 holds each in two, the low
 # half and the high, and does to each what was asked of the whole. Where the machine has
@@ -25,8 +27,16 @@ use cfg as cfg
 use forward as forward
 use simd as simd
 
-setting avx2: Bool                     # x86-64 has AVX2 here
+setting avx2: Bool
+setting avx512: Bool
+setting avx512bitalg: Bool
+setting avx512vbmi: Bool
+setting avx512vpopcntdq: Bool
+setting avx512vnni: Bool
 state pairs-done: Int
+state longer: Bool                      # this round pairs vectors of 32 bytes
+fn half-bytes() -> Int = if longer then 32 else 16
+fn right-size?(n: Node) -> Bool = n.type == (if longer then ir.T-V256 else ir.T-V128)
 column partner: Node -> Node           # of the low half of a pair, the high
 column listed-low: Node -> Bool         # it is in `low-halves`, whether or not it still has a partner
 column halfway: Node -> Bool             # it is the high half of a pair
@@ -50,10 +60,12 @@ state signs-lows: [Node]               # of each OR of the signs of both halves 
 
 fn wide?() -> Bool = pairs-done > 0
 
-fn half?(n: Node) -> Bool = not n.dead and n.type == ir.T-V128
+fn half?(n: Node) -> Bool = not n.dead and right-size?(n)
 fn free?(n: Node) -> Bool = n.partner == none and not n.halfway
 fn paired?(x: Node, y: Node) -> Bool = x.partner == y and y != none
 fn constant?(n: Node) -> Bool =
+  (longer and n is WSPLAT and constant?(n.in(0))) or
+  (longer and n is WJOIN and constant?(n.in(0)) and constant?(n.in(1))) or
   (n is CONST and n.type == ir.T-V128) or (n is VSPLAT64 and n.in(0) is CONST) or
   (n is VPACK64 and n.in(0) is CONST and n.in(1) is CONST)
 fn zeros?(n: Node) -> Bool =
@@ -88,7 +100,43 @@ fn past(a: Node) -> Int {
   by
 }
 
-fn plain-read?(n: Node) -> Bool = n is LOAD and n.payload == 0 and n.type == ir.T-V128 and not n.dead
+# A wide conversion can feed two or four ordinary operations.
+# Start those pairs at the existing register. When they meet again
+# at a conversion or store there is no extraction or insertion.
+fn low-part?(n: Node) -> Bool = if longer then n is ZLOW else n is WLOW
+fn high-part?(n: Node) -> Bool = if longer then n is ZHIGH else n is WHIGH
+fn joined?(n: Node) -> Bool = if longer then n is ZJOIN else n is WJOIN
+
+fn seed-parts() {
+  for n in Node {
+    if not n.dead and low-part?(n) and free?(n) {
+      for h in users(n.in(0)) {
+        if high-part?(h) and free?(h) and free?(n) { propose(n, h) }
+      }
+    }
+  }
+}
+
+fn rejoin() {
+  for n in Node {
+    if not n.dead and joined?(n) {
+      let x = n.in(0)
+      let y = n.in(1)
+      if low-part?(x) and high-part?(y) and x.in(0) == y.in(0) {
+        replace-uses(n, x.in(0))
+        drop(n)
+        if x.uses == 0 { drop(x) }
+        if y.uses == 0 { drop(y) }
+      }
+    }
+  }
+}
+
+fn masked-read?(n: Node) -> Bool = n is READ-MASK or n is WREAD-MASK
+fn masked-store?(n: Node) -> Bool = n is WRITE-MASK or n is WWRITE-MASK
+fn paired-read?(n: Node) -> Bool = n is LOAD or masked-read?(n)
+
+fn plain-read?(n: Node) -> Bool = n is LOAD and n.payload == 0 and half?(n)
 
 # Whether read `b` comes after read `a` with nothing but reads between them, so that both
 # may be read where `a` is.
@@ -127,7 +175,7 @@ fn seed-reads() {
   }
   for a in vector-reads {
     let base = from-of(a.in(1))
-    let at = past(a.in(1)) + 16
+    let at = past(a.in(1)) + half-bytes()
     var b = if base == none then none else base.read-first
     var seen = 0
     while b != none and seen < most and free?(a) {
@@ -188,7 +236,7 @@ fn forget-from(pairs: Int, turns: Int) {
 
 fn in-order?(x: Node, y: Node) -> Bool =
   plain-read?(x) and plain-read?(y) and from-of(x.in(1)) == from-of(y.in(1)) and
-  past(y.in(1)) - past(x.in(1)) == 16 and (after?(x, y) or after?(y, x))
+  past(y.in(1)) - past(x.in(1)) == half-bytes() and (after?(x, y) or after?(y, x))
 
 fn suppose(x: Node, y: Node) -> Bool {
   if halves?(x, y) { return true }
@@ -264,10 +312,29 @@ fn suppose-params() {
   }
 }
 
+# Adjacent masked reads can be done together at the first read if
+# the high mask is also available there. The first read is the only
+# intervening effect. Do not follow back edges through parameters.
+state mask-steps: Int
+fn ready-mask?(n: Node, first: Node) -> Bool {
+  mask-steps = mask-steps - 1
+  if n == first or mask-steps < 0 { return false }
+  if n is BLOCK-PARAM or cfg.control?(n) { return true }
+  all x in inputs(n): ready-mask?(x, first)
+}
+
+fn reads-under-masks?(u: Node, w: Node) -> Bool {
+  if w.in(0) != u or not paired?(u.in(2), w.in(2)) or from-of(u.in(1)) != from-of(w.in(1)) or
+     past(w.in(1)) - past(u.in(1)) != half-bytes() { return false }
+  mask-steps = 128
+  ready-mask?(w.in(2), u)
+}
+
 # Whether `u` and `w` do the same to halves of one pair, and to at least one real pair. Of
 # two that may be had either way round, `w`'s are turned to match.
 fn alike?(u: Node, w: Node) -> Bool {
   if u == w or not half?(u) or not half?(w) or u.op != w.op or u.payload != w.payload or u.arity != w.arity { return false }
+  if masked-read?(u) { return reads-under-masks?(u, w) }
   if u is BLOCK-PARAM or u is LOAD or simd.wide-code(u) < 0 { return false }
   if inputs-alike?(u, w, false) { return true }
   if u.commutative and u.arity == 2 and inputs-alike?(u, w, true) {
@@ -304,7 +371,7 @@ fn spread() {
     let w = u.partner
     if w != none {
       for x in users(u) {
-        if free?(x) and x.type == ir.T-V128 {
+        if free?(x) and right-size?(x) {
           for y in users(w) {
             if free?(x) and free?(y) and (alike?(x, y) or fed-alike?(x, y, u, w)) { propose(x, y) }
           }
@@ -322,7 +389,8 @@ fn unpair(u: Node) {
 
 fn holds?(u: Node) -> Bool {
   let w = u.partner
-  if u is LOAD { return true }
+  if u is LOAD or low-part?(u) { return true }
+  if masked-read?(u) { return paired?(u.in(2), w.in(2)) }
   if u is BLOCK-PARAM { return all k in 0..u.ways: from-before?(u, k) or halves?(u.arg(k), w.arg(k)) }
   (all i in 0..u.arity: halves?(u.in(i), w.in(i))) and (not crossing or had-together?(u))
 }
@@ -395,7 +463,7 @@ fn spread-crossing() {
 state last-unknown: Bool
 fn last-of(n: Node, deep: Int) -> Node {
   if constant?(n) { return none }
-  if n is BLOCK-PARAM or n is LOAD { return low-of(n) }
+  if n is BLOCK-PARAM or paired-read?(n) { return low-of(n) }
   if free?(n) or deep == 0 { last-unknown = true  return n }
   var last: Node = none
   for x in inputs(n) {
@@ -437,11 +505,11 @@ fn had-together?(u: Node) -> Bool {
 
 fn any-crossing?(u: Node, deep: Int) -> Bool {
   if deep == 0 { return true }
-  if u.partner == none or u is LOAD or u is BLOCK-PARAM { return false }
+  if u.partner == none or paired-read?(u) or u is BLOCK-PARAM { return false }
   any i in 0..u.arity: of-two?(u.in(i), u.partner.in(i)) or any-crossing?(u.in(i), deep - 1)
 }
 
-fn only-in-pairs?(n: Node) -> Bool = all x in users(n): x.type == ir.T-V128 and not (x is BLOCK-PARAM) and not free?(x)
+fn only-in-pairs?(n: Node) -> Bool = all x in users(n): right-size?(x) and not (x is BLOCK-PARAM) and not free?(x)
 
 # Drop pairs that were only guessed, and what was made of them, until all that is left holds.
 fn settle() {
@@ -512,12 +580,16 @@ fn find-both() {
 fn find-stores() {
   store-pairs.clear()
   for f in Node {
-    if not f.dead and f is STORE and f.payload == 0 and f.uses == 1 and half?(f.in(2)) {
+    if not f.dead and ((f is STORE and f.payload == 0) or masked-store?(f)) and f.uses == 1 and half?(f.in(2)) {
       for g in users(f) {
-        if g is STORE and g.payload == 0 and g.in(0) == f and half?(g.in(2)) and
+        if g.op == f.op and g.payload == f.payload and g.in(0) == f and half?(g.in(2)) and
            from-of(f.in(1)) == from-of(g.in(1)) {
           let gap = past(g.in(1)) - past(f.in(1))
-          if (gap == 16 and paired?(f.in(2), g.in(2))) or (gap == 0 - 16 and paired?(g.in(2), f.in(2))) {
+          let low = if gap >= 0 then f else g
+          let high = if low == f then g else f
+          let same-mask = not masked-store?(low) or paired?(low.in(3), high.in(3))
+          let values = paired?(low.in(2), high.in(2)) or (masked-store?(low) and low.in(2) == high.in(2))
+          if (gap == half-bytes() or gap == 0 - half-bytes()) and same-mask and values {
             f.stored-with = g
             f.store-paired = true
             g.store-paired = true
@@ -531,9 +603,16 @@ fn find-stores() {
 
 fn store-whole(f: Node) {
   let g = f.stored-with
-  let low = if paired?(f.in(2), g.in(2)) then f else g
+  let low = if past(f.in(1)) < past(g.in(1)) then f else g
+  let high = if low == f then g else f
   from(g)
-  let v = ir.store-node!(mut graph, word(0), f.in(0), low.in(1), make(low.in(2)))
+  let data = whole-in(low.in(2), high.in(2))
+  var v: Node = none
+  if masked-store?(low) {
+    let t = make(low.in(3))
+    v = if longer then ir.zwrite-mask!(mut graph, low.payload, f.in(0), low.in(1), data, t)
+        else ir.wwrite-mask!(mut graph, low.payload, f.in(0), low.in(1), data, t)
+  } else { v = ir.store-node!(mut graph, word(0), f.in(0), low.in(1), data) }
   grow-nodes()
   from(none)
   f.superseded = true
@@ -558,7 +637,7 @@ column rounds-in: Node -> Int
 fn find-rounds() {
   for u in low-halves {
     if u.partner != none {
-      let b = if u is BLOCK-PARAM then u.in(0).block-of else if u is LOAD then u.block-of else none
+      let b = if u is BLOCK-PARAM then u.in(0).block-of else if paired-read?(u) then u.block-of else none
       u.rounds-in = if b == none then 0 else b.loop-depth
     }
   }
@@ -566,7 +645,7 @@ fn find-rounds() {
   while changed {
     changed = false
     for u in low-halves {
-      if u.partner != none and not (u is LOAD) and not (u is BLOCK-PARAM) {
+      if u.partner != none and not paired-read?(u) and not (u is BLOCK-PARAM) {
         var most = 0
         for x in inputs(u) { most = max(most, x.rounds-in) }
         if most > u.rounds-in { u.rounds-in = most  changed = true }
@@ -576,7 +655,12 @@ fn find-rounds() {
   }
 }
 # Whether `x` is done in fewer loops than `n` is made in: then what it costs is not paid each round.
+# A horizontal reduction reaches the exit through several shuffles.
+# Limit all descendants together, including shared paths.
+state paths-left: Int
 fn done-after?(x: Node, n: Node, deep: Int) -> Bool {
+  if paths-left == 0 { return false }
+  paths-left = paths-left - 1
   if n.rounds-in == 0 { return false }
   if x.block-of != none { return x.block-of.loop-depth < n.rounds-in }
   if deep == 0 or x.uses == 0 or x is REGION or x is LOOP or x is BLOCK-PARAM or x is LOAD or x is STORE { return false }
@@ -584,10 +668,21 @@ fn done-after?(x: Node, n: Node, deep: Int) -> Bool {
 }
 
 # A half wanted by something that is not done as one, as often as it is made.
-fn wanted-alone?(n: Node) -> Bool = any x in users(n): reads-alone?(x, n) and not done-after?(x, n, 4)
+fn wanted-alone?(n: Node) -> Bool {
+  paths-left = 64
+  for e in edges(n) {
+    let x = edge-user(e)
+    # The following memory effect needs the control edge of a load.
+    # It does not extract the value of the vector.
+    if not (edge-slot(e) == 0 and cfg.control?(x)) and
+       reads-alone?(x, n) and not done-after?(x, n, 20) { return true }
+  }
+  false
+}
 # Whether `x` reads `n` as 16 bytes by itself: not if it is a store done as one of 32, nor if
 # it is a way into a block whose parameter `n` goes to is a half of a pair.
 fn reads-alone?(x: Node, n: Node) -> Bool {
+  if joined?(x) and paired?(x.in(0), x.in(1)) { return false }
   if x is REGION or x is LOOP {
     return not (all p in block-params(x): not (any k in 0..p.ways: p.arg(k) == n) or p.partner != none or p.halfway)
   }
@@ -635,6 +730,7 @@ fn only-for-one?(top: Node, bottom: Node) -> Bool {
 
 # The low half of the pair an OR puts the signs of both halves together from, if it is one.
 fn signs-pair(n: Node) -> Node {
+  if longer { return none }
   if not (n is OR) or n.dead or n.bits < 32 { return none }
   for i in 0..2 {
     let lo = signs-of(n.in(i))
@@ -646,6 +742,7 @@ fn signs-pair(n: Node) -> Node {
 
 # The same where the signs of each half are turned over as a number before.
 fn turned-pair(n: Node) -> Node {
+  if longer { return none }
   if not (n is OR) or n.dead or n.bits < 32 { return none }
   for i in 0..2 {
     let a = flipped(n.in(i))
@@ -660,7 +757,7 @@ fn worth-of(u: Node) -> Int {
   let w = u.partner
   var saved = if u is BLOCK-PARAM then 0 else 1
   if u is BLOCK-PARAM { for k in 0..u.ways { if not from-before?(u, k) { saved = saved - cost-in(u.arg(k), w.arg(k)) } } }
-  else if not (u is LOAD) { for i in 0..u.arity { saved = saved - cost-in(u.in(i), w.in(i)) } }
+  else if not paired-read?(u) and not low-part?(u) { for i in 0..u.arity { saved = saved - cost-in(u.in(i), w.in(i)) } }
   if wanted-alone?(u) { saved = saved - 1 }
   if wanted-alone?(w) { saved = saved - 1 }
   saved
@@ -703,6 +800,7 @@ fn group() {
     let w = u.partner
     if w != none {
       if u is BLOCK-PARAM { for k in 0..u.ways { join-made-of(u, u.arg(k), w.arg(k)) } }
+      else if masked-read?(u) { join(u, u.in(2)) }
       else if not (u is LOAD) { for i in 0..u.arity { join-made-of(u, u.in(i), w.in(i)) } }
     }
   }
@@ -776,21 +874,31 @@ fn whole-in(x: Node, y: Node) -> Node {
   if crossing and of-two?(x, y) {
     return ir.wsimd2!(mut graph, word(simd.crossing-code(x.halfway, y.halfway)), make(low-of(x)), make(low-of(y)))
   }
-  if x == y { return ir.wsplat!(mut graph, x) }
-  ir.wjoin!(mut graph, x, y)
+  if x == y { return twice(x) }
+  if longer then ir.zjoin!(mut graph, x, y) else ir.wjoin!(mut graph, x, y)
+}
+
+fn twice(x: Node) -> Node =
+  if longer then ir.zsplat!(mut graph, x) else ir.wsplat!(mut graph, x)
+
+fn together(x: Node, y: Node) -> Node {
+  let code = word(simd.wide-code(x))
+  let a = whole-in(x.in(0), y.in(0))
+  if x.arity == 1 {
+    return if longer then ir.zsimd1!(mut graph, code, a) else ir.wsimd1!(mut graph, code, a)
+  }
+  let b = whole-in(x.in(1), y.in(1))
+  if x.arity == 2 {
+    return if longer then ir.zsimd2!(mut graph, code, a, b) else ir.wsimd2!(mut graph, code, a, b)
+  }
+  let c = whole-in(x.in(2), y.in(2))
+  if longer then ir.zsimd-on2!(mut graph, code, a, b, c) else ir.wsimd-on2!(mut graph, code, a, b, c)
 }
 
 fn make-both(x: Node) -> Node {
   if x.wide-form != none { return x.wide-form }
   from(x)
-  var v: Node = none
-  if plain-read?(x) { v = ir.wsplat!(mut graph, x) }
-  else {
-    let code = word(simd.wide-code(x))
-    if x.arity == 1 { v = ir.wsimd1!(mut graph, code, whole-in(x.in(0), x.in(0))) }
-    else if x.arity == 2 { v = ir.wsimd2!(mut graph, code, whole-in(x.in(0), x.in(0)), whole-in(x.in(1), x.in(1))) }
-    else { v = ir.wsimd-on2!(mut graph, code, whole-in(x.in(0), x.in(0)), whole-in(x.in(1), x.in(1)), whole-in(x.in(2), x.in(2))) }
-  }
+  let v = if plain-read?(x) then twice(x) else together(x, x)
   grow-nodes()
   x.wide-form = v
   from(none)
@@ -800,6 +908,7 @@ fn make-both(x: Node) -> Node {
 # An EQ or NE of what an OR puts the signs of both halves together from, and 0, where each
 # half is a test of each byte for not being 0: whether any bit of the pair is set.
 fn any-of(e: Node) -> Node {
+  if longer { return none }
   if not (e is EQ or e is NE) or e.dead { return none }
   for i in 0..2 {
     if e.in(1 - i) is CONST and e.in(1 - i).payload == word(0) {
@@ -869,21 +978,26 @@ fn make(u: Node) -> Node {
   let w = u.partner
   from(u)
   var v: Node = none
-  if u is LOAD {
+  if low-part?(u) {
+    v = u.in(0)
+  } else if u is LOAD {
     let first = if u.low-first then u else w
-    v = ir.load-node!(mut graph, ir.T-V256, word(0), first.in(0), u.in(1))
+    v = ir.load-node!(mut graph, if longer then ir.T-V512 else ir.T-V256, word(0), first.in(0), u.in(1))
     grow-nodes()
     set-input(first, 0, v)
+  } else if masked-read?(u) {
+    let t = make(u.in(2))
+    v = if longer then ir.zread-mask!(mut graph, u.payload, u.in(0), u.in(1), t)
+        else ir.wread-mask!(mut graph, u.payload, u.in(0), u.in(1), t)
+    grow-nodes()
+    set-input(u, 0, v)
   } else if u is BLOCK-PARAM {
-    v = ir.block-param!(mut graph, ir.T-V256, u.in(0))
+    v = ir.block-param!(mut graph, if longer then ir.T-V512 else ir.T-V256, u.in(0))
     grow-nodes()
     u.wide-form = v
     for k in 0..u.ways { pass-arg(v, k, whole-in(u.arg(k), w.arg(k))) }
   } else {
-    let code = word(simd.wide-code(u))
-    if u.arity == 1 { v = ir.wsimd1!(mut graph, code, whole-in(u.in(0), w.in(0))) }
-    else if u.arity == 2 { v = ir.wsimd2!(mut graph, code, whole-in(u.in(0), w.in(0)), whole-in(u.in(1), w.in(1))) }
-    else { v = ir.wsimd-on2!(mut graph, code, whole-in(u.in(0), w.in(0)), whole-in(u.in(1), w.in(1)), whole-in(u.in(2), w.in(2))) }
+    v = together(u, w)
   }
   grow-nodes()
   u.wide-form = v
@@ -903,7 +1017,8 @@ fn hand-over(n: Node, low: Bool, wide-form: Node) {
     }
   }
   if users.len == 0 { return }
-  let half = if low then ir.wlow!(mut graph, wide-form) else ir.whigh!(mut graph, wide-form)
+  let half = if longer then (if low then ir.zlow!(mut graph, wide-form) else ir.zhigh!(mut graph, wide-form))
+             else if low then ir.wlow!(mut graph, wide-form) else ir.whigh!(mut graph, wide-form)
   grow-nodes()
   for i in 0..users.len { set-dependency(users[i], slots[i], half) }
 }
@@ -914,7 +1029,7 @@ fn remove-old() {
   for n in Node { if n.both and not plain-read?(n) { done-with.push(n) } }
   for n in done-with {
     if n is BLOCK-PARAM {
-      let nothing = ir.make-const!(mut graph, ir.T-V128, word(0))
+      let nothing = ir.make-const!(mut graph, if longer then ir.T-V256 else ir.T-V128, word(0))
       grow-nodes()
       replace-uses(n, nothing)
       drop(n)
@@ -923,18 +1038,34 @@ fn remove-old() {
   var gone = true
   while gone {
     gone = false
-    for n in done-with { if not n.dead and n.uses == 0 and not (n is LOAD) and not (n is BLOCK-PARAM) { drop(n)  gone = true } }
+    for n in done-with {
+      if not n.dead and not (n is BLOCK-PARAM) {
+        # An obsolete masked read still uses its mask. Unlink reads
+        # as soon as their last data use goes, then drop their inputs.
+        if paired-read?(n) {
+          if all e in edges(n): edge-user(e) is REGION or edge-user(e) is LOOP or (edge-slot(e) == 0 and cfg.control?(edge-user(e))) {
+            forward.replace(n, none)
+            gone = true
+          }
+        } else if n.uses == 0 { drop(n)  gone = true }
+      }
+    }
   }
-  for n in done-with { if n is LOAD and not n.dead { forward.replace(n, none) } }
 }
 
 fn possible?() -> Bool = avx2 and isa.WIDE-VECTORS != 0 and not debugging and rt-graph.has-type?(graph, ir.T-V128)
 
-fn run() {
-  if not avx2 or isa.WIDE-VECTORS == 0 or debugging { return }
+fn run() { pair-up(false) }
+fn again?() -> Bool = avx512 and rt-graph.has-type?(graph, ir.T-V256)
+fn again() { pair-up(true) }
+fn pair-up(large: Bool) {
+  pairs-done = 0
+  longer = large
+  if not avx2 or isa.WIDE-VECTORS == 0 or debugging or (large and not avx512) { return }
   low-halves.clear()
   for n in Node { n.partner = none  n.halfway = false  n.listed-low = false  n.low-first = false  n.wide-form = none  n.superseded = false  n.both = false  n.stored-with = none  n.store-paired = false  n.leader = none  n.signs-taken = false  n.rounds-in = 0  n.made-up = false  n.read-first = none  n.read-next = none }
   crossing = false
+  seed-parts()
   seed-reads()
   seed-params()
   if tracing { print("; pairs: {} proposed", low-halves.len) }
@@ -944,12 +1075,16 @@ fn run() {
   if not (any u in low-halves: u.partner != none) { return }
   spread()
   settle()
-  give-low-halves()
-  crossing = true
-  spread-crossing()
-  settle()
-  drop-made-up(false)
-  settle()
+  # vperm2i128 and the extra partial loop parameters it recovers
+  # operate on halves of sixteen bytes.
+  if not longer {
+    give-low-halves()
+    crossing = true
+    spread-crossing()
+    settle()
+    drop-made-up(false)
+    settle()
+  }
   if tracing { for u in low-halves { if u.partner != none { print("; pairs: {} ({}) with {}", int(u), u.name, int(u.partner)) } } }
   find-both()
   find-stores()
@@ -991,5 +1126,6 @@ fn run() {
       pairs-done = pairs-done + 1
     }
   }
+  rejoin()
   remove-old()
 }

@@ -1093,8 +1093,9 @@ fn all-may-read?() -> Bool {
         else {
           # A test can guard the very validity of the address. Reading an
           # inactive lane and masking its value afterwards is unsafe.
-          if not simd.reads-lanes?() or down or goes(m.in(1)) != size-of(m) or
-             masked-reads.len >= 2 or abreast * (masked-reads.len + 1) > 16 { return false }
+          if down or goes(m.in(1)) != size-of(m) { return false }
+          if not simd.masked?(touched-class(m)) and
+             (not simd.reads-lanes?() or masked-reads.len >= 2 or abreast * (masked-reads.len + 1) > 16) { return false }
           masked-reads.push(m)
         }
       }
@@ -1133,6 +1134,17 @@ fn read-some(m: Node, c: Int) -> Int {
   let t = vec(when(m), c)
   if failed { return 0 }
   let at = vecs.len
+  if simd.masked?(c) {
+    cost = cost + many(c) * 2
+    for k in 0..many(c) {
+      if making {
+        chain = ir.read-mask!(mut graph, word(c), chain, place(m, k), vecs[t + k])
+        grow-nodes()
+      }
+      vecs.push(if making then chain else none)
+    }
+    return known-as(m, c, at)
+  }
   let each = simd.bits-a-lane(c)
   cost = cost + many(c) * 5 + abreast
   for k in 0..many(c) {
@@ -1182,6 +1194,14 @@ fn write-some(m: Node, c: Int) {
   }
   let x = vec(m.in(2), c)
   let t = vec(when(m), c)
+  if simd.masked?(c) and not jumps?(m) {
+    cost = cost + many(c) * 2
+    if making and not failed { for k in 0..many(c) {
+      chain = ir.write-mask!(mut graph, word(c), chain, place(m, k), vecs[x + k], vecs[t + k])
+      grow-nodes()
+    } }
+    return
+  }
   cost = cost + many(c) * 6
   if not making or failed { return }
   let each = simd.bits-a-lane(c)
@@ -1228,10 +1248,23 @@ state leave-one: Bool                    # a partial last record could end at it
 
 fn field-count(m: Node) -> Int = if m is STORE and jumps?(m) then 0 else herds[m.herd-of].fields
 fn field-index(m: Node) -> Int = (m.herd-off - herd-low[m.herd-of]) / size-of(m)
+# Factor a row into wider pairs or groups of four. Deinterleave
+# the wider elements first, then split each element into its fields.
+fn bundles(count: Int, c: Int) -> Int {
+  if count > 4 and count <= 8 and count % 2 == 0 and simd.fields-price(count / 2, c + 1) >= 0 and simd.pairs-price(c) >= 0 { return 1 }
+  if count > 8 and count <= 16 and count % 4 == 0 and simd.fields-price(count / 4, c + 2) >= 0 and simd.pairs-price(c + 1) >= 0 and simd.pairs-price(c) >= 0 { return 2 }
+  0
+}
+
+fn narrow-rows?(count: Int, c: Int) -> Bool =
+  c < 2 and count > 4 and count <= 16 and ((avx512 and (c == 1 or avx512vbmi)) or
+    bundles(count, c) > 0 or (not simd.split-fields?() and simd.fields-price(4, c) >= 0 and count <= 8))
+
 fn field-stride?(m: Node) -> Bool {
   let by = goes(m.in(1))
   let size = size-of(m)
-  size > 0 and by >= 2 * size and by <= 4 * size and by % size == 0 and simd.fields-price(by / size, touched-class(m)) >= 0
+  size > 0 and by >= 2 * size and by % size == 0 and
+    ((by <= 4 * size and simd.fields-price(by / size, touched-class(m)) >= 0) or narrow-rows?(by / size, touched-class(m)))
 }
 
 fn take-fields(g: Int) {
@@ -1241,7 +1274,8 @@ fn take-fields(g: Int) {
   let size = size-of(m)
   # Beyond the structure instructions, transpose a small block of
   # complete rows. The last partial block still fits in each row.
-  let wide = (size == 4 or size == 8) and by > 4 * size and by <= 16 * size and by % size == 0
+  let wide = by > 4 * size and by <= 16 * size and by % size == 0 and
+    (size == 4 or size == 8 or narrow-rows?(by / size, touched-class(m)))
   if not wide and not field-stride?(m) { return }
   let count = by / size
   if herd-high[g] - herd-low[g] > by { return }
@@ -1273,7 +1307,7 @@ fn take-fields(g: Int) {
   if reads == 1 and touched-class(m) == 3 and simd.reads-lanes?() and (writes == 0 or partial) { return }
   # Sparse records need fewer transfers when loaded lane by lane.
   # Charge for bandwidth spent bringing in whole unused vectors.
-  if count > 2 and writes == 0 and reads < count and may-jump?(m) and
+  if count > 2 and writes == 0 and reads < count and field-parts(touched-class(m)) == 1 and may-jump?(m) and
      reads * simd.lanes-price(touched-class(m)) < simd.fields-price(count, touched-class(m)) + count - reads { return }
   # The next record bounds the padding after this one. In its absence the
   # last field need not be accessible. Include the padding in alias checks.
@@ -1292,6 +1326,102 @@ fn take-fields(g: Int) {
 }
 
 fn field-place(g: Int, k: Int) -> Node = windows.plus(herd-at[g], 16 * herds[g].fields * k)
+
+# A structure load of wider elements gives a row of adjacent
+# fields in each register. Unzip one level at a time, from the
+# widest units down, to preserve lane order across registers.
+fn bundled-columns(g: Int, c: Int, count: Int, at: Int, levels: Int) {
+  let groups = 1 << levels
+  let fields = count / groups
+  let parts = many(c)
+  cost = cost + parts * (groups * simd.fields-price(fields, c + levels) + count * levels)
+  if not making { return }
+  var reads: [Node] = []
+  for k in 0..parts {
+    reads.clear()
+    for i in 0..groups {
+      chain = ir.read-fields!(mut graph, word(4 * fields + c + levels), chain, windows.plus(field-place(g, k), 16 * fields * i), 0)
+      grow-nodes()
+      if simd.split-fields?() {
+        chain.field-run = groups - i
+        field-reads.push(chain)
+      }
+      reads.push(chain)
+    }
+    for f in 0..fields {
+      var cells: [Node] = []
+      for r in reads { cells.push(ir.result!(mut graph, ir.T-V128, word(f), r)) }
+      for i in 0..groups {
+        var lo = cells[0]
+        var hi = cells[1]
+        if levels == 2 {
+          lo = simd.of-pairs(c + 1, i >= 2, cells[0], cells[1])
+          hi = simd.of-pairs(c + 1, i >= 2, cells[2], cells[3])
+        }
+        vecs[at + (groups * f + i) * parts + k] = simd.of-pairs(c, i % 2 != 0, lo, hi)
+      }
+    }
+    grow-nodes()
+  }
+}
+
+# The index of each lane in a 64-byte portion of the rows. When
+# the last portion is short, end its load exactly at the end of the
+# rows. Overlap is harmless because each field was proved readable.
+# An indexed structure read counts bytes and clears missing positions.
+# A two-vector table counts elements and keeps the preceding selection.
+fn row-indices(count: Int, field: Int, c: Int, start: Int, portion: Int, pair: Bool) -> Word {
+  let width = if pair then c else 0
+  let lanes = 64 >> width
+  let last = min(portion * lanes, (16 * count >> width) - lanes)
+  var indices = word(0)
+  for k in 0..(8 >> width) {
+    let i = (start >> width) + k
+    let src = if pair then i * count + field else ((i >> c) * count + field) * (1 << c) + (i & ((1 << c) - 1))
+    let index = if src / lanes == portion then src - last + (if pair then lanes else 0)
+                else if not pair then 255 else if portion == 1 then src % lanes else i
+    indices = indices | (word(index) << word(k << (3 + width)))
+  }
+  indices
+}
+
+fn row-order(count: Int, field: Int, c: Int, portion: Int, pair: Bool) -> Node =
+  masks.constant-lanes(row-indices(count, field, c, 0, portion, pair), row-indices(count, field, c, 8, portion, pair))
+
+fn table-columns(g: Int, c: Int, count: Int, at: Int) {
+  let parts = many(c)
+  let chunks = (count + 3) / 4
+  let pair = avx512 and (c == 1 or avx512vbmi)
+  cost = cost + parts * (4 * chunks + count * (if pair then (chunks - 1) * 2 else chunks * 3 - 1))
+  if not making { return }
+  for k in 0..parts {
+    let start = field-place(g, k)
+    var pieces: [Node] = []
+    for j in 0..chunks {
+      let address = windows.plus(start, 16 * min(4 * j, count - 4))
+      if pair { chain = ir.load-node!(mut graph, ir.T-V512, word(0), chain, address) }
+      else {
+        chain = ir.read-fields!(mut graph, word(16 + c), chain, address, count)
+        grow-nodes()
+        for i in 0..count { set-input(chain, i + 2, row-order(count, i, c, j, false)) }
+      }
+      pieces.push(chain)
+    }
+    for i in 0..count {
+      var selected = if pair then pieces[0] else ir.result!(mut graph, ir.T-V128, word(i), pieces[0])
+      for j in 1..chunks {
+        if pair {
+          let order = ir.zsplat!(mut graph, ir.wsplat!(mut graph, row-order(count, i, c, j, true)))
+          selected = ir.ztable!(mut graph, word(c), selected, order, pieces[j])
+        } else {
+          selected = simd.two(simd.ORS(), c, selected, ir.result!(mut graph, ir.T-V128, word(i), pieces[j]))
+        }
+      }
+      vecs[at + i * parts + k] = if pair then ir.wlow!(mut graph, ir.zlow!(mut graph, selected)) else selected
+    }
+    grow-nodes()
+  }
+}
 
 # Two rows of doublewords or four rows of words. This keeps each
 # arithmetic operation in its original column, even for ordered sums.
@@ -1338,21 +1468,48 @@ fn columns(g: Int, c: Int, count: Int, at: Int) {
   }
 }
 
+state field-reads: [Node]
+column field-run: Node -> Int32
+
+# A full-width two-register table can select lanes across 128-bit
+# boundaries. The byte form needs VBMI, the others are in x86-64-v4.
+fn field-parts(c: Int) -> Int {
+  if not avx512 or (c == 0 and not avx512vbmi) { return 1 }
+  if many(c) >= 4 then 4 else if many(c) >= 2 then 2 else 1
+}
+
+fn transfer-cost(count: Int, c: Int, price: Int) -> Int {
+  let width = field-parts(c)
+  if width == 1 { return many(c) * price }
+  let shuffles = if count == 2 then 2 else if count == 3 then 6 else 8
+  (many(c) / width) * (count + shuffles)
+}
+
 fn read-fields(m: Node, c: Int) -> Int {
   let g = m.herd-of
   let count = field-count(m)
   # When only one side of a pair is needed, two contiguous reads and
   # one unzip avoid defining a second register the structure load needs.
-  if count == 2 and not (any o in memory-nodes: o is LOAD and goes(o.in(1)) != 0 and o.herd-of == g and o.herd-off != m.herd-off) and simd.pairs-price(c) >= 0 {
+  if count == 2 and field-parts(c) == 1 and not (any o in memory-nodes: o is LOAD and goes(o.in(1)) != 0 and o.herd-of == g and o.herd-off != m.herd-off) and simd.pairs-price(c) >= 0 {
     return read-pairs(m, c)
   }
   let at = vecs.len
   for _ in 0..count * many(c) { vecs.push(none) }
-  if count > 4 { columns(g, c, count, at) } else {
-    cost = cost + many(c) * simd.fields-price(count, c)
+  if count > 4 {
+    if c >= 2 { columns(g, c, count, at) }
+    else if avx512 and (c == 1 or avx512vbmi) { table-columns(g, c, count, at) }
+    else if bundles(count, c) > 0 { bundled-columns(g, c, count, at, bundles(count, c)) }
+    else { table-columns(g, c, count, at) }
+  } else {
+    cost = cost + transfer-cost(count, c, simd.fields-price(count, c))
     if making {
       for k in 0..many(c) {
         chain = ir.read-fields!(mut graph, word(4 * count + c), chain, field-place(g, k), 0)
+        if simd.split-fields?() {
+          grow-nodes()
+          chain.field-run = many(c) - k
+          field-reads.push(chain)
+        }
         for i in 0..count { vecs[at + i * many(c) + k] = ir.result!(mut graph, ir.T-V128, word(i), chain) }
       }
     }
@@ -1370,12 +1527,28 @@ fn write-fields(m: Node, c: Int) {
   let count = field-count(m)
   vec(m.in(2), c)
   if failed or (any o in memory-nodes: o is STORE and o.herd-of == g and o.touched-at > m.touched-at) { return }
-  cost = cost + many(c) * simd.fields-price(count, c)
+  # A pure reordering needs a load, at most one shuffle, and
+  # a store per register for records that fit without straddling.
+  var price = simd.fields-price(count, c)
+  if simd.split-fields?() {
+    if count == 2 or count == 4 {
+      price = if count == 2 then 4 else 12
+      let x = m.in(2)
+      if x is LOAD and (any o in memory-nodes: o == x and goes(o.in(1)) != 0) and
+         field-count(x) == count and size-of(x) == size-of(m) and
+         (all o in memory-nodes: not (o is STORE and o.herd-of == g) or
+          (o.in(2) is LOAD and o.in(2).herd-of == x.herd-of)) {
+        price = max(0, 3 * count - simd.fields-price(count, c))
+      }
+    }
+  }
+  cost = cost + transfer-cost(count, c, price)
   if making {
     for k in 0..many(c) {
       chain = ir.write-fields!(mut graph, word(4 * count + c), chain, field-place(g, k), count)
       field-stores.push(chain)
       grow-nodes()
+      chain.field-run = many(c) - k
       for o in memory-nodes {
         if o is STORE and o.herd-of == g { set-input(chain, 2 + field-index(o), vecs[vec(o.in(2), c) + k]) }
       }
@@ -1410,16 +1583,23 @@ fn permute-records(s: Node) {
   var ordered = true
   for i in 0..count {
     let r = s.in(2 + i)
-    if not (r is RESULT) or r.in(0) != l or r.uses != 1 { return }
+    if not (r is RESULT) or r.in(0) != l { return }
     if int(r.payload) != count - 1 - i { reverse = false }
     if int(r.payload) != i { ordered = false }
   }
   var values: [Node] = []
   var results: [Node] = []
+  # A field may appear more than once in the destination. Retire
+  # each projection once, only if this is its sole consumer.
+  for r in users(l) {
+    if r is RESULT {
+      if any x in users(r): x != s { return }
+      results.push(r)
+    }
+  }
   from(l)
   var read = l.in(0)
-  for i in 0..count { results.push(s.in(2 + i)) }
-  if count == 3 and c < 3 and not ordered {
+  if count == 3 and c < 3 and not ordered and not simd.split-fields?() {
     # The middle vector can draw on all three registers. Keep them
     # together and index the original bytes without splitting fields.
     read = ir.read-fields!(mut graph, l.payload, read, l.in(1), count)
@@ -1434,7 +1614,7 @@ fn permute-records(s: Node) {
     for i in 0..count {
       read = ir.load-node!(mut graph, ir.T-V128, word(0), read, windows.plus(l.in(1), 16 * i))
       if reverse { values.push(simd.reverse-fields(count, c, read)) }
-      else if ordered or c == 3 { values.push(read) }
+      else if ordered or c == 3 or count == 3 { values.push(read) }
       else {
         # Every record fits in one register and has the same byte map.
         picked.clear()
@@ -1452,6 +1632,8 @@ fn permute-records(s: Node) {
     var v = values[i]
     if reverse {
       if count << c == 32 { v = values[i ^ 1] }
+    } else if count == 3 and c < 3 and not ordered and simd.split-fields?() {
+      v = shuffle-three(s, values, c, i, false)
     } else if c == 3 and not ordered {
       # Each register holds two lanes. Even when a three-field record
       # straddles registers, one half of each of two loads suffices.
@@ -1467,6 +1649,300 @@ fn permute-records(s: Node) {
   for r in results { drop(r) }
   replace-uses(l, read)
   drop(l)
+  from(none)
+}
+
+# Structure operations on machines without native multi-register
+# transfers. Keep them intact until direct record permutations have
+# been recognized, then expose ordinary reads and writes to pairs.
+#
+# Three streams can all contribute to the same output register.
+# Take their bytes separately with zero in the other positions and
+# combine disjoint pieces. An explicit permutation keeps records
+# together, otherwise split or merge the three independent streams.
+fn shuffle-three(s: Node, parts: [Node], c: Int, out: Int, write: Bool) -> Node {
+  let lanes = 16 >> c
+  if c == 3 {
+    if write { return simd.halves-of(2 * out / 3, (2 * out + 1) / 3, parts[2 * out % 3], parts[(2 * out + 1) % 3]) }
+    return simd.halves-of(out % 2, (out + 3) % 2, parts[out / 2], parts[(out + 3) / 2])
+  }
+  var result: Node = none
+  for j in 0..3 {
+    picked.clear()
+    var used = false
+    for i in 0..16 {
+      let lane = out * lanes + (i >> c)
+      let from = if s != none then source-field(s, 3, lane)
+                 else if write then lane % 3 * lanes + lane / 3
+                 else (i >> c) * 3 + out
+      if from / lanes == j {
+        picked.push(((from % lanes) << c) + (i & ((1 << c) - 1)))
+        used = true
+      } else { picked.push(-1) }
+    }
+    if used {
+      picked-from = parts[j]
+      picked-then = parts[j]
+      let part = simd.put-picked()
+      result = if result == none then part else ir.vor!(mut graph, result, part)
+    }
+  }
+  result
+}
+
+fn separate-field(parts: [Node], c: Int, which: Int) -> Node {
+  if parts.len == 2 { return simd.of-pairs(c, which == 1, parts[0], parts[1]) }
+  if parts.len == 3 { return shuffle-three(none, parts, c, which, false) }
+  let a = simd.of-pairs(c, which % 2 == 1, parts[0], parts[1])
+  let b = simd.of-pairs(c, which % 2 == 1, parts[2], parts[3])
+  simd.of-pairs(c, which >= 2, a, b)
+}
+
+fn interleave-field(parts: [Node], c: Int, which: Int) -> Node {
+  if parts.len == 2 { return simd.in-pairs(c, which == 1, parts[0], parts[1]) }
+  if parts.len == 3 { return shuffle-three(none, parts, c, which, true) }
+  let a = simd.in-pairs(c, which >= 2, parts[0], parts[2])
+  let b = simd.in-pairs(c, which >= 2, parts[1], parts[3])
+  simd.in-pairs(c, which % 2 == 1, a, b)
+}
+
+# Build eight bytes of indices into two consecutive vectors.
+# In a three-way shuffle take from the first two inputs, then
+# replace just the positions belonging to the third.
+fn field-indices(permute: Node, start: Int, c: Int, lanes: Int, count: Int, out: Int, writing: Bool, third: Bool, byte: Int) -> Word {
+  var result = word(0)
+  for k in 0..(8 >> c) {
+    let i = (byte >> c) + k
+    let j = out * lanes + i
+    let src = if permute != none then source-field(permute, count, j) - start * lanes
+              else if writing then (j % count) * lanes + j / count else count * i + out
+    let index = if not third then src % (lanes * 2) else if src >= lanes * 2 then src - lanes else i
+    result = result | (word(index) << word(k << (3 + c)))
+  }
+  result
+}
+
+fn table-of(permute: Node, start: Int, c: Int, width: Int, count: Int, out: Int, writing: Bool, a: Node, b: Node, third: Bool) -> Node {
+  let lanes = (width * 16) >> c
+  let at = vecs.len
+  for i in 0..width {
+    let low = field-indices(permute, start, c, lanes, count, out, writing, third, 16 * i)
+    let high = field-indices(permute, start, c, lanes, count, out, writing, third, 16 * i + 8)
+    vecs.push(masks.constant-lanes(low, high))
+  }
+  let order = join-parts(at, width)
+  if width == 4 then ir.ztable!(mut graph, word(c), a, order, b)
+  else ir.wtable!(mut graph, word(c), a, order, b)
+}
+
+fn field-table(c: Int, width: Int, count: Int, out: Int, writing: Bool, a: Node, b: Node, third: Bool) -> Node =
+  table-of(none, 0, c, width, count, out, writing, a, b, third)
+
+fn wide-field(parts: [Node], c: Int, width: Int, out: Int, writing: Bool) -> Node {
+  if parts.len == 2 { return field-table(c, width, 2, out, writing, parts[0], parts[1], false) }
+  if parts.len == 3 {
+    let first = field-table(c, width, 3, out, writing, parts[0], parts[1], false)
+    return field-table(c, width, 3, out, writing, first, parts[2], true)
+  }
+  # Factor four-way permutations into two stages of two-way ones.
+  let u = if writing then out / 2 else out % 2
+  let v = if writing then out % 2 else out / 2
+  let a = field-table(c, width, 2, u, writing, parts[0], parts[if writing then 2 else 1], false)
+  let b = field-table(c, width, 2, u, writing, parts[if writing then 1 else 2], parts[3], false)
+  field-table(c, width, 2, v, writing, a, b, false)
+}
+
+# Each run was emitted by a single field read or write. A direct
+# record permutation may already have replaced some members of it.
+# Check the control chain again before combining the remaining ones.
+fn can-combine?(ops: [Node], at: Int, width: Int) -> Bool {
+  if ops[at].field-run < width { return false }
+  for i in 1..width {
+    let x = ops[at + i - 1]
+    let y = ops[at + i]
+    if y.dead or y.in(0) != x or (any u in users(x): u != y and not (u is RESULT)) { return false }
+  }
+  true
+}
+
+# Three-field records cross register boundaries. Select each
+# destination directly from the original registers, including when
+# some fields are duplicated. Only the middle result can need all
+# three inputs, and only in that case do we need two permutations.
+fn rearrange(s: Node, inputs: [Node], c: Int, width: Int, out: Int) -> Node {
+  let lanes = (16 * width) >> c
+  var start = 2
+  var stop = 0
+  var ordered = true
+  for i in 0..lanes {
+    let j = lanes * out + i
+    let src = source-field(s, 3, j)
+    if src != j { ordered = false }
+    if src / lanes < start { start = src / lanes }
+    if src / lanes > stop { stop = src / lanes }
+  }
+  if ordered { return inputs[out] }
+  let b = if stop > start then start + 1 else start
+  let first = table-of(s, start, c, width, 3, out, false, inputs[start], inputs[b], false)
+  if stop == b { return first }
+  table-of(s, start, c, width, 3, out, false, first, inputs[stop], true)
+}
+
+fn wide-records(ops: [Node], at: Int, width: Int) -> Bool {
+  if not can-combine?(ops, at, width) { return false }
+  let s = ops[at]
+  let c = int(s.payload) & 3
+  var loads: [Node] = []
+  var results: [Node] = []
+  for i in 0..width {
+    let write = ops[at + i]
+    if not (write.in(2) is RESULT) { return false }
+    let read = write.in(2).in(0)
+    if not (read is READ-FIELDS) or read.arity != 2 or read.payload != s.payload { return false }
+    for j in 2..5 {
+      let r = write.in(j)
+      if not (r is RESULT) or r.in(0) != read or r.payload != s.in(j).payload { return false }
+    }
+    for r in users(read) {
+      if r is RESULT {
+        if any x in users(r): x != write { return false }
+        results.push(r)
+      }
+    }
+    loads.push(read)
+  }
+  if not can-combine?(loads, 0, width) { return false }
+  var inputs: [Node] = []
+  var next = loads[0].in(0)
+  from(loads[0])
+  for i in 0..3 {
+    next = ir.load-node!(mut graph, if width == 4 then ir.T-V512 else ir.T-V256, word(0), next, windows.plus(loads[0].in(1), 16 * width * i))
+    inputs.push(next)
+  }
+  grow-nodes()
+  from(s)
+  var chain = s.in(0)
+  for i in 0..3 {
+    let v = rearrange(s, inputs, c, width, i)
+    chain = ir.store-node!(mut graph, word(0), chain, windows.plus(s.in(1), 16 * width * i), v)
+  }
+  grow-nodes()
+  replace-uses(ops[at + width - 1], chain)
+  for i in reverse 0..width { drop(ops[at + i]) }
+  for r in results { drop(r) }
+  replace-uses(loads[width - 1], next)
+  for i in reverse 0..width { drop(loads[i]) }
+  from(none)
+  true
+}
+
+fn rearrange-records(ops: [Node]) {
+  var i = 0
+  while i < ops.len {
+    let n = ops[i]
+    var width = 1
+    if avx512 and int(n.payload) >> 2 == 3 and (int(n.payload) & 3 != 0 or avx512vbmi) {
+      if wide-records(ops, i, 4) { width = 4 }
+      else if wide-records(ops, i, 2) { width = 2 }
+    }
+    if width == 1 { permute-records(n) }
+    i = i + width
+  }
+}
+
+fn wide-transfer(ops: [Node], at: Int, width: Int) {
+  let n = ops[at]
+  let count = int(n.payload) >> 2
+  let c = int(n.payload) & 3
+  var inputs: [Node] = []
+  var results: [Node] = []
+  var next = n.in(0)
+  from(n)
+  if n is READ-FIELDS {
+    for i in 0..count {
+      next = ir.load-node!(mut graph, if width == 4 then ir.T-V512 else ir.T-V256, word(0), next, windows.plus(n.in(1), 16 * width * i))
+      inputs.push(next)
+    }
+    for i in 0..count {
+      let value = wide-field(inputs, c, width, i, false)
+      let first = vecs.len
+      split-parts(value, width)
+      grow-nodes()
+      for j in 0..width {
+        for u in users(ops[at + j]) {
+          if u is RESULT and int(u.payload) == i {
+            if u.uses > 0 { replace-uses(u, vecs[first + j]) }
+            results.push(u)
+          }
+        }
+      }
+    }
+    for r in results { drop(r) }
+  } else {
+    for i in 0..count {
+      let first = vecs.len
+      for j in 0..width { vecs.push(ops[at + j].in(2 + i)) }
+      inputs.push(join-parts(first, width))
+    }
+    for i in 0..count {
+      let value = wide-field(inputs, c, width, i, true)
+      next = ir.store-node!(mut graph, word(0), next, windows.plus(n.in(1), 16 * width * i), value)
+    }
+  }
+  grow-nodes()
+  replace-uses(ops[at + width - 1], next)
+  for i in reverse 0..width { drop(ops[at + i]) }
+  from(none)
+}
+
+fn split-transfers(ops: [Node]) {
+  var i = 0
+  while i < ops.len {
+    let n = ops[i]
+    var width = 1
+    if not n.dead {
+      if avx512 and (int(n.payload) & 3 != 0 or avx512vbmi) {
+        if can-combine?(ops, i, 4) { width = 4 }
+        else if can-combine?(ops, i, 2) { width = 2 }
+      }
+      if width == 1 { split-transfer(n) } else { wide-transfer(ops, i, width) }
+    }
+    i = i + width
+  }
+}
+
+fn split-transfer(n: Node) {
+  if n.dead { return }
+  let count = int(n.payload) >> 2
+  let c = int(n.payload) & 3
+  var parts: [Node] = []
+  var results: [Node] = []
+  var next = n.in(0)
+  from(n)
+  if n is READ-FIELDS {
+    for i in 0..count {
+      next = ir.load-node!(mut graph, ir.T-V128, word(0), next, windows.plus(n.in(1), 16 * i))
+      parts.push(next)
+    }
+    for u in users(n) { if u is RESULT { results.push(u) } }
+    for r in results {
+      if r.uses > 0 {
+        let value = separate-field(parts, c, int(r.payload))
+        grow-nodes()
+        replace-uses(r, value)
+      }
+      drop(r)
+    }
+  } else {
+    for i in 0..count { parts.push(n.in(i + 2)) }
+    for i in 0..count {
+      let value = interleave-field(parts, c, i)
+      next = ir.store-node!(mut graph, word(0), next, windows.plus(n.in(1), 16 * i), value)
+    }
+  }
+  grow-nodes()
+  replace-uses(n, next)
+  drop(n)
   from(none)
 }
 
@@ -1710,6 +2186,13 @@ fn do-shift(op: Int, c: Int, by: Int, x: Int) -> Int {
 
 # By `k`, the same in every round.
 fn do-shift-by(op: Int, c: Int, k: Node, bits: Int, x: Int) -> Int {
+  # Uniform shifts with a single scalar count cannot be paired
+  # as lane-wise operations. Broadcast once on machines where
+  # the per-lane form works across the whole register.
+  if avx2 and simd.shift-each-price(op, c) >= 0 {
+    let y = if making and not failed then spread(ir.and!(mut graph, ir.T-PTR, wide(at-first(k)), windows.constant(bits - 1)), c) else none
+    return shift-each(op, c, x, same-all(y, c))
+  }
   let each = simd.shift-by-price(op, c)
   if each < 0 { return give-up(k) }
   cost = cost + each * many(c)
@@ -1741,6 +2224,48 @@ fn shift-counts(n: Node, c: Int) -> Int {
   if width(k) <= class-of(n.bits) + 3 then y else do-two(simd.ANDS(), c, y, repeated(n.bits - 1, c))
 }
 
+fn turn-lanes(c: Int, x: Int, left: Bool, amount: Int, counts: Int) -> Int {
+  let at = vecs.len
+  cost = cost + many(c) * simd.rotate-price(c, counts < 0)
+  for k in 0..many(c) {
+    if making and not failed {
+      let by = if counts < 0 then none else vecs[counts + k]
+      vecs.push(simd.rotate(c, vecs[x + k], left, amount, by))
+    } else { vecs.push(none) }
+  }
+  at
+}
+
+# A rotate written as two shifts of promoted inputs. Only count
+# masks matching the result width are complementary here. The
+# right shift must not import any bits from above that width.
+fn turned-shifts(n: Node, c: Int) -> Int {
+  if simd.rotate-price(c, false) < 0 and simd.rotate-price(c, true) < 0 { return -1 }
+  let a = low-of(n.in(0), c)
+  let b = low-of(n.in(1), c)
+  let l = if a is SHL then a else b
+  let r = if a is SHL then b else a
+  if not (l is SHL) or not (r is SHR or r is SAR) { return -1 }
+  let bits = 8 << c
+  let x = r.in(0)
+  if width(x) > bits or (r is SAR and width(x) >= x.bits) or
+     l.bits < bits or r.bits < bits or low-of(x, c) != low-of(l.in(0), c) { return -1 }
+  let first = low-of(l.in(1), 0)
+  let last = low-of(r.in(1), 0)
+  if first is CONST and last is CONST and simd.rotate-price(c, true) >= 0 {
+    let left = int(first.payload & word(l.bits - 1))
+    let right = int(last.payload & word(r.bits - 1))
+    if left > 0 and right > 0 and left + right == bits { return turn-lanes(c, vec(x, c), true, left, -1) }
+  }
+  if simd.rotate-price(c, false) < 0 or not (first is AND and first.in(1) is CONST and last is AND and last.in(1) is CONST) or
+     first.in(1).payload != word(bits - 1) or last.in(1).payload != word(bits - 1) { return -1 }
+  let u = low-of(first.in(0), 0)
+  let v = low-of(last.in(0), 0)
+  if u is NEG and low-of(u.in(0), 0) == v { return turn-lanes(c, vec(x, c), false, 0, vec(last, c)) }
+  if v is NEG and low-of(v.in(0), 0) == u { return turn-lanes(c, vec(x, c), true, 0, vec(first, c)) }
+  -1
+}
+
 fn rotated(n: Node, c: Int) -> Int {
   let w = class-of(n.bits)
   let x = vec(n.in(0), w)
@@ -1751,9 +2276,14 @@ fn rotated(n: Node, c: Int) -> Int {
     let k = int(by.payload & word(n.bits - 1))
     if k == 0 { return resize(x, w, c, false) }
     let left = if n is ROL then k else n.bits - k
+    if simd.rotate-price(w, true) >= 0 { return resize(turn-lanes(w, x, true, left, -1), w, c, false) }
     a = do-shift(simd.SHLS(), w, left, x)
     b = do-shift(simd.SHRS(), w, n.bits - left, x)
   } else {
+    if simd.rotate-price(w, false) >= 0 {
+      let k = if w >= 2 then vec(by, w) else shift-counts(n, w)
+      return resize(turn-lanes(w, x, n is ROL, 0, k), w, c, false)
+    }
     let k = shift-counts(n, w)
     let other = do-two(simd.SUBS(), w, repeated(n.bits, w), k)
     # A shift by the full lane width gives zero. This also covers a zero rotation.
@@ -1771,10 +2301,60 @@ fn do-choose(c: Int, m: Int, x: Int, y: Int) -> Int {
   at
 }
 
+# Join or split consecutive vector parts. Pairs removes these
+# boundaries where adjacent operations can use the same width.
+fn join-parts(x: Int, count: Int) -> Node {
+  if count == 1 { return vecs[x] }
+  let low = ir.wjoin!(mut graph, vecs[x], vecs[x + 1])
+  if count == 2 { return low }
+  ir.zjoin!(mut graph, low, ir.wjoin!(mut graph, vecs[x + 2], vecs[x + 3]))
+}
+
+fn split-parts(a: Node, count: Int) {
+  if count == 1 { vecs.push(a) }
+  else if count == 2 {
+    vecs.push(ir.wlow!(mut graph, a))
+    vecs.push(ir.whigh!(mut graph, a))
+  } else {
+    split-parts(ir.zlow!(mut graph, a), 2)
+    split-parts(ir.zhigh!(mut graph, a), 2)
+  }
+}
+
+fn convert-parts(x: Int, c: Int, to: Int, code: Int) -> Int {
+  let at = vecs.len
+  if failed or many(c) == 0 or many(to) == 0 { return give-up(none) }
+  let widest = max(many(c), many(to))
+  let group = if avx512 and widest % 4 == 0 then 4 else 2
+  let parts = widest / group
+  let from-count = many(c) / parts
+  let to-count = many(to) / parts
+  cost = cost + parts
+  if making {
+    for k in 0..parts {
+      let a = join-parts(x + k * from-count, from-count)
+      let op = word(code)
+      let result = if from-count == 4 then (if to-count == 1 then ir.zshrink4!(mut graph, op, a) else ir.zshrink!(mut graph, op, a))
+                   else if to-count == 4 then (if from-count == 1 then ir.zexpand4!(mut graph, op, a) else ir.zexpand!(mut graph, op, a))
+                   else if from-count == 2 then ir.wshrink!(mut graph, op, a)
+                   else ir.wexpand!(mut graph, op, a)
+      split-parts(result, to-count)
+    }
+    grow-nodes()
+  } else { for _ in 0..many(to) { vecs.push(none) } }
+  at
+}
+
 # Lanes of class `c` made ones of class `to`: wider ones filled by the sign or with zeros,
 # narrower ones the low part.
 fn resize(x: Int, c: Int, to: Int, signed: Bool) -> Int {
   if failed or c == to { return x }
+  if avx2 and isa.WIDE-VECTORS != 0 {
+    let step = if avx512 then 2 else 1
+    let next = if c < to then min(c + step, to) else max(c - step, to)
+    let code = simd.conversion-code(c, next, false, false, signed)
+    if code >= 0 { return resize(convert-parts(x, c, next, code), next, to, signed) }
+  }
   let at = vecs.len
   if c < to {
     for k in 0..many(c) {
@@ -1791,7 +2371,7 @@ fn resize(x: Int, c: Int, to: Int, signed: Bool) -> Int {
 
 # The same of lanes that are all ones or all zeros.
 fn resize-mask(x: Int, c: Int, to: Int) -> Int {
-  if failed or c <= to { return resize(x, c, to, true) }
+  if failed or c <= to or avx512 { return resize(x, c, to, true) }
   if many(c) < 2 { return give-up(none) }
   let at = vecs.len
   for k in 0..many(c) / 2 { vecs.push(if making then simd.narrow-mask(c, vecs[x + 2 * k], vecs[x + 2 * k + 1]) else none) }
@@ -1889,19 +2469,29 @@ fn brought(p: Node, c: Int) -> Int {
 fn last-of(x: Int, first: Node, c: Int) -> Int {
   let count = many(c)
   let size = 1 << c
-  cost = cost + count * simd.across-two-price()
+  let width = if avx512 and count >= 4 then 4 else if avx2 and count >= 2 then 2 else 1
+  let price = if width == 1 then simd.across-two-price() else if avx512 and c >= 2 then 1 else 2
+  cost = cost + count / width * price
   let at = vecs.len
   if not making {
     for _ in 0..count { vecs.push(none) }
     return at
   }
-  let before = ir.block-param!(mut graph, ir.T-V128, first-group)
+  let before = ir.block-param!(mut graph, if width == 4 then ir.T-V512 else if width == 2 then ir.T-V256 else ir.T-V128, first-group)
+  var seed = spread(first, c)
+  if width >= 2 { seed = ir.wsplat!(mut graph, seed) }
+  if width == 4 { seed = ir.zsplat!(mut graph, seed) }
+  var inputs: [Node] = []
+  for k in 0..count / width { inputs.push(join-parts(x + k * width, width)) }
   grow-nodes()
-  pass-arg(before, 0, spread(first, c))
-  pass-arg(before, 1, vecs[x + (if down then 0 else count - 1)])
-  for k in 0..count {
-    vecs.push(if down then simd.across-two(size, vecs[x + k], if k == count - 1 then before else vecs[x + k + 1])
-              else simd.across-two(16 - size, if k == 0 then before else vecs[x + k - 1], vecs[x + k]))
+  pass-arg(before, 0, seed)
+  pass-arg(before, 1, inputs[if down then 0 else inputs.len - 1])
+  for k in 0..inputs.len {
+    let lo = if down then inputs[k] else if k == 0 then before else inputs[k - 1]
+    let hi = if not down then inputs[k] else if k + 1 == inputs.len then before else inputs[k + 1]
+    let start = if down then size else width * 16 - size
+    if width == 1 { vecs.push(simd.across-two(start, lo, hi)) }
+    else { split-parts(simd.across-wide(width, start, lo, hi), width) }
   }
   at
 }
@@ -2073,6 +2663,8 @@ fn float-op(n: Node) -> Int {
 }
 
 fn longer-floats(x: Int) -> Int {
+  let code = simd.conversion-code(2, 3, true, true, false)
+  if code >= 0 { return convert-parts(x, 2, 3, code) }
   let at = vecs.len
   for k in 0..many(2) {
     for high in 0..2 { vecs.push(if making and not failed then simd.lengthen(high == 1, vecs[x + k]) else none) }
@@ -2100,6 +2692,8 @@ fn float-value(n: Node, c: Int) -> Int {
   }
   if n is FTRUNC and c == 2 and n.in(0).bits == 64 {
     let x = vec(n.in(0), 3)
+    let code = simd.conversion-code(3, 2, true, true, false)
+    if code >= 0 { return convert-parts(x, 3, 2, code) }
     let at = vecs.len
     for k in 0..many(2) { vecs.push(if making then simd.shorten(vecs[x + 2 * k], vecs[x + 2 * k + 1]) else none) }
     cost = cost + many(3)
@@ -2115,6 +2709,17 @@ fn float-value(n: Node, c: Int) -> Int {
     }
     # From lanes of its own size, if it is exact in them.
     let w = if signed then fits-signed(a) else fits(a)
+    # A direct doubleword-to-single conversion rounds exactly once.
+    # Conversely, words can convert to doubles without first being
+    # sign- or zero-extended to doublewords.
+    if a.type != ir.T-BOOL and (c == 2 and w == 3 or c == 3 and w <= 2) {
+      let other = 5 - c
+      let code = simd.conversion-code(other, c, false, true, signed)
+      if code >= 0 {
+        let from = min(class-of(a.bits), other)
+        return convert-parts(resize(vec(a, from), from, other, signed), other, c, code)
+      }
+    }
     # A counter that is, for as long as the loop is done so: which is asked before.
     if w > c and c == 2 and a.bits == 64 and goes(a) != no-way() and goes(a) != 0 and not moves?(a, 12) {
       if not (any x in spans: x == n) { spans.push(n) }
@@ -2155,6 +2760,10 @@ fn from-float(n: Node, c: Int) -> Int {
   if from < 2 or (n.payload == 0 and not simd.saturates-conversion?()) { return give-up(n) }
   let clamp = n.payload == 0 and from > to
   let signed = n is FTOSI
+  if n.payload != 0 and from != to and to >= 2 {
+    let code = simd.conversion-code(from, to, true, false, signed)
+    if code >= 0 { return resize(convert-parts(vec(a, from), from, to, code), to, c, false) }
+  }
   if clamp and (many(to) == 0 or simd.clip-price(to, signed) < 0) { return give-up(n) }
   let w = max(from, to)
   let op = if signed then simd.TOS() else simd.TOU()
@@ -2195,8 +2804,10 @@ fn low-same?(u: Node, x: Node, c: Int, signed: Bool) -> Bool {
 }
 
 # A choice between a number and its opposite by which of two is the greater: how far they are
-# apart, or how far one is from zero. -1 if `n` is no such choice.
-fn difference(n: Node, c: Int) -> Int {
+# apart, or how far one is from zero. With a running total, feed
+# the narrow result directly to a widening sum (for example PSADBW).
+# -1 if `n` is no such choice.
+fn difference(n: Node, c: Int, into: Int) -> Int {
   let t = n.in(0)
   let signed = t is LT or t is LE
   if not (signed or t is ULT or t is ULE) or t.in(0).float or t.in(0).type == ir.T-BOOL { return -1 }
@@ -2211,9 +2822,13 @@ fn difference(n: Node, c: Int) -> Int {
     if simd.price(op, w) < 0 or
        not (low-same?(a.in(0), y, c, signed) and low-same?(a.in(1), x, c, signed) and
             low-same?(b.in(0), x, c, signed) and low-same?(b.in(1), y, c, signed)) { return -1 }
+    if into >= 0 and (w >= c or simd.gather-price(c, w, false) < 0) { return -1 }
     let v = vec(x, w)
-    return resize(do-two(op, w, v, vec(y, w)), w, c, false)
+    let gaps = do-two(op, w, v, vec(y, w))
+    if into >= 0 { return gathered(c, w, false, into, gaps) }
+    return resize(gaps, w, c, false)
   }
+  if into >= 0 { return -1 }
   # x < 0: -x, or else x; 0 < x: x, or else -x.
   let below = y is CONST and y.payload == word(0) and a is NEG and low-same?(a.in(0), x, c, true) and low-same?(b, x, c, true)
   let over = x is CONST and x.payload == word(0) and b is NEG and low-same?(b.in(0), y, c, true) and low-same?(a, y, c, true)
@@ -2264,7 +2879,18 @@ fn same-arithmetic?(given: Node, sum: Node, c: Int) -> Bool {
 # every step has the same signedness.
 fn clipped(x: Node, c: Int, signed: Bool) -> Int {
   let w = if signed then fits-signed(x) else fits(x)
-  if w <= c or (any k in c..w: simd.clip-price(k, signed) < 0) { return -1 }
+  if w <= c { return -1 }
+  let next = max(c, w - 2)
+  let code = simd.clip-code(w, next, signed)
+  if code >= 0 {
+    let last = if next == c then 0 else simd.clip-code(next, c, signed)
+    if last >= 0 {
+      let first = convert-parts(term-of(x, w, signed), w, next, code)
+      if next == c { return first }
+      return convert-parts(first, next, c, last)
+    }
+  }
+  if any k in c..w: simd.clip-price(k, signed) < 0 { return -1 }
   var values = term-of(x, w, signed)
   for k in reverse c..w { values = clip-lanes(values, k, signed) }
   values
@@ -2544,6 +3170,10 @@ fn whole-value(n: Node, c: Int) -> Int {
     let from = class-of(a.bits)
     return if c <= from then vec(a, c) else resize(vec(a, from), from, c, n is SEXT)
   }
+  if n is OR and not (n.in(1) is CONST) {
+    let result = turned-shifts(n, c)
+    if result >= 0 { return result }
+  }
   if n is OR and n.in(1) is CONST {
     let x = low-of(n.in(0), c)
     if x is AND and x.in(1) is CONST and mask(x.in(1).payload | n.in(1).payload, 8 << c) == mask(word(-1), 8 << c) {
@@ -2577,7 +3207,7 @@ fn whole-value(n: Node, c: Int) -> Int {
     if limited >= 0 { return limited }
     let added = carried-add(n, c)
     if added >= 0 { return added }
-    let d = difference(n, c)
+    let d = difference(n, c, -1)
     if d >= 0 { return d }
     let k = lessened(n, c)
     return if k >= 0 then k else do-choose(c, vec(n.in(0), c), vec(n.in(1), c), vec(n.in(2), c))
@@ -2732,11 +3362,58 @@ fn at-boundary(sign: Node, limit: Node, apart: Bool, c: Int) -> Int {
   resize-mask(if apart then do-one(simd.NOTS(), w, m) else m, w, c)
 }
 
+# Test both ends of an interval by subtracting its first element
+# modulo the lane width. A signed interval becomes unsigned by
+# toggling the high bit of both bounds, which leaves their distance
+# unchanged. For a union of two exterior ranges, complement both
+# tests and invert the final comparison. Keep the original pair if
+# either strict endpoint would wrap or the interval would be empty.
+fn in-interval(lower: Node, upper: Node, outside: Bool, c: Int) -> Int {
+  let a = if lower is NOT then lower.in(0) else lower
+  let b = if upper is NOT then upper.in(0) else upper
+  let signed = a is LT or a is LE
+  if not (signed or a is ULT or a is ULE) or
+     (if signed then not (b is LT or b is LE) else not (b is ULT or b is ULE)) { return -1 }
+  let reverse-a = (lower is NOT) != outside
+  let reverse-b = (upper is NOT) != outside
+  let i = if reverse-a then 1 else 0
+  let j = if reverse-b then 0 else 1
+  let x = a.in(1 - i)
+  let low = a.in(i)
+  let high = b.in(j)
+  if x != b.in(1 - j) or x.bits < 8 or x.bits > 64 or x.float or not (low is CONST and high is CONST) { return -1 }
+  let w = if signed then max(fits-signed(x), max(fits-signed(low), fits-signed(high)))
+          else max(fits(x), max(fits(low), fits(high)))
+  let bits = 8 << w
+  if bits > x.bits { return -1 }
+  let sign = if signed then word(1) << word(bits - 1) else word(0)
+  let left = mask(low.payload, bits) ^ sign
+  let right = mask(high.payload, bits) ^ sign
+  let skip = word(if (a is LT or a is ULT) != reverse-a then 1 else 0)
+  let trim = word(if (b is LT or b is ULT) != reverse-b then 1 else 0)
+  if right < left or right - left < skip + trim { return -1 }
+  let first = (left + skip) ^ sign
+  let distance = right - left - skip - trim
+  let v = vec(x, w)
+  if distance == word(0) {
+    let eq = do-two(simd.SAME(), w, v, repeated(int(first), w))
+    return resize-mask(if outside then do-one(simd.NOTS(), w, eq) else eq, w, c)
+  }
+  let diff = if first == word(0) then v else do-two(simd.SUBS(), w, v, repeated(int(first), w))
+  let last = repeated(int(distance), w)
+  let test = if outside then do-two(simd.ABOVEU(), w, diff, last) else do-two(simd.LEASTU(), w, last, diff)
+  resize-mask(test, w, c)
+}
+
 # What two conditions ask of the same, where one question will do: whether what is less than 2
 # and not 0 is 1, and whether what is less or more is another. The vectors, or -1.
 fn asked-once(n: Node, c: Int) -> Int {
   let a = n.in(0)
   let b = n.in(1)
+  let interval = in-interval(a, b, n is OR, c)
+  if interval >= 0 { return interval }
+  let other = in-interval(b, a, n is OR, c)
+  if other >= 0 { return other }
   let edge = at-boundary(a, b, n is OR, c)
   if edge >= 0 { return edge }
   let reverse = at-boundary(b, a, n is OR, c)
@@ -3285,10 +3962,8 @@ fn zero-float(p: Node, minus: Bool) -> Node =
   ir.make-const!(mut graph, p.type, if not minus then word(0) else if p.bits == 64 then word(1) << word(63) else word(1) << word(31))
 
 # The difference `n` is without its sign, in its low bits; or none.
-fn apart-in(n: Node, c: Int) -> Node {
-  var x = low-of(n, c)
-  if x is BLOCK-PARAM and not loops.of-loop?(x) and not within-param?(x) { x = choice(x) }
-  if x == none or not (x is COND) or not (x.in(0) is LT or x.in(0) is LE) { return none }
+fn apart-in(x: Node, c: Int) -> Node {
+  if not (x.in(0) is LT or x.in(0) is LE) { return none }
   let t = x.in(0)
   let a = low-of(x.in(1), c)
   let b = low-of(x.in(2), c)
@@ -3310,12 +3985,13 @@ fn with-counts(a: Node, c: Int, x: Int) -> Int {
   let count = many(w)
   let parts = min(count, if c == 3 then max(1, many(c) / 2) else many(c))
   if parts == 0 or count / parts > 31 { return -1 }
-  let dot = c == 2 and simd.dots-price(0) >= 0
+  let kind = if simd.dots-price(2) == 1 and simd.dots-price(0) != 1 then 2 else 0
+  let dot = c == 2 and simd.dots-price(kind) >= 0
   let input = vec(a, w)
   let at = vecs.len
   let ones = if making and dot then spread(windows.constant(1), 0) else none
   cost = cost + count * simd.price(simd.COUNTS(), 0) + (count - parts) * simd.price(simd.ADDS(), 0) +
-    parts * (if dot then simd.dots-price(0) else simd.gather-price(c, 0, false))
+    parts * (if dot then simd.dots-price(kind) else simd.gather-price(c, 0, false))
   parts-used = max(parts-used, parts)
   for k in 0..many(c) {
     if not making or k >= parts { vecs.push(vecs[x + k]) } else {
@@ -3323,7 +3999,7 @@ fn with-counts(a: Node, c: Int, x: Int) -> Int {
       for j in 1..count / parts {
         bits = simd.two(simd.ADDS(), 0, bits, simd.one(simd.COUNTS(), 0, vecs[input + k + j * parts]))
       }
-      vecs.push(if dot then simd.dots(0, vecs[x + k], bits, ones) else simd.gather(c, 0, false, vecs[x + k], bits))
+      vecs.push(if dot then simd.dots(kind, vecs[x + k], bits, ones) else simd.gather(c, 0, false, vecs[x + k], bits))
     }
   }
   at
@@ -3336,6 +4012,11 @@ fn with-pairs(n: Node, c: Int, x: Int) -> Int {
   if by-lanes or n.type == ir.T-BOOL { return -1 }
   let signed = fits(n) >= c
   let when = low-of(n, c)
+  # A native count as wide as the running total is already in
+  # the right lanes. Packing it to bytes would have to be undone.
+  if c >= 2 and (when is CLZ or when is CTZ or when is POPCNT) and fits(when.in(0)) >= c {
+    if not (when is POPCNT) or simd.price(simd.COUNTS(), c) == 1 { return -1 }
+  }
   if when is POPCNT {
     let counted = with-counts(when.in(0), c, x)
     if counted >= 0 { return counted }
@@ -3343,12 +4024,17 @@ fn with-pairs(n: Node, c: Int, x: Int) -> Int {
   # (Whether something is so is told in lanes of the size of what is compared.)
   let w = if signed then fits-signed(n) else if when is ZEXT and when.in(0).type == ir.T-BOOL then max(fits(n), min(c, lanes-asked(when.in(0)))) else fits(n)
   # How far two are apart fits lanes of their own size, whatever the numbers of it say.
-  let d = apart-in(n, c)
-  if d != none {
-    let z = max(fits(d.in(0)), fits(d.in(1)))
-    if z < c and simd.price(simd.UAPART(), z) >= 0 and simd.gather-price(c, z, false) >= 0 {
-      let a = vec(d.in(0), z)
-      return gathered(c, z, false, x, do-two(simd.UAPART(), z, a, vec(d.in(1), z)))
+  let q = if when is BLOCK-PARAM and not loops.of-loop?(when) and not within-param?(when) then choice(when) else when
+  if q != none and q is COND {
+    let sum = difference(q, c, x)
+    if sum >= 0 { return sum }
+    let d = apart-in(q, c)
+    if d != none {
+      let z = max(fits(d.in(0)), fits(d.in(1)))
+      if z < c and simd.price(simd.UAPART(), z) >= 0 and simd.gather-price(c, z, false) >= 0 {
+        let a = vec(d.in(0), z)
+        return gathered(c, z, false, x, do-two(simd.UAPART(), z, a, vec(d.in(1), z)))
+      }
     }
   }
   if w >= c or simd.gather-price(c, w, signed) < 0 { return -1 }
@@ -3356,9 +4042,15 @@ fn with-pairs(n: Node, c: Int, x: Int) -> Int {
 }
 
 fn gathered(c: Int, w: Int, signed: Bool, x: Int, t: Int) -> Int {
-  let each = if w == 0 and c == 2 then simd.dots-price(if signed then 1 else 0) else -1
+  # A byte of ones is both signed and unsigned. Put it on
+  # whichever side makes this a native mixed-signedness dot.
+  let same = if signed then 1 else 0
+  let mixed = simd.dots-price(2) == 1 and simd.dots-price(same) != 1
+  let kind = if mixed then 2 else same
+  let each = if w == 0 and c == 2 then simd.dots-price(kind) else -1
   if each >= 0 and each < simd.gather-price(c, w, signed) {
-    return dotted(if signed then 1 else 0, x, t, same-all(if making then spread(windows.constant(1), 0) else none, 0))
+    let ones = same-all(if making then spread(windows.constant(1), 0) else none, 0)
+    return if mixed and signed then dotted(kind, x, ones, t) else dotted(kind, x, t, ones)
   }
   let parts = many(w)
   parts-used = max(parts-used, parts)
@@ -3659,6 +4351,7 @@ fn count-plain(n: Node) {
   if divides?(n) { plain-cost = plain-cost + (if n is SREM or n is UREM then 6 else 4) }
   # A scalar trailing-zero count may take two instructions.
   if n is CTZ { plain-cost = plain-cost + simd.extra-trailing() }
+  if n.float { plain-cost = plain-cost + simd.extra-float(n) }
   for i in inputs(n) { if i != none { count-plain(i) } }
 }
 
@@ -3699,7 +4392,9 @@ fn need-at-once(n: Node) -> Int {
 # such read gives all of its lanes at once, and what one round makes of them is made of several.
 fn in-pairs() -> Int {
   var held-now = 0
-  for m in memory-nodes { if m is LOAD and goes(m.in(1)) != 0 and (paired?(m) or field-count(m) != 0) { held-now = held-now + many(touched-class(m)) } }
+  for m in memory-nodes { if m is LOAD and goes(m.in(1)) != 0 and (paired?(m) or field-count(m) != 0) {
+    held-now = held-now + many(touched-class(m)) / field-parts(touched-class(m))
+  } }
   held-now
 }
 
@@ -4235,6 +4930,9 @@ fn row-in(a: Node, by: Int, deep: Int) -> Int {
     return if x == 0 or (y != 0 and y < x) then y else x
   }
   if not (a is MUL or a is SHL) or not (a.in(1) is CONST) or a.in(0) is CONST or goes(a) != 0 { return 0 }
+  # A multiple of the loop bound is a column offset (base + j*n).
+  # Its coefficient counts columns, not the length of the row.
+  if any x in inputs(packing.last.in(1)): unwidened(x) == unwidened(a.in(0)) { return 0 }
   let k = int(a.in(1).payload)
   if k <= 0 or k > (if a is SHL then 20 else 1048576) { return 0 }
   let long = (if a is SHL then 1 << k else k) / by
@@ -4368,6 +5066,18 @@ fn pack-one(hn: Node) {
     # (As many as that where each is added to neighbours of it, and fewer vectors do.)
     if n < 64 >> least and try(64 >> least, h) and (all k in sum-used: k <= 4) { n = 64 >> least }
   }
+  # Pairs will join four independent 16-byte operations into one on
+  # AVX-512. Keep two such operations in flight on straight streams,
+  # including independent integer accumulators. Stay within the same
+  # live-value budget and use the usual tail for short rows.
+  if avx2 and isa.WIDE-VECTORS != 0 and within == none and bringers.len == 0 and
+     lane-params.len == 0 and plain-cost <= 8 and not down and
+     not (any k in sum-kinds: k == simd.FADDS() or k == LAST()) and
+     (all m in memory-nodes: (goes(m.in(1)) == size-of(m) or goes(m.in(1)) == 0) and every?(m.block-of)) {
+    if avx512 or (sum-params.len > 0 and not (any m in memory-nodes: m is STORE)) {
+      n = max(n, 128 >> most)
+    }
+  }
   # Few rounds are left over of few: all of a row are in groups, or more than half of it.
   let row = if within == none then row-rounds() else 0
   if row > 0 {
@@ -4382,8 +5092,8 @@ fn pack-one(hn: Node) {
   # A conditional or sparse write can take as many branches or stores
   # as it has lanes. Bound those too.
   while fine and n > 16 >> least and (in-pairs() > simd.REGISTERS() * 3 / 4 or
-        (any m in herds: m.fields * many(touched-class(m)) > 8) or
-        (n > 8 and ((any m in jumpers: m is STORE) or (any m in some-rounds: m is STORE)))) {
+        (any m in herds: m.fields * many(touched-class(m)) > 8 * (if m.fields > 4 then 1 else field-parts(touched-class(m)))) or
+        (n > 8 and ((any m in jumpers: m is STORE) or (any m in some-rounds: m is STORE and not simd.masked?(touched-class(m)))))) {
     n = n / 2
     fine = try(n, h)
   }
@@ -4402,11 +5112,22 @@ fn pack-one(hn: Node) {
   small = n
   small-cost = cost
   if fine and n > 16 >> least {
-    if try(16 >> least, h) {
-      small = abreast
-      small-cost = cost
+    # The cheapest instruction width need not save a round of
+    # overhead. It can still pay to issue two or four at once.
+    var candidate = 16 >> least
+    while candidate < n {
+      if try(candidate, h) {
+        small = candidate
+        small-cost = cost
+        if saved-by-group() > 0 { break }
+      }
+      candidate = candidate * 2
     }
     fine = try(n, h)
+    if candidate == n {
+      small = n
+      small-cost = cost
+    }
   }
   if fine and tracing {
     print("; vectors: loop {}: {} a round, {} of them reads within, {} for {} rounds, {} pairs, {} to lanes", int(hn), plain-cost, read-within, small-cost, small, meet-count, to-lanes)
@@ -4803,7 +5524,9 @@ fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separa
     ways.push(ir.false!(mut graph, test))
     chain = ir.true!(mut graph, test)
   }
-  let front = if backwards then scan-leading(s, prior, input, c) else none
+  # The leading scalar operation can only be copied directly
+  # when the store value is a binary operation.
+  let front = if backwards and s.in(2).arity == 2 then scan-leading(s, prior, input, c) else none
   let first = windows.plus(past-leading(at-first(prior.in(1)), front, c), if backwards then (1 - lag) << c else 0)
   chain = ir.load-node!(mut graph,
     if group == 0 then ir.T-U8 else if group == 1 then ir.T-U16 else if group == 2 then ir.T-U32 else ir.T-PTR,
@@ -4848,6 +5571,7 @@ fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separa
 }
 
 fn build(h: Block) {
+  field-reads.clear()
   field-stores.clear()
   let hn = h.head
   save-parameters(hn)
@@ -4897,7 +5621,11 @@ fn build(h: Block) {
   }
   ways.push(groups(left))
   set-input(hn, 0, goes-on(ways, early, left))
-  for store in field-stores { permute-records(store) }
+  rearrange-records(field-stores)
+  if simd.split-fields?() {
+    split-transfers(field-reads)
+    split-transfers(field-stores)
+  }
   of-groups.push(hn)
   from(none)
   made-for = none

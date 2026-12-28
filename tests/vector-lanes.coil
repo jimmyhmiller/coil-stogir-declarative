@@ -11,6 +11,8 @@
 (import "native-backend.jit.code" :as code)
 (import "native-backend.target" :as target)
 (import "tests.newer" :as here)
+(import "tests.least" :as least)
+(import "native-backend.rt.bits" :as bits)
 
 (extern memory :as "malloc" :cc (cc/NativeCc::C) [i64] (-> (ptr u8)))
 (extern release :as "free" :cc (cc/NativeCc::C) [(ptr u8)] (-> void))
@@ -24,6 +26,8 @@
   (cir/op2! f cop/OP-PTRADD cop/T-I64 base i bytes 0))
 (defn shift? [(op i64)] (-> bool)
   (or (= op cop/OP-SHL) (= op cop/OP-LSHR) (= op cop/OP-ASHR) (= op cop/OP-ROTL) (= op cop/OP-ROTR)))
+(defn floating? [(op i64)] (-> bool)
+  (or (= op cop/OP-FMIN) (= op cop/OP-FMINNM) (= op cop/OP-FMAX) (= op cop/OP-FMAXNM) (= op cop/OP-FRINT)))
 (defn convert? [(op i64)] (-> bool) (or (= op cop/OP-FPTOSI) (= op cop/OP-FPTOUI)))
 
 ;;; The same loop over a, b and out. With fields > 1, reverse the order
@@ -31,7 +35,7 @@
 ;;; op=2 adds one to each field as well.
 ;;; With one field, OP-ADD computes an inclusive scan. The preceding
 ;;; element fits in the eight-byte prefix reserved by go.
-(defn make-loop! [(f (ptr cir/Func)) (op i64) (bytes i64) (out-bytes i64) (fields i64) (avx2 bool)] (-> void)
+(defn make-loop! [(f (ptr cir/Func)) (op i64) (bytes i64) (out-bytes i64) (fields i64) (avx2 bool) (how i64)] (-> void)
   (cir/reset! f "vector-lanes")
   (set! (.avx2 f) avx2)
   (set! (.avx f) avx2)
@@ -52,12 +56,15 @@
           ty (integer bytes) bits (* bytes 8)]
       (for [j (range 0 count)]
         (let [off (* bytes (- (- count 1) j))
-              x (cir/load-mem! f (if (convert? op) (if (= bytes 4) cop/T-F32 cop/T-F64) cop/T-I64) src off bytes false)
+              ft (if (= bytes 4) cop/T-F32 cop/T-F64)
+              x (cir/load-mem! f (if (or (convert? op) (floating? op)) ft cop/T-I64) src off bytes false)
               v (cond (and (> fields 1) (= op 2)) (cir/op2! f cop/OP-ADD cop/T-I64 x (cir/iconst! f 1) 0 0)
                       (> fields 1) x
                       (= op cop/OP-ADD)
                         (let [old (cir/load-mem! f cop/T-I64 dst (- 0 bytes) bytes false)]
                           (cir/op2! f cop/OP-ADD cop/T-I64 old x 0 0))
+                      (= op cop/OP-FRINT) (cir/op1-inst! f op ft x how 0)
+                      (floating? op) (cir/op2! f op ft x (cir/load-mem! f ft (lane! f b at bytes) 0 bytes false) 0 0)
                       (convert? op) (cir/op1-inst! f op cop/T-I64 x (* 8 out-bytes) 0)
                       (shift? op)
                         (let [y (cir/load-mem! f cop/T-I64 (lane! f b at bytes) 0 bytes false)
@@ -91,9 +98,11 @@
   (let [(mut found) false
         opcode (cond (= op cop/OP-SHL) 0x47 (= op cop/OP-ASHR) 0x46 :else 0x45)]
     (for [k (range 0 (- (cast i64 (.size c)) 4))]
-      (when (and (= (byte c k) 0xc4) (= (& (byte c (+ k 1)) 31) 2)
-                 (= (& (byte c (+ k 2)) 129) (if (= bytes 8) 129 1))
-                 (= (byte c (+ k 3)) opcode))
+      (when (and (= (& (byte c (+ k 2)) 131) (if (= bytes 8) 129 1))
+                 (or (and (= (byte c k) 0xc4) (= (& (byte c (+ k 1)) 31) 2)
+                          (= (byte c (+ k 3)) opcode))
+                     (and (= (byte c k) 0x62) (= (& (byte c (+ k 1)) 7) 2)
+                          (= (byte c (+ k 4)) opcode))))
         (set! found true)))
     found))
 
@@ -141,16 +150,17 @@
             (has-shift? c op bytes) true)))
 
 (defn check [(m (ptr code/Maker)) (f (ptr cir/Func)) (a (ptr u8)) (b (ptr u8)) (one (ptr u8)) (two (ptr u8))
-             (op i64) (bytes i64) (out-bytes i64) (fields i64) (avx2 bool)] (-> i64)
-  (make-loop! f op bytes out-bytes fields false)
+             (op i64) (bytes i64) (out-bytes i64) (fields i64) (level i64)] (-> i64)
+  (make-loop! f op bytes out-bytes fields false 0)
   (code/mapping! m f 0)
   (let [(mut plain) (code/make! m f 0)]
-    (make-loop! f op bytes out-bytes fields avx2)
+    (make-loop! f op bytes out-bytes fields (>= level 2) 0)
+    (set! (.avx512 f) (= level 3))
     (code/mapping! m f 2)
     (let [(mut fast) (code/make! m f 2)
           (mut errors) 0]
-      (when (not (shape? (mut fast) op bytes out-bytes fields avx2))
-        (println "missing instruction, op={} bytes={} to={} fields={} avx2={}" op bytes out-bytes fields avx2)
+      (when (not (shape? (mut fast) op bytes out-bytes fields (>= level 2)))
+        (println "missing instruction, op={} bytes={} to={} fields={} level={}" op bytes out-bytes fields level)
         (set! errors 1))
       (for [n (range 0 MOST)]
         (for [k (range 0 SPACE)] (do (p/store! (p/index one k) (: 0xa5 u8)) (p/store! (p/index two k) (: 0xa5 u8))))
@@ -158,7 +168,7 @@
               got (go (mut fast) a b n two)]
           (when (or (!= expected n) (!= got n) (!= (compare one two SPACE) 0))
             (when (< (load errors) 3)
-              (println "mismatch, op={} bytes={} to={} fields={} avx2={} n={}" op bytes out-bytes fields avx2 n))
+              (println "mismatch, op={} bytes={} to={} fields={} level={} n={}" op bytes out-bytes fields level n))
             (set! errors (+ (load errors) 1)))))
       (code/free-code! (mut fast))
       (code/free-code! (mut plain))
@@ -209,11 +219,53 @@
           (set! errors (+ (load errors) 1))))
       errors)))
 
+;;; Cross every pair of the reference patterns, including signaling NaNs.
+;;; Add the exact neighbours of half a unit, and rotate them through all
+;;; lane positions. The final partial group checks the scalar tail.
+(defn put-float [(at (ptr u8)) (bytes i64) (i i64) (value u64)] (-> void)
+  (if (= bytes 8)
+      (p/store! (p/index (p/cast (ptr u64) at) i) value)
+      (p/store! (p/index (p/cast (ptr u32) at) i) (cast u32 value))))
+
+(defn get-float [(at (ptr u8)) (bytes i64) (i i64)] (-> u64)
+  (if (= bytes 8)
+      (p/load (p/index (p/cast (ptr u64) at) i))
+      (cast u64 (p/load (p/index (p/cast (ptr u32) at) i)))))
+
+(defn floating [(m (ptr code/Maker)) (f (ptr cir/Func)) (a (ptr u8)) (b (ptr u8)) (out (ptr u8))
+                (bytes i64) (avx2 bool) (avx512 bool)] (-> i64)
+  (let [values (if (= bytes 4) least/SINGLES least/DOUBLES)
+        edge (if (= bytes 4)
+                 [(: 0x3EFFFFFF u64) 0x3F000000 0x3F000001 0xBEFFFFFF 0xBF000000 0xBF000001 0x3FC00000 0xBFC00000]
+                 [(: 0x3FDFFFFFFFFFFFFF u64) 0x3FE0000000000000 0x3FE0000000000001 0xBFDFFFFFFFFFFFFF
+                  0xBFE0000000000000 0xBFE0000000000001 0x3FF8000000000000 0xBFF8000000000000])
+        width (* 8 bytes) n (+ (* (len values) (len values)) 33) (mut bad) 0]
+    (for [i (range 0 n)]
+      (put-float a bytes i (if (< i 33) (get edge (% i 8)) (get values (/ (- i 33) (len values)))))
+      (put-float b bytes i (get values (% i (len values)))))
+    (for [op [cop/OP-FMIN cop/OP-FMAX cop/OP-FMINNM cop/OP-FMAXNM cop/OP-FRINT]]
+      (for [how (range 0 (if (= op cop/OP-FRINT) 5 1))]
+        (make-loop! f op bytes bytes 1 avx2 how)
+        (set! (.avx512 f) avx512)
+        (code/mapping! m f 2)
+        (let [(mut test) (code/make! m f 2)]
+          (when (!= (go (mut test) a b n out) n) (set! bad (+ (load bad) 1)))
+          (for [i (range 0 n)]
+            (let [x (get-float a bytes i) y (get-float b bytes i) got (get-float (p/index out 8) bytes i)
+                  want (if (= op cop/OP-FRINT) (bits/fround x (cast u64 how) width) (least/wanted op x y width))]
+              (when (and (!= got want) (not (and (bits/nan? want width) (least/no-number-of? got x y width))))
+                (when (< (load bad) 3)
+                  (println "vector float op {} mode {} bits {} at {}, {:x} and {:x} gave {:x}, expected {:x}" op how width i x y got want))
+                (set! bad (+ (load bad) 1)))))
+          (code/free-code! (mut test)))))
+    bad))
+
 (defn main [] (-> i64)
   (let [m (code/maker)
         (mut func) (cir/Func::new) f (p/cast (ptr cir/Func) (mut func))
         a (memory SPACE) b (memory SPACE) one (memory SPACE) two (memory SPACE)
         avx2 (target/machine-pick a64 false x64 (here/avx2?))
+        avx512 (target/machine-pick a64 false x64 (here/avx512?))
         (mut state) (: 0x9e3779b97f4a7c15 u64)
         (mut failures) 0]
     (set! failures (coupled m f one))
@@ -224,16 +276,16 @@
             amount (if (= (% k 4) 3) (load state) (cast u64 (get [0 1 7 8 15 16 31 32 63 64 65 127 128 255 256] (% k 15))))]
         (p/store! (p/index (p/cast (ptr u64) a) k) value)
         (p/store! (p/index (p/cast (ptr u64) b) k) amount)))
-    (for [bytes [1 2 4 8]]
-      (for [op [cop/OP-ADD cop/OP-SHL cop/OP-LSHR cop/OP-ASHR cop/OP-ROTL cop/OP-ROTR
-                cop/OP-POPCNT cop/OP-CLZ cop/OP-CTZ cop/OP-BITREV cop/OP-BSWAP]]
-        (when (or (!= bytes 1) (!= op cop/OP-BSWAP))
-          (set! failures (+ (load failures) (check m f a b one two op bytes bytes 1 false)))
-          (when (and avx2 (shift? op))
-            (set! failures (+ (load failures) (check m f a b one two op bytes bytes 1 true))))))
-      (for [fields [2 3 4]]
-        (for [op [0 1 2]]
-          (set! failures (+ (load failures) (check m f a b one two op bytes bytes fields false))))))
+    (for [level [0 2 3]]
+      (when (or (= level 0) (and (= level 2) avx2) (and (= level 3) avx512))
+        (for [bytes [1 2 4 8]]
+          (for [op [cop/OP-ADD cop/OP-SHL cop/OP-LSHR cop/OP-ASHR cop/OP-ROTL cop/OP-ROTR
+                    cop/OP-POPCNT cop/OP-CLZ cop/OP-CTZ cop/OP-BITREV cop/OP-BSWAP]]
+            (when (or (!= bytes 1) (!= op cop/OP-BSWAP))
+              (set! failures (+ (load failures) (check m f a b one two op bytes bytes 1 level)))))
+          (for [fields [2 3 4]]
+            (for [op [0 1 2]]
+              (set! failures (+ (load failures) (check m f a b one two op bytes bytes fields level))))))))
     ; Positive and negative infinity, quiet NaNs, and the bounds of integer conversion.
     (for [i (range 0 8)]
       (p/store! (p/index (p/cast (ptr u64) a) i)
@@ -241,7 +293,11 @@
               (: 0x41e0000000000000 u64) (: 0xc1e0000000000000 u64) (: 0x43f0000000000000 u64)
               (: 0xff8000007f800000 u64) (: 0x7fc000004f000000 u64)] i)))
     (for [bytes [4 8]] (for [out-bytes [4 8]] (for [op [cop/OP-FPTOSI cop/OP-FPTOUI]]
-      (set! failures (+ (load failures) (check m f a b one two op bytes out-bytes 1 false))))))
+      (set! failures (+ (load failures) (check m f a b one two op bytes out-bytes 1 0))))))
+    (for [bytes [4 8]]
+      (set! failures (+ (load failures) (floating m f a b one bytes false false)))
+      (when avx2 (set! failures (+ (load failures) (floating m f a b one bytes true false))))
+      (when avx512 (set! failures (+ (load failures) (floating m f a b one bytes true true)))))
     (release a) (release b) (release one) (release two)
-    (println "vector lanes, avx2={}, {} failures" avx2 failures)
+    (println "vector lanes, avx2={}, avx512={}, {} failures" avx2 avx512 failures)
     (if (= failures 0) 0 1)))
