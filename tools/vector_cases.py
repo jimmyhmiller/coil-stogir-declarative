@@ -471,6 +471,23 @@ def stress_cases():
     """Cross products checked separately to keep timing weights meaningful."""
     from itertools import permutations, product
 
+    # Sum byte products exactly across 32-bit partial sums. A cast
+    # after a negative product can require zero extension instead.
+    for left, right in product(("u8", "i8"), repeat=2):
+        for op, expr in (
+            ("before", "(u64)a[i] * (u64)b[i]"),
+            ("after", "(u64)(a[i] * b[i])"),
+            ("word", "(u32)(a[i] * b[i])"),
+            ("square", "((u64)a[i] - b[i]) * ((u64)a[i] - b[i])"),
+            ("bias", "((u64)a[i] + 1) * (u64)b[i]"),
+            ("shift", "((u64)a[i] * (u64)b[i]) >> 1"),
+        ):
+            yield Case(f"byte_product_{op}_{left}_{right}", "widening",
+                       f"u64 s = ~(u64)k; {LOOP} s += {expr}; return s;", left, "u64", right)
+        yield Case(f"byte_product_pair_{left}_{right}", "widening",
+                   f"u64 x = k, y = 7; {LOOP} {{ x += (u64)a[i] * b[i]; y += (u64)b[i] * b[i]; }}"
+                   " return x ^ y;", left, "u64", right)
+
     # A widened signed sum or difference at a lane boundary. Only
     # strict overflow and its complement can compare with a saturated
     # threshold. Exercise equality and one-off bounds as well.
