@@ -913,6 +913,16 @@ def stress_cases():
                 yield Case(f"row_{tag}_{u}_{count}", "short rows", f"{u} s=0; {body} return s;",
                            u, u, u, fixed=count, overlap=True)
 
+    # A lane pack starts with a scalar SIMD load. Keep its first byte
+    # on the stack, including frames beyond the unscaled immediate
+    # and beyond one page of scaled byte offsets.
+    for size in (64, 512, 8192):
+        for width in (4, 8, 16):
+            picks = " ".join(f"d[{j}]=local[{(7 * j + 2) % size}];" for j in range(width))
+            yield Case(f"frame_pack_{size}_{width}", "short rows",
+                       f"u8 local[{size}]; for (int i=0;i<{size};++i) local[i]=a[i]^b[i]; {picks} return 0;",
+                       "u8", "u8", "u8", fixed=size)
+
     # The trip count may be zero when the end lies below a nonzero
     # lower bound. Signed, widened, and inclusive comparisons use
     # different guards even when the loop body is identical.
