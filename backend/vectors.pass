@@ -3356,6 +3356,20 @@ fn half-made?(x: Node) -> Bool = x is CONST or ((x is SEXT or x is ZEXT) and x.i
 fn whole-products(n: Node, c: Int, signed: Bool, x: Int) -> Int {
   let a = vec(n.in(0), c - 1)
   let b = vec(n.in(1), c - 1)
+  # PMADDWD multiplies two signed halfwords into each word.
+  # Supply a zero high halfword, so the second product is zero.
+  # The result then stays in order across the full register and
+  # can feed a narrowing conversion without any interleaving.
+  if avx2 and isa.WIDE-VECTORS != 0 and c == 2 and signed and x < 0 {
+    let l = resize(a, 1, 2, false)
+    let r = resize(b, 1, 2, false)
+    cost = cost + many(c)
+    let at = vecs.len
+    for k in 0..many(c) {
+      vecs.push(if making and not failed then ir.vdot16!(mut graph, vecs[l + k], vecs[r + k]) else none)
+    }
+    return at
+  }
   cost = cost + many(c) * (if x < 0 then simd.whole-price(c, signed) else simd.whole-on-price(c, signed))
   let go = making and not failed
   let at = vecs.len
@@ -4855,7 +4869,12 @@ fn try(n: Int, h: Block) -> Bool {
   used-for = abreast
   # What goes from one group to the next is in registers, with room for the rest beside it.
   var kept = bringers.len
-  for k in sum-used { kept = kept + k }
+  for k in sum-used {
+    # Count the registers after pairing for a single reduction.
+    let width = if sum-used.len == 1 and within == none and lane-params.len == 0 and
+                   bringers.len == 0 then register-parts(k) else 1
+    kept = kept + (k + width - 1) / width
+  }
   for p in lane-params { kept = kept + many(lane-class(p)) }
   if within != none { for g in stays-herd { kept = kept + many(touched-class(herds[g])) } }
   if failed { return false }
@@ -5144,7 +5163,9 @@ fn pack-one(hn: Node) {
   # Four vectors of the widest if that is little, or two, but at least one of the narrowest.
   var n = max(16 >> least, 64 >> most)
   # (A body that takes more has more to keep meanwhile than there are registers, unless it is seen to need few.)
-  if within == none and plain-cost > simd.REGISTERS() * 3 / 8 and (plain-cost > simd.REGISTERS() or not room-for?(4)) { n = max(16 >> least, 32 >> most) }
+  let four-fit = within == none and (plain-cost <= simd.REGISTERS() * 3 / 8 or
+                 (plain-cost <= simd.REGISTERS() and room-for?(4)))
+  if within == none and not four-fit { n = max(16 >> least, 32 >> most) }
   # A sum waits for itself from one group to the next: in a small loop that does nothing else
   # four of them go side by side, of the narrowest too, where neighbours go to one lane of the
   # sum. (One that writes waits for that, and a longer group is for fewer loops.)
@@ -5153,17 +5174,21 @@ fn pack-one(hn: Node) {
     # (As many as that where each is added to neighbours of it, and fewer vectors do.)
     if n < 64 >> least and try(64 >> least, h) and (all k in sum-used: k <= 4) { n = 64 >> least }
   }
-  # Pairs will join four independent 16-byte operations into one on
-  # AVX-512. Keep two such operations in flight on straight streams,
-  # including independent integer accumulators. Stay within the same
-  # live-value budget and use the usual tail for short rows.
-  if avx2 and isa.WIDE-VECTORS != 0 and within == none and bringers.len == 0 and
-     lane-params.len == 0 and plain-cost <= 8 and not down and
+  # For unit strides, keep at least one physical register in use
+  # even for costly instructions such as packed division. On simple
+  # streams there is room for four, including independent reductions.
+  var target-parts = 0
+  if avx2 and isa.WIDE-VECTORS != 0 and within == none and lane-params.len == 0 and not down and
      not (any k in sum-kinds: k == simd.FADDS() or k == LAST()) and
-     (all m in memory-nodes: (goes(m.in(1)) == size-of(m) or goes(m.in(1)) == 0) and every?(m.block-of)) {
-    if avx512 or (sum-params.len > 0 and not (any m in memory-nodes: m is STORE)) {
-      n = max(n, 128 >> most)
+     (all m in memory-nodes: (goes(m.in(1)) == size-of(m) or goes(m.in(1)) == 0) and
+        (every?(m.block-of) or (avx512 and simd.masked?(touched-class(m))))) {
+    let bytes = if avx512 then 64 else 32
+    var copies = 1
+    if plain-cost <= 8 {
+      copies = if four-fit and sum-params.len <= 1 and bringers.len <= 2 then 4 else 2
     }
+    target-parts = copies * (bytes / 16)
+    n = max(n, (copies * bytes) >> most)
   }
   # Few rounds are left over of few: all of a row are in groups, or more than half of it.
   let row = if within == none then row-rounds() else 0
@@ -5171,6 +5196,22 @@ fn pack-one(hn: Node) {
     while n > 16 >> least and n * 2 > row and row % n != 0 { n = n / 2 }
   }
   var fine = try(n, h)
+  # Pairwise sums and dot products combine several inputs per
+  # accumulator. Scale by the actual number of parts they used,
+  # bounded by four registers of the narrowest input as well.
+  if fine and target-parts > 0 and row == 0 and sum-used.len == 1 and
+     sum-used[0] > 0 and sum-used[0] < target-parts and not (any m in memory-nodes: m is STORE) {
+    var more = n
+    var parts = sum-used[0]
+    while parts * 2 <= target-parts and more * 2 <= (target-parts * 16) >> least {
+      more = more * 2
+      parts = parts * 2
+    }
+    if more > n {
+      if try(more, h) and sum-used[0] <= target-parts { n = more }
+      else { fine = try(n, h) }
+    }
+  }
   while not fine and n > 16 >> least {
     n = n / 2
     fine = try(n, h)
@@ -5202,6 +5243,9 @@ fn pack-one(hn: Node) {
     # The cheapest instruction width need not save a round of
     # overhead. It can still pay to issue two or four at once.
     var candidate = 16 >> least
+    # On wide streams one YMM still covers short rows of words
+    # while halving the number of branches in the remainder loop.
+    if avx512 and target-parts >= 8 and least >= 1 { candidate = max(candidate, 32 >> most) }
     while candidate < n {
       if try(candidate, h) {
         small = candidate
