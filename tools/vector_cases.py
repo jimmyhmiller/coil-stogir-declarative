@@ -471,6 +471,20 @@ def stress_cases():
     """Cross products checked separately to keep timing weights meaningful."""
     from itertools import permutations, product
 
+    # A widened signed sum or difference at a lane boundary. Only
+    # strict overflow and its complement can compare with a saturated
+    # threshold. Exercise equality and one-off bounds as well.
+    for bits in (8, 16, 32):
+        t, wide = f"i{bits}", f"i{bits * 2}"
+        for op, expr in (("add", "+"), ("sub", "-")):
+            for edge, limit in (("hi", (1 << (bits - 1)) - 1), ("lo", -(1 << (bits - 1)))):
+                for inward in (0, 1):
+                    k = limit + (inward if edge == "lo" else -inward)
+                    for test, cmp in (("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">=")):
+                        yield Case(f"bound_{op}_{edge}{inward}_{test}_{t}", "overflow",
+                                   f"{LOOP} {{ {wide} x = ({wide})a[i] {expr} b[i]; "
+                                   f"d[i] = x {cmp} {k}LL ? 37 : -19; }} return 0;", t, t, t)
+
     # Predicates have a different natural width from the accumulator.
     # Random initial high bits must survive OR and XOR. A mask with
     # all bits set has a different effect from a zero-extended one.
