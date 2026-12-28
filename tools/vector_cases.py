@@ -653,6 +653,25 @@ def stress_cases():
                                f"{LOOP} {{ {terms} }} return 0;", t, t, t,
                                extent=(count, count, count), overlap=index == 1)
 
+    # Triples cross both 16-byte and register boundaries. Include
+    # every lane map, repeated fields and unused source fields.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for order in product(range(3), repeat=3):
+            name = "".join(map(str, order))
+            reads = " ".join(f"{t} t{j}=a[3*i+{j}];" for j in sorted(set(order)))
+            writes = " ".join(f"d[3*i+{j}]=t{k};" for j, k in enumerate(order))
+            yield Case(f"trio_{name}_{t}", "permutations", f"{LOOP} {{ {reads} {writes} }} return 0;",
+                       t, t, t, extent=(3, 3, 1), extra=(max(order) - 2, 0, 0), overlap=True)
+        # A computed value may feed every field or just a subset.
+        # Leave one different at each position to catch overmatching.
+        for count in (2, 3, 4):
+            for other in range(count + 1):
+                writes = " ".join(f"d[{count}*i+{j}]=" + ("b[i];" if j == other else "v;")
+                                  for j in reversed(range(count)))
+                yield Case(f"repl_{count}_{other}_{t}", "permutations",
+                           f"{LOOP} {{ {t} v=a[i]+b[i]; {writes} }} return 0;",
+                           t, t, t, extent=(1, count, 1), overlap=True)
+
     # A four-field shuffle selects any input for each output.
     # Include repeated fields and every order of in-place loads.
     for order in product(range(4), repeat=4):
