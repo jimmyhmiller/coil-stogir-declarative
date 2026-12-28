@@ -3,6 +3,7 @@ pass in native-backend.backend.optimizer.unit
 import target as isa
 use mach as mach
 use simd as simd
+use peephole as peephole
 
 # VEX and EVEX agree on many, but not all, opcode numbers. Preserve
 # the vector length and the immediate. In a VPERM2I128 that selects
@@ -24,16 +25,79 @@ fn extended-code(k: Int, one: Bool, update: Bool) -> Int {
   simd.packed-evex(k, one)
 }
 
+# Encode a register operation once the allocated registers are known.
+# Comparisons produce a mask and then expand it into full lanes.
+fn register-form(i: Inst, c: Int, length: Int, one: Bool, update: Bool, dst: Int, left: Int, right: Int) {
+  let compare = (c & (1 << 29)) != 0
+  i.inst-op = if compare then isa.COMPARE-LANES else if one then isa.EXTENDED1 else if update then isa.EXTENDED-ON else isa.EXTENDED2
+  i.a0 = c & 0x3FFFFF
+  i.a1 = if compare then (length << 2) | ((c >> 22) & 3) else length
+  i.a2 = dst
+  i.a3 = left
+  i.a4 = right
+}
+
+# XMM arithmetic may still be in its two-address form. Share the
+# opcode mapping with the last pass that removes register copies.
+fn low-registers(i: Inst, resolve: Bool) -> Int {
+  let op = i.inst-op
+  let one = op == isa.SIMD1 or op == isa.SHUFFLE32
+  let update = op == isa.SIMD-VEX
+  let triple = op == isa.SIMD-OF or update
+  if one or triple {
+    let k = if op == isa.SHUFFLE32 then 0x1170 | (i.a2 << 13) else i.a0
+    let code = extended-code(k, one, update)
+    if code < 0 { return 16 }
+    if resolve {
+      if op == isa.SHUFFLE32 { register-form(i, code, 0, true, false, i.a0, i.a1, 0) }
+      else { register-form(i, code, 0, one, update, i.a1, i.a2, i.a3) }
+    }
+    return 32
+  }
+  let by = op == isa.SIMD-OF-BY
+  let shift = if by then i.a0 else peephole.shift-number(i)
+  if shift != 0 {
+    let digit = if by then i.a1 else peephole.shift-digit(i)
+    let code = extended-code(shift | (digit << 22) | (1 << 25), true, false)
+    if code < 0 { return 16 }
+    if resolve {
+      let dst = if by or op == isa.SIMD-BY then i.a2 else i.a0
+      i.inst-op = isa.EXTENDED-BY
+      i.a4 = if by then i.a3 else dst
+      i.a3 = dst
+      i.a2 = 0
+      i.a1 = digit
+      i.a0 = code & 0x3FFFFF
+    }
+    return 32
+  }
+  let twice = op == isa.SPLAT32 or op == isa.SPLAT64 or op == isa.ZERO-VECTOR
+  let k = if op == isa.SPLAT32 then 0x10C6 else if op == isa.SPLAT64 then 0x114
+          else if op == isa.ZERO-VECTOR then 0x1EF else peephole.number-of(i)
+  if k == 0 { return 16 }
+  let code = extended-code(k, false, false)
+  if code < 0 { return 16 }
+  if resolve {
+    let first = peephole.first-vector(op)
+    let dst = mach.arg(i, first)
+    register-form(i, code, 0, false, false, dst, dst, if twice then dst else mach.arg(i, first + 1))
+  }
+  32
+}
+
 # Keep the shorter VEX encoding until the assignment actually uses
 # a high register. Indexed operands carry their displacement above
 # the opcode and their scale below it.
 fn packed-registers(i: Inst, resolve: Bool) -> Int {
   let op = i.inst-op
   let one = op == isa.WSIMD1 or op == isa.WSIMD-OF-BY or op == isa.WFROM-ONE or op == isa.WFROM-ONE-INDEXED
-  let update = op == isa.WSIMD-ON or op == isa.WSIMD-ON-MEM or op == isa.WSIMD-ON-MEM-INDEXED
-  let indexed = op == isa.WSIMD-OF-MEM-INDEXED or op == isa.WSIMD-ON-MEM-INDEXED or op == isa.WFROM-ONE-INDEXED
+  let low = op == isa.SIMD-OF-MEM or op == isa.SIMD-ON-MEM or op == isa.SIMD-OF-NEAR or
+            op == isa.SIMD-OF-MEM-INDEXED or op == isa.SIMD-ON-MEM-INDEXED
+  let update = op == isa.SIMD-ON-MEM or op == isa.SIMD-ON-MEM-INDEXED or op == isa.WSIMD-ON or op == isa.WSIMD-ON-MEM or op == isa.WSIMD-ON-MEM-INDEXED
+  let indexed = op == isa.SIMD-OF-MEM-INDEXED or op == isa.SIMD-ON-MEM-INDEXED or
+                op == isa.WSIMD-OF-MEM-INDEXED or op == isa.WSIMD-ON-MEM-INDEXED or op == isa.WFROM-ONE-INDEXED
   let reg = op == isa.WSIMD1 or op == isa.WSIMD-OF-BY or op == isa.WSIMD-OF or op == isa.WSIMD-ON
-  if not (reg or indexed or one or update or op == isa.WSIMD-OF-MEM or op == isa.WNEAR) { return 16 }
+  if not (reg or low or indexed or one or update or op == isa.WSIMD-OF-MEM or op == isa.WNEAR) { return low-registers(i, resolve) }
   let k = if indexed then (i.a0 >> 2) & 0x3FFFFF
           else if op == isa.WSIMD-OF-BY then i.a0 | (i.a1 << 22) | (1 << 25) else i.a0
   # A vector count always occupies 16 bytes, even in a YMM shift.
@@ -46,10 +110,12 @@ fn packed-registers(i: Inst, resolve: Bool) -> Int {
   if not resolve { return 32 }
   let enc = c & 0x3FFFFF
   if indexed {
-    i.inst-op = if one then isa.EFROM-ONE-INDEXED else if update then isa.EFROM-ON-INDEXED else isa.EFROM-INDEXED
+    i.inst-op = if low then (if update then isa.XFROM-ON-INDEXED else isa.XFROM-INDEXED)
+                else if one then isa.EFROM-ONE-INDEXED else if update then isa.EFROM-ON-INDEXED else isa.EFROM-INDEXED
     i.a0 = (i.a0 & (0 - (1 << 24) | 3)) | (enc << 2)
   } else if not reg {
-    i.inst-op = if op == isa.WNEAR then isa.ENEAR else if one then isa.EFROM-ONE else if update then isa.EFROM-ON else isa.EFROM
+    i.inst-op = if low then (if op == isa.SIMD-OF-NEAR then isa.XNEAR else if update then isa.XFROM-ON else isa.XFROM)
+                else if op == isa.WNEAR then isa.ENEAR else if one then isa.EFROM-ONE else if update then isa.EFROM-ON else isa.EFROM
     i.a0 = enc
   } else if op == isa.WSIMD-OF-BY {
     i.inst-op = isa.EXTENDED-BY
@@ -58,23 +124,18 @@ fn packed-registers(i: Inst, resolve: Bool) -> Int {
     i.a2 = 1
     i.a0 = enc
   } else {
-    let compare = (c & (1 << 29)) != 0
-    i.inst-op = if compare then isa.COMPARE-LANES else if one then isa.EXTENDED1 else if update then isa.EXTENDED-ON else isa.EXTENDED2
-    i.a4 = i.a3
-    i.a3 = i.a2
-    i.a2 = i.a1
-    i.a1 = if compare then 4 | ((c >> 22) & 3) else 1
-    i.a0 = enc
+    register-form(i, c, 1, one, update, i.a1, i.a2, i.a3)
   }
   32
 }
 
 # All SIMD operands of these instructions have EVEX encodings, including
-# any internal steps using a mask. The 256-bit moves switch to EVEX only
+# any internal steps using a mask. Vector moves switch to EVEX only
 # when necessary, so that copies and spill slots work for either bank.
 fn simd-registers(i: Inst, resolve: Bool) -> Int {
   let op = i.inst-op
-  if op == isa.WJOIN or op == isa.WHIGH or op == isa.WSPLAT-NEAR or op == isa.WSPLAT-LOAD or op == isa.WSPLAT-LOADX or
+  if op == isa.MOVAPS or op == isa.LOADV or op == isa.STOREV or op == isa.LOADVX or op == isa.STOREVX or
+     op == isa.LOADV-NEAR or op == isa.WLOW or op == isa.WJOIN or op == isa.WHIGH or op == isa.WSPLAT-NEAR or op == isa.WSPLAT-LOAD or op == isa.WSPLAT-LOADX or
      op == isa.DIV-RTZ or op == isa.TRUNCATE-SINGLES or op == isa.TRUNCATE-DOUBLES or op == isa.TRUNCATE-UNSIGNED or
      op == isa.BROADCAST-GPR or op == isa.EXTENDED1 or op == isa.EXTENDED2 or op == isa.EXTENDED-BY or op == isa.EXTENDED-ON or
      op == isa.ZMOVE or op == isa.ZLOAD or op == isa.ZSTORE or op == isa.ZLOADX or op == isa.ZSTOREX or
