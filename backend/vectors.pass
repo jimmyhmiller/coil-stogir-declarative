@@ -6066,11 +6066,81 @@ fn save-parameters(hn: Node) {
 fn behind(dst: Node, src: Node, length: Node) -> Node =
   ir.or!(mut graph, ir.T-BOOL, ir.ule!(mut graph, dst, src), ir.ule!(mut graph, length, ir.sub!(mut graph, ir.T-PTR, dst, src)))
 
-fn compact-input(x: Node, first: Node, last: Node, a: Node, b: Node, c: Int) -> Node =
-  if low-of(x, c) == first then a else if low-of(x, c) == last then b else all-parts(4, spread(x, c))
+# Narrow adjacent masks before moving them to a general register.
+# One bit of each lane remains. Its position gives the source byte
+# offset directly, up to a fixed shift. Both the sparse scan and
+# compaction must visit the lanes in increasing order.
+fn first-bits(bits: Node, c: Int) -> Node {
+  let each = simd.bits-a-lane(c)
+  var mask = 0
+  for i in 0..(16 >> c) { mask = mask | (1 << (i * each)) }
+  ir.and!(mut graph, ir.T-PTR, bits, windows.constant(mask))
+}
+
+fn first-offset(pending: Node, folds: Int) -> Node {
+  let first = ir.ctz!(mut graph, ir.T-PTR, pending)
+  let shift = folds - (if simd.bits-a-lane(0) == 1 then 0 else 2)
+  if shift == 0 then first else if shift < 0 then ir.shr!(mut graph, ir.T-PTR, first, windows.constant(0 - shift))
+  else ir.shl!(mut graph, ir.T-PTR, first, windows.constant(shift))
+}
+
+fn indexed(base: Node, out: Node, c: Int) -> Node =
+  ir.add!(mut graph, ir.T-PTR, base, ir.shl!(mut graph, ir.T-PTR, out, windows.constant(c)))
+
+# Without a compressing store an empty group writes nothing, a
+# full group copies the loaded vectors directly, and a mixed group
+# visits the set bits. Reloads are safe under the same alias guard
+# as the bulk copy. Only a selected lane advances the output.
+fn selected-lanes(c: Int, folds: Int, base: Node, out: Node, input: Node, scalar: Node, data: [Node], tests: [Node]) -> Node {
+  var active = tests[0]
+  if folds > 0 { active = simd.narrow-mask(c, active, tests[1]) }
+  if folds > 1 { active = simd.narrow-mask(c - 1, active, simd.narrow-mask(c, tests[2], tests[3])) }
+  let bits = simd.lane-bits(c - folds, active)
+  let some = ir.if!(mut graph, chain, ir.ne!(mut graph, bits, windows.constant(0)))
+  let full = ir.if!(mut graph, ir.true!(mut graph, some), ir.eq!(mut graph, bits, windows.constant(simd.all-lanes())))
+  var whole = ir.true!(mut graph, full)
+  let dest = indexed(base, out, c)
+  for i in 0..data.len { whole = ir.store-node!(mut graph, word(0), whole, windows.plus(dest, 16 * i), data[i]) }
+  let visit = ir.loop!(mut graph, 2)
+  let pending = ir.block-param!(mut graph, ir.T-PTR, visit)
+  let put = ir.block-param!(mut graph, ir.T-PTR, visit)
+  grow-nodes()
+  set-input(visit, 0, ir.false!(mut graph, full))
+  pass-arg(pending, 0, first-bits(bits, c - folds))
+  pass-arg(put, 0, out)
+  let src = ir.add!(mut graph, ir.T-PTR, input, first-offset(pending, folds))
+  let lane = ir.load-node!(mut graph, scalar.type, word(0), visit, src)
+  let store = ir.store-node!(mut graph, word(0), lane, indexed(base, put, c), lane)
+  let next = windows.plus(put, 1)
+  let less = ir.and!(mut graph, ir.T-PTR, pending, windows.plus(pending, -1))
+  let more = ir.if!(mut graph, store, ir.ne!(mut graph, less, windows.constant(0)))
+  grow-nodes()
+  set-input(visit, 1, ir.true!(mut graph, more))
+  pass-arg(pending, 1, less)
+  pass-arg(put, 1, next)
+  not-again.push(visit)
+  of-groups.push(visit)
+  chain = ir.region!(mut graph, 3)
+  let end = ir.block-param!(mut graph, ir.T-PTR, chain)
+  grow-nodes()
+  set-input(chain, 0, ir.false!(mut graph, some))
+  set-input(chain, 1, whole)
+  set-input(chain, 2, ir.false!(mut graph, more))
+  pass-arg(end, 0, out)
+  pass-arg(end, 1, windows.plus(out, abreast))
+  pass-arg(end, 2, next)
+  end
+}
+
+fn compact-input(width: Int, x: Node, first: Node, last: Node, a: Node, b: Node, c: Int) -> Node =
+  if low-of(x, c) == first then a else if low-of(x, c) == last then b else all-parts(width, spread(x, c))
 
 fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node, test: Node, inverted: Bool, c: Int) {
-  let lanes = 64 >> c
+  let native = avx512 and not no-popcnt and isa.WIDE-VECTORS != 0 and (c >= 2 or avx512vbmi2)
+  let width = if native then 4 else 1
+  let folds = if native then 0 else min(2, c)
+  let bytes = (width * 16) << folds
+  let lanes = bytes >> c
   save-parameters(h.head)
   no-herds()
   abreast = lanes
@@ -6097,21 +6167,35 @@ fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node,
   set-input(head, 0, chain)
   pass-arg(left, 0, n)
   pass-arg(out, 0, cursor.arg(0))
-  let index = scan-pointer(head, windows.constant(0), 64)
-  let a = ir.load-node!(mut graph, ir.T-V512, word(0), head, ir.add!(mut graph, ir.T-PTR, src, index))
-  let b = if last == first then a else ir.load-node!(mut graph, ir.T-V512, word(0), a, ir.add!(mut graph, ir.T-PTR, other, index))
-  let x = compact-input(test.in(0), first, last, a, b, c)
-  let y = compact-input(test.in(1), first, last, a, b, c)
+  let index = scan-pointer(head, windows.constant(0), bytes)
+  let source = ir.add!(mut graph, ir.T-PTR, src, index)
+  let second = ir.add!(mut graph, ir.T-PTR, other, index)
   # A signed comparison of two zero-extended values may use the
   # unsigned order when reduced to the width of the source.
   let op = if test is LT and not by-sign?(test) then simd.ABOVEU() else
            if test is LE and not by-sign?(test) then simd.LEASTU() else told-by-op(test)
-  let mask = simd.packed-test(4, op, c, y, x, (test is NE) != inverted)
-  let dest = ir.add!(mut graph, ir.T-PTR, base, ir.shl!(mut graph, ir.T-PTR, out, windows.constant(c)))
-  let bits = ir.zwrite-packed!(mut graph, word(c), b, dest, if low-of(s.in(2), c) == first then a else b, mask)
-  let done = ir.add!(mut graph, ir.T-PTR, out, ir.popcnt!(mut graph, ir.T-PTR, bits))
+  let use-first = low-of(s.in(2), c) == first
+  var data: [Node] = []
+  var tests: [Node] = []
+  chain = head
+  for i in 0..(1 << folds) {
+    let a = ir.load-node!(mut graph, if native then ir.T-V512 else ir.T-V128, word(0), chain, windows.plus(source, 16 * i))
+    let b = if last == first then a else ir.load-node!(mut graph, if native then ir.T-V512 else ir.T-V128, word(0), a, windows.plus(second, 16 * i))
+    let x = compact-input(width, test.in(0), first, last, a, b, c)
+    let y = compact-input(width, test.in(1), first, last, a, b, c)
+    tests.push(simd.packed-test(width, op, c, y, x, (test is NE) != inverted))
+    data.push(if use-first then a else b)
+    chain = b
+  }
+  var done: Node = none
+  if native {
+    chain = ir.zwrite-packed!(mut graph, word(c), chain, indexed(base, out, c), data[0], tests[0])
+    done = ir.add!(mut graph, ir.T-PTR, out, ir.popcnt!(mut graph, ir.T-PTR, chain))
+  } else {
+    done = selected-lanes(c, folds, base, out, if use-first then source else second, s.in(2), data, tests)
+  }
   let next = windows.plus(left, 0 - lanes)
-  let again = ir.if!(mut graph, bits, ir.ne!(mut graph, next, windows.constant(0)))
+  let again = ir.if!(mut graph, chain, ir.ne!(mut graph, next, windows.constant(0)))
   grow-nodes()
   pass-arg(left, 1, next)
   pass-arg(out, 1, done)
@@ -6359,18 +6443,12 @@ fn sparse-scan(head: Node, carry: Node, prior: Node, a: Node, d: Node, active: N
   let whole = ir.store-node!(mut graph, word(0), input, d, result)
   let next = simd.two(kind, c, seed, simd.repeat-end(c, false, x))
   let some = ir.if!(mut graph, ir.false!(mut graph, test), ir.ne!(mut graph, bits, windows.constant(0)))
-  # A lane contributes one bit for each byte on x86 and four
-  # on Arm. Keep only the first bit of each active lane.
-  let each = simd.bits-a-lane(c)
-  var mask = 0
-  for i in 0..(16 >> c) { mask = mask | (1 << (i * each)) }
   let visit = ir.loop!(mut graph, 2)
   let pending = ir.block-param!(mut graph, ir.T-PTR, visit)
   grow-nodes()
   set-input(visit, 0, ir.true!(mut graph, some))
-  pass-arg(pending, 0, ir.and!(mut graph, ir.T-PTR, bits, windows.constant(mask)))
-  let first = ir.ctz!(mut graph, ir.T-PTR, pending)
-  let offset = if each == 1 << c then first else ir.shr!(mut graph, ir.T-PTR, first, windows.constant(2))
+  pass-arg(pending, 0, first-bits(bits, c))
+  let offset = first-offset(pending, 0)
   let dest = ir.add!(mut graph, ir.T-PTR, d, offset)
   let old = ir.load-node!(mut graph, prior.type, word(0), visit, windows.plus(dest, 0 - (1 << c)))
   let term = ir.load-node!(mut graph, prior.type, word(0), old, ir.add!(mut graph, ir.T-PTR, a, offset))
