@@ -271,11 +271,14 @@ several results, an indirect call and a shim with inline code and a relocation.
 - Use `trace-pc=@callback` to name a block coverage callback. Other
   function attributes include `needs-low`, `needs-high`,
   `frame-escapes`, `returns-twice`, `unkept`, `pops`, `keeps-none`, `elsewhere`,
-  `no-routines`, `memory-routine`,
+  `no-routines`, `copy-loops`, `memory-routine`,
   `no-contract`, `no-lzcnt`, `no-tzcnt`, `no-popcnt`, `no-rounding`,
   `no-updates`, `has-fma`, `sse41`, `avx`, `avx2`, `bmi2` and `avx512vl`. The native builder can also
   infer that a frame address escapes. The program printer preserves the
   original hint even when the builder infers additional escapes.
+- `copy-loops=true` allows an independent variable-size copy loop to use
+  the platform memcpy routine. Both `no-routines` and `memory-routine`
+  take precedence.
 - Function parameters support `flags` and `sret`. Mark an infrequent block
   with `cold=true` or `:cold true`.
 - Loads and stores support `volatile`. A `shown` store is also volatile.

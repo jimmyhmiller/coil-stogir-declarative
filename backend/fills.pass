@@ -1,20 +1,23 @@
-# A loop that does nothing but write the same bytes at one address after
-# another is one fill of them all. The loop goes, and whatever counts its
+# A loop that writes one repeated byte or copies disjoint memory in
+# order can transfer the whole range at once. Whatever counts its
 # rounds is, after it, what it had come to: where it started, and its step for
 # each round made.
 pass in unit
 use cfg as cfg
 use blocks as blocks
+use forward as forward
 
 state round: Node                      # the loop in hand,
 state pace-of: Int                     # how much the value in hand grows with each round
 state written: Node                    # the loop's one store,
+state copied: Node                     # and the load that supplies it, if a copy
 state leaving: Node                    # its one test, and the way out of it
 state early: Bool                      # whether a round writes before it tests
 state rounds: Node                     # how many times the test says to stay
 tally filled: Int
 setting zero-routine: Int              # fills with zeros and gives nothing, sooner than the other; 0 if there is none
 setting gives-nothing: Bool            # the function returns no value
+setting copy-loops: Bool               # allow variable-size copies to use the platform routine
 setting no-routines: Bool              # no routine may be called that the function does not call itself
 
 # Finds in `pace-of` how much `n` grows from one round to the next. False if it
@@ -66,7 +69,13 @@ fn goes-round?(c: Node) -> Bool {
       if to == round { return true }
       if to == none or to.arity != 1 { return false }
       at = to
+    } else if next is LOAD and copy-loops and copy-routine != 0 and next.payload == 0 and
+              copied == none and written == none and next.uses == 2 {
+      # The only two uses must be the store's control and its data.
+      copied = next
+      at = next
     } else if next is STORE and next.payload == 0 and written == none {
+      if copied != none and (at != copied or next.in(2) != copied) { return false }
       written = next
       early = leaving == none
       at = next
@@ -76,11 +85,13 @@ fn goes-round?(c: Node) -> Bool {
       let no = first u in users(next): u is FALSE
       if yes == none or no == none { return false }
       let before = written
+      let load = copied
       if goes-round?(yes) {
         leaving = no
         return true
       }
       written = before
+      copied = load
       leaving = next
       if goes-round?(no) {
         leaving = yes
@@ -123,30 +134,63 @@ fn byte-of(v: Node) -> Int {
   int(low)
 }
 
+# Calling the runtime, even with zero bytes, would introduce a
+# pointer validity requirement on the path that reads nothing.
+fn copy-range(l: Node, bytes: Node) -> Node {
+  let src = first-of(copied.in(1))
+  let dst = first-of(written.in(1))
+  let nonzero = ir.ne!(mut graph, bytes, ir.make-const!(mut graph, ir.T-U64, word(0)))
+  let test = ir.if!(mut graph, l.in(0), nonzero)
+  let call = blocks.call-of(ir.true!(mut graph, test), copy-routine, dst, src, bytes)
+  let done = ir.region!(mut graph, 2)
+  grow-nodes()
+  set-input(done, 0, call)
+  set-input(done, 1, ir.false!(mut graph, test))
+  done
+}
+
 fn fill(l: Node) {
   if l.arity != 2 { return }
   round = l
   written = none
+  copied = none
   leaving = none
   if not goes-round?(l) or written == none { return }
   let store = written
   let size = type-bytes(store.in(2).type)
-  if size > 8 or byte-of(store.in(2)) == -2 or not paced?(store.in(2), 4) or pace-of != 0 { return }
+  if size > 8 { return }
+  if copied == none {
+    if fill-routine == 0 or byte-of(store.in(2)) == -2 or not paced?(store.in(2), 4) or pace-of != 0 { return }
+  } else {
+    # A distance check for a single vector would be insufficient
+    # for memcpy. Require disjoint roots for the entire traversal.
+    # paced? follows a varying term only through additions and shifts
+    # of this width. A wrapping narrow index followed by extension
+    # therefore cannot be mistaken for consecutive addresses.
+    if copied.in(1).bits != 64 or store.in(1).bits != 64 or
+       not paced?(copied.in(1), 4) or pace-of != size or
+       not forward.never-met?(store.in(1), copied.in(1)) { return }
+  }
   if not paced?(store.in(1), 4) or pace-of != size { return }
   for p in block-params(l) { if not paced?(p, 1) { return } }
   let test = leaving.in(0)
   from(store)
   rounds = times(test.in(1), leaving is FALSE)
-  if rounds == none {
+  # Leave fixed extents to the unroller and straight-line loads.
+  if rounds == none or (copied != none and test.in(1).in(1) is CONST) {
     from(none)
     return
   }
   let wide = if rounds.bits < 64 then ir.zext!(mut graph, ir.T-U64, rounds) else if rounds.type == ir.T-U64 then rounds else ir.bitcast!(mut graph, ir.T-U64, rounds)
   let made = if early then ir.add!(mut graph, ir.T-U64, wide, ir.make-const!(mut graph, ir.T-U64, word(1))) else wide
   let bytes = if size == 1 then made else ir.shl!(mut graph, ir.T-U64, made, ir.make-const!(mut graph, ir.T-U64, word(lowest-bit(word(size)))))
-  let byte = byte-of(store.in(2))
-  let value = if byte >= 0 then ir.make-const!(mut graph, ir.T-U64, word(byte)) else ir.zext!(mut graph, ir.T-U64, store.in(2))
-  let control = blocks.call-of(l.in(0), fill-routine, first-of(store.in(1)), value, bytes)
+  var control: Node = none
+  if copied != none { control = copy-range(l, bytes) }
+  else {
+    let byte = byte-of(store.in(2))
+    let value = if byte >= 0 then ir.make-const!(mut graph, ir.T-U64, word(byte)) else ir.zext!(mut graph, ir.T-U64, store.in(2))
+    control = blocks.call-of(l.in(0), fill-routine, first-of(store.in(1)), value, bytes)
+  }
   grow-nodes()
   # What went round is now what it came to, wherever it is read.
   for p in block-params(l) {
@@ -172,7 +216,8 @@ fn any?() -> Bool = filled > 0
 fn run() {
   filled = 0
   # (The routine itself is written as such a loop.)
-  if fill-routine == 0 or no-routines or own-memory or not cfg.on?(7) or debugging { return }
+  if no-routines or own-memory or not cfg.on?(7) or debugging or
+     (fill-routine == 0 and (not copy-loops or copy-routine == 0)) { return }
   for n in Node { if n is LOOP { fill(n) } }
 }
 
