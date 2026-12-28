@@ -6135,6 +6135,31 @@ fn selected-lanes(c: Int, folds: Int, base: Node, out: Node, input: Node, scalar
 fn compact-input(width: Int, x: Node, first: Node, last: Node, a: Node, b: Node, c: Int) -> Node =
   if low-of(x, c) == first then a else if low-of(x, c) == last then b else all-parts(width, spread(x, c))
 
+# Join a skipped group with one that ran. The value leaving a
+# compacted stream is its output cursor, independent of the number
+# of input elements processed.
+fn cursor-after(skip: Node, before: Node, taken: Node, after: Node) -> Node {
+  chain = ir.region!(mut graph, 2)
+  let at = ir.block-param!(mut graph, ir.T-PTR, chain)
+  grow-nodes()
+  set-input(chain, 0, skip)
+  set-input(chain, 1, taken)
+  pass-arg(at, 0, before)
+  pass-arg(at, 1, after)
+  at
+}
+
+fn compact-when(width: Int, c: Int, op: Int, test: Node, inverted: Bool, first: Node, last: Node, a: Node, b: Node) -> Node {
+  let x = compact-input(width, test.in(0), first, last, a, b, c)
+  let y = compact-input(width, test.in(1), first, last, a, b, c)
+  simd.packed-test(width, op, c, y, x, (test is NE) != inverted)
+}
+
+fn write-packed(c: Int, base: Node, out: Node, data: Node, mask: Node) -> Node {
+  chain = ir.zwrite-packed!(mut graph, word(c), chain, indexed(base, out, c), data, mask)
+  ir.add!(mut graph, ir.T-PTR, out, ir.popcnt!(mut graph, ir.T-PTR, chain))
+}
+
 fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node, test: Node, inverted: Bool, c: Int) {
   let native = avx512 and not no-popcnt and isa.WIDE-VECTORS != 0 and (c >= 2 or avx512vbmi2)
   let width = if native then 4 else 1
@@ -6144,14 +6169,17 @@ fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node,
   save-parameters(h.head)
   no-herds()
   abreast = lanes
-  let n = enter(h, lanes, lanes)
+  # A masked tail can cover all of a short loop. Include it in
+  # the address and alias checks, even when no full group runs.
+  let total = enter(h, if native then 4 else lanes, if native then 1 else lanes)
+  let n = if native then in-groups(lanes) else total
   var ways: [Node] = []
   ways.push(way-past)
   if way-denied != none { ways.push(way-denied) }
   let src = at-first(first.in(1))
   let other = at-first(last.in(1))
   let dst = at-first(s.in(1))
-  let length = ir.shl!(mut graph, ir.T-PTR, n, windows.constant(c))
+  let length = ir.shl!(mut graph, ir.T-PTR, total, windows.constant(c))
   var ok: Node = none
   if not forward.never-met?(s.in(1), first.in(1)) { ok = behind(dst, src, length) }
   if first != last and not forward.never-met?(s.in(1), last.in(1)) { ok = both(ok, behind(dst, other, length)) }
@@ -6159,6 +6187,12 @@ fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node,
     let safe = ir.if!(mut graph, chain, ok)
     ways.push(ir.false!(mut graph, safe))
     chain = ir.true!(mut graph, safe)
+  }
+  var short: Node = none
+  if native {
+    let large = ir.if!(mut graph, chain, ir.ne!(mut graph, n, windows.constant(0)))
+    short = ir.false!(mut graph, large)
+    chain = ir.true!(mut graph, large)
   }
   let head = ir.loop!(mut graph, 2)
   let left = ir.block-param!(mut graph, ir.T-PTR, head)
@@ -6181,16 +6215,13 @@ fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node,
   for i in 0..(1 << folds) {
     let a = ir.load-node!(mut graph, if native then ir.T-V512 else ir.T-V128, word(0), chain, windows.plus(source, 16 * i))
     let b = if last == first then a else ir.load-node!(mut graph, if native then ir.T-V512 else ir.T-V128, word(0), a, windows.plus(second, 16 * i))
-    let x = compact-input(width, test.in(0), first, last, a, b, c)
-    let y = compact-input(width, test.in(1), first, last, a, b, c)
-    tests.push(simd.packed-test(width, op, c, y, x, (test is NE) != inverted))
+    tests.push(compact-when(width, c, op, test, inverted, first, last, a, b))
     data.push(if use-first then a else b)
     chain = b
   }
   var done: Node = none
   if native {
-    chain = ir.zwrite-packed!(mut graph, word(c), chain, indexed(base, out, c), data[0], tests[0])
-    done = ir.add!(mut graph, ir.T-PTR, out, ir.popcnt!(mut graph, ir.T-PTR, chain))
+    done = write-packed(c, base, out, data[0], tests[0])
   } else {
     done = selected-lanes(c, folds, base, out, if use-first then source else second, s.in(2), data, tests)
   }
@@ -6200,13 +6231,30 @@ fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node,
   pass-arg(left, 1, next)
   pass-arg(out, 1, done)
   set-input(head, 1, ir.true!(mut graph, again))
-  ways.push(ir.false!(mut graph, again))
+  chain = ir.false!(mut graph, again)
+  if native {
+    let start = cursor-after(short, cursor.arg(0), chain, done)
+    let tail = ir.and!(mut graph, ir.T-PTR, total, windows.constant(lanes - 1))
+    let more = ir.if!(mut graph, chain, ir.ne!(mut graph, tail, windows.constant(0)))
+    let exact = ir.false!(mut graph, more)
+    # Disabled lanes must neither access memory nor advance the
+    # cursor, including when the two zero-filled lanes compare equal.
+    let bits = windows.plus(ir.shl!(mut graph, ir.T-PTR, windows.constant(1), tail), -1)
+    let valid = ir.zmask-bits!(mut graph, word(c), bits)
+    let a = ir.zread-mask!(mut graph, word(c), ir.true!(mut graph, more), indexed(src, n, c), valid)
+    let b = if first == last then a else ir.zread-mask!(mut graph, word(c), a, indexed(other, n, c), valid)
+    let selected = compact-when(4, c, op, test, inverted, first, last, a, b)
+    chain = b
+    let end = write-packed(c, base, start, if use-first then a else b, simd.packed(4, simd.ANDS(), c, selected, valid))
+    done = cursor-after(exact, start, chain, end)
+  }
+  ways.push(chain)
   grow-nodes()
   # The output cursor is a reduction, all other counters are affine.
   sum-params.push(cursor)
   sums.clear()
   sums.push(done)
-  set-input(h.head, 0, goes-on(ways, ways.len - 1, n))
+  set-input(h.head, 0, goes-on(ways, ways.len - 1, total))
   not-again.push(head)
   of-groups.push(head)
   of-groups.push(h.head)
