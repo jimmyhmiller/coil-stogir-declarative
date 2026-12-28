@@ -1000,6 +1000,19 @@ def stress_cases():
                 yield Case(f"short_{tag}_{length}_{t}", "fixed loops", code, t, t, t, fixed=length,
                            overlap=tag == "alias", extra=(int(tag == "window"), 0, 0))
 
+    # Both comparison orders, which arm of the select each tested input
+    # supplies, and which comparison is on the left of the conjunction.
+    for bits in (8, 16, 32, 64):
+        for t in (f"u{bits}", f"i{bits}"):
+            for p, q in (("<", "<"), (">", "<"), ("<", ">"), (">", ">"), ("==", ">="), ("<=", "==")):
+                tests = (f"a[i] {p} ({t})k", f"b[i] {q} 13")
+                tag = {"<": "lt", ">": "gt", "==": "eq", "<=": "le", ">=": "ge"}
+                for op, join in (("and", "&&"), ("or", "||")):
+                    for order, arms in enumerate(("a[i] : b[i]", "b[i] : a[i]")):
+                        name = f"choose_{tag[p]}_{op}_{tag[q]}_{order}_{t}"
+                        body = f"{LOOP} d[i] = {tests[0]} {join} {tests[1]} ? {arms}; return 0;"
+                        yield Case(name, "compound predicates", body, t, t, t)
+
     # A final vector may repeat assignments only if they cannot influence
     # any of the loads. Vary the alignment, count and alias displacement.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
