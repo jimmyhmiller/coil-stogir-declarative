@@ -7,6 +7,8 @@ use simd as simd
 use cfg as cfg
 use forward as forward
 use loops as loops
+use masks as masks
+import native-backend.rt.graph as rt-graph
 import target as isa
 
 tally put-in-order: Int
@@ -147,6 +149,117 @@ fn words-found?(n: Node) -> Bool {
     word-lanes.push(found-lane)
   }
   true
+}
+
+# ---- scalar indices made from every word of a vector
+#
+# Extracting a subfield and scaling it for addressing can be done on all
+# the lanes before taking any of them out. Only match fields contained
+# in one word, with the scaled result still fitting in that word.
+state index-fields: [Node]
+state field-lanes: [Int]
+state field-masks: [Word]
+state field-starts: [Int]
+state field-scales: [Int]
+state selected-fields: [Node]
+state field-budget: Int
+tally groups-indexed: Int
+
+fn note-field(x: Node, lane: Int, right: Int, bits: Word) {
+  let pos = right % 32
+  let possible = word(4294967295) >> word(pos)
+  if right < 32 and bits > possible { return }
+  let mask = bits & possible
+  if mask == word(0) or (mask == possible and pos == 0) { return }
+  var result = x
+  var left = 0
+  if x.uses == 1 {
+    for u in users(x) {
+      if u is SHL and u.in(1) is CONST and u.in(1).payload < word(32) and mask << u.in(1).payload <= word(4294967295) {
+        result = u
+        left = int(u.in(1).payload)
+      }
+    }
+  }
+  index-fields.push(result)
+  field-lanes.push(lane + right / 32)
+  field-starts.push(pos)
+  field-masks.push(mask)
+  field-scales.push(left)
+}
+
+fn index-fields-of(x: Node, lane: Int, right: Int, depth: Int) {
+  if depth == 0 or field-budget < x.uses or index-fields.len >= 16 { return }
+  field-budget = field-budget - x.uses
+  for u in users(x) {
+    if u is BITCAST and not u.float and u.bits == 64 { index-fields-of(u, lane, right, depth - 1) }
+    else if u is SHR and u.in(1) is CONST and u.in(1).payload < word(64 - right) {
+      let at = right + int(u.in(1).payload)
+      if at > 32 { note-field(u, lane, at, word(4294967295)) }
+      index-fields-of(u, lane, at, depth - 1)
+    }
+    else if u is AND and u.in(1) is CONST { note-field(u, lane, right, u.in(1).payload) }
+  }
+}
+
+fn take-fields(v: Node, i: Int) {
+  from(index-fields[i])
+  var made = v
+  let right = field-starts[i]
+  if right != 0 { made = ir.vlshr32!(mut graph, word(right), made) }
+  let mask = field-masks[i]
+  if mask != word(4294967295) >> word(right) {
+    let pair = (mask << word(32)) | mask
+    made = ir.vand!(mut graph, made, masks.constant-lanes(pair, pair))
+  }
+  if field-scales[i] != 0 { made = ir.vshl32!(mut graph, word(field-scales[i]), made) }
+  grow-nodes()
+  for side in 0..2 {
+    let both = if side == 0 then ir.vlow64!(mut graph, made) else ir.vhigh64!(mut graph, made)
+    let first = ir.zext!(mut graph, selected-fields[2 * side].type, ir.trunc!(mut graph, ir.T-U32, both))
+    let next = ir.shr!(mut graph, ir.T-I64, both, ir.make-const!(mut graph, ir.T-I64, word(32)))
+    grow-nodes()
+    as-was(selected-fields[2 * side], first)
+    as-was(selected-fields[2 * side + 1], next)
+  }
+  from(none)
+  groups-indexed = groups-indexed + 1
+}
+
+fn indices() {
+  if debugging or not simd.orders-words?() or not rt-graph.op-seen?(graph, ir.VLOW64) or
+     not rt-graph.op-seen?(graph, ir.VHIGH64) or not rt-graph.op-seen?(graph, ir.AND) { return }
+  for lo in Node {
+    if lo is VLOW64 and not lo.dead and lo.uses > 0 and lo.in(0).uses <= 32 {
+      let v = lo.in(0)
+      index-fields.clear()
+      field-lanes.clear()
+      field-masks.clear()
+      field-starts.clear()
+      field-scales.clear()
+      field-budget = 64
+      index-fields-of(lo, 0, 0, 4)
+      if index-fields.len >= 2 {
+        for hi in users(v) { if hi is VHIGH64 { index-fields-of(hi, 2, 0, 4) } }
+        for i in 0..index-fields.len {
+          if field-lanes[i] == 0 {
+            selected-fields.clear()
+            selected-fields.push(index-fields[i])
+            for lane in 1..4 {
+              for j in 0..index-fields.len {
+                if field-lanes[j] == lane and field-masks[j] == field-masks[i] and
+                   field-starts[j] == field-starts[i] and field-scales[j] == field-scales[i] {
+                  selected-fields.push(index-fields[j])
+                  break
+                }
+              }
+            }
+            if selected-fields.len == 4 { take-fields(v, i)  break }
+          }
+        }
+      }
+    }
+  }
 }
 
 # ---- a vector read in two halves
