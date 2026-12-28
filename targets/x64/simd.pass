@@ -594,10 +594,56 @@ fn shift-by(op: Int, c: Int, n: Node, a: Node) -> Node {
   op2(1, (if op == SHLS() then 0xF0 else if op == SHRS() then 0xD0 else 0xE0) + c, a, n)
 }
 
-# VPSLLV, VPSRLV and VPSRAV. Arithmetic shift of 64-bit lanes is not in AVX2.
-fn shift-each-price(op: Int, c: Int) -> Int =
-  if avx512 then (if c == 0 then 6 else 1) else if avx2 and (c == 2 or (c == 3 and op != SARS())) then 1 else -1
+# A byte shift is multiplication by a power of two selected with
+# PSHUFB. For right shifts use 128 >> n and divide the product by
+# 128. The signed product fits in a word even for -128. Clamp the
+# count before the lookup so counts above seven cannot wrap around.
+fn byte-shifts(op: Int, a: Node, counts: Node) -> Node {
+  let left = op == SHLS()
+  let signed = op == SARS()
+  let table = masks.constant-lanes(if left then word(0x8040201008040201) else word(0x0102040810204080), word(0))
+  grow-nodes()
+  let by = two(UMINS(), 0, counts, fill(each(0, if signed then word(7) else word(8))))
+  let factor = ir.simd2!(mut graph, word(0x500), table, by)
+  if left { return two(MULS(), 0, a, factor) }
+  let z = zeros()
+  let sign = if signed then above(0, z, a) else z
+  let lo = ir.vmul16!(mut graph, in-pairs(0, false, a, sign), in-pairs(0, false, factor, z))
+  let hi = ir.vmul16!(mut graph, in-pairs(0, true, a, sign), in-pairs(0, true, factor, z))
+  op2(1, if signed then 0x63 else 0x67, shift(op, 1, 7, lo), shift(op, 1, 7, hi))
+}
+
+# AVX2 can shift dwords independently. Unpack and repack in the same
+# 128-bit part so the halves also line up inside a wider register.
+fn word-shifts(op: Int, a: Node, counts: Node, turn: Bool) -> Node {
+  let z = zeros()
+  let sign = if turn then a else if op == SARS() then above(1, z, a) else z
+  let lo = shift-each(op, 2, in-pairs(1, false, a, sign), in-pairs(1, false, counts, z))
+  let hi = shift-each(op, 2, in-pairs(1, true, a, sign), in-pairs(1, true, counts, z))
+  if op == SARS() { return op2(1, 0x6B, lo, hi) }
+  if op == SHRS() and not turn { return op2(5, 0x2B, lo, hi) }
+  narrow(2, lo, hi)
+}
+
+fn shift-each-price(op: Int, c: Int) -> Int {
+  if avx512 { return if c == 0 then 6 else 1 }
+  if c == 0 and sse41 { return if op == SHLS() then 8 else if op == SARS() then 12 else 11 }
+  if not avx2 { return -1 }
+  if c == 1 { return if op == SHLS() then 9 else if op == SARS() then 8 else 7 }
+  if c == 3 and op == SARS() then 4 else 1
+}
+
 fn shift-each(op: Int, c: Int, a: Node, counts: Node) -> Node {
+  if not avx512 {
+    if c == 0 { return byte-shifts(op, a, counts) }
+    if c == 1 { return word-shifts(op, a, counts, false) }
+    if c == 3 and op == SARS() {
+      # Bias the signed value into unsigned order, then subtract
+      # the bias shifted by the very same (modulo 64) count.
+      let top = fill(top-bits(3))
+      return two(SUBS(), 3, shift-each(SHRS(), 3, xor(a, top), counts), shift-each(SHRS(), 3, top, counts))
+    }
+  }
   if c == 0 {
     # PUNPCK and PACK stay in each 128-bit part, so these
     # extensions and their inverse also work on wide registers.
@@ -620,7 +666,10 @@ fn shift-each(op: Int, c: Int, a: Node, counts: Node) -> Node {
 
 fn rotate-price(c: Int, immediate: Bool) -> Int {
   if gfni and c == 0 and immediate { return 1 }
-  if not avx512 { return -1 }
+  if not avx512 {
+    if not immediate and ((c == 0 and sse41) or (c == 1 and avx2)) { return 10 }
+    return -1
+  }
   if c >= 2 or (c == 1 and avx512vbmi2) { return 1 }
   if c == 0 and not immediate { return 9 }
   -1
@@ -629,6 +678,16 @@ fn rotate-price(c: Int, immediate: Bool) -> Int {
 fn rotate(c: Int, a: Node, left: Bool, k: Int, counts: Node) -> Node {
   if c == 0 {
     if counts == none { return byte-bits(a, if left then SHLS() else SHRS(), k, true) }
+    if not avx512 {
+      # The high byte of (x:x) * 2^n is the rotation by n. The
+      # reversed table rotates right with no count subtraction.
+      let table = fill(if left then word(0x8040201008040201) else word(0x0204081020408001))
+      let factor = ir.simd2!(mut graph, word(0x500), table, counts)
+      let z = zeros()
+      let lo = ir.vmul16!(mut graph, in-pairs(0, false, a, a), in-pairs(0, false, factor, z))
+      let hi = ir.vmul16!(mut graph, in-pairs(0, true, a, a), in-pairs(0, true, factor, z))
+      return op2(1, 0x67, shift(SHRS(), 1, 8, lo), shift(SHRS(), 1, 8, hi))
+    }
     # Each byte twice in its word. The selected eight-bit window
     # is exactly the rotation, including at counts zero and eight.
     let shift = if left then two(SUBS(), 0, fill(each(0, word(8))), counts) else counts
@@ -638,6 +697,10 @@ fn rotate(c: Int, a: Node, left: Bool, k: Int, counts: Node) -> Node {
     return narrow(1, lo, hi)
   }
   if c == 1 {
+    if not avx512 {
+      let by = if left then two(SUBS(), 1, fill(each(1, word(16))), counts) else counts
+      return word-shifts(SHRS(), a, by, true)
+    }
     # A double shift with identical source words is a rotation.
     # VPSHLDVW/VPSHRDVW use the old destination as one input.
     if counts == none {
