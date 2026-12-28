@@ -60,6 +60,7 @@ class Paired(unittest.TestCase):
             table(d / "performance.csv", times)
             table(d / "compile.csv", builds)
             with zipfile.ZipFile(d / "vectorization.zip", "w") as z:
+                z.writestr("tests/input.c", src)
                 for name in ("index.html", "performance.csv", "kernels.c", "manifest.json"):
                     z.write(d / name, name)
         self.x86 = self.root / "x86"
@@ -91,6 +92,36 @@ class Paired(unittest.TestCase):
                            ("commands", {a: [a, config["target"], "-mavx512f"] for a in report.ARMS}),
                            ("commands", {}), ("compiler_sha256", {})]:
             path.write_text(json.dumps({**config, key: value}))
+            with self.assertRaises(ValueError):
+                report.combine(self.root)
+
+    def test_x86_pair(self):
+        (self.root / "apple").rename(self.root / "unmeasured")
+        with self.assertRaisesRegex(ValueError, "pair the native x86"):
+            report.combine(self.root)
+        extra = self.root / "avx2"
+        shutil.copytree(self.x86, extra)
+        path = extra / "manifest.json"
+        config = json.loads(path.read_text())
+        config["target"] = "-march=x86-64-v3"
+        for command in config["commands"].values():
+            command[1] = config["target"]
+        path.write_text(json.dumps(config))
+        report.render(self.root)
+        self.assertEqual([d["folder"] for d in report.combine(self.root)], ["x86", "avx2"])
+        for name in ("runtime.svg", "coverage.svg"):
+            text = "".join(ElementTree.parse(self.root / name).getroot().itertext())
+            self.assertIn("x86-64 native", text)
+            self.assertIn("x86-64-v3", text)
+            self.assertNotIn("Arm64", text)
+        with zipfile.ZipFile(self.root / "stogir-llvm.zip") as archive:
+            paths = archive.namelist()
+            self.assertEqual(paths.count("tests/input.c"), 1)
+            self.assertIn("x86/performance.csv", paths)
+            self.assertIn("avx2/performance.csv", paths)
+            self.assertFalse(any(p.startswith("apple/") for p in paths))
+        for key in ("cpu", "compiler_sha256", "backend", "frontend", "rounds"):
+            path.write_text(json.dumps({**config, key: "different"}))
             with self.assertRaises(ValueError):
                 report.combine(self.root)
 

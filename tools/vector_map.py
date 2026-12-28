@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build an offline, two-architecture view of one Stogir and Clang comparison.
+"""Build an offline, multi-target view of one Stogir and Clang comparison.
 
-Run vectorize.py once in apple/ and once in x86/ under the output directory.
-An optional avx2/ directory holds the x86-64-v3 run on the same Linux host.
+Run vectorize.py in x86/ for the native x86 target. Pair it with apple/
+for ARM64, avx2/ for x86-64-v3 on the same Linux host, or both.
 The standard input grid and all named kernels must agree. Per-target reports
 and archives retain every repetition, input scenario, source and disassembly.
 """
@@ -197,9 +197,11 @@ def check_pair(a, x, b, y):
 
 
 def combine(root):
-    machines = list(MACHINES)
+    machines = [target for target in MACHINES if target[0] == "x86" or (root / target[0]).exists()]
     if (root / "avx2").exists():
         machines.append(("avx2", "x86_64"))
+    if len(machines) < 2:
+        raise ValueError("pair the native x86 run with an apple or avx2 run")
     measured = []
     for folder, arch in machines:
         dev, inputs = machine(root / folder, arch)
@@ -214,19 +216,21 @@ def combine(root):
             check_pair(measured[0], reference, dev, inputs)
         else:
             reference = inputs
+        if folder == "x86":
+            native = info
         if folder == "avx2":
             hashes = info.get("compiler_sha256", {})
             if set(hashes) != set(ARMS) or not all(hashes.values()):
                 raise ValueError("missing x86 compiler hashes")
             for key in ("cpu", "os", "compiler_sha256", "clang", "stogir"):
-                if not info.get(key) or info[key] != measured[1]["info"].get(key):
+                if not info.get(key) or info[key] != native.get(key):
                     raise ValueError(f"x86 targets must share {key}")
         dev["folder"] = folder
         measured.append(dev)
     return measured
 
 
-def archive_host(archive, directory, folder):
+def archive_host(archive, directory, folder, *, include_sources):
     # Preserve all relative file links, including CSVs, after unpacking.
     # Copy the standalone version of the host page, which already omits
     # its download link. Include only the files listed in its archive.
@@ -242,7 +246,7 @@ def archive_host(archive, directory, folder):
             if len(parts) > 1:
                 if parts[0] not in {"tests", "tools"}:
                     raise ValueError(f"unexpected archive path {name!r}")
-                if folder != MACHINES[0][0]:
+                if not include_sources:
                     continue
                 destination = name
             else:
@@ -273,8 +277,8 @@ def render(directory):
             archive.writestr("index.html", page.replace(download, ""))
             for name in ("coverage.svg", "runtime.svg"):
                 archive.write(stage / name, name)
-            for dev in data:
-                archive_host(archive, directory, dev["folder"])
+            for i, dev in enumerate(data):
+                archive_host(archive, directory, dev["folder"], include_sources=i == 0)
             for name in ("vector_map.py", "vector_coverage.py", "vector-map.html"):
                 archive.write(Path(__file__).with_name(name), f"tools/{name}")
         for file in ("coverage.svg", "runtime.svg", bundle, "index.html"):
