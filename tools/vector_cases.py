@@ -826,6 +826,29 @@ def stress_cases():
                     yield Case(f"widen_shift_{t}_{k}_{form}", "widening",
                                f"{LOOP} d[i] = {expr}; return 0;", t, dst, t)
 
+    # A complete row can be summed horizontally. The rows must stay
+    # in order. Cover rearranged inputs, reused partial sums, repeated
+    # columns and a missing column, including aliasing output.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for width in (4, 8, 16):
+            fields = [f"a[{width}*i+{j}]" for j in range(width)]
+            even = " + ".join(fields[::2])
+            odd = " + ".join(fields[1::2])
+            for form, expression in (
+                ("forward", " + ".join(fields)),
+                ("reverse", " + ".join(reversed(fields))),
+                ("split", f"({even}) + ({odd})"),
+                ("repeat", " + ".join(fields[:-1] + [fields[1]])),
+                ("short", " + ".join(fields[:-1])),
+                ("extra", " + ".join(fields + [fields[0]])),
+            ):
+                yield Case(f"field_sum_{form}_{width}_{t}", "rows",
+                           f"{LOOP} d[i] = {expression}; return 0;", t, t, t,
+                           extent=(width, 1, 1), overlap=form in ("forward", "extra"))
+            code = (f"{LOOP} {{ {t} p = {even}; d[2*i] = p + ({odd}); "
+                    f"d[2*i+1] = p; }} return 0;")
+            yield Case(f"field_sum_shared_{width}_{t}", "rows", code, t, t, t, extent=(width, 2, 1))
+
     # Subtract alternating columns to make transpositions visible even
     # to an exact integer reduction. Include incomplete final windows.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
