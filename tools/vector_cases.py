@@ -1210,6 +1210,13 @@ def stress_cases():
             yield Case(f"finish_{tag}_{t}", "dynamic tails", body, t, t, t,
                        overlap=tag == "alias", extra=(int(tag == "window"), 0, 0))
         for stride in (2, 3, 4):
+            # End exactly at the final store, with no trailing padding.
+            # The input can share storage in either direction.
+            for field in range(stride):
+                for alias in (False, True):
+                    yield Case(f"gap_{stride}_{field}_{int(alias)}_{t}", "strided",
+                               f"{LOOP} d[{stride}*i+{field}] = a[i] - b[i]; return 0;", t, t, t,
+                               extent=(1, stride, 1), extra=(0, field + 1 - stride, 0), overlap=alias)
             for update in (False, True):
                 fields = " ".join(f"d[{stride}*i+{j}] {'+=' if update else '='} a[{stride}*i+{stride-1-j}] + b[i];"
                                   for j in range(stride))
