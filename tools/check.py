@@ -270,8 +270,8 @@ def check_block_arguments(exe: Path, output: str, work: Path) -> None:
 
 
 def check_split() -> None:
-    # explorer/ and llvmc/ are applications/libraries beside the backend, not a part of it, and examples/ are programs it compiles.
-    allowed = {"lang", "rt", "adapter", "jit", "llvmc", "tests", "explorer", "examples"}
+    # explorer/ is an application beside the backend, not a part of it, and examples/ are programs it compiles.
+    allowed = {"lang", "rt", "adapter", "jit", "tests", "explorer", "examples"}
     # Worktrees, dependency checkouts and generated projects can each
     # contain their own complete source tree. Check this package only.
     skip = {".git", ".coil", ".worktrees", "out"}

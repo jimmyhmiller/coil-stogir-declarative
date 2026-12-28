@@ -17,17 +17,20 @@ tally postponed: [Node]
 setting no-loop-simd: Bool
 setting no-slp: Bool
 
-fn adjacent?(p: Node, q: Node) -> Bool =
-  (q is ADD and q.in(0) == p and q.in(1) is CONST and q.in(1).payload == 8) or
-  (forward.base(p) == forward.base(q) and word(forward.offset(q)) - word(forward.offset(p)) == 8)
+fn beside?(p: Node, q: Node, bytes: Int) -> Bool =
+  (q is ADD and q.in(0) == p and q.in(1) is CONST and q.in(1).payload == word(bytes)) or
+  (forward.base(p) == forward.base(q) and word(forward.offset(q)) - word(forward.offset(p)) == word(bytes))
+fn adjacent?(p: Node, q: Node) -> Bool = beside?(p, q, 8)
 
 fn plain?(n: Node) -> Bool = n is LOAD and n.payload == 0
 
 # Read both lanes at the first load. A store between them is permitted
 # only if it is the store about to move, already proven disjoint from
 # every intervening load. Stop at a block boundary or ordering constraint.
-fn loads?(a: Node, b: Node, moving: Node) -> Bool {
-  if not plain?(a) or not plain?(b) or a.uses != 2 or b.uses != 2 or not adjacent?(a.in(1), b.in(1)) { return false }
+fn loads?(a: Node, b: Node, moving: Node) -> Bool =
+  plain?(a) and plain?(b) and a.uses == 2 and b.uses == 2 and adjacent?(a.in(1), b.in(1)) and follows?(a, b, moving)
+
+fn follows?(a: Node, b: Node, moving: Node) -> Bool {
   var c = b.in(0)
   for i in 0..16 {
     if c == a { return true }
@@ -35,6 +38,34 @@ fn loads?(a: Node, b: Node, moving: Node) -> Bool {
     c = c.in(0)
   }
   false
+}
+
+# Two singles read from places side by side and each made a double: one read of both, and one
+# instruction that makes them so. If the first is the one further on, their lanes are then swapped.
+fn made-double?(n: Node) -> Bool = n is FEXT and n.type == ir.T-F64 and n.in(0).type == ir.T-F32 and plain?(n.in(0))
+fn singles?(a: Node, b: Node, moving: Node) -> Bool =
+  isa.LITTLE-ENDIAN != 0 and a != b and made-double?(a) and made-double?(b) and
+  (beside?(a.in(0).in(1), b.in(0).in(1), 4) or beside?(b.in(0).in(1), a.in(0).in(1), 4)) and
+  (follows?(a.in(0), b.in(0), moving) or follows?(b.in(0), a.in(0), moving))
+
+# What that saves: less if they are swapped, or if one of them is wanted by itself as well.
+fn singles-gain(a: Node, b: Node) -> Int =
+  (if beside?(a.in(0).in(1), b.in(0).in(1), 4) then 1 else 0) - (if a.uses > 1 or b.uses > 1 then 1 else 0)
+
+fn both-singles(a: Node, b: Node, moving: Node) -> Node {
+  let x = a.in(0)
+  let y = b.in(0)
+  let in-turn = beside?(x.in(1), y.in(1), 4)
+  let low = if in-turn then x else y
+  let first = if follows?(x, y, moving) then x else y
+  # (Where the other is read from may not be known yet at the first.)
+  let at = if first == low then low.in(1) else windows.plus(first.in(1), -4)
+  if forward.base(low.in(1)) is SLOT { packed-local = true }
+  let v = ir.load-node!(mut graph, ir.T-F64, word(0), first.in(0), at)
+  grow-nodes()
+  set-input(first, 0, v)
+  let wide = ir.vfext2!(mut graph, v)
+  if in-turn then wide else ir.vswap64!(mut graph, wide)
 }
 
 fn parallel?(a: Node, b: Node) -> Bool =
@@ -46,8 +77,10 @@ fn parallel?(a: Node, b: Node) -> Bool =
 # a vector from two scalar values (or a broadcast) costs one. Depth and
 # memory searches are bounded independently of the size of the function.
 fn saved(a: Node, b: Node, moving: Node, depth: Int) -> Int {
-  if a == b { return -1 }
+  # (One that more than these two want in both lanes is put there once for all.)
+  if a == b { return if a.uses > 2 then 0 else -1 }
   if loads?(a, b, moving) { return 1 }
+  if singles?(a, b, moving) { return singles-gain(a, b) }
   if depth == 0 or not parallel?(a, b) { return -1 }
   1 + saved(a.in(0), b.in(0), moving, depth - 1) + saved(a.in(1), b.in(1), moving, depth - 1) +
     (if a is FMA then saved(a.in(2), b.in(2), moving, depth - 1) else 0)
@@ -62,6 +95,7 @@ fn pack(a: Node, b: Node, moving: Node, depth: Int) -> Node {
     set-input(a, 0, v)
     return v
   }
+  if singles?(a, b, moving) { return both-singles(a, b, moving) }
   if depth == 0 or not parallel?(a, b) { return ir.vpack64!(mut graph, a, b) }
   let x = pack(a.in(0), b.in(0), moving, depth - 1)
   let y = pack(a.in(1), b.in(1), moving, depth - 1)
@@ -74,7 +108,7 @@ fn pack(a: Node, b: Node, moving: Node, depth: Int) -> Node {
 
 # Detach dead arithmetic so forward.prune can remove the old loads.
 fn trim(n: Node) {
-  if n.uses == 0 and (n is FADD or n is FSUB or n is FMUL or n is FDIV or n is FMA or n is FNEG) {
+  if n.uses == 0 and (n is FADD or n is FSUB or n is FMUL or n is FDIV or n is FMA or n is FNEG or n is FEXT) {
     let a = n.in(0)
     let b = if n.arity > 1 then n.in(1) else none
     let c = if n.arity > 2 then n.in(2) else none
@@ -399,6 +433,8 @@ fn independent?(v: Node, a: Node, b: Node, depth: Int) -> Bool {
   if v == a.arg(1) or v == b.arg(1) or v == a or v == b { return false }
   if v is PARAM or v is CONST { return true }
   if v is BLOCK-PARAM { return v.in(0) == a.in(0) }
+  # (What is read goes by neither: nothing but what comes round reads them.)
+  if made-double?(v) { return true }
   if depth == 0 or not (v is FADD or v is FSUB or v is FMUL or v is FDIV or v is FMA or v is FSQRT or v is FNEG) { return false }
   all x in inputs(v): independent?(x, a, b, depth - 1)
 }
@@ -407,6 +443,7 @@ fn independent?(v: Node, a: Node, b: Node, depth: Int) -> Bool {
 # shared between several products. Charge for building dissimilar lanes.
 fn product-gain(x: Node, y: Node, depth: Int) -> Int {
   if x == y { return if x.uses > 2 then 0 else -1 }
+  if singles?(x, y, none) { return singles-gain(x, y) }
   if depth == 0 or not (x is FMUL and y is FMUL) or x.uses != 1 or y.uses != 1 { return -1 }
   1 + product-gain(x.in(0), y.in(0), depth - 1) + product-gain(x.in(1), y.in(1), depth - 1)
 }
@@ -486,6 +523,7 @@ fn products(x: Node, y: Node, depth: Int) -> Node {
   let pair = source-pair(x, y)
   if pair != none { return pair }
   if x == y { return ir.vsplat64!(mut graph, x) }
+  if singles?(x, y, none) { return both-singles(x, y, none) }
   if depth == 0 or not (x is FMUL and y is FMUL) or x.uses != 1 or y.uses != 1 {
     return ir.vpack64!(mut graph, x, y)
   }
@@ -555,14 +593,18 @@ fn accumulators(h: Node) {
     if not a.dead and a.uses == 1 {
       var pick: Node = none
       var best = 1
+      var turned = false
       for j in (i + 1)..min(i + 7, candidates.len) {
         let b = candidates[j]
         if not b.dead and b.uses == 1 and a.arg(1) != b.arg(1) {
           let gain = chain-gain(a, b)
-          if gain > best { pick = b  best = gain }
+          if gain > best { pick = b  best = gain  turned = false }
+          # What goes down where the sums go up is read as it lies if the lanes are the other way about.
+          let back-to-front = chain-gain(b, a)
+          if back-to-front > best { pick = b  best = back-to-front  turned = true }
         }
       }
-      if pick != none { join-sums(a, pick) }
+      if pick != none { if turned { join-sums(pick, a) } else { join-sums(a, pick) } }
     }
   }
   for a in candidates {
@@ -627,7 +669,7 @@ fn sums() {
     if not h.dead and h is LOOP and not vectors.made?(h) {
       # Pairing independent updates uses the same iteration in each lane.
       # Widening a stream works across iterations and has its own control.
-      if not no-slp and isa.SIMD-PAIRS != 0 { accumulators(h) }
+      if not no-slp and (isa.PACKED-DOUBLES != 0 or isa.SIMD-PAIRS != 0) { accumulators(h) }
       if not no-loop-simd and not h.dead {
         saturating(h)
         windows.filter(h)

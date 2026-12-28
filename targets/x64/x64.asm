@@ -260,6 +260,11 @@ inst vzeroupper                              = 0xc5 0xf8 0x77
 inst vzeroall                                = 0xc5 0xfc 0x77
 inst [Z G in 16 R16, 32 R32] nop m:G/Z       = size Z 0x0f 0x1f rm(m, 0)
 
+inst [Op O in pushfw 0x9c, popfw 0x9d] Op    = size 16 O
+# (AT&T has the two of this in the order Intel does.)
+inst intel enter n:u16, l:u8                 = 0xc8 bytes(n, 2) bytes(l, 1)
+inst att enter l:u8, n:u16                   = 0xc8 bytes(n, 2) bytes(l, 1)
+
 # ---- the system
 
 inst in al, dx                               = size 8 0xec
@@ -291,6 +296,15 @@ inst [Op O d in fldcw 0xd9 5, fnstcw 0xd9 7, fldenv 0xd9 4, fnstenv 0xd9 6, fldt
         fildl 0xdb 0, fildll 0xdf 5, fistpl 0xdb 3, fistpll 0xdf 7] att Op m:/0 = O rm(m, d)
 inst [Op O d in fldcw 0xd9 5, fnstcw 0xd9 7, fldenv 0xd9 4, fnstenv 0xd9 6] intel Op m:/0 = O rm(m, d)
 inst [Op O X in fninit 0xdb 0xe3, fnclex 0xdb 0xe2, fld1 0xd9 0xe8, fldz 0xd9 0xee, fabs 0xd9 0xe1, fchs 0xd9 0xe0, fsqrt 0xd9 0xfa, frndint 0xd9 0xfc] Op = O X
+inst [Op O d in filds 0xdf 0, fists 0xdf 2, fistl 0xdb 2, fistps 0xdf 3, fisttps 0xdf 1, fisttpl 0xdb 1, fisttpll 0xdd 1, fbld 0xdf 4, fbstp 0xdf 6] att Op m:/0 = O rm(m, d)
+inst [Op d in fadds 0, fmuls 1, fcoms 2, fcomps 3, fsubs 4, fsubrs 5, fdivs 6, fdivrs 7] att Op m:/0 = 0xd8 rm(m, d)
+inst [Op d in faddl 0, fmull 1, fcoml 2, fcompl 3, fsubl 4, fsubrl 5, fdivl 6, fdivrl 7] att Op m:/0 = 0xdc rm(m, d)
+inst [Op d in fiadds 0, fimuls 1, ficoms 2, ficomps 3, fisubs 4, fisubrs 5, fidivs 6, fidivrs 7] att Op m:/0 = 0xde rm(m, d)
+inst [Op d in fiaddl 0, fimull 1, ficoml 2, ficompl 3, fisubl 4, fisubrl 5, fidivl 6, fidivrl 7] att Op m:/0 = 0xda rm(m, d)
+inst [Op d in fld 0, fst 2, fstp 3; Z O in 32 0xd9, 64 0xdd] intel Op m:/Z = O rm(m, d)
+inst [Op d in fadd 0, fmul 1, fcom 2, fcomp 3, fsub 4, fsubr 5, fdiv 6, fdivr 7; Z O in 32 0xd8, 64 0xdc] intel Op m:/Z = O rm(m, d)
+inst [Op X in faddp 0xc1, fmulp 0xc9, fsubp 0xe1, fsubrp 0xe9, fdivp 0xf1, fdivrp 0xf9, fcompp 0xd9] att Op = 0xde X
+inst [Op X in faddp 0xc1, fmulp 0xc9, fsubp 0xe9, fsubrp 0xe1, fdivp 0xf9, fdivrp 0xf1, fcompp 0xd9] intel Op = 0xde X
 inst fnstsw ax                               = 0xdf 0xe0
 
 # ---- SSE: four floats, two doubles, one of either
@@ -348,6 +362,13 @@ inst [Op O in pshufb 0x00, pmulld 0x40, ptest 0x17, pcmpeqq 0x29, pcmpgtq 0x37, 
 inst [Op P in pshufd 0x66, pshuflw 0xf2, pshufhw 0xf3] Op d:XMM, m:XMM/128, i:u8 = P 0x0f 0x70 rm(m, d) bytes(i, 1)
 inst [Op O in palignr 0x0f, pclmulqdq 0x44, aeskeygenassist 0xdf, pblendw 0x0e, roundps 0x08, roundpd 0x09] Op d:XMM, m:XMM/128, i:u8 = 0x66 0x0f 0x3a O rm(m, d) bytes(i, 1)
 inst [Op O k in roundss 0x0a 32, roundsd 0x0b 64] Op d:XMM, m:XMM/k, i:u8 = 0x66 0x0f 0x3a O rm(m, d) bytes(i, 1)
+inst [Op O in pextrb 0x14, pextrw 0x15] Op m:/0, s:XMM, i:u8 = 0x66 0x0f 0x3a O rm(m, s) bytes(i, 1)
+inst [Z G in 32 R32, 64 R64] pextrb r:G, s:XMM, i:u8 = 0x66 0x0f 0x3a 0x14 rm(r, s) bytes(i, 1)
+inst [Z G in 32 R32, 64 R64] pextrw r:G, s:XMM, i:u8 = 0x66 0x0f 0xc5 rm(s, r) bytes(i, 1)
+inst [Z G in 32 R32, 64 R64] pinsrb d:XMM, r:G, i:u8 = 0x66 0x0f 0x3a 0x20 rm(r, d) bytes(i, 1)
+inst pinsrb d:XMM, m:/8, i:u8                = 0x66 0x0f 0x3a 0x20 rm(m, d) bytes(i, 1)
+inst [Z G in 32 R32, 64 R64] pinsrw d:XMM, r:G, i:u8 = 0x66 0x0f 0xc4 rm(r, d) bytes(i, 1)
+inst pinsrw d:XMM, m:/16, i:u8               = 0x66 0x0f 0xc4 rm(m, d) bytes(i, 1)
 inst pextrd m:R32/32, s:XMM, i:u8            = 0x66 0x0f 0x3a 0x16 rm(m, s) bytes(i, 1)
 inst pextrq m:R64/64, s:XMM, i:u8            = 0x66 wide 0x0f 0x3a 0x16 rm(m, s) bytes(i, 1)
 inst pinsrd d:XMM, m:R32/32, i:u8            = 0x66 0x0f 0x3a 0x22 rm(m, d) bytes(i, 1)
