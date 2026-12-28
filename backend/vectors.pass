@@ -2642,8 +2642,8 @@ fn round-up(bits: Int) -> Int = if bits <= 8 then 8 else if bits <= 16 then 16 e
 fn by-sign?(n: Node) -> Bool {
   let a = n.in(0)
   let b = n.in(1)
-  let signed = max(fits-signed(a), fits-signed(b))
-  let plain = max(fits(a), fits(b))
+  let signed = max(needs-signed(a), needs-signed(b))
+  let plain = max(needs(a), needs(b))
   if n is EQ or n is NE { return signed <= plain }
   # Of numbers none of which is below zero the two orders are one.
   (n is LT or n is LE) and not (width(a) < a.bits and width(b) < b.bits and plain < signed)
@@ -2651,13 +2651,17 @@ fn by-sign?(n: Node) -> Bool {
 
 # The lanes in which the numbers are compared that tell whether `n`, the largest if there are
 # several; -1 if it is told otherwise.
-fn lanes-asked(n: Node) -> Int {
-  if n is AND or n is OR or n is XOR { return max(lanes-asked(n.in(0)), lanes-asked(n.in(1))) }
-  if n is NOT { return lanes-asked(n.in(0)) }
+fn lanes-asked(n: Node) -> Int = comparison-class(n, true)
+
+# A reduction chooses its accumulator before we decide the group
+# size. Only round up to fill registers once the group is known.
+fn comparison-class(n: Node, fill: Bool) -> Int {
+  if n is AND or n is OR or n is XOR { return max(comparison-class(n.in(0), fill), comparison-class(n.in(1), fill)) }
+  if n is NOT { return comparison-class(n.in(0), fill) }
   if n.arity != 2 or goes(n) == 0 or n.in(0).type == ir.T-BOOL { return -1 }
   if n.in(0).float { return class-of(n.in(0).bits) }
-  if by-sign?(n) { return max(fits-signed(n.in(0)), fits-signed(n.in(1))) }
-  max(fits(n.in(0)), fits(n.in(1)))
+  let need = if by-sign?(n) then max(needs-signed(n.in(0)), needs-signed(n.in(1))) else max(needs(n.in(0)), needs(n.in(1)))
+  if fill then filling(need) else need
 }
 
 # What a machine does to lanes to tell whether `n` is so of each: whether both are the same, or whether the second is
@@ -3944,7 +3948,7 @@ fn summed?(p: Node) -> Bool {
   }
   let predicate = reduced-predicate(p)
   if predicate != none {
-    let lanes = lanes-asked(predicate)
+    let lanes = comparison-class(predicate, false)
     if lanes >= 0 { bits = min(p.bits, 8 << lanes) }
     wrap = 0
   }
@@ -4464,6 +4468,13 @@ fn rounds-of(h: Block) -> Bool {
   if not making { return true }
   var from = at-first(if equal then (if (by > 0) == (gx != 0) then x else y) else low)
   var to = at-first(if equal then (if (by > 0) == (gx != 0) then y else x) else high)
+  # Keep an exact, non-wrapping constant count visible while building
+  # the vector path. The general arithmetic below folds only later.
+  if strict and far == 1 and from is CONST and to is CONST and
+     from.payload < to.payload and to.payload <= word(2147483647) {
+    counts = windows.constant(int(to.payload - from.payload))
+    return true
+  }
   let enter = if equal then none else if signed then (if strict then ir.lt!(mut graph, from, to) else ir.le!(mut graph, from, to))
     else if strict then ir.ult!(mut graph, from, to) else ir.ule!(mut graph, from, to)
   if from.bits == 32 {
@@ -5452,6 +5463,26 @@ fn seldom-many(test: Node, yes: Node, no: Node, few: Bool) {
   rt-graph.branch-profile!(mut graph, test, yes, no, word(0), word(if few then 3 else 1), word(if few then 1 else 3), word(0), word(0))
 }
 
+# A short sequence of independent stores may end with a vector that
+# overlaps the last full one. A distance sufficient for ordinary
+# vectorization is insufficient here. Replaying iterations is legal
+# only if no output can affect any input or any other output.
+fn short-count() -> Int {
+  if not (counts is CONST) or counts.payload < word(small) or counts.payload > word(8 * small) or
+     within != none or amid or leave-one or down or sum-params.len != 0 or bringers.len != 0 or
+     some-rounds.len != 0 or exits.len != 0 or held.len != 0 or meet-count != 0 or assumptions.len != 0 { return 0 }
+  let n = int(counts.payload)
+  let parts = if avx2 and isa.WIDE-VECTORS != 0 and
+    (all m in memory-nodes: small * size-of(m) >= 32) then 2 else 1
+  if ((n + small - 1) / small) * small-cost > 40 * parts { return 0 }
+  for m in memory-nodes {
+    if goes(m.in(1)) != size-of(m) { return 0 }
+    if m is STORE and (any other in memory-nodes: other != m and not forward.never-met?(m.in(1), other.in(1))) { return 0 }
+  }
+  n
+}
+
+state short-length: Int
 state way-past: Node                     # where there are too few rounds,
 state way-denied: Node                   # and where something is not so, if anything had to be
 fn enter(h: Block, least: Int, size: Int) -> Node {
@@ -5467,7 +5498,9 @@ fn enter(h: Block, least: Int, size: Int) -> Node {
   forget()
   let enough = ir.ule!(mut graph, windows.constant(if leave-one then minimum + 1 else minimum), counts)
   if leave-one { counts = windows.plus(counts, -1) }
-  let n = in-groups(size)
+  short-length = if least == 0 then short-count() else 0
+  # Include the last partial group in every address and span check.
+  let n = if short-length > 0 then counts else in-groups(size)
   let outer = ir.if!(mut graph, chain, if spans.len == 0 and not (any k in sum-kinds: k == LAST()) then enough else windows.both(enough, ir.ule!(mut graph, counts, windows.constant(2147483648))))
   let outer-yes = ir.true!(mut graph, outer)
   chain = outer-yes
@@ -6149,6 +6182,27 @@ fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separa
   vectored = vectored + 1
 }
 
+# Emit whole vectors only. Anchor the last at the end of the valid
+# range and offset every induction value by the same number of rounds.
+fn short-groups(n: Int) -> Node {
+  abreast = small
+  first-group = none
+  sums.clear()
+  lefts.clear()
+  for k in 0..((n + small - 1) / small) {
+    let off = min(k * small, n - small)
+    rounds-past = if off == 0 then none else windows.constant(off)
+    herd-at.clear()
+    for m in herds { herd-at.push(windows.plus(at-first(m.in(1)), off * goes(m.in(1)))) }
+    grow-nodes()
+    forget()
+    body()
+    if failed { panic("vectors: failed to make a checked group") }
+  }
+  rounds-past = none
+  chain
+}
+
 fn build(h: Block) {
   field-reads.clear()
   field-stores.clear()
@@ -6160,7 +6214,7 @@ fn build(h: Block) {
   if way-denied != none { ways.push(way-denied) }
   var early = ways.len
   var left = all
-  if small < abreast {
+  if short-length == 0 and small < abreast {
     # What is far enough apart for long groups is so for the short that do what they leave.
     # Only where there are none of those is it asked for the short.
     let n = in-groups(abreast)
@@ -6198,7 +6252,7 @@ fn build(h: Block) {
     left = in-groups(abreast)
     grow-nodes()
   }
-  ways.push(groups(left))
+  ways.push(if short-length > 0 then short-groups(short-length) else groups(left))
   set-input(hn, 0, goes-on(ways, early, left))
   rearrange-records(field-stores)
   if simd.split-fields?() {

@@ -873,6 +873,37 @@ def stress_cases():
                        "for (u64 i=1; i<n; ++i) if (a[i]) d[i]=b[i]-d[i-1]; return 0;", u, t, t,
                        extent=(1, 0, 0), extra=(0, limit, limit), inputs="guarded_mask")
 
+    # Straight-line groups separated by a store. An overlapping access
+    # to the second group must still see the first group's write.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        lanes = 128 // int(t[1:])
+        for count in (2*lanes, 4*lanes):
+            for label, transform in (("adjacent", 0), ("lookback", lanes), ("reversed", -1)):
+                places = list(range(count))
+                if transform < 0:
+                    places = places[lanes:] + places[:lanes]
+                body = " ".join(f"d[{i}] = a[{max(0, i-transform) if transform > 0 else i}] + b[{i}];" for i in places)
+                for alias in (False, True):
+                    yield Case(f"joined_{label}_{t}_{count}_{int(alias)}", "short rows",
+                               body + " return 0;", t, t, t, fixed=count, overlap=alias)
+
+    # A partially overlapping last group must use the correct counter,
+    # stop at the last writable element and never replay an update.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        width = 128 // int(t[1:])
+        for length in sorted({width + 1, 2*width - 1, 2*width, 3*width + 1, 4*width - 1, 7*width + 1}):
+            for tag, body in (
+                ("induction", "d[i] = a[i] + i;"),
+                ("in_place", "d[i] += b[i];"),
+                ("alias", "d[i] = a[i] + b[i];"),
+                ("live", "d[i] = b[i] - a[i];"),
+                ("window", "d[i] = a[i] + a[i+1];"),
+            ):
+                result = "i" if tag == "live" else "0"
+                code = f"int i; for (i=0; i<{length}; ++i) {{ {body} }} return {result};"
+                yield Case(f"short_{tag}_{length}_{t}", "fixed loops", code, t, t, t, fixed=length,
+                           overlap=tag == "alias", extra=(int(tag == "window"), 0, 0))
+
     # Every possible page boundary through a 512-bit vector, including
     # masks with no accessible input or output lanes at all.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
