@@ -107,6 +107,7 @@ state own-loads: [Node]                  # its loads of one place for all of a g
 state own-spans: [Node]                  # and its widenings, like `spans`: all that were met,
 state step-spans: [Node]                 # those its block parameters go by,
 state asked-spans: [Node]                # and those that are asked about, which addresses go by too
+state lane-divisions: [Node]             # divisions between lanes to prove safe after solving for ranges
 state divisors: [Node]                   # what its rounds divide by, the same in each: above zero, or it is not done so
 state within-counter: Node               # what its rounds are counted by,
 state within-bound: Node                 # to below what,
@@ -3603,25 +3604,92 @@ fn divided(n: Node, c: Int) -> Int {
   resize(if rest then do-two(simd.SUBS(), w, a, do-two(simd.MULS(), w, q, repeated(k, w))) else q, w, c, signed)
 }
 
-# Whether the loop in hand divides so: its rounds are then not to be gone through as they are.
-fn divides-by-the-same?() -> Bool = divisors.len > 0
+# A set bit anywhere in the divisor's low word rules out the
+# divide-by-zero trap. Do not rely on bits discarded by a narrowing.
+fn nonzero-word?(n: Node, bits: Int, depth: Int) -> Bool {
+  if depth == 0 { return false }
+  let w = min(bits, n.bits)
+  if n is CONST { return mask(n.payload, w) != word(0) }
+  if n is TRUNC or n is SEXT or n is ZEXT { return nonzero-word?(n.in(0), w, depth - 1) }
+  if n is OR or (n is UMAX and n.bits <= w) {
+    return nonzero-word?(n.in(1), w, depth - 1) or nonzero-word?(n.in(0), w, depth - 1)
+  }
+  n is COND and nonzero-word?(n.in(1), w, depth - 1) and nonzero-word?(n.in(2), w, depth - 1)
+}
 
-# A division of words by what is the same in each round and above zero, or what is left of it. The quotient of
-# two words as doubles is nearer to the true one than that is to the next whole number, so
-# without its fraction it is the words' own.
-fn quotients(n: Node) -> Int {
-  # What is divided is signed, or never as much as would be below zero if it were.
-  if many(2) == 0 or ((n.payload & word(1)) != word(0) and width(n.in(1)) > 31) { return give-up(n) }
-  let a = vec(n.in(1), 2)
-  let by = vec(n.in(2), 2)
-  let d = same-all(if making and not failed then simd.words-to-doubles(false, vecs[by]) else none, 3)
-  let wide-at = vecs.len
-  for k in 0..many(2) { for high in 0..2 { vecs.push(if making and not failed then simd.words-to-doubles(high == 1, vecs[a + k]) else none) } }
-  let q = do-two(simd.FDIVS(), 3, wide-at, d)
+fn lane-division?(n: Node) -> Bool {
+  if not avx512 or isa.WIDE-VECTORS == 0 or n.payload < word(4) or n.payload > word(7) { return false }
+  # A shared signed divisor has a separate run-time positivity check.
+  if (n.payload & word(1)) == word(0) and still?(n.in(2)) { return false }
+  nonzero-word?(n.in(2), 32, 5)
+}
+
+# Every input is exact in a single for small words, or in a double
+# for any word. Rounding the quotient toward zero cannot cross an
+# integer boundary: the desired integer is itself representable.
+# Neither the division nor truncation may change the FP status.
+fn lane-quotients(n: Node) -> Int {
+  let signed = (n.payload & word(1)) == word(0)
+  let a = n.in(1)
+  let b = n.in(2)
+  let small = if signed then signed-width(a) <= 25 and signed-width(b) <= 25 else width(a) <= 24 and width(b) <= 24
+  let singles = small and many(2) % 4 == 0
+  let step = if singles then 4 else 2
+  if many(2) < step { return give-up(n) }
+  let x = vec(a, 2)
+  let y = vec(b, 2)
+  if failed { return 0 }
+  let count = many(2) / step
   let at = vecs.len
-  for k in 0..many(2) { vecs.push(if making and not failed then simd.doubles-to-words(vecs[q + 2 * k], vecs[q + 2 * k + 1]) else none) }
-  cost = cost + many(3) + 3 * many(2)
-  if (n.payload & word(2)) == word(0) then at else do-two(simd.SUBS(), 2, a, do-two(simd.MULS(), 2, at, by))
+  cost = cost + count * (simd.division-takes() + 3)
+  if making {
+    let code = word(simd.conversion-code(2, 3, false, true, signed))
+    for k in 0..count {
+      let l = join-parts(x + k * step, step)
+      let r = join-parts(y + k * step, step)
+      let left = if singles then ir.zsingles!(mut graph, l) else ir.zexpand!(mut graph, code, l)
+      let right = if singles then ir.zsingles!(mut graph, r) else ir.zexpand!(mut graph, code, r)
+      let q = ir.zdiv-rtz!(mut graph, if singles then word(0) else word(1), left, right)
+      let whole = if singles then ir.ztrunc-singles!(mut graph, q)
+                  else ir.ztrunc-doubles!(mut graph, if signed then word(0) else word(1), q)
+      split-parts(whole, step)
+    }
+    grow-nodes()
+  } else { for _ in 0..many(2) { vecs.push(none) } }
+  if (n.payload & word(2)) == word(0) then at else do-two(simd.SUBS(), 2, x, do-two(simd.MULS(), 2, at, y))
+}
+
+fn has-divisions?() -> Bool = divisors.len > 0 or lane-divisions.len > 0
+
+# For an invariant positive d, multiply the magnitude by floor((2^32-1)/d)
+# and take the high word. The reciprocal is low by at most 1 / 2^32,
+# so the tentative quotient is exact or one short, even for d == 1.
+# Form the remainder without overflow and correct it or the quotient.
+# Use ordinary integer operations throughout, including for INT_MIN.
+fn quotients(n: Node) -> Int {
+  if many(2) == 0 { return give-up(n) }
+  if avx512 and many(2) >= 2 { return lane-quotients(n) }
+  let signed = (n.payload & word(1)) == word(0)
+  let rest = (n.payload & word(2)) != word(0)
+  let x = vec(n.in(1), 2)
+  let by = vec(n.in(2), 2)
+  if failed { return 0 }
+  var scale: Node = none
+  if making {
+    let d = at-first(n.in(2))
+    let w = if d.bits == 32 then d else ir.trunc!(mut graph, ir.T-I32, d)
+    scale = spread(ir.udiv!(mut graph, ir.T-I32, ir.make-const!(mut graph, ir.T-I32, word(0xFFFFFFFF)), w), 2)
+    grow-nodes()
+  }
+  to-lanes = to-lanes + 1
+  let m = same-all(scale, 2)
+  let sign = if signed then do-shift(simd.SARS(), 2, 31, x) else 0
+  let a = if signed then do-two(simd.SUBS(), 2, do-two(simd.XORS(), 2, x, sign), sign) else x
+  let q = do-two(simd.HIGHU(), 2, a, m)
+  let r = do-two(simd.SUBS(), 2, a, do-two(simd.MULS(), 2, q, by))
+  let adjust = do-two(simd.LEASTU(), 2, r, by)
+  let value = if rest then do-two(simd.SUBS(), 2, r, do-two(simd.ANDS(), 2, adjust, by)) else do-two(simd.SUBS(), 2, q, adjust)
+  if signed then do-two(simd.SUBS(), 2, do-two(simd.XORS(), 2, value, sign), sign) else value
 }
 
 # Lanes wider than `n` are asked for where too few rounds are in hand to fill a vector of its
@@ -4103,7 +4171,10 @@ fn vectors-for(n: Node, c: Int) -> Int {
     }
     return if from < c then give-up(n) else known-as(n, c, resize(vec(n, from), from, c, false))
   }
-  if n is XDIV and by-the-same?(n) { return known-as(n, c, resize(quotients(n), 2, c, false)) }
+  if n is XDIV {
+    if lane-division?(n) { return known-as(n, c, resize(lane-quotients(n), 2, c, false)) }
+    if by-the-same?(n) { return known-as(n, c, resize(quotients(n), 2, c, false)) }
+  }
   if not pure?(n) { return give-up(n) }
   known-as(n, c, if n.float then float-value(n, c) else whole-value(n, c))
 }
@@ -4208,8 +4279,10 @@ fn survey(h: Block, whole: Bool) -> Bool {
       var count = 0
       while c != none and cfg.chain?(c) {
         stopped-at = c
-        if c is XDIV and within == none and not searching and every?(b) and by-the-same?(c) {
-          if not (any d in divisors: d == c.in(2)) { divisors.push(c.in(2)) }
+        if c is XDIV and within == none and not searching and every?(b) {
+          if lane-division?(c) { lane-divisions.push(c) }
+          else if not by-the-same?(c) { return false }
+          else if not (any d in divisors: d == c.in(2)) { divisors.push(c.in(2)) }
         } else {
           # Only a copy of each individual round can keep a volatile access
           # exactly where it is. The head test itself will be taken out.
@@ -5038,6 +5111,7 @@ fn count-plain(n: Node) {
   if n is FDIV or n is FSQRT or n is XDIV { plain-cost = plain-cost + simd.division-takes() }
   if n is XDIV {
     count-plain(n.in(1))
+    count-plain(n.in(2))
     return
   }
   if divides?(n) { plain-cost = plain-cost + (if n is SREM or n is UREM then 6 else 4) }
@@ -5713,6 +5787,7 @@ fn take(hn: Node, whole: Bool, steps: Bool) -> Bool {
   own-spans.clear()
   within-time = 0
   divisors.clear()
+  lane-divisions.clear()
   memory-nodes.clear()
   changed-order = false
   held.clear()
@@ -5836,6 +5911,16 @@ fn pack(hn: Node, both: Bool) {
 
 fn pack-one(hn: Node) {
   let h = packing
+  # The preliminary survey runs before range analysis. Check here,
+  # even for unused results, that signed division and remainder cannot
+  # trap at INT_MIN / -1. The survey already excluded zero divisors.
+  for n in lane-divisions {
+    if (n.payload & word(1)) == word(0) and signed-width(n.in(1)) >= 32 and width(n.in(2)) >= 32 {
+      because(n, WHY-BODY())
+      clean()
+      return
+    }
+  }
   for p in block-params(hn) {
     if goes(p) == no-way() and not summed?(p) and not set-now-and-then?(p) and not brings?(p) {
       because(p, WHY-BLOCK-PARAM())
@@ -7277,7 +7362,7 @@ fn last-match-class() -> Int {
   if sum-kinds.len != 1 or sum-kinds[0] != LAST() or memory-nodes.len != 1 or
      within != none or amid or down or leave-one or bringers.len != 0 or lane-params.len != 0 or
      some-rounds.len != 0 or exits.len != 0 or held.len != 0 or meet-count != 0 or
-     assumptions.len != 0 or divisors.len != 0 { return -1 }
+     assumptions.len != 0 or has-divisions?() { return -1 }
   let m = memory-nodes[0]
   if not (m is LOAD) or m.payload != word(0) or goes(m.in(1)) != size-of(m) { return -1 }
   let x = chosen(sum-params[0])

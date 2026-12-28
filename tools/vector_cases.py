@@ -76,6 +76,12 @@ def cases():
             ("divisor", "a[i] / (k | 1u)"), ("divpair", "a[i] / (b[i] | 1u)"),
         ):
             yield store("division" if name.startswith(("div", "rem")) else "integer", name, u, expr)
+        yield store("division", "rempair", u, "a[i] % (b[i] | 1u)")
+        # A narrow signed division promotes to int. For full-width
+        # signed inputs exclude INT_MIN / -1 as well as a zero divisor.
+        den = "(b[i] | 1)" if bits < 32 else f"((b[i] & {(1 << (bits - 1)) - 1}) | 1)"
+        for name, op in (("divpair", "/"), ("rempair", "%")):
+            yield store("division", name, s, f"a[i] {op} {den}")
         # Canonicalization replaces a comparison at the unsigned half
         # with a signed test against zero. Exercise both evaluation orders.
         for name, k in (("high", 1 << (bits - 1)), ("low", (1 << (bits - 1)) - 1)):
@@ -470,6 +476,26 @@ def cases():
 def stress_cases():
     """Cross products checked separately to keep timing weights meaningful."""
     from itertools import permutations, product
+
+    # Probe both sides of exact binary32 integer conversion. A set
+    # bit that has been truncated away cannot prove a divisor nonzero.
+    for tag, t, first, den in (
+        ("u24", "u32", "(a[i] & 0xffffffu)", "((b[i] & 0xffffffu) | 1u)"),
+        ("u25", "u32", "(a[i] & 0x1ffffffu)", "((b[i] & 0x1ffffffu) | 1u)"),
+        ("i25", "i32", "(a[i] >> 7)", "((b[i] >> 7) | 1)"),
+        ("i26", "i32", "(a[i] >> 6)", "((b[i] >> 6) | 1)"),
+        ("negative", "i32", "(a[i] >> 1)", "(b[i] | 0x40000001)"),
+        ("branch", "i32", "(a[i] >> 1)", "(b[i] ? b[i] : -1)"),
+        ("max", "u32", "a[i]", "(b[i] > 1u ? b[i] : 1u)"),
+        ("masked", "u32", "a[i]", "((u8)(b[i] | 0x100u))"),
+        ("same", "u32", "a[i]", "(k | 1u)"),
+    ):
+        for name, op in (("div", "/"), ("rem", "%")):
+            expr = f"{first} {op} {den}"
+            if tag == "masked":
+                expr = f"{den} ? {expr} : 0u"
+            body = f"{LOOP} d[i] = {expr}; return 0;"
+            yield Case(f"lane_{name}_{tag}", "division", body, t, t, t)
 
     # Sum byte products exactly across 32-bit partial sums. A cast
     # after a negative product can require zero extension instead.
