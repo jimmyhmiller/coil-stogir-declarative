@@ -1037,6 +1037,22 @@ def stress_cases():
                         body = f"{LOOP} d[i] = {tests[0]} {join} {tests[1]} ? {arms}; return 0;"
                         yield Case(name, "compound predicates", body, t, t, t)
 
+    # The input immediately behind d may be on either side. A
+    # second carried input must prevent the single-stream scan.
+    for t in ("u8", "u16", "u32", "u64"):
+        for tag, term in (("add", "a[i]+b[i]"), ("sub", "a[i]-b[i]"), ("reverse", "b[i]-a[i]"),
+                          ("xor", "a[i]^b[i]"), ("or", "a[i]|b[i]"), ("and", "a[i]&b[i]"),
+                          ("mul", f"({'u64' if t=='u64' else 'u32'})a[i]*b[i]"),
+                          ("max", "a[i]>b[i]?a[i]:b[i]")):
+            yield Case(f"distance_{tag}_{t}", "distance alias", f"{LOOP} d[i]={term}; return n;",
+                       t, t, t, overlap=True)
+        for gap in (0, 1, 2, 3, 4, 8, 16):
+            body = f"{LOOP} d[i] = a[i] + a[i+{gap}]; return n;"
+            yield Case(f"distance_two_{gap}_{t}", "distance alias", body, t, t, t, overlap=True, extra=(gap, 0, 0))
+        for gap in (0, 1, 2, 4, 8):
+            body = f"{LOOP} d[i] = a[i] ^ d[i+{gap}]; return n;"
+            yield Case(f"distance_update_{gap}_{t}", "distance alias", body, t, t, t, overlap=True, extra=(0, gap, 0))
+
     # The last group of a reverse traversal ends at the low guard.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
         for flags in range(1, 8):
