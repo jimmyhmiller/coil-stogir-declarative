@@ -913,6 +913,18 @@ def stress_cases():
                 yield Case(f"row_{tag}_{u}_{count}", "short rows", f"{u} s=0; {body} return s;",
                            u, u, u, fixed=count, overlap=True)
 
+    # The trip count may be zero when the end lies below a nonzero
+    # lower bound. Signed, widened, and inclusive comparisons use
+    # different guards even when the loop body is identical.
+    for index in ("i32", "i64", "u32", "u64"):
+        for start in (0, 1, 3, 15, 64):
+            for test, high, label in (("<", "n", "below"), ("<=", "n", "through"),
+                                      ("<", "(i64)n-8" if index[0] == "i" else "n>>1", "short")):
+                body = (f"for ({index} i={start}; i{test}({index})({high}); ++i) "
+                        "d[i]=a[i]+b[i]; return 0;")
+                yield Case(f"entry_{label}_{start}_{index}", "dynamic tails", body, "u32", "u32", "u32",
+                           extra=(1, 1, 1) if test == "<=" else (0, 0, 0))
+
     # Conditional prefix sums. A false step either skips all data
     # accesses or replaces the previous value. Change the operation,
     # the direction of the test, and which arrays can overlap.
