@@ -1124,8 +1124,16 @@ fn one-lane(c: Int, i: Int, v: Node, like: Node) -> Node {
 
 # Which of the lanes read, as a bit test for one of them.
 fn lane-set(bits: Node, each: Int, i: Int) -> Node {
-  let one = ir.and!(mut graph, ir.T-PTR, bits, windows.constant(((1 << each) - 1) << (i * each)))
+  let one = ir.and!(mut graph, ir.T-PTR, bits, windows.constant(1 << (i * each)))
   ir.ne!(mut graph, one, windows.constant(0))
+}
+
+# A comparison lane is all ones or all zeros. Up to four adjacent
+# predicates fit into one vector after narrowing. Extract once for
+# the full, empty and partial paths, with lane zero in the low bits.
+fn mask-folds(c: Int) -> Int {
+  if not simd.reads-lanes?() or many(c) < 2 { return 0 }
+  min(c, if many(c) >= 4 then 2 else 1)
 }
 
 # Skip an empty mask and use an ordinary vector read for a full one. In
@@ -1133,8 +1141,8 @@ fn lane-set(bits: Node, each: Int, i: Int) -> Node {
 fn read-some(m: Node, c: Int) -> Int {
   let t = vec(when(m), c)
   if failed { return 0 }
-  let at = vecs.len
   if simd.masked?(c) {
+    let at = vecs.len
     cost = cost + many(c) * 2
     for k in 0..many(c) {
       if making {
@@ -1145,43 +1153,52 @@ fn read-some(m: Node, c: Int) -> Int {
     }
     return known-as(m, c, at)
   }
-  let each = simd.bits-a-lane(c)
-  cost = cost + many(c) * 5 + abreast
-  for k in 0..many(c) {
-    if not making { vecs.push(none) } else {
-      let bits = simd.lane-bits(c, vecs[t + k])
+  let folds = mask-folds(c)
+  let parts = 1 << folds
+  let masks = resize-mask(t, c, c - folds)
+  let at = vecs.len
+  let each = simd.bits-a-lane(c - folds)
+  let lanes = 16 >> c
+  cost = cost + many(c - folds) * 4 + many(c) + abreast
+  for group in 0..many(c - folds) {
+    if not making or failed { for _ in 0..parts { vecs.push(none) } } else {
+      let bits = simd.lane-bits(c - folds, vecs[masks + group])
       let some = ir.if!(mut graph, chain, ir.ne!(mut graph, bits, windows.constant(0)))
       let every = ir.if!(mut graph, ir.true!(mut graph, some), ir.eq!(mut graph, bits, windows.constant(simd.all-lanes())))
-      chain = ir.true!(mut graph, every)
-      let whole = load-part(m, c, k)
-      chain = ir.false!(mut graph, every)
-      let zero = simd.zeros()
-      var v = zero
-      for i in 0..(16 >> c) {
-        let here = ir.if!(mut graph, chain, lane-set(bits, each, i))
-        let addr = windows.plus(place(m, k), i << c)
-        let read = ir.read-lane!(mut graph, word(c * 16 + (i << c)), ir.true!(mut graph, here), addr, v)
-        let on = ir.region!(mut graph, 2)
-        let next = ir.block-param!(mut graph, ir.T-V128, on)
-        grow-nodes()
-        set-input(on, 0, read)
-        set-input(on, 1, ir.false!(mut graph, here))
-        pass-arg(next, 0, read)
-        pass-arg(next, 1, v)
-        v = next
-        chain = on
-      }
       let after = ir.region!(mut graph, 3)
-      let result = ir.block-param!(mut graph, ir.T-V128, after)
+      chain = ir.true!(mut graph, every)
+      for j in 0..parts { vecs.push(load-part(m, c, group * parts + j)) }
       grow-nodes()
       set-input(after, 0, ir.false!(mut graph, some))
+      set-input(after, 2, chain)
+      chain = ir.false!(mut graph, every)
+      let zero = simd.zeros()
+      for j in 0..parts {
+        let k = group * parts + j
+        var v = zero
+        for i in 0..lanes {
+          let here = ir.if!(mut graph, chain, lane-set(bits, each, j * lanes + i))
+          let addr = windows.plus(place(m, k), i << c)
+          let read = ir.read-lane!(mut graph, word(c * 16 + (i << c)), ir.true!(mut graph, here), addr, v)
+          let on = ir.region!(mut graph, 2)
+          let next = ir.block-param!(mut graph, ir.T-V128, on)
+          grow-nodes()
+          set-input(on, 0, read)
+          set-input(on, 1, ir.false!(mut graph, here))
+          pass-arg(next, 0, read)
+          pass-arg(next, 1, v)
+          v = next
+          chain = on
+        }
+        let result = ir.block-param!(mut graph, ir.T-V128, after)
+        grow-nodes()
+        pass-arg(result, 0, zero)
+        pass-arg(result, 1, v)
+        pass-arg(result, 2, vecs[at + k])
+        vecs[at + k] = result
+      }
       set-input(after, 1, chain)
-      set-input(after, 2, whole)
-      pass-arg(result, 0, zero)
-      pass-arg(result, 1, v)
-      pass-arg(result, 2, whole)
       chain = after
-      vecs.push(result)
     }
   }
   known-as(m, c, at)
@@ -1232,6 +1249,29 @@ fn write-spaced(m: Node, c: Int, x: Int, t: Int) {
   }
 }
 
+# A partial fill needs neither a lane extraction nor a branch per
+# element. Visit the active bytes in increasing order, consuming one
+# bit for each store. The caller has already ruled out the empty mask.
+fn fill-selected(m: Node, c: Int, first: Int, bits: Node, folds: Int) {
+  let base = place(m, first)
+  let value = at-first(m.in(2))
+  let visit = ir.loop!(mut graph, 2)
+  let pending = ir.block-param!(mut graph, ir.T-PTR, visit)
+  grow-nodes()
+  set-input(visit, 0, chain)
+  pass-arg(pending, 0, first-bits(bits, c - folds))
+  let addr = ir.add!(mut graph, ir.T-PTR, base, first-offset(pending, folds))
+  let put = ir.store-node!(mut graph, word(0), visit, addr, value)
+  let less = ir.and!(mut graph, ir.T-PTR, pending, windows.plus(pending, -1))
+  let more = ir.if!(mut graph, put, ir.ne!(mut graph, less, windows.constant(0)))
+  grow-nodes()
+  set-input(visit, 1, ir.true!(mut graph, more))
+  pass-arg(pending, 1, less)
+  not-again.push(visit)
+  of-groups.push(visit)
+  chain = ir.false!(mut graph, more)
+}
+
 fn write-some(m: Node, c: Int) {
   if down or paired?(m) or turned?(m) {
     give-up(m)
@@ -1251,31 +1291,44 @@ fn write-some(m: Node, c: Int) {
     } }
     return
   }
-  cost = cost + many(c) * 6
+  let folds = if jumps?(m) then 0 else mask-folds(c)
+  let parts = 1 << folds
+  let masks = resize-mask(t, c, c - folds)
+  cost = cost + many(c - folds) * 4 + many(c) * 2
   if not making or failed { return }
-  let each = simd.bits-a-lane(c)
-  for k in 0..many(c) {
-    let bits = simd.lane-bits(c, vecs[t + k])
+  let each = simd.bits-a-lane(c - folds)
+  let lanes = 16 >> c
+  for group in 0..many(c - folds) {
+    let bits = simd.lane-bits(c - folds, vecs[masks + group])
     let some = ir.if!(mut graph, chain, ir.ne!(mut graph, bits, windows.constant(0)))
     chain = ir.true!(mut graph, some)
     var whole: Node = none
     if not jumps?(m) {
       let every = ir.if!(mut graph, chain, ir.eq!(mut graph, bits, windows.constant(simd.all-lanes())))
       chain = ir.true!(mut graph, every)
-      store-part(m, c, k, vecs[x + k])
+      for j in 0..parts {
+        let k = group * parts + j
+        store-part(m, c, k, vecs[x + k])
+      }
       whole = chain
       chain = ir.false!(mut graph, every)
     }
     grow-nodes()
-    for i in 0..(16 >> c) {
-      let here = ir.if!(mut graph, chain, lane-set(bits, each, i))
-      let addr = if jumps?(m) then lane-place(m, k, i) else windows.plus(place(m, k), i << c)
-      let done = ir.store-node!(mut graph, word(0), ir.true!(mut graph, here), addr, one-lane(c, i, vecs[x + k], m.in(2)))
-      let on = ir.region!(mut graph, 2)
-      grow-nodes()
-      set-input(on, 0, done)
-      set-input(on, 1, ir.false!(mut graph, here))
-      chain = on
+    if simd.reads-lanes?() and not jumps?(m) and goes(m.in(2)) == 0 {
+      fill-selected(m, c, group * parts, bits, folds)
+    } else {
+      for lane in 0..(parts * lanes) {
+        let k = group * parts + lane / lanes
+        let i = lane % lanes
+        let here = ir.if!(mut graph, chain, lane-set(bits, each, lane))
+        let addr = if jumps?(m) then lane-place(m, k, i) else windows.plus(place(m, k), i << c)
+        let done = ir.store-node!(mut graph, word(0), ir.true!(mut graph, here), addr, one-lane(c, i, vecs[x + k], m.in(2)))
+        let on = ir.region!(mut graph, 2)
+        grow-nodes()
+        set-input(on, 0, done)
+        set-input(on, 1, ir.false!(mut graph, here))
+        chain = on
+      }
     }
     let after = ir.region!(mut graph, if whole == none then 2 else 3)
     grow-nodes()
@@ -5839,7 +5892,8 @@ fn pack-one(hn: Node) {
   while fine and n > 16 >> least and (in-pairs() > simd.REGISTERS() * 3 / 4 or
         (any m in herds: m.fields * many(touched-class(m)) > 8 * (if m.fields > 4 then 1 else field-parts(touched-class(m)))) or
         (n > 8 and ((any m in jumpers: m is STORE and not spaced-store?(m)) or
-                    (any m in some-rounds: m is STORE and not simd.masked?(touched-class(m)))))) {
+                    (any m in some-rounds: m is STORE and not simd.masked?(touched-class(m)) and
+                      not (simd.reads-lanes?() and not jumps?(m) and goes(m.in(2)) == 0))))) {
     n = n / 2
     fine = try(n, h)
   }
@@ -7143,7 +7197,12 @@ fn last-match-class() -> Int {
 
 # Two adjacent x86 compares and their lane masks can be collected
 # by pairs.pass into one 256-bit compare and one movemask.
-fn last-width(c: Int) -> Int = (16 * register-parts(2)) >> c
+# On Arm, four 64-bit compares fit a single vector after two
+# narrowings. Test every lane in register order with one bit scan.
+fn last-width(c: Int) -> Int {
+  let parts = if simd.reads-lanes?() then 1 << min(c, 2) else register-parts(2)
+  (16 * parts) >> c
+}
 
 # Begin with the last whole vector, then the whole vector starting
 # at the previous multiple of its length. The two may overlap. Since
@@ -7165,15 +7224,16 @@ fn last-groups(c: Int, n: Node) -> Node {
   group-pointer(0, head, true)
   chain = head
   body()
-  let at = vec(test-of(x), c)
+  let w = c - mask-folds(c)
+  let at = resize-mask(vec(test-of(x), c), c, w)
   if failed { panic("vectors: failed to make a checked comparison") }
-  var bits = simd.lane-bits(c, vecs[at])
-  if many(c) == 2 {
-    let hi = simd.lane-bits(c, vecs[at + 1])
+  var bits = simd.lane-bits(w, vecs[at])
+  if many(w) == 2 {
+    let hi = simd.lane-bits(w, vecs[at + 1])
     bits = ir.or!(mut graph, ir.T-PTR, bits, ir.shl!(mut graph, ir.T-PTR, hi, windows.constant(16)))
   }
   if (x.in(1) == p) != (x.in(0) is NOT) {
-    bits = ir.xor!(mut graph, ir.T-PTR, bits, windows.constant(if many(c) == 2 then 4294967295 else simd.all-lanes()))
+    bits = ir.xor!(mut graph, ir.T-PTR, bits, windows.constant(if many(w) == 2 then 4294967295 else simd.all-lanes()))
   }
   let zero = windows.constant(0)
   let more = ir.if!(mut graph, chain, windows.both(ir.eq!(mut graph, bits, zero), ir.ne!(mut graph, group-index, zero)))
@@ -7188,7 +7248,7 @@ fn last-groups(c: Int, n: Node) -> Node {
   # One past the highest matching lane. On a miss the mask and
   # group index are both zero and clz(0) is the full word width.
   let top = ir.sub!(mut graph, ir.T-PTR, windows.constant(64), ir.clz!(mut graph, ir.T-PTR, bits))
-  let shift = if simd.bits-a-lane(c) == 1 << c then c else c + 2
+  let shift = lowest-bit(word(simd.bits-a-lane(w)))
   let which = ir.shr!(mut graph, ir.T-PTR, top, windows.constant(shift))
   sums.push(last-set(0, ir.add!(mut graph, ir.T-PTR, group-index, which)))
   ir.false!(mut graph, more)
