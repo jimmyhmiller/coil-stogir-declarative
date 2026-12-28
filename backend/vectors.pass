@@ -1463,7 +1463,15 @@ fn added-fields(n: Node, g: Int, c: Int, depth: Int) -> Int {
 state field-sums: [Node]                # by herd, if a single sum consumes all of its reads
 
 fn find-field-sum(g: Int, c: Int, count: Int) {
-  if simd.split-fields?() or simd.pairs-price(c) < 0 or count < 4 or (count & (count - 1)) != 0 { return }
+  if simd.pairs-price(c) < 0 or count < 4 { return }
+  if simd.split-fields?() {
+    # The boundary between each pair of rows must land on a
+    # register boundary. Within a pair the rows may share a load.
+    if c < 2 or count % (8 >> c) != 0 { return }
+    # For odd rows, the full-width transpose avoids crossing
+    # a row boundary in the middle of a pair.
+    if count % 2 != 0 and block-columns?(count, c) { return }
+  } else if (count & (count - 1)) != 0 { return }
   for s in memory-nodes {
     if s is STORE and when(s) == none and goes(s.in(1)) == size-of(s) and touched-class(s) == c and
        added-fields(s.in(2), g, c, count) == (1 << count) - 1 {
@@ -1523,7 +1531,10 @@ fn take-fields(g: Int, retain: Bool) {
     let align = if width == 2 then many(c) / 2 else 0
     let unused = (count - reads) * many(c) / width
     let packed = selected-cost(count, c, covered)
-    if reads * (many(c) * simd.lanes-price(c, false) + align) < packed + unused { return }
+    # Loading the high doubleword of a pair also needs to merge it
+    # with the low doubleword. That costs a shuffle as well as a load.
+    let merges = if c == 3 and width == 2 then many(c) else 0
+    if reads * (many(c) * simd.lanes-price(c, false) + align + merges) < packed + unused { return }
   }
   # The next record bounds the padding after this one. In its absence the
   # last field need not be accessible. Include the padding in alias checks.
@@ -1736,9 +1747,38 @@ fn block-columns(g: Int, c: Int, count: Int, at: Int) {
   grow-nodes()
 }
 
-# Two rows of doublewords or four rows of words. This keeps each
-# arithmetic operation in its original column, even for ordered sums.
+fn paired-columns?(count: Int, c: Int) -> Bool =
+  c == 3 and count > 4 and count <= 8 and paired-fields?(c) and many(c) >= 2
+
+# Read the same two fields in four rows. Joining rows 0 and 2,
+# then 1 and 3, places the two results of an unpack in row order.
+# For odd lengths the last half of one row shares a load with
+# the first half of the next, just as for a 128-bit transpose.
+fn paired-columns(g: Int, count: Int, at: Int) {
+  let parts = many(3)
+  cost = cost + 3 * count * (parts / 2)
+  if not making { return }
+  var loaded: [Node] = []
+  for k in 0..parts / 2 {
+    loaded.clear()
+    let start = field-place(g, 2 * k)
+    for i in 0..count {
+      chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, 16 * i))
+      let lo = chain
+      chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, 16 * (i + count)))
+      loaded.push(ir.wjoin!(mut graph, lo, chain))
+    }
+    for i in 0..count {
+      let value = simd.halves-of(i % 2, (i + count) % 2, loaded[i / 2], loaded[(i + count) / 2])
+      vecs[at + i * parts + 2 * k] = ir.wlow!(mut graph, value)
+      vecs[at + i * parts + 2 * k + 1] = ir.whigh!(mut graph, value)
+    }
+  }
+}
+
+# Keep each operation in its original column, even for ordered sums.
 fn columns(g: Int, c: Int, count: Int, at: Int) {
+  if paired-columns?(count, c) { paired-columns(g, count, at) return }
   let parts = many(c)
   cost = cost + parts * (if c == 3 then 2 * count else 8 * ((count + 3) / 4) + count)
   if not making { return }
@@ -1797,7 +1837,16 @@ fn paired-fields?(c: Int) -> Bool =
 # Keep the number of live registers and the sparse-load decision
 # in step with the width at which the transfer will be split.
 fn transfer-parts(count: Int, c: Int) -> Int =
-  if count >= 2 and count <= 4 and paired-fields?(c) and many(c) >= 2 then 2 else field-parts(c)
+  if paired-columns?(count, c) or (count >= 2 and count <= 4 and paired-fields?(c) and many(c) >= 2) then 2 else field-parts(c)
+
+# Large transposes can keep only one narrow register per field
+# unless the transfer itself already combines several parts.
+fn field-registers(m: Node) -> Int {
+  if m.fields == 0 { return 0 }
+  let c = touched-class(m)
+  let narrow = m.fields > 4 and not block-columns?(m.fields, c) and not paired-columns?(m.fields, c)
+  m.fields * many(c) / (if narrow then 1 else transfer-parts(m.fields, c))
+}
 
 fn transfer-cost(count: Int, c: Int, price: Int) -> Int {
   let width = field-parts(c)
@@ -1819,12 +1868,44 @@ fn selected-cost(count: Int, c: Int, mask: Int) -> Int {
     var used = 0
     for i in 0..count { if mask & (1 << i) != 0 { used = used + 1 } }
     if count == 3 { return (3 + 3 * used) * many(c) / 2 }
-    if count == 4 and c == 3 {
+    if count == 4 and c >= 2 {
+      # Four loads. Each pair of neighbouring columns shares
+      # two unpacks or two lane moves. A word column also needs
+      # a permutation after the final unpack to restore row order.
       let moves = if mask & 3 == 0 or mask & 12 == 0 then 2 else 4
-      return (4 + moves + used) * many(c) / 2
+      return (4 + moves + used * (if c == 2 then 2 else 1)) * many(c) / 2
     }
   }
   transfer-cost(count, c, simd.fields-price(count, c))
+}
+
+# Accumulate the whole vectors on one side of a pair of rows.
+fn add-row(start: Node, length: Int, width: Int, c: Int) -> Node {
+  var x: Node = none
+  for i in 0..length / width {
+    chain = ir.load-node!(mut graph, if width == 2 then ir.T-V256 else ir.T-V128,
+                          word(0), chain, windows.plus(start, 16 * width * i))
+    x = if i == 0 then chain else simd.packed(width, simd.ADDS(), c, x, chain)
+  }
+  x
+}
+
+# Each row of a pair contributes length whole 16-byte chunks.
+# The optional shared middle vector already has one half per row.
+# Fold full vectors first. Two shuffles suffice within each 128-bit
+# lane regardless of length. Add across the lanes only at the end.
+fn add-two-rows(start: Node, span: Int, c: Int, width: Int) -> Node {
+  let length = span / 2
+  let a = add-row(start, length, width, c)
+  if span % 2 == 1 {
+    chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, 16 * length))
+  }
+  let middle = chain
+  let b = add-row(windows.plus(start, 16 * (span - length)), length, width, c)
+  let partial = simd.packed(width, simd.ADDS(), c, simd.in-pairs(3, false, a, b), simd.in-pairs(3, true, a, b))
+  let both = if width == 1 then partial else
+    simd.two(simd.ADDS(), c, ir.wlow!(mut graph, partial), ir.whigh!(mut graph, partial))
+  if span % 2 == 0 then both else simd.two(simd.ADDS(), c, both, middle)
 }
 
 # Add vectors within a row first. Once each row fits in one vector,
@@ -1835,27 +1916,40 @@ fn read-field-sums(g: Int, c: Int, sum: Node) {
   if was >= vecs-from and was < vecs.len { return }
   let count = herds[g].fields
   let at = vecs.len
-  cost = cost + many(c) * (2 * count - 1)
+  let pairs = 8 >> c
+  let span = count / pairs
+  # Count the loads and additions in 16-byte chunks. A 32-byte
+  # fold halves both counts on each side, then pays for extracting
+  # and adding its high lane. A shared middle chunk stays narrow.
+  let length = span / 2
+  let width = if avx2 and isa.WIDE-VECTORS != 0 and length % 2 == 0 then 2 else 1
+  let moves = if simd.split-fields?() then 2 * (2 * pairs - 1) else 0
+  let saved = if width == 2 then 2 * pairs * (length - 1) else 0
+  cost = cost + many(c) * (2 * count - 1 + moves - saved)
   var row: [Node] = []
   for k in 0..many(c) {
     if making {
       row.clear()
       let start = field-place(g, k)
-      for i in 0..count {
-        chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, i * 16))
-        row.push(chain)
+      if simd.split-fields?() {
+        for i in 0..pairs { row.push(add-two-rows(windows.plus(start, 16 * span * i), span, c, width)) }
+      } else {
+        for i in 0..count {
+          chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, i * 16))
+          row.push(chain)
+        }
       }
-      var span = count
-      while span > 1 {
-        for i in 0..span / 2 {
+      var left = row.len
+      while left > 1 {
+        for i in 0..left / 2 {
           let a = row[2 * i]
           let b = row[2 * i + 1]
-          let across = span <= (16 >> c)
+          let across = left <= (16 >> c)
           let x = if across then simd.of-pairs(c, false, a, b) else a
           let y = if across then simd.of-pairs(c, true, a, b) else b
           row[i] = simd.two(simd.ADDS(), c, x, y)
         }
-        span = span / 2
+        left = left / 2
       }
       vecs.push(row[0])
     } else { vecs.push(none) }
@@ -3236,10 +3330,11 @@ fn same-all(v: Node, c: Int) -> Int {
 fn pay(op: Int, c: Int) -> Bool {
   let each = simd.price(op, c)
   if each < 0 { give-up(none) }
-  else if each > 1 and avx2 and (op == simd.MULS() or op == simd.COUNTS() or
-          op == simd.SADD-SAT() or op == simd.SSUB-SAT()) {
-    # The multiply, popcount and saturating sequences all operate
-    # independently on each half. Pairs can widen every instruction.
+  else if avx2 and (op == simd.FADDS() or op == simd.FSUBS() or op == simd.FMULS() or
+          (each > 1 and (op == simd.MULS() or op == simd.COUNTS() or
+           op == simd.SADD-SAT() or op == simd.SSUB-SAT()))) {
+    # Independent arithmetic and these expanded sequences operate
+    # on each half separately. Pairs can widen every instruction.
     # Charge the full price for an unpaired group in the remainder.
     let parts = many(c)
     let width = register-parts(parts)
@@ -7047,7 +7142,7 @@ fn pack-one(hn: Node) {
   # A conditional or sparse write can take as many branches or stores
   # as it has lanes. Bound those too.
   while fine and n > 16 >> least and (in-pairs() > simd.REGISTERS() * 3 / 4 or
-        (any m in herds: m.fields * many(touched-class(m)) > 8 * (if m.fields > 4 and not block-columns?(m.fields, touched-class(m)) then 1 else transfer-parts(m.fields, touched-class(m)))) or
+        (any m in herds: field-registers(m) > 8) or
         (n > 8 and (((retained-cost < 0 or n > 32 >> least) and
                     (any m in jumpers: m is STORE and not spaced-store?(m) and not periodic-store?(m))) or
                     (any m in some-rounds: m is STORE and not simd.masked?(touched-class(m)) and

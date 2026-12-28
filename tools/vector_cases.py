@@ -944,7 +944,10 @@ def stress_cases():
     # in order. Cover rearranged inputs, reused partial sums, repeated
     # columns and a missing column, including aliasing output.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
-        for width in (4, 8, 16):
+        # A row boundary may split the middle vector between two
+        # 64-bit rows, or between two of four 32-bit rows.
+        widths = range(4, 17) if t in ("u32", "u64") else (4, 8, 16)
+        for width in widths:
             fields = [f"a[{width}*i+{j}]" for j in range(width)]
             even = " + ".join(fields[::2])
             odd = " + ".join(fields[1::2])
