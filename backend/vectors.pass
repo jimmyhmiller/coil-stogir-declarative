@@ -7360,8 +7360,117 @@ fn write-packed(c: Int, base: Node, out: Node, data: Node, mask: Node) -> Node {
   ir.add!(mut graph, ir.T-PTR, out, ir.popcnt!(mut graph, ir.T-PTR, chain))
 }
 
+# Keep selected byte positions in ascending order. Each index has
+# a sign bit set, unlike the unused bytes at the end of the word.
+fn packed-indices(mask: Node) -> Node {
+  let choices = ir.make-const!(mut graph, ir.T-PTR, word(0x8786858483828180))
+  let packed = ir.xpext!(mut graph, choices, mask)
+  ir.vany64!(mut graph, ir.bitcast!(mut graph, ir.T-F64, packed))
+}
+
+# AVX2 can permute eight words and store a prefix with sign bits.
+# Keep one byte per word, including *two* copies per doubleword.
+# Extract the selected byte indices in order, with a high bit set
+# in each one, so zero-filled positions cannot enable a store.
+fn compress-words(c: Int, base: Node, out: Node, data: [Node], signs: Node, at: Int) -> Node {
+  # Start with one bit per byte, then duplicate each bit in
+  # consecutive positions to make one full byte per word.
+  let even = ir.xpdep!(mut graph, signs, windows.constant(0x5555555555555555))
+  let mask = ir.mul!(mut graph, ir.T-PTR, even, windows.constant(3))
+  let low = packed-indices(mask)
+  let code = simd.conversion-code(0, 2, false, false, true)
+  let indices = ir.wexpand!(mut graph, word(code), low)
+  let a = ir.wjoin!(mut graph, data[at], data[at + 1])
+  let packed = ir.wtable!(mut graph, word(2), a, indices, a)
+  let enabled = simd.shift(simd.SARS(), 2, 31, indices)
+  chain = ir.wwrite-mask!(mut graph, word(c), chain, indexed(base, out, c), packed, enabled)
+  let bits = ir.popcnt!(mut graph, ir.T-PTR, signs)
+  ir.add!(mut graph, ir.T-PTR, out, ir.shr!(mut graph, ir.T-PTR, bits, windows.constant(c)))
+}
+
+# Pack eight halfwords into pairs for a 32-bit masked store. If
+# the count is odd the last halfword is separate. Read it before
+# writing anything, including when the output aliases an input.
+fn compress-halves(base: Node, out: Node, input: Node, scalar: Node, data: Node, test: Node, scratch: Node) -> Node {
+  let bytes = simd.narrow-mask(1, test, test)
+  let mask = ir.bitcast!(mut graph, ir.T-PTR, ir.vlow64!(mut graph, bytes))
+  let indices = simd.widen(0, false, false, packed-indices(mask))
+  # (128 + i) * 514 has bytes 2*i, 2*i+1. The high bit
+  # tags a real index, even when the selected field is zero.
+  let order = simd.two(simd.MULS(), 1, indices, spread(windows.constant(514), 1))
+  let packed = simd.pick-bytes(data, order)
+  let enabled = simd.shift(simd.SARS(), 2, 31, simd.shift(simd.SHLS(), 2, 8, indices))
+  let bits = ir.popcnt!(mut graph, ir.T-PTR, mask)
+  let done = ir.add!(mut graph, ir.T-PTR, out, ir.shr!(mut graph, ir.T-PTR, bits, windows.constant(3)))
+  let odd = ir.ne!(mut graph, ir.and!(mut graph, ir.T-PTR, bits, windows.constant(8)), windows.constant(0))
+  let last = ir.cond!(mut graph, ir.T-PTR, odd, windows.plus(indexed(base, done, 1), -2), scratch)
+  # Choose an in-bounds source even for a completely empty group.
+  let leading = ir.clz!(mut graph, ir.T-PTR, ir.or!(mut graph, ir.T-PTR, mask, windows.constant(1)))
+  let pos = ir.shr!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, windows.constant(63), leading), windows.constant(3))
+  let lane = ir.load-node!(mut graph, scalar.type, word(0), chain, indexed(input, pos, 1))
+  chain = ir.write-mask!(mut graph, word(2), lane, indexed(base, out, 1), packed, enabled)
+  chain = ir.store-node!(mut graph, word(0), chain, last, lane)
+  done
+}
+
+# Without masked byte stores, keep the most recent
+# eight bytes at the high end of a register. Until we already have
+# eight bytes in memory, emit each selected lane. After that every
+# store can write the last eight bytes, including any overlap with
+# earlier output at its original value. The forward alias test
+# protects the remaining input.
+fn compress-bytes(base: Node, start: Node, out: Node, data: Node, test: Node, carry: Node, scalar: Node) -> Node {
+  var recent = carry
+  var put = out
+  for i in 0..2 {
+    let a = ir.bitcast!(mut graph, ir.T-PTR, if i == 0 then ir.vlow64!(mut graph, data) else ir.vhigh64!(mut graph, data))
+    let m = ir.bitcast!(mut graph, ir.T-PTR, if i == 0 then ir.vlow64!(mut graph, test) else ir.vhigh64!(mut graph, test))
+    let packed = ir.xpext!(mut graph, a, m)
+    let bits = ir.popcnt!(mut graph, ir.T-PTR, m)
+    # The shift may discard all 64 previous bits. Two half shifts
+    # are always in range. An empty selection contributes zero.
+    let half = ir.shr!(mut graph, ir.T-PTR, bits, windows.constant(1))
+    let prior = ir.shr!(mut graph, ir.T-PTR, ir.shr!(mut graph, ir.T-PTR, recent, half), half)
+    let shift = ir.and!(mut graph, ir.T-PTR, ir.sub!(mut graph, ir.T-PTR, windows.constant(0), bits), windows.constant(63))
+    recent = ir.or!(mut graph, ir.T-PTR, prior, ir.shl!(mut graph, ir.T-PTR, packed, shift))
+    let before = put
+    put = ir.add!(mut graph, ir.T-PTR, put, ir.shr!(mut graph, ir.T-PTR, bits, windows.constant(3)))
+    let count = ir.sub!(mut graph, ir.T-PTR, before, start)
+    let full = ir.if!(mut graph, chain, ir.ule!(mut graph, windows.constant(8), count))
+    let dst = windows.plus(indexed(base, put, 0), -8)
+    let stored = ir.store-node!(mut graph, word(0), ir.true!(mut graph, full), dst, recent)
+    chain = ir.false!(mut graph, full)
+    flush-bytes(base, before, put, scalar, recent)
+    chain = join-paths(chain, stored)
+  }
+  grow-nodes()
+  pass-arg(carry, 1, recent)
+  put
+}
+
+# The first packed groups can cross the eight-byte threshold.
+# Drain their new lanes once, even if a group ends past it.
+fn flush-bytes(base: Node, start: Node, done: Node, scalar: Node, recent: Node) {
+  let part = ir.if!(mut graph, chain, ir.ne!(mut graph, done, start))
+  let drain = ir.loop!(mut graph, 2)
+  let pos = scan-pointer(drain, start, 1)
+  let left = ir.sub!(mut graph, ir.T-PTR, done, pos)
+  let bits = ir.shl!(mut graph, ir.T-PTR, left, windows.constant(3))
+  let shift = ir.sub!(mut graph, ir.T-PTR, windows.constant(64), bits)
+  let lane = ir.trunc!(mut graph, scalar.type, ir.shr!(mut graph, ir.T-PTR, recent, shift))
+  let stored = ir.store-node!(mut graph, word(0), drain, indexed(base, pos, 0), lane)
+  let more = ir.if!(mut graph, stored, ir.ne!(mut graph, pos.arg(1), done))
+  grow-nodes()
+  set-input(drain, 0, ir.true!(mut graph, part))
+  set-input(drain, 1, ir.true!(mut graph, more))
+  not-again.push(drain)
+  of-groups.push(drain)
+  chain = join-paths(ir.false!(mut graph, part), ir.false!(mut graph, more))
+}
+
 fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node, test: Node, inverted: Bool, c: Int) {
   let native = avx512 and not no-popcnt and isa.WIDE-VECTORS != 0 and (c >= 2 or avx512vbmi2)
+  let extract = not native and avx2 and bmi2 and not no-popcnt and isa.WIDE-VECTORS != 0
   let width = if native then 4 else 1
   let folds = if native then 0 else min(2, c)
   let bytes = (width * 16) << folds
@@ -7397,10 +7506,12 @@ fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node,
   let head = ir.loop!(mut graph, 2)
   let left = ir.block-param!(mut graph, ir.T-PTR, head)
   let out = ir.block-param!(mut graph, ir.T-PTR, head)
+  let carry = if extract and c == 0 then ir.block-param!(mut graph, ir.T-PTR, head) else none
   grow-nodes()
   set-input(head, 0, chain)
   pass-arg(left, 0, n)
   pass-arg(out, 0, cursor.arg(0))
+  if carry != none { pass-arg(carry, 0, windows.constant(0)) }
   let index = scan-pointer(head, windows.constant(0), bytes)
   let source = ir.add!(mut graph, ir.T-PTR, src, index)
   let second = ir.add!(mut graph, ir.T-PTR, other, index)
@@ -7422,6 +7533,28 @@ fn compact(h: Block, s: Node, cursor: Node, base: Node, first: Node, last: Node,
   var done: Node = none
   if native {
     done = write-packed(c, base, out, data[0], tests[0])
+  } else if carry != none {
+    done = compress-bytes(base, cursor.arg(0), out, data[0], tests[0], carry, s.in(2))
+  } else if extract and c == 1 {
+    let scratch = ir.slot!(mut graph, word(2))
+    let input = if use-first then source else second
+    done = compress-halves(base, out, input, s.in(2), data[0], tests[0], scratch)
+    done = compress-halves(base, done, windows.plus(input, 16), s.in(2), data[1], tests[1], scratch)
+  } else if extract {
+    let lo = ir.wsigns8!(mut graph, ir.T-PTR, ir.wjoin!(mut graph, tests[0], tests[1]))
+    let hi = ir.wsigns8!(mut graph, ir.T-PTR, ir.wjoin!(mut graph, tests[2], tests[3]))
+    # Only eight doublewords fit in a pair of registers. Skip
+    # both stores for a completely empty group.
+    var empty: Node = none
+    if c == 3 {
+      let bits = ir.or!(mut graph, ir.T-PTR, lo, hi)
+      let some = ir.if!(mut graph, chain, ir.ne!(mut graph, bits, windows.constant(0)))
+      empty = ir.false!(mut graph, some)
+      chain = ir.true!(mut graph, some)
+    }
+    done = compress-words(c, base, out, data, lo, 0)
+    done = compress-words(c, base, done, data, hi, 2)
+    if empty != none { done = value-after(empty, out, chain, done) }
   } else {
     done = selected-lanes(c, folds, base, out, if use-first then source else second, s.in(2), data, tests)
   }
