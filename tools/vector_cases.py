@@ -1,0 +1,964 @@
+"""Scalar kernels for vectorize.py. No headers, vector extensions or target intrinsics.
+
+Each function has the same ABI. Extents count elements per iteration, including the
+extra elements read by a stencil. The driver puts the last accessible element
+immediately before a guard page. An explicit fixed count replaces n for SLP cases.
+"""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    family: str
+    code: str
+    a: str
+    d: str
+    b: str
+    extent: tuple = (1, 1, 1)
+    extra: tuple = (0, 0, 0)
+    fixed: int = 0
+    overlap: bool = False
+    inputs: str = "ordinary"
+
+    def source(self):
+        qualifier = "" if self.overlap else "restrict"
+        return f"""u64 K({self.name})(void *{qualifier} out, const void *{qualifier} left,
+                      const void *{qualifier} right, u64 n, u32 k) {{
+    {self.d} *d = out;
+    const {self.a} *a = left;
+    const {self.b} *b = right;
+    {self.code}
+}}
+"""
+
+
+PREAMBLE = """typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef signed char i8;
+typedef short i16;
+typedef int i32;
+typedef long long i64;
+typedef float f32;
+typedef double f64;
+#define JOIN(x,y) x##y
+#define PREFIXED(x,y) JOIN(x,y)
+#define K(name) PREFIXED(PREFIX,name)
+"""
+
+LOOP = "for (u64 i = 0; i < n; ++i)"
+
+
+def cases():
+    def kernel(family, name, t, code, dst=None, rhs=None, **kw):
+        return Case(name + "_" + t, family, code, t, dst or t, rhs or t, **kw)
+
+    def store(family, name, t, expression, **kw):
+        return kernel(family, name, t, f"{LOOP} d[i] = {expression}; return 0;", **kw)
+
+    def reduce(name, t, acc, step, init="0", family="reduction", **kw):
+        return kernel(family, name, t, f"{acc} s = {init}; {LOOP} {{ {step} }} return s;", **kw)
+
+    for bits in (8, 16, 32, 64):
+        u, s = f"u{bits}", f"i{bits}"
+        # Narrow products must not overflow C's signed integer promotions.
+        cast = "(u32)" if bits < 32 else ""
+        for name, expr in (
+            ("add", "a[i] + b[i]"), ("sub", "a[i] - b[i]"),
+            ("mul", f"{cast}a[i] * b[i]"), ("muladd", f"{cast}a[i] * b[i] + k"),
+            ("affine", "a[i] * k + 17u"), ("neg", "-a[i]"),
+            ("and", "a[i] & b[i]"), ("or", "a[i] | b[i]"), ("xor", "a[i] ^ b[i]"),
+            ("bitselect", "(a[i] & k) | (b[i] & ~k)"), ("not", "~a[i]"),
+            ("index", "a[i] + i"), ("splat", f"({u})k"),
+            ("divconst", "a[i] / 7u"), ("remconst", "a[i] % 13u"),
+            ("divisor", "a[i] / (k | 1u)"), ("divpair", "a[i] / (b[i] | 1u)"),
+        ):
+            yield store("division" if name.startswith(("div", "rem")) else "integer", name, u, expr)
+        # Canonicalization replaces a comparison at the unsigned half
+        # with a signed test against zero. Exercise both evaluation orders.
+        for name, k in (("high", 1 << (bits - 1)), ("low", (1 << (bits - 1)) - 1)):
+            at = f"{k}ULL" if bits > 32 else f"{k}U"
+            yield store("condition", f"outside_{name}", u, f"a[i] < {at} || a[i] > {at}")
+            yield store("condition", f"inside_{name}", u, f"a[i] >= {at} && a[i] <= {at}")
+        for t in (u, s):
+            for name, expr in (
+                ("min", "a[i] < b[i] ? a[i] : b[i]"), ("max", "a[i] > b[i] ? a[i] : b[i]"),
+                ("clamp", "a[i] < 3 ? 3 : a[i] > 97 ? 97 : a[i]"),
+                ("select", f"a[i] < ({t})k ? b[i] : ({t})13"),
+                ("cmp", "a[i] <= b[i]"), ("mask", "-(a[i] != b[i])"),
+                ("range", "a[i] >= 7 && a[i] <= 80 ? b[i] : 0"),
+                ("two_tests", "a[i] > 7 && b[i] < 13 ? a[i] : b[i]"),
+            ):
+                yield store("condition", name, t, expr)
+            for op, symbol in (("min", "<"), ("max", ">")):
+                yield reduce(op + "_of", t, t, f"if (a[i] {symbol} s) s = a[i];", f"({t})k")
+            yield reduce("count", t, "u32", "s += a[i] < b[i];", "k", "mask reduction")
+            yield reduce("count64", t, "u64", f"s += a[i] == ({t})k;", "k", "mask reduction")
+            yield reduce("any", t, "u32", "s |= a[i] > b[i];", family="mask reduction")
+            yield reduce("all", t, "u32", "s &= a[i] >= b[i];", "1", "mask reduction")
+            yield store("shift", "shr", t, "a[i] >> 3")
+            yield store("shift", "shr_uniform", t, f"a[i] >> (k & {bits-1})")
+            yield store("shift", "shr_each", t, f"a[i] >> (b[i] & {bits-1})")
+        yield store("shift", "shl", u, f"{cast}a[i] << 3")
+        yield store("shift", "shl_uniform", u, f"{cast}a[i] << (k & {bits-1})")
+        yield store("shift", "shl_each", u, f"{cast}a[i] << (b[i] & {bits-1})")
+        yield store("bits", "rotl", u, f"({cast}a[i] << 5) | (a[i] >> {bits-5})")
+        yield store("bits", "rotr_each", u, f"(a[i] >> (b[i] & {bits-1})) | ({cast}a[i] << ((0u-b[i]) & {bits-1}))")
+        if bits >= 16:
+            yield store("bits", "swap", u, f"__builtin_bswap{bits}(a[i])")
+        suffix = "ll" if bits == 64 else ""
+        for name, arg in (("popcount", "a[i]"), ("clz", "a[i] | 1u"), ("ctz", f"a[i] | (({u})1 << {bits-1})")):
+            expr = f"__builtin_{name}{suffix}({arg})"
+            yield store("bits", name, u, expr)
+            yield reduce("sum_" + name, u, "u32", f"s += {expr};", family="bits")
+        for name, step, init in (
+            ("sum", "s += a[i];", "k"), ("product", f"s = {cast}s * a[i];", "k | 1u"),
+            ("and_of", "s &= a[i];", f"({u})-1"), ("or_of", "s |= a[i];", "0"),
+            ("xor_of", "s ^= a[i];", "k"), ("difference", "s -= a[i];", "k"),
+            ("dot", f"s += {cast}a[i] * b[i];", "k"),
+            ("sum_if", "if (b[i] > 17) s += a[i];", "k"),
+        ):
+            yield reduce(name, u, u, step, init)
+        for wide in (32, 64):
+            if wide <= bits:
+                continue
+            acc = f"u{wide}"
+            for t in (u, s):
+                yield reduce(f"sum_to{wide}", t, acc, f"s += ({acc})a[i];", "k", "widening")
+                yield reduce(f"dot_to{wide}", t, acc, f"s += ({acc})a[i] * ({acc})b[i];", "k", "widening")
+            yield reduce(f"sad_to{wide}", u, acc, "s += a[i] > b[i] ? a[i]-b[i] : b[i]-a[i];", family="widening")
+        if bits < 64:
+            yield store("saturation", "sat_add", u, f"({u})(a[i] + b[i]) < a[i] ? ({u})-1 : a[i] + b[i]")
+            yield store("saturation", "sat_sub", u, "a[i] > b[i] ? a[i]-b[i] : 0")
+            yield store("saturation", "avg_round", u, f"((u{2*bits})a[i] + b[i] + 1) >> 1")
+            yield store("saturation", "avg", u, f"((u{2*bits})a[i] + b[i]) >> 1")
+            yield store("saturation", "absdiff", u, "a[i] > b[i] ? a[i]-b[i] : b[i]-a[i]")
+            yield store("saturation", "sat_signed_add", s,
+                        f"({('i64' if bits == 32 else 'i32')})a[i] + b[i] > {2**(bits-1)-1} ? {2**(bits-1)-1} : "
+                        f"((i64)a[i] + b[i] < -{2**(bits-1)}LL ? -{2**(bits-1)}LL : (i64)a[i] + b[i])")
+        for width in (8, 16, 32, 64):
+            if width < bits:
+                yield store("conversion", f"narrow{width}", u, "a[i]", dst=f"u{width}")
+                yield store("conversion", f"clip{width}", u, f"a[i] > {2**width-1}u ? {2**width-1}u : a[i]", dst=f"u{width}")
+            elif width > bits:
+                for t in (u, s):
+                    yield store("conversion", f"extend{width}", t, "a[i]", dst=t[0]+str(width))
+        for name, expr in (
+            ("shl_wrap", f"({u})({cast}a[i] << (b[i] & {bits-1})) >> 1"),
+            ("rot_uniform", f"({cast}a[i] << (k & {bits-1})) | (a[i] >> ((0u-k) & {bits-1}))"),
+            ("xor_shift", f"a[i] ^ (a[i] >> {bits//2})"),
+            ("bit_clear", "a[i] & (a[i]-1u)"),
+            ("parity", f"__builtin_popcount{suffix}(a[i]) & 1"),
+        ):
+            yield store("bits", name, u, expr)
+        for name, expr in (
+            ("div3", "a[i] / 3u"), ("div_pow2", "a[i] / 8u"),
+            ("rem7", "a[i] % 7u"), ("rem255", "a[i] % 255u"),
+            ("div_large", f"a[i] / {2**(bits-1)+1}ULL"),
+            ("rem_large", f"a[i] % {2**(bits-1)+1}ULL"),
+        ):
+            yield store("division", name, u, expr)
+        for name, expr in (("div_signed", "a[i] / 7"), ("rem_signed", "a[i] % 13"),
+                           ("div_pow2", "a[i] / 8"), ("rem_pow2", "a[i] % 8")):
+            yield store("division", name, s, expr)
+        if bits < 64:
+            wide = "i64" if bits == 32 else "i32"
+            hi, lo = 2**(bits-1)-1, -(2**(bits-1))
+            for name, expr in (
+                ("avg", f"(({wide})a[i] + b[i]) >> 1"),
+                ("avg_round", f"(({wide})a[i] + b[i] + 1) >> 1"),
+                ("half_difference", f"(({wide})a[i] - b[i]) >> 1"),
+                ("sat_sub", f"v < {lo}LL ? {lo}LL : v > {hi} ? {hi} : v"),
+                ("clamp_negative", f"a[i] < -77 ? -77 : a[i] > -3 ? -3 : a[i]"),
+            ):
+                if name == "sat_sub":
+                    yield kernel("saturation", name, s, f"{LOOP} {{ {wide} v = ({wide})a[i] - b[i]; d[i] = {expr}; }} return 0;")
+                else:
+                    yield store("saturation", name, s, expr)
+            yield store("saturation", f"clip_signed{bits}", f"i{bits*2}",
+                        f"a[i] > {hi} ? {hi} : a[i] < {lo}LL ? {lo}LL : a[i]", dst=s)
+            # Near misses must keep the difference between wrapping,
+            # saturating, and clipping at a nonstandard bound.
+            yield store("overflow", "wrap_avg", u, f"({u})(a[i] + b[i]) >> 1")
+            yield store("overflow", "wrap_round", u, f"({u})(a[i] + b[i] + 1u) >> 1")
+            yield store("overflow", "carry_equal", u, f"({u})(a[i] + b[i]) <= a[i] ? ({u})-1 : a[i] + b[i]")
+            yield store("overflow", "alternate_sum", u, f"({u})(a[i] + b[i]) < a[i] ? ({u})-1 : a[i] - b[i]")
+            yield store("overflow", "clamp_inverted", s, "a[i] < 37 ? 37 : a[i] > 19 ? 19 : a[i]")
+            yield kernel("overflow", "biased_clip", s,
+                         f"{LOOP} {{ {wide} x = ({wide})a[i] + b[i]; d[i] = x > {hi-1} ? {hi-1} : x < {lo}LL ? {lo}LL : x; }} return 0;")
+            yield kernel("overflow", "different_bound", s,
+                         f"{LOOP} {{ {wide} x = ({wide})a[i] + b[i]; d[i] = x > {hi} ? {hi} : ({wide})a[i] - b[i] < {lo}LL ? {lo}LL : x; }} return 0;")
+        if bits > 8:
+            half = bits // 2
+            for t in (s, u):
+                for shift in (3, half):
+                    wide = "i64" if bits <= 32 and t == s else "u64"
+                    bias = 1 << (shift - 1)
+                    if t == s and bits == 64:
+                        # Add modulo 2^64 before the arithmetic shift.
+                        value = f"(i64)((u64)a[i]+{bias}ULL)"
+                    else:
+                        value = f"(({wide})a[i]+{bias}LL)"
+                    yield store("narrowing", f"round{shift}", t, f"{value} >> {shift}", dst=t[0]+str(half))
+                    yield store("narrowing", f"shift{shift}", t, f"a[i] >> {shift}", dst=t[0]+str(half))
+        if bits == 8:
+            yield reduce("dot_mixed", u, "u32", "s += (u32)a[i] * (u32)b[i];", rhs="i8", family="widening")
+        yield kernel("control", "masked", u, f"{LOOP} if (a[i] < b[i]) d[i] = b[i]; return 0;")
+        yield kernel("control", "first", u, f"{LOOP} if (a[i] == ({u})k) return i; return n;", inputs="search")
+        yield kernel("control", "last", u, f"u64 j = n; {LOOP} if (a[i] == ({u})k) j = i; return j;", inputs="search")
+        yield kernel("control", "mismatch", u, f"{LOOP} if (a[i] != b[i]) return i; return n;", inputs="equal")
+        yield kernel("control", "filter", u, f"u64 j = 0; {LOOP} if (b[i] < a[i]) d[j++] = a[i]; return j;")
+
+    for t, suff in (("f32", "f"), ("f64", "")):
+        for name, expr in (
+            ("add", "a[i] + b[i]"), ("sub", "a[i] - b[i]"), ("mul", "a[i] * b[i]"),
+            ("div", "a[i] / (b[i] == 0 ? 1 : b[i])"), ("neg", "-a[i]"),
+            ("affine", "a[i] * 1.25f + b[i]"), ("saxpy", "a[i] * b[i] + d[i]"),
+            ("index", "a[i] + i"), ("select", "a[i] < 0 ? b[i] : a[i]"),
+            ("min_cond", "a[i] < b[i] ? a[i] : b[i]"),
+            ("abs", f"__builtin_fabs{suff}(a[i])"), ("sqrt", f"__builtin_sqrt{suff}(a[i]*a[i])"),
+            ("fma", f"__builtin_fma{suff}(a[i], b[i], d[i])"),
+        ):
+            yield store("floating point", name, t, expr)
+        for op in ("floor", "ceil", "trunc", "round", "fmin", "fmax"):
+            args = "a[i], b[i]" if op.startswith(("fmin", "fmax")) else "a[i]"
+            inputs = {"fmin": "min_number", "fmax": "max_number"}.get(op, "ordinary")
+            yield store("floating point", op, t, f"__builtin_{op}{suff}({args})", inputs=inputs)
+        for width in (2, 4, 5, 8):
+            terms = "".join(f" + a[i+{j}] * b[i+{j}]" for j in range(width))
+            code = (f"{t} s=0; u64 i=0; for (; i+{width}<=n; i+={width}) s=s{terms}; "
+                    "for (; i<n; ++i) s += a[i]*b[i]; d[0]=s; return 0;")
+            yield kernel("ordered", f"unrolled_dot{width}", t, code, extent=(1, 0, 1), extra=(0, 1, 0))
+        for name, expr in (("sum", "a[i]"), ("dot", "a[i] * b[i]"), ("weighted", "a[i]*a[i] + b[i]*b[i]"),
+                           ("conditional", "a[i] > 0 ? b[i] : 0")):
+            yield kernel("ordered", name, t, f"{t} s = 0; {LOOP} s += {expr}; d[0] = s; return 0;",
+                         extent=(1, 0, 1), extra=(0, 1, 0))
+        yield reduce("count", t, "u32", "s += a[i] > b[i];", family="mask reduction")
+        yield store("conversion", "change_precision", t, "a[i]", dst="f64" if t == "f32" else "f32")
+        for width in (8, 16, 32, 64):
+            for prefix in ("i", "u"):
+                integer = prefix + str(width)
+                yield store("conversion", f"to_{t}", integer, "a[i]", dst=t)
+                # The generator supplies finite inputs with magnitude less than 120.
+                yield store("conversion", f"to_{integer}", t, "a[i]", dst=integer,
+                            inputs="positive" if prefix == "u" else "ordinary")
+
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        body = "d[i] = a[i] + b[i];"
+        for name, header in (
+            ("pointer", "for (const " + t + " *end = a+n; a != end; ) *d++ = *a++ + *b++;"),
+            ("reverse", "for (u64 i = n; i-- > 0;) " + body),
+            ("until", "for (u64 i = 0; i != n; ++i) " + body),
+            ("signed", "for (int i = 0; i < (int)n; ++i) " + body),
+            ("nonzero", "for (u64 i = k % 5; i < n; ++i) " + body),
+            ("do_while", "if (n) { u64 i = 0; do { " + body + " } while (++i < n); }"),
+            ("do_equal", "if (n) { u64 i = 0; do { " + body + " } while (++i != n); }"),
+            ("do_down", "if (n) { u64 i = n; do { --i; " + body + " } while (i != 0); }"),
+            ("do_signed", "if ((i32)n > 0) { i32 i = 0; do { " + body + " } while (++i < (i32)n); }"),
+            ("do_step", "if (n) { u64 i = 0; do { " + body + " i += 2; } while (i < n); }"),
+            ("reverse_read", LOOP + " d[i] = a[n-i-1] + b[i];"),
+            ("offset", LOOP + " d[i] = a[i+1] + b[i];"),
+            ("dependent", "for (u64 i = 1; i < n; ++i) d[i] = d[i-1] + a[i];"),
+        ):
+            yield kernel("loop form", name, t, header + " return 0;", extra=(int(name == "offset"), 0, 0))
+        # Live-outs include the final state, the *previous* state, and an
+        # uncarried load. Only the first two match after a legal rotation
+        # if the value is passed to the next iteration.
+        yield kernel("loop form", "do_last", t,
+                     f"u64 i=0; {t} last=0; if (n) do {{ last = a[i]; d[i]=last+b[i]; }} while (++i<n); "
+                     "d[n]=last; return i;", extra=(0, 1, 0))
+        yield kernel("loop form", "do_prev", t,
+                     f"u64 i=0; {t} prev=0, x=0; if (n) do {{ prev=x; x=a[i]; d[i]=prev+b[i]; }} "
+                     "while (++i<n); d[n]=prev; return i;", extra=(0, 1, 0))
+        yield kernel("loop form", "do_sum", t,
+                     f"u64 i=0; {t} sum=0; if (n) do {{ sum+=a[i]; }} while (++i<n); d[0]=sum; return i;",
+                     extent=(1, 0, 1), extra=(0, 1, 0))
+        yield kernel("loop form", "do_once", t,
+                     "u64 i=0; do { " + body + " } while (++i<n); return i;", extra=(1, 1, 1))
+        yield kernel("loop form", "do_from", t,
+                     "u64 i=k%7; if (i<n) do { " + body + " } while (++i<n); return i;")
+        yield kernel("alias", "do_overlap", t,
+                     "u64 i=0; if (n) do { " + body + " } while (++i<n); return i;", overlap=True)
+        # A carried load may only disappear if its producer always runs,
+        # and there is no other store between them. Vary both directions.
+        for name, code in (
+            ("reverse_scan", "for (u64 i=n; i>1; --i) d[i-2] = d[i-1] + a[i-2];"),
+            ("delayed_scan", "for (u64 i=2; i<n; ++i) d[i] = d[i-2] + a[i];"),
+            ("partial_scan", "for (u64 i=1; i<n; ++i) if (b[i] > 2) d[i] = d[i-1] + a[i];"),
+            ("scan_or_reset", "for (u64 i=1; i<n; ++i) d[i] = b[i] > 2 ? d[i-1] + a[i] : a[i];"),
+            ("scan_alias", "for (u64 i=1; i<n; ++i) d[i] = d[i-1] + a[i];"),
+            ("overwritten", "for (u64 i=1; i<n; ++i) { d[i] = d[i-1] + a[i]; d[i-1] = b[i]; }"),
+            ("volatile_scan", f"for (u64 i=1; i<n; ++i) d[i] = ((volatile {t} *)d)[i-1] + a[i];"),
+        ):
+            yield kernel("recurrence", name, t, code + " return 0;", overlap=name == "scan_alias")
+        if t.startswith("u"):
+            for name, expr in (("xor", "d[i-1] ^ a[i]"), ("difference", "d[i-1] - a[i]"),
+                               ("max", "d[i-1] > a[i] ? d[i-1] : a[i]"),
+                               ("product", "(u32)d[i-1] * a[i]" if t != "u64" else "d[i-1] * a[i]")):
+                yield kernel("prefix", "running_" + name, t,
+                             f"for (u64 i=1; i<n; ++i) d[i] = {expr}; return 0;")
+            yield kernel("prefix", "reverse_even_odd", t,
+                         "for (u64 i=n; i>2; --i) d[i-3] = d[i-1] ^ a[i-3]; return 0;")
+        yield kernel("alias", "unqualified", t, LOOP + " " + body + " return 0;", overlap=True)
+        yield kernel("alias", "in_place", t, LOOP + " d[i] += a[i]; return 0;", overlap=True)
+        yield kernel("memory", "stencil", t, LOOP + " d[i] = a[i] + a[i+1] + a[i+2]; return 0;", extra=(2, 0, 0))
+        yield kernel("strided", "diagonal", t,
+                     f"{LOOP} (d+8*i)[i] += (a+8*i)[i] + (b+8*i)[i]; return 0;",
+                     extent=(9, 9, 9), extra=(-8, -8, -8))
+        yield kernel("memory", "row_column", t,
+                     "for (u32 i=0; i<(u32)n; ++i) d[i] = a[64ull*(i/64)+(i%64)] + b[i]; return 0;")
+        yield kernel("memory", "adjacent", t, LOOP + " d[i] = a[i+1] - a[i]; return 0;", extra=(1, 0, 0))
+        for step in (2, 3, 4):
+            yield store("strided", f"stride{step}", t, f"a[{step}*i]", extent=(step, 1, 1), extra=(1-step, 0, 0))
+            expr = " + ".join(f"a[{step}*i+{j}]" for j in range(step))
+            yield store("interleaved", f"channels{step}", t, expr, extent=(step, 1, 1))
+            flip = " ".join(f"d[{step}*i+{j}] = a[{step}*i+{step-1-j}];" for j in range(step))
+            yield kernel("interleaved", f"swap{step}", t, f"{LOOP} {{ {flip} }} return 0;", extent=(step, step, 1))
+            yield kernel("interleaved", f"partial{step}", t,
+                         f"{LOOP} d[{step}*i] = a[i] + b[i]; return 0;", extent=(1, step, 1), extra=(0, 1-step, 0))
+            yield store("strided", f"last_field{step}", t, f"a[{step}*i+{step-1}]", extent=(step, 1, 1))
+            yield kernel("interleaved", f"update_last{step}", t,
+                         f"{LOOP} d[{step}*i+{step-1}] = d[{step}*i] + b[{step}*i+{step-1}]; return 0;",
+                         extent=(1, step, step))
+            yield kernel("interleaved", f"two_fields{step}", t,
+                         f"{LOOP} {{ d[i] = a[i] + b[{step}*i]; d[i] += b[{step}*i+1]; }} return 0;",
+                         extent=(1, 1, step), extra=(0, 0, 2-step))
+            yield kernel("interleaved", f"accumulate_field{step}", t,
+                         f"{LOOP} d[{step}*i] += a[i] + b[{step}*i]; return 0;",
+                         extent=(1, step, step), extra=(0, 1-step, 1-step))
+            yield kernel("interleaved", f"in_place{step}", t,
+                         f"{LOOP} {{ {t} x = d[{step}*i]; d[{step}*i] = d[{step}*i+{step-1}]; d[{step}*i+{step-1}] = x; }} return 0;",
+                         extent=(1, step, 1))
+            mix = " ".join(f"d[{step}*i+{j}] = a[{step}*i+{step-1-j}] + b[{step}*i+{j}];" for j in range(step))
+            yield kernel("interleaved", f"mix{step}", t, f"{LOOP} {{ {mix} }} return 0;", extent=(step, step, step))
+        yield kernel("alias", "swap3_unqualified", t,
+                     f"{LOOP} {{ d[3*i] = a[3*i+2]; d[3*i+1] = a[3*i+1]; d[3*i+2] = a[3*i]; }} return 0;",
+                     extent=(3, 3, 3), overlap=True)
+        yield kernel("alias", "independent3", t,
+                     f"{LOOP} {{ d[3*i] = a[3*i] + b[3*i+2]; d[3*i+1] = a[3*i+1]; d[3*i+2] = b[3*i]; }} return 0;",
+                     extent=(3, 3, 3), overlap=True)
+        yield store("indirect", "gather", t, "a[b[i] & 255]", rhs="u32", extent=(0, 1, 1), extra=(256, 0, 0))
+        yield kernel("indirect", "scatter", t, f"{LOOP} d[b[i] & 255] = a[i]; return 0;", rhs="u32",
+                     extent=(1, 0, 1), extra=(0, 256, 0))
+        if t.startswith("u"):
+            yield kernel("indirect", "histogram", t, f"{LOOP} ++d[a[i] & 255]; return 0;", dst="u32",
+                         extent=(1, 0, 1), extra=(0, 256, 0))
+        for length in (3, 4, 8, 16, 31, 64):
+            yield kernel("fixed", f"fixed{length}", t, f"for (int i=0; i<{length}; i++) {body} return 0;", fixed=length)
+        for length in (2, 4, 8, 16):
+            code = " ".join(body.replace("[i]", f"[{i}]") for i in range(length))
+            yield kernel("SLP", f"straight{length}", t, code + " return 0;", fixed=length)
+        yield kernel("SLP", "shared", t, " ".join(f"{t} v{i} = a[{i}] + b[{i}];" for i in range(4))
+                     + " " + " ".join(f"d[{i}] = v{i} + a[{i}]; d[{i+4}] = v{i} - b[{i}];" for i in range(4))
+                     + " return 0;", fixed=4, extent=(1, 2, 1))
+        yield kernel("memory", "volatile", t, f"{LOOP} d[i] = ((const volatile {t} *)a)[i]; return 0;")
+        yield kernel("memory", "copy", t, f"{LOOP} d[i] = a[i]; return 0;")
+        yield kernel("memory", "volatile_store", t, f"{LOOP} ((volatile {t} *)d)[i] = a[i]; return 0;")
+        yield kernel("memory", "volatile_both", t,
+                     f"{LOOP} ((volatile {t} *)d)[i] = ((volatile const {t} *)a)[i]; return 0;")
+        yield kernel("memory", "fill_zero", t, f"{LOOP} d[i] = 0; return 0;")
+        yield kernel("control", "masked_const", t,
+                     f"{LOOP} if (a[i] < b[i]) d[i] = ({t})k; return 0;")
+        yield kernel("control", "masked_calc", t,
+                     f"{LOOP} if (a[i] < b[i]) d[i] = a[i] + b[i]; return 0;")
+        yield kernel("control", "masked_partial", t,
+                     f"{LOOP} if (a[i] < b[i]) d[2*i] = b[i]; return 0;", extent=(1, 2, 1), extra=(0, -1, 0))
+        yield kernel("loop form", "by_one_or_two", t,
+                     "u64 step=1+(k&1); for(u64 i=0; i<n; ++i) d[i]=a[step*i]+b[i]; return 0;",
+                     extent=(2, 1, 1), extra=(-1, 0, 0))
+        for step in (3, 4):
+            yield kernel("loop form", f"by_one_or_{step}", t,
+                         f"u64 step=(k&1) ? {step} : 1; {LOOP} d[i]=a[step*i]+b[i]; return 0;",
+                         extent=(step, 1, 1), extra=(1-step, 0, 0))
+        yield kernel("loop form", "variable_step", t,
+                     f"u64 step=1+(k%7); {LOOP} d[i]=a[step*i]+b[i]; return 0;",
+                     extent=(7, 1, 1), extra=(-6, 0, 0))
+        yield kernel("loop form", "signed_step", t,
+                     f"i64 step=(k&1) ? -1 : 1; i64 start=step<0 ? (i64)n-1 : 0; {LOOP} d[i]=a[start+step*(i64)i]+b[i]; return 0;")
+        yield kernel("strided", "reverse_partial", t,
+                     f"{LOOP} d[2*(n-i-1)] = a[i] + b[i]; return 0;", extent=(1, 2, 1), extra=(0, -1, 0))
+        yield kernel("strided", "last_output", t, f"{LOOP} d[3*i+2] = a[i]; return 0;", extent=(1, 3, 1))
+        yield kernel("strided", "two_outputs", t,
+                     f"{LOOP} {{ d[4*i+1]=a[i]; d[4*i+3]=b[i]; }} return 0;", extent=(1, 4, 1))
+        yield kernel("interleaved", "mixed_partial", t,
+                     f"{LOOP} {{ d[3*i]=a[3*i+2]; d[3*i+1]=a[3*i]; }} return 0;", extent=(3, 3, 1), extra=(0, -1, 0))
+        yield kernel("interleaved", "two_channels", t,
+                     f"{LOOP} d[i]=a[4*i]+a[4*i+2]; return 0;", extent=(4, 1, 1), extra=(-1, 0, 0))
+        yield kernel("alias", "sparse_alias", t,
+                     f"{LOOP} d[3*i+1] = a[3*i] + b[3*i+2]; return 0;", extent=(3, 3, 3), overlap=True)
+        for step in (2, 3, 4):
+            yield kernel("interleaved", f"duplicate{step}", t,
+                         LOOP + " { " + " ".join(f"d[{step}*i+{j}] = a[i];" for j in range(step)) + " } return 0;",
+                         extent=(1, step, 1))
+            yield kernel("interleaved", f"rotate{step}", t,
+                         LOOP + " { " + " ".join(f"d[{step}*i+{j}] = a[{step}*i+{(j+1)%step}];" for j in range(step)) + " } return 0;",
+                         extent=(step, step, 1))
+        yield kernel("nested", "transpose", t,
+                     LOOP + " for (u64 j=0; j<4; ++j) d[4*i+j] = a[j*n+i]; return 0;", extent=(4, 4, 1))
+        # Multiple independent lanes across a short inner loop, and a rolling stencil.
+        yield kernel("nested", "columns", t, f"{LOOP} {{ {t} s=0; for (u64 j=0; j<7; ++j) s += a[j*n+i]; d[i]=s; }} return 0;",
+                     extent=(7, 1, 1))
+        yield kernel("nested", "rows", t, f"{LOOP} {{ {t} s=0; for (u64 j=0; j<7; ++j) s += a[i*7+j]; d[i]=s; }} return 0;",
+                     extent=(7, 1, 1))
+
+    for name, code in (
+        ("two_products", "u64 p=k, q=19; "+LOOP+" { p*=a[i]; q*=b[i]; } return p+q;"),
+        ("product_store", "u64 p=k; "+LOOP+" { p*=a[i]; d[i]=p; } return p;"),
+        ("product_before", "u64 p=k; "+LOOP+" { d[i]=p; p*=a[i]; } return p;"),
+        ("product_square", "u64 p=k; "+LOOP+" { p*=p; d[i]=p+a[i]; } return p;"),
+        ("product_mixed", "u64 p=k; "+LOOP+" { p*=a[i]*b[i]; } return p;"),
+        ("product_factor", "u64 p=k; "+LOOP+" { p*=p+a[i]; } return p;"),
+        ("product_changing", "u64 p=k; "+LOOP+" { p*=p<99?a[i]:b[i]; } return p;"),
+        ("product_scaled", "u64 p=k; "+LOOP+" { p*=a[i]; } return p*31;"),
+    ):
+        yield kernel("recurrence", name, "u64", code)
+
+    # Loops with more than one idiom, drawn from common image, audio,
+    # numerical and text processing tasks.
+    yield kernel("image", "rgb_luma", "u8",
+                 LOOP + " d[i] = (77u*a[3*i] + 150u*a[3*i+1] + 29u*a[3*i+2] + 128u) >> 8; return 0;",
+                 extent=(3, 1, 1))
+    yield kernel("image", "premultiply", "u8",
+                 LOOP + """ {
+        u32 alpha = a[4*i+3];
+        d[4*i] = (a[4*i]*alpha + 127u) / 255u;
+        d[4*i+1] = (a[4*i+1]*alpha + 127u) / 255u;
+        d[4*i+2] = (a[4*i+2]*alpha + 127u) / 255u;
+        d[4*i+3] = alpha;
+    } return 0;""", extent=(4, 4, 1))
+    yield store("image", "rgb565", "u8", "((a[3*i]&248u)<<8) | ((a[3*i+1]&252u)<<3) | (a[3*i+2]>>3)",
+                dst="u16", extent=(3, 1, 1))
+    yield store("image", "blur", "u8", "(a[i] + 2u*a[i+1] + a[i+2] + 2u) >> 2", extra=(2, 0, 0))
+    yield store("image", "blend", "u8", "(a[i]*(k&255) + b[i]*(256-(k&255)) + 128u) >> 8")
+    yield store("image", "paeth_gradient", "u8", "a[i] - a[i+1] + b[i+1]", extra=(1, 0, 1))
+    yield kernel("audio", "stereo_mix", "i16",
+                 LOOP + " d[i] = (a[2*i] + a[2*i+1] + b[i]) / 3; return 0;", extent=(2, 1, 1))
+    yield kernel("audio", "gain", "i16",
+                 LOOP + """ {
+        i32 x = (a[i] * (i32)(k & 32767)) >> 12;
+        d[i] = x > 32767 ? 32767 : x < -32768 ? -32768 : x;
+    } return 0;""")
+    yield reduce("energy", "i16", "u64", "s += (u32)(a[i]*a[i]);", family="audio")
+    yield reduce("hamming", "u64", "u64", "s += __builtin_popcountll(a[i]^b[i]);", family="bitmap")
+    yield reduce("intersection", "u8", "u64", "s += __builtin_popcount(a[i]&b[i]);", family="bitmap")
+    yield store("text", "lower_ascii", "u8", "(u32)(a[i]-65) < 26 ? a[i]+32 : a[i]")
+    yield reduce("digits", "u8", "u32", "s += (u32)(a[i]-48) <= 9;", family="text")
+    yield kernel("text", "first_non_ascii", "u8", LOOP + " if (a[i] >= 128) return i; return n;")
+    yield kernel("text", "copy_until", "u8", LOOP + " { if (a[i] == (u8)k) return i; d[i] = a[i]; } return n;", inputs="search")
+    for t in ("f32", "f64"):
+        yield kernel("numeric", "complex_multiply", t, LOOP + """ {
+        d[2*i]   = a[2*i]*b[2*i]   - a[2*i+1]*b[2*i+1];
+        d[2*i+1] = a[2*i]*b[2*i+1] + a[2*i+1]*b[2*i];
+    } return 0;""", extent=(2, 2, 2))
+        yield kernel("numeric", "cross_product", t, LOOP + """ {
+        d[3*i]   = a[3*i+1]*b[3*i+2] - a[3*i+2]*b[3*i+1];
+        d[3*i+1] = a[3*i+2]*b[3*i]   - a[3*i]*b[3*i+2];
+        d[3*i+2] = a[3*i]*b[3*i+1]   - a[3*i+1]*b[3*i];
+    } return 0;""", extent=(3, 3, 3))
+        yield store("numeric", "distance_squared", t,
+                    " + ".join(f"(a[3*i+{j}]-b[3*i+{j}])*(a[3*i+{j}]-b[3*i+{j}])" for j in range(3)),
+                    extent=(3, 1, 3))
+        yield kernel("numeric", "polynomial", t,
+                     LOOP + " { " + t + " x = a[i]; d[i] = ((x*0.125f - 0.5f)*x + 1.5f)*x + b[i]; } return 0;")
+        yield kernel("numeric", "two_sums", t,
+                     t + " s=0, r=0; " + LOOP + " { s+=a[i]; r+=a[i]*b[i]; } d[0]=s; d[1]=r; return 0;",
+                     extent=(1, 0, 1), extra=(0, 2, 0))
+
+
+def stress_cases():
+    """Cross products checked separately to keep timing weights meaningful."""
+    from itertools import permutations
+
+    # Predicates have a different natural width from the accumulator.
+    # Random initial high bits must survive OR and XOR. A mask with
+    # all bits set has a different effect from a zero-extended one.
+    for t in ("u8", "i16", "u32", "i64", "f32", "f64"):
+        for acc in ("u8", "u16", "u32", "u64"):
+            for tag, op in (("or", "|"), ("and", "&"), ("xor", "^")):
+                for form, term in (("bit", "(a[i] < b[i])"), ("mask", "-(a[i] < b[i])"),
+                                   ("mixed", "((a[i] < b[i]) | (k & 6))")):
+                    yield Case(f"truth_{tag}_{form}_{acc}_{t}", "mask reduction",
+                               f"{acc} s = 0x970fa53bdac41203ULL ^ k; "
+                               f"{LOOP} s {op}= {term}; return s;", t, acc, t)
+
+    # Windows whose starting offsets coincide with, or straddle,
+    # each register boundary. The destination may alias either input.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for gap in (1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65):
+            for descending in (0, 1):
+                at = "n - 1 - i" if descending else "i"
+                code = (f"{LOOP} {{ u64 j = {at}; "
+                        f"d[j] = a[j] + a[j + {gap}] + a[j + {2*gap}]; }} return 0;")
+                yield Case(f"window_{gap}_{descending}_{t}", "memory", code, t, t, t,
+                           overlap=True, extra=(2*gap, 0, 0))
+        for i, value in enumerate((f"({t})k", "a[0]", f"({t})(k & 7)")):
+            yield Case(f"splat_{i}_{t}", "memory", f"{LOOP} d[i] = {value}; return 0;",
+                       t, t, t, overlap=True)
+
+    # A do/while executes at least once. Vary the entry test, the
+    # counter width, values carried out of the loop, and memory
+    # overlap. A bound that changes in the loop must stay there.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for counter in ("u32", "i32", "u64", "i64"):
+            signed = counter.startswith("i")
+            end = f"({counter})n - ({counter})(k % 7)" if signed else f"({counter})n"
+            for tag, guard, test in (
+                ("once", "", "++i < end"),
+                ("flip", "", "end > ++i"),
+                ("guarded", "if (end > 0)", "++i < end"),
+                ("two", "if (end > 0)", "(i+=2) < end"),
+                ("until", "if (end > 0)", "++i != end"),
+                ("extra", "if (k & 1)", "++i < end"),
+            ):
+                code = (f"{counter} i=0, end={end}; {t} prev=13, last=27, y=0; {guard} do {{ "
+                        "prev=last; last=a[i]; y=last-b[i]; d[i]=prev+b[i]; "
+                        f"}} while ({test}); d[n+1]=last; d[n+2]=prev; d[n+3]=y; return i;")
+                yield Case(f"do_multi_{tag}_{counter}_{t}", "post-tested loop", code, t, t, t,
+                           extra=(1, 4, 1), overlap=(tag == "guarded" and counter == "u64"))
+        for name, test in (("early", "i < (b[i-1] ? n : 0)"),
+                           ("vary", "i+(i>>2) < n"),
+                           ("signed", "(i64)i <= (i64)n-1")):
+            code = (f"u64 i=0; {t} x=0; do {{ x=a[i]; d[i]=b[i]+x; ++i; }} while ({test}); "
+                    "d[n+1]=x; return i;")
+            yield Case(f"do_bound_{name}_{t}", "post-tested loop", code, t, t, t, extra=(1, 2, 1))
+
+    # Each stream may advance independently. Test reversing the
+    # output alone and reversing either input, including aliases
+    # that must fall back to the original order.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for directions in range(8):
+            a, d, b = ("n-1-i" if directions & (1 << j) else "i" for j in range(3))
+            yield Case(f"mixed_direction_{directions}_{t}", "direction",
+                       f"{LOOP} d[{d}] = a[{a}] - b[{b}]; return 0;", t, t, t, overlap=True)
+    for bits in (8, 16, 32):
+        for signed in (False, True):
+            sign = "i" if signed else "u"
+            t, wide = f"{sign}{bits}", f"{sign}{bits * 2}"
+            for k in range(4):
+                # Exercise rounding with either operand receiving
+                # the bias. A wrapped sum must stay wrapped.
+                x, y = ("a[i]", "b[i]") if k < 2 else ("b[i]", "a[i]")
+                terms = f"({wide}){x} + 1 + {y}" if k % 2 else f"({wide}){x} + {y}"
+                yield Case(f"average_{k}_{t}", "halving",
+                           f"{LOOP} d[i] = ({terms}) >> 1; return 0;", t, t, t)
+            if signed:
+                yield Case(f"half_reverse_{t}", "halving",
+                           f"{LOOP} d[i] = (({wide})b[i] - a[i]) >> 1; return 0;", t, t, t)
+            else:
+                yield Case(f"average_wrap_{t}", "halving",
+                           f"{LOOP} d[i] = ({t})(a[i]+b[i]+1) >> 1; return 0;", t, t, t)
+
+    # The fallback SIMD conversion for a 64-bit counter may use a
+    # signed 32-bit input only while all converted values fit.
+    for t in ("f32", "f64"):
+        for src in ("i64", "u64"):
+            starts = (0, 3, 15, 37, (1 << 31) - 5, 1 << 31, (1 << 32) - 3)
+            starts += ((-(1 << 31) + 3, -7) if src == "i64" else ((1 << 64) - 5, (1 << 63) + 3))
+            for j, start in enumerate(starts):
+                for step in (-3, -1, 1, 7):
+                    suffix = "LL" if src == "i64" else "ULL"
+                    body = (f"{src} v={start}{suffix}; for (u64 i=0; i<n; ++i) {{ "
+                            f"d[i]=a[i]+({t})v; v+=({step}); }} return (u64)v;")
+                    yield Case(f"convert_counter_{t}_{src}_{j}_{'m' if step < 0 else 'p'}{abs(step)}",
+                               "induction", body, t, t, t)
+
+    # The counter is itself a lane value. Exercise full-width
+    # carries, non-unit steps, narrow wrap and the scalar tail.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for counter in ("u8", "u32", "u64"):
+            for step in (1, -1, 3, 17):
+                for reverse in (False, True):
+                    i = "n-j-1" if reverse else "j"
+                    body = (f"{counter} v=({counter})(k-19u); for (u64 j=0; j<n; ++j) {{ "
+                            f"u64 i={i}; d[i]=a[i]+v+({counter})(v+5u); v+=({step}); }} return v;")
+                    yield Case(f"counter_{t}_{counter}_{'m' if step < 0 else 'p'}{abs(step)}_{int(reverse)}",
+                               "induction", body, t, t, t)
+
+    # First-order recurrences reuse the last input in iteration
+    # order. Keep the next and previous values live across the tail.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for reverse in (False, True):
+            idx = "n-1-j" if reverse else "j"
+            for transform in (False, True):
+                x = "(a[i] + b[i])" if transform else "a[i]"
+                body = (f"{t} prev=7, now=5; for (u64 j=0; j<n; ++j) {{ u64 i={idx}; "
+                        f"prev=now; now={x}; d[i]=prev+b[i]; }} d[n]=prev; d[n+1]=now; return n;")
+                yield Case(f"prev_{t}_{int(reverse)}_{int(transform)}", "recurrence",
+                           body, t, t, t, extra=(0, 2, 0))
+
+    # Compare the unsigned halves against neighboring open and closed
+    # limits. Only one of these combinations denotes a single value.
+    for bits in (8, 16, 32, 64):
+        t = f"u{bits}"
+        suffix = "ULL" if bits == 64 else "U"
+        high = 1 << (bits - 1)
+        for delta in range(-3, 4):
+            for op in ("<", "<=", ">", ">="):
+                for positive in (False, True):
+                    for join in ("||", "&&"):
+                        a = f"a[i] {'<' if positive else '>='} {high}{suffix}"
+                        b = f"a[i] {op} {high + delta}{suffix}"
+                        tag = f"{int(positive)}_{delta+3}_{'lt' if op[0]=='<' else 'gt'}{len(op)}_{'or' if join=='||' else 'and'}"
+                        yield Case(f"boundary_{t}_{tag}", "condition",
+                                   f"{LOOP} d[i] = {b} {join} {a}; return 0;", t, t, t)
+
+    # Open, closed and inverted intervals. Include empty, singleton,
+    # signed zero-crossing and high-bit-crossing unsigned ranges.
+    for bits in (8, 16, 32, 64):
+        for signed in (False, True):
+            t = f"{'i' if signed else 'u'}{bits}"
+            high = 1 << (bits - 1)
+            bottom = -high if signed else 0
+            top = bottom + high * 2 - 1
+            mid = bottom + high
+
+            def bound(value):
+                if signed and value == -(1 << 63):
+                    return "(-9223372036854775807LL - 1)"
+                return f"({t})({value}{'LL' if signed else 'ULL'})"
+
+            for index, (lo, hi) in enumerate(((bottom, bottom + 3), (mid - 7, mid + 6),
+                                                (top - 3, top), (21, 21), (41, 40), (70, 71))):
+                for j, (lower, upper) in enumerate(((">", "<"), (">=", "<"), (">", "<="), (">=", "<="))):
+                    for exterior in (0, 1):
+                        left = f"a[i] {lower} {bound(lo)}"
+                        right = f"a[i] {upper} {bound(hi)}"
+                        expr = f"!({left}) || !({right})" if exterior else f"{right} && {left}"
+                        yield Case(f"interval_{t}_{index}_{j}_{exterior}", "condition",
+                                   f"{LOOP} d[i] = ({expr}) ? b[i] : 0; return 0;", t, t, t)
+
+    # A complementary pair of shifts of promoted values can be a
+    # rotate. The wrong mask, a different source, arithmetic fill
+    # or a wider right input can all change a surviving bit.
+    for bits in (8, 16, 32):
+        t = f"u{bits}"
+        for src, val in ((t, "(u64)a[i]"), (f"u{2 * bits}", "(u64)a[i]"),
+                         (f"i{bits}", "(i64)a[i]")):
+            for amount, count in (("each", "b[i]"), ("uniform", "k"), ("fixed", "3u")):
+                for kind, other in (("neg", f"0u - {count}"), ("off", f"1u - {count}"),
+                                    ("other", "0u - (u32)a[i]")):
+                    left = f"((u64)a[i] << (({other}) & {bits-1}))"
+                    right = f"({val} >> ({count} & {bits-1}))"
+                    yield Case(f"turn_{src}_to_{t}_{amount}_{kind}", "bits",
+                               f"{LOOP} d[i] = {left} | {right}; return 0;", src, t, t)
+
+    # A widened lane shifted by its original width has no sign fill
+    # left. Test every distance on both sides of that boundary.
+    for bits in (8, 16, 32):
+        for t in (f"u{bits}", f"i{bits}"):
+            dst = f"u{bits * 2}"
+            for k in range(2 * bits):
+                # Convert before shifting so the C shift is unsigned.
+                for form, mask in (("full", ""), ("low", f" & {(1 << bits) - 6}ULL"),
+                                   ("high", f" & {(3 << bits) - 6}ULL")):
+                    expr = f"(((u64)a[i]{mask}) << {k})"
+                    yield Case(f"widen_shift_{t}_{k}_{form}", "widening",
+                               f"{LOOP} d[i] = {expr}; return 0;", t, dst, t)
+
+    # Subtract alternating columns to make transpositions visible even
+    # to an exact integer reduction. Include incomplete final windows.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for width in range(3, 18):
+            expr = " ".join(f"{'+' if j % 2 == 0 else '-'} a[{j}*n+i]" for j in range(width))
+            yield Case(f"columns_{width}_{t}", "nested",
+                       f"{LOOP} d[i] = b[i] {expr}; return 0;", t, t, t,
+                       extent=(width, 1, 1), overlap=(width in (7, 8)))
+            for skip in (False, True):
+                fields = [i for i in range(width) if not skip or i != width // 2]
+                expr = " ".join(f"{'+' if j % 2 == 0 else '-'} a[i*{width}+{j}]" for j in fields)
+                yield Case(f"fields_{width}_{int(skip)}_{t}", "rows",
+                           f"{LOOP} d[i] = b[i] {expr}; return 0;", t, t, t,
+                           extent=(width, 1, 1), overlap=(width in (5, 7, 8, 15, 16)))
+
+    for t in ("u8", "u16", "u32", "u64"):
+        for op, expr in (("add", "x + y"), ("sub", "x - y"), ("reverse_sub", "y - x"),
+                         ("xor", "x ^ y"), ("or", "x | y"), ("and", "x & y"),
+                         ("product", "(u32)x * y" if t != "u64" else "x * y"),
+                         ("min", "x < y ? x : y"), ("max", "x > y ? x : y"),
+                         ("min_signed", "x < y ? x : y"), ("max_signed", "x > y ? x : y")):
+            element = t.replace("u", "i") if op.endswith("signed") else t
+            for lag in (1, 2, 3, 4):
+                for reverse in (False, True):
+                    start = (f"for (u64 j=n; j>{lag}; --j) {{ u64 i=j-1-{lag};" if reverse
+                             else f"for (u64 i={lag}; i<n; ++i) {{")
+                    old = f"d[i{'+' if reverse else '-'}{lag}]"
+                    body = f"{start} {element} x={old}, y=a[i]; d[i] = {expr}; }} return 0;"
+                    yield Case(f"prefix_{op}_{lag}_{int(reverse)}_{element}", "prefix",
+                               body, element, element, element,
+                               overlap=(op in ("add", "xor") and lag != 3))
+
+    # Array fields sharing an allocation. Some second stores hit the
+    # carried value in this round or in a later one, some stay disjoint.
+    for t in ("u8", "u32", "f32", "f64"):
+        for lag in (1, 2, 4):
+            for offset in (0, 1, 13, 63, 64, 65, 257):
+                for step in (1, 4):
+                    target = f"{offset}+{step}*i+j"
+                    body = (f"for (u64 j=0; j<4; ++j) for (u64 i={lag}; i<64; ++i) {{ "
+                            f"d[i] = a[i] - d[i-{lag}]; d[{target}] = d[i] + b[i]; }} return 0;")
+                    yield Case(f"adjacent_array_{lag}_{step}_{offset}_{t}", "recurrence", body, t, t, t,
+                               extent=(1, 9, 1), fixed=64)
+        # Check the row/column identity and near misses with a wrap in
+        # the narrower index, nonmatching scales and a missing low bit.
+        for shift in (0, 3, 5, 6):
+            for mask in (15, 31, 63):
+                body = (f"{LOOP} {{ u8 j=(u8)(i+239); "
+                        f"d[i] = a[((u64)(j/32)<<{shift})+(j&{mask})] + b[i]; }} return 0;")
+                yield Case(f"split_subscript_{shift}_{mask}_{t}", "memory", body, t, t, t, extra=(512, 0, 0))
+
+    for bits in (8, 16, 32, 64):
+        top = 1 << (bits - 1)
+        # Exercise both reciprocal forms, powers of two and the divisors one
+        # away. A wider constant also tests narrowing after C promotions.
+        divisors = set(range(1, 257)) if bits == 8 else {
+            1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 17, 19, 23, 27, 31, 37, 63, 100,
+            127, 128, 129, 251, 255, 256, 257, 1000, top - 1, top, top + 1, top * 2 - 1,
+        }
+        for power in range(9, bits - 1, 4):
+            divisors.update((1 << power) + d for d in (-1, 0, 1))
+        for signed in (False, True):
+            t = ("i" if signed else "u") + str(bits)
+            for d in sorted(divisors):
+                for negative in (False, True) if signed else (False,):
+                    if signed and (d > top or (d == top and not negative and bits >= 32)):
+                        continue
+                    if d == 1 and negative and bits >= 32:
+                        continue  # INT_MIN / -1 is undefined.
+                    suffix = ("" if signed else "U") + ("LL" if bits == 64 else "")
+                    divisor = f"{d}{suffix}"
+                    if negative:
+                        divisor = f"(-{d-1}{suffix}-1)" if d == top else f"(-{divisor})"
+                    for op, symbol in (("quotient", "/"), ("remainder", "%")):
+                        name = f"{op}_{t}_{'neg' if negative else ''}{d}"
+                        body = f"{LOOP} d[i] = a[i] {symbol} {divisor}; return 0;"
+                        yield Case(name, "divisors", body, t, t, t)
+        if bits >= 16:
+            # Exact bias and off-by-one cases at every encodable narrowing
+            # shift. The wider addition is explicitly modular, even for i64.
+            for shift in range(1, bits // 2 + 2):
+                for delta in (-1, 0, 1):
+                    bias = (1 << (shift-1)) + delta
+                    for prefix in ("i", "u"):
+                        t = f"{prefix}{bits}"
+                        dest = f"{prefix}{bits//2}"
+                        expr = f"({t})((u64)a[i]+{bias}ULL) >> {shift}"
+                        name = f"bias_{t}_{shift}_{bias}"
+                        yield Case(name, "narrowing", f"{LOOP} d[i] = {expr}; return 0;", t, dest, t)
+        for count in (2, 3, 4):
+            for order in permutations(range(count)):
+                name = "".join(map(str, order))
+                body = " ".join(f"d[{count}*i+{j}] = a[{count}*i+{k}];" for j, k in enumerate(order))
+                t = f"u{bits}"
+                yield Case(f"permute_{t}_{name}", "permutations", f"{LOOP} {{ {body} }} return 0;",
+                           t, t, t, extent=(count, count, count))
+
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for row in (7, 16, 31, 64, 257, 256):
+            body = (f"for (u64 i=0; i<32; ++i) (d+{row}*i)[i] = (a+{row}*i)[i] + b[i];"
+                    " return 0;")
+            yield Case(f"diagonal{row}_{t}", "strided", body, t, t, t, fixed=32,
+                       extent=(row+1, row+1, 1), extra=(-row, -row, 0))
+        # Read one field and update another, including a lower address.
+        # End the allocated record at the last accessed element.
+        for count in (2, 3, 4):
+            for src in range(count):
+                for dst in range(count):
+                    last = max(src, dst)
+                    body = (f"{LOOP} d[{count}*i+{dst}] = d[{count}*i+{src}] + a[{count}*i+{last}];"
+                            " return 0;")
+                    yield Case(f"update_alias_{count}_{src}_{dst}_{t}", "interleaved", body, t, t, t,
+                               extent=(count,)*3, extra=(last+1-count,)*3, overlap=True)
+        # Vary loop-carried distances, including non-divisors of the
+        # unroll factor. An intervening store can invalidate a later seed.
+        for lag in (1, 2, 3, 4, 5):
+            for tag, after in (("carry", ""), ("replace", "d[i-1] = b[i];"),
+                               ("conditional", "if (k & 1) d[i-1] = b[i];"),
+                               ("other", "d[i+1] = b[i];")):
+                body = f"for (u64 i={lag}; i<n; ++i) {{ d[i] = a[i]+d[i-{lag}]; {after} }} return 0;"
+                yield Case(f"{tag}_{lag}_{t}", "carried", body, t, t, t, extra=(1, 1, 1), overlap=True)
+            body = f"for (u64 i=n; i>{lag}; --i) d[i-1-{lag}]=d[i-1]+a[i-1]; return 0;"
+            yield Case(f"backward_{lag}_{t}", "carried", body, t, t, t, overlap=True)
+
+        for name, step in (("dynamic", "1+(k%7)"), ("choice", "(k&1) ? 1 : 4"), ("zero", "(k&1) ? 0 : 3")):
+            body = f"u64 step={step}; {LOOP} d[i]=a[step*i]+b[i]; return 0;"
+            yield Case(f"stride_alias_{name}_{t}", "alias", body, t, t, t, extent=(7, 7, 7), overlap=True)
+        for count in (2, 4, 8, 16):
+            # Arbitrary lane addresses, including duplicates, at a guarded
+            # boundary. The overlap version must preserve store-to-load order.
+            for alias in (False, True):
+                body = " ".join(f"d[{i}]=a[(k+{i*i+3*i})&{count-1}]+b[{i}];" for i in range(count))
+                yield Case(f"indexed_{count}_{int(alias)}_{t}", "indexed", body+" return 0;", t, t, t,
+                           fixed=count, overlap=alias)
+
+    # Contiguous reductions and near misses. The final input is adjacent to
+    # an inaccessible page even when the sum has an odd number of terms.
+    for bits in (8, 16, 32, 64):
+        types = [(f"u{bits}", f"u{bits}")]
+        for wide in (16, 32, 64):
+            if wide > bits:
+                types.extend((f"{kind}{bits}", f"u{wide}") for kind in ("i", "u"))
+        for t, dst in types:
+            for count in (3, 4, 5, 6, 7, 8, 9, 13, 15, 16, 17, 23, 31, 32, 33):
+                for reverse in (False, True):
+                    order = range(count-1, -1, -1) if reverse else range(count)
+                    terms = " + ".join(f"({dst})a[{i}]" for i in order)
+                    yield Case(f"row_{t}_{dst}_{count}_{int(reverse)}", "short rows",
+                               f"d[{count-1}] = {terms}; return 0;", t, dst, t, fixed=count)
+        u = f"u{bits}"
+        for count in (5, 9, 17):
+            for tag, body in (
+                ("hole", " ".join(f"s += a[{i}];" for i in range(count) if i != 2)),
+                ("duplicate", " ".join(f"s += a[{max(i, 1)}];" for i in range(count))),
+                ("store", " ".join(f"s += a[{i}];" + (" d[1] = k;" if i == 2 else "") for i in range(count))),
+                ("volatile", " ".join(f"s += ((volatile {u} *)a)[{i}];" for i in range(count))),
+            ):
+                yield Case(f"row_{tag}_{u}_{count}", "short rows", f"{u} s=0; {body} return s;",
+                           u, u, u, fixed=count, overlap=True)
+
+    # Conditional prefix sums. A false step either skips all data
+    # accesses or replaces the previous value. Change the operation,
+    # the direction of the test, and which arrays can overlap.
+    for t in ("u8", "u16", "u32", "u64"):
+        for label, op in (("add", "+"), ("or", "|"), ("xor", "^")):
+            for test, decision in (("zero", "!a[i]"), ("nonzero", "a[i]"), ("low", "a[i] < 23"),
+                                   ("high", "a[i] > 47"), ("negative", f"(i{t[1:]})a[i] < 0")):
+                for skip in (False, True):
+                    update = f"d[i-1] {op} b[i]"
+                    body = (f"if ({decision}) d[i]={update};" if skip else
+                            f"d[i]={decision} ? {update} : b[i];")
+                    yield Case(f"segment_{label}_{test}_{int(skip)}_{t}", "segmented prefix",
+                               f"for (u64 i=1; i<n; ++i) {body} return 0;", t, t, t,
+                               overlap=(test == "negative" and label == "add"))
+            # The first d[i-1] is in the guard. The input always
+            # starts with a reset, so it must never be read.
+            for skip in (False, True):
+                body = (f"if (a[i]) d[i]=d[i-1] {op} b[i];" if skip else
+                        f"d[i]=a[i] ? d[i-1] {op} b[i] : b[i];")
+                yield Case(f"segment_start_{label}_{int(skip)}_{t}", "segmented prefix",
+                           f"for (i64 i=0; i<(i64)n; ++i) {body} return 0;", t, t, t, inputs="reset_first")
+        for limit in range(2 + 512 // int(t[1:])):
+            yield Case(f"segment_end_{t}_{limit}", "segmented prefix",
+                       "for (u64 i=1; i<n; ++i) if (a[i]) d[i]=d[i-1]+b[i]; return 0;", t, t, t,
+                       extent=(1, 0, 0), extra=(0, limit, limit), inputs="guarded_mask")
+        for label, statement in (("other", "d[i] = a[i] ? d[i-1]+b[i] : b[i+1];"),
+                                 ("gap", "if (a[i]) d[i] = d[i-2]+b[i];"),
+                                 ("overwrite", "if (a[i]) d[i] = d[i-1]+b[i]; d[i-1] = b[i];"),
+                                 ("reverse", "d[i] = a[i] ? b[i]-d[i-1] : b[i];"),
+                                 ("vary", "if (a[i] > b[i]) d[i] = d[i-1]+b[i];"),
+                                 ("min", "d[i] = d[i-1] < a[i] ? d[i-1] : b[i];")):
+            yield Case(f"segment_miss_{label}_{t}", "segmented prefix",
+                       f"for (u64 i=2; i<n; ++i) {{ {statement} }} return 0;", t, t, t, extra=(0, 0, 1))
+
+    # Floating point scans keep every step in the original order. The
+    # predicate may be either a floating comparison or an integer flag.
+    for t in ("f32", "f64"):
+        u = "u" + t[1:]
+        for g, decision in ((u, "a[i] != 0"), (t, "a[i] > 0"), (t, "a[i] <= -5")):
+            gate = "flag" if g == u else "positive" if ">" in decision else "negative"
+            for name, update in (("add", "d[i-1]+b[i]"), ("subtract", "d[i-1]-b[i]"),
+                                 ("reverse", "b[i]-d[i-1]"), ("multiply", "d[i-1]*b[i]")):
+                for skip in (False, True):
+                    body = (f"if ({decision}) d[i]={update};" if skip else
+                            f"d[i]={decision} ? {update} : b[i];")
+                    start = int(g == t)
+                    yield Case(f"segment_{gate}_{name}_{int(skip)}_{t}", "segmented prefix",
+                               f"for (i64 i={start}; i<(i64)n; ++i) {body} return 0;", g, t, t,
+                               inputs="ordinary" if start else "reset_first",
+                               overlap=bool(start) and gate == "positive" and name == "subtract")
+
+        for limit in range(2 + 512 // int(t[1:])):
+            yield Case(f"segment_end_{t}_{limit}", "segmented prefix",
+                       "for (u64 i=1; i<n; ++i) if (a[i]) d[i]=b[i]-d[i-1]; return 0;", u, t, t,
+                       extent=(1, 0, 0), extra=(0, limit, limit), inputs="guarded_mask")
+
+    # Every possible page boundary through a 512-bit vector, including
+    # masks with no accessible input or output lanes at all.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        lanes = 512 // int(t[1:])
+        for limit in range(lanes + 2):
+            for tag, statement in (("read", "d[i] = a[i] ? b[i] : 13;"),
+                                   ("update", "if (a[i]) d[i] += b[i];"),
+                                   ("write", "if (a[i]) d[i] = k;"),
+                                   ("copy", "if (a[i]) d[i] = b[i];")):
+                write = tag != "read"
+                yield Case(f"masked_{tag}_{t}_{limit}", "guarded access",
+                           f"{LOOP} {statement} return 0;", "u"+t[1:], t, t,
+                           extent=(1, int(not write), 0), extra=(0, limit if write else 0, limit),
+                           inputs="guarded_mask")
+
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        # Save the final store only when earlier stores are unobservable.
+        for name, body in (
+            ("observe", "d[i] = d[i-1] + a[i]; d[i-1] = d[i] + b[i];"),
+            ("future", "d[i] = d[i-1] + a[i]; d[i-1] = d[i+1] + b[i];"),
+            ("earlier", "d[i] = d[i-1] + a[i] + d[i-2]; d[i-1] = b[i];"),
+            ("conditional", "d[i] = d[i-1] + a[i]; if (a[i] > 9) d[i-1] = b[i];"),
+            ("prior", "d[i-1] = b[i]; d[i] = d[i-1] + a[i];"),
+            ("fixed_gap", "d[i] = d[i-2] + a[i]; d[i-1] = b[i];"),
+            ("ordinary", "d[i] = d[i-1] + a[i]; d[i-1] = b[i];"),
+            ("volatile", f"d[i] = d[i-1] + a[i]; ((volatile {t}*)d)[i-1] = b[i];"),
+        ):
+            code = f"for (u64 i=2; i<n; ++i) {{ {body} }} return 0;"
+            yield Case(f"overwrite_{name}_{t}", "carried", code, t, t, t, extra=(0, 1, 0))
+        code = "for (u64 i=n; i>1; --i) { d[i-2]=d[i-1]+a[i-2]; d[i-1]=b[i-2]; } return 0;"
+        yield Case(f"overwrite_descending_{t}", "carried", code, t, t, t)
+        for form in ("select", "blend", "readwrite"):
+            choice = {"select": "d[i] = a[i] > 2 ? b[i] : 0;", "blend": "d[i] = a[i] > 2 ? b[i] : a[i];",
+                      "readwrite": "if (a[i] > 2) d[i] += b[i];"}[form]
+            yield Case(f"masked_overlap_{form}_{t}", "guarded reads", f"{LOOP} {choice} return 0;",
+                       t, t, t, overlap=True)
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    key: int = 97
+    hit: int = -1
+    alias: int = 0
+    distance: int = 0
+    offset: bool = False
+    predicate: str = "unconstrained"
+    density: int = -1
+
+
+def scenarios(case, expanded):
+    """Exercise different paths in the very same compiled function."""
+    yield Scenario("standard")
+    if not expanded:
+        return
+    yield Scenario("offset", offset=True)
+    if case.overlap:
+        assert case.a == case.b == case.d
+        for delta in (0, -1, 1, 16):
+            yield Scenario(f"left{delta:+d}", alias=1, distance=delta)
+        yield Scenario("right+1", alias=2, distance=1)
+    if case.inputs in ("equal", "search"):
+        for i, where in enumerate(("first", "middle", "last")):
+            yield Scenario(f"hit_{where}", hit=i)
+
+    name = case.name.removesuffix("_" + case.a)
+    if name.startswith("by_one_or_") or name in ("signed_step", "variable_step"):
+        yield Scenario("step_one", key=0)
+    if name == "variable_step":
+        for step in range(2, 7):
+            yield Scenario(f"step_{step}", key=step - 1)
+    if name in ("shr_uniform", "shl_uniform", "rot_uniform"):
+        yield Scenario("shift_zero", key=0)
+        yield Scenario("shift_max", key=int(case.a[1:]) - 1)
+
+    predicate = None
+    if name == "select":
+        predicate = "below_zero" if case.a.startswith("f") else "below_key"
+    if name == "range":
+        predicate = "inside_interval"
+    if name in ("partial_scan", "scan_or_reset"):
+        predicate = "above_two"
+    if name == "filter":
+        predicate = "right_less"
+    if name in ("masked", "masked_const", "masked_calc", "masked_partial"):
+        predicate = "left_less"
+    if predicate:
+        for i, kind in enumerate(("never", "always", "alternating", "sparse")):
+            yield Scenario(f"branch_{kind}", predicate=predicate, density=i)
