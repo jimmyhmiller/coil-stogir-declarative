@@ -3530,6 +3530,72 @@ fn longer-floats(x: Int) -> Int {
   at
 }
 
+# One unsigned word in each double. Its bits fit below the exponent
+# of 2^52. A direct conversion is preferable when available.
+fn unsigned-doubles(x: Int) -> Int {
+  let code = simd.conversion-code(2, 3, false, true, false)
+  if code >= 0 { return convert-parts(x, 2, 3, code) }
+  let bias = repeated(0x4330000000000000, 3)
+  let bits = do-two(simd.ORS(), 3, resize(x, 2, 3, false), bias)
+  let result = do-two(simd.FSUBS(), 3, bits, bias)
+  # Exact cancellation under downward rounding gives -0, while
+  # converting the unsigned word zero must always give +0.
+  do-two(simd.ANDS(), 3, result, repeated(0x7FFFFFFFFFFFFFFF, 3))
+}
+
+# With no packed signed doubleword-to-single conversion the individual
+# conversions can consume memory directly. Combine the low lanes in
+# pairs, then in groups of four for the rest of the calculation.
+fn loaded-singles?(a: Node) -> Bool =
+  a is LOAD and a.uses == 2 and a.bits == 64 and avx and not avx512 and
+  isa.WIDE-VECTORS != 0 and (any u in users(a): u is SITOF and u.bits == 32)
+
+fn two-singles(v: Node) -> Node {
+  let lo = ir.vany32!(mut graph, ir.sitof!(mut graph, ir.T-F32, ir.vlow64!(mut graph, v)))
+  let hi = ir.vany32!(mut graph, ir.sitof!(mut graph, ir.T-F32, ir.vhigh64!(mut graph, v)))
+  ir.bitcast!(mut graph, ir.T-F64, ir.vlow64!(mut graph, ir.vziplo32!(mut graph, lo, hi)))
+}
+
+fn loaded-singles(x: Int) -> Int {
+  let at = vecs.len
+  cost = cost + many(2) * 9
+  for i in 0..many(2) {
+    if making and not failed {
+      let a = two-singles(vecs[x + 2 * i])
+      let b = two-singles(vecs[x + 2 * i + 1])
+      vecs.push(ir.vpack64!(mut graph, a, b))
+    } else { vecs.push(none) }
+  }
+  at
+}
+
+# Converting a full doubleword through an ordinary double can round
+# twice. At |x| >= 2^36 all single-precision rounding boundaries
+# (including the midpoints) lie at multiples of 4096. Map the open
+# intervals between them to their centers, keeping the boundaries
+# themselves unchanged. The result is a multiple of 2048 and fits
+# exactly in 53 bits of precision. Smaller integers already do.
+fn singles-from-wide(x: Int, signed: Bool) -> Int {
+  let op = if signed then simd.FROMS() else simd.FROMU()
+  let at = vecs.len
+  cost = cost + many(2) * ((if signed then 9 else 8) + simd.price(op, 3))
+  for i in 0..many(3) {
+    if not making or failed { vecs.push(none) }
+    else {
+      let a = vecs[x + i]
+      let biased = if signed then ir.vadd64!(mut graph, a, spread(windows.constant(1 << 36), 3)) else a
+      let upper = simd.shift(simd.SHRS(), 3, if signed then 37 else 36, biased)
+      let small = simd.two(simd.SAME(), 3, upper, simd.zeros())
+      let mask = ir.vandnot!(mut graph, small, spread(windows.constant(4095), 3))
+      let exact = simd.two(simd.SAME(), 3, ir.vand!(mut graph, a, mask), simd.zeros())
+      let middle = ir.vandnot!(mut graph, exact, spread(windows.constant(2048), 3))
+      let value = ir.vor!(mut graph, ir.vandnot!(mut graph, mask, a), middle)
+      vecs.push(simd.one(op, 3, value))
+    }
+  }
+  convert-parts(at, 3, 2, simd.conversion-code(3, 2, true, true, false))
+}
+
 fn float-value(n: Node, c: Int) -> Int {
   if class-of(n.bits) != c { return give-up(n) }
   if n is FMA {
@@ -3561,9 +3627,11 @@ fn float-value(n: Node, c: Int) -> Int {
     let signed = n is SITOF
     # A zero-extended unsigned word can have become a signed double word.
     # It still converts directly from the unsigned lanes, without rounding twice.
-    if signed and c == 2 and a.bits == 64 and fits(a) <= 2 and fits-signed(a) > 2 and simd.price(simd.FROMU(), 2) >= 0 {
+    let word-sized = (not signed or a.bits == 64) and width(a) == 32 and fits(a) == 2
+    if word-sized and c == 2 and simd.price(simd.FROMU(), 2) >= 0 {
       return do-one(simd.FROMU(), 2, vec(a, 2))
     }
+    if word-sized and c == 3 and isa.WIDE-VECTORS != 0 { return unsigned-doubles(vec(a, 2)) }
     # From lanes of its own size, if it is exact in them.
     let w = if signed then fits-signed(a) else fits(a)
     # A direct doubleword-to-single conversion rounds exactly once.
@@ -3582,14 +3650,21 @@ fn float-value(n: Node, c: Int) -> Int {
       if not (any x in spans: x == n) { spans.push(n) }
       return do-one(simd.FROMS(), c, vec(a, c))
     }
+    # A signed load can convert to a single directly from memory.
+    # A general unsigned input needs a correction in scalar code too.
+    if w > c and c == 2 and signed and loaded-singles?(a) { return loaded-singles(vec(a, 3)) }
+    if w > c and c == 2 and a.bits == 64 and avx2 and not avx512 and isa.WIDE-VECTORS != 0 {
+      return singles-from-wide(vec(a, 3), signed)
+    }
     if w > c or a.type == ir.T-BOOL { return give-up(n) }
     # One that is never below zero is the same number signed, if that still fits.
-    let plain = signed or (width(a) < 8 << c and simd.price(simd.FROMU(), c) < 0)
-    if c == 3 and simd.price(simd.FROMS(), 3) < 0 {
-      # Here too a counter may be known to be short for as long as the loop is done so.
-      let asked = signed and fits-signed(a) > 2 and a.bits == 64 and goes(a) != no-way() and goes(a) != 0 and not moves?(a, 12)
-      if asked { if not (any x in spans: x == n) { spans.push(n) } }
-      else if not plain or (if signed then fits-signed(a) else class-of(round-up(width(a) + 1))) > 2 { return give-up(n) }
+    let plain = signed or (width(a) < 8 << c and simd.price(simd.FROMU(), c) != 1)
+    # Even when full doublewords can be converted by a sequence,
+    # favor a single conversion of words for a bounded counter.
+    let words = c == 3 and simd.price(simd.FROMS(), 3) != 1
+    let asked = words and signed and w > 2 and a.bits == 64 and goes(a) != no-way() and goes(a) != 0 and not moves?(a, 12)
+    if words and (asked or (plain and w <= 2 and (signed or width(a) < 32))) {
+      if asked and not (any x in spans: x == n) { spans.push(n) }
       let from = min(class-of(a.bits), 2)
       let x = resize(vec(a, from), from, 2, signed)
       let at = vecs.len
@@ -3601,10 +3676,40 @@ fn float-value(n: Node, c: Int) -> Int {
     }
     let from = class-of(a.bits)
     let x = if from >= c then vec(a, c) else resize(vec(a, from), from, c, signed)
-    return do-one(if plain then simd.FROMS() else simd.FROMU(), c, x)
+    let op = if plain then simd.FROMS() else simd.FROMU()
+    # The expanded conversion consists exclusively of independent
+    # lane operations. On AVX2 one pair fits in each register.
+    if c == 3 and avx2 and not avx512 and isa.WIDE-VECTORS != 0 and many(c) >= 2 {
+      let at = vecs.len
+      cost = cost + many(c) / 2 * simd.price(op, c)
+      for i in 0..many(c) { vecs.push(if making and not failed then simd.one(op, c, vecs[x + i]) else none) }
+      return at
+    }
+    return do-one(op, c, x)
   }
   if n is COND { return do-choose(c, vec(n.in(0), c), vec(n.in(1), c), vec(n.in(2), c)) }
   give-up(n)
+}
+
+# Use the signed conversion for unsigned words by moving the entire
+# integral range down by 2^31. First truncate toward zero, since
+# translating a fractional value can change the direction it rounds.
+fn double-words(x: Int, signed: Bool) -> Int {
+  var values = x
+  if not signed {
+    let integers = do-one(simd.ROUNDS() + 3, 3, x)
+    values = do-two(simd.FSUBS(), 3, integers, repeated(0x41E0000000000000, 3))
+  }
+  let code = simd.conversion-code(3, 2, true, false, true)
+  var at = vecs.len
+  if code >= 0 { at = convert-parts(values, 3, 2, code) }
+  else {
+    cost = cost + 3 * many(2)
+    for i in 0..many(2) {
+      vecs.push(if making and not failed then simd.doubles-to-words(vecs[values + 2 * i], vecs[values + 2 * i + 1]) else none)
+    }
+  }
+  if signed then at else do-two(simd.XORS(), 2, at, repeated(0x80000000, 2))
 }
 
 # Convert toward zero. Without a range promise the graph requires saturation
@@ -3620,6 +3725,9 @@ fn from-float(n: Node, c: Int) -> Int {
   if n.payload != 0 and from != to and to >= 2 {
     let code = simd.conversion-code(from, to, true, false, signed)
     if code >= 0 { return resize(convert-parts(vec(a, from), from, to, code), to, c, false) }
+    if from == 3 and to == 2 and isa.WIDE-VECTORS != 0 and (signed or simd.price(simd.ROUNDS() + 3, 3) >= 0) {
+      return resize(double-words(vec(a, 3), signed), to, c, false)
+    }
   }
   if clamp and (many(to) == 0 or simd.clip-price(to, signed) < 0) { return give-up(n) }
   let w = max(from, to)
@@ -4119,7 +4227,8 @@ fn leading-words(x: Int) -> Int {
 # read only if its sole data user asks for such an extension.
 fn read-halves?(m: Node, c: Int) -> Bool =
   avx2 and not avx512 and isa.WIDE-VECTORS != 0 and c <= 1 and m is LOAD and m.uses == 2 and
-  not turned?(m) and (any u in users(m): (u is ZEXT or u is SEXT) and u.bits == 32 << c)
+  not turned?(m) and (any u in users(m): (u is ZEXT or u is SEXT) and
+    (u.bits == 32 << c or (c == 0 and u.uses == 1 and (any f in users(u): f is SITOF or f is UITOF))))
 
 fn extend-lanes(a: Node, from: Int, c: Int, signed: Bool) -> Int {
   if c <= from { return vec(a, c) }
@@ -5728,6 +5837,12 @@ fn turn-group(m: Node, c: Int, x: Int) -> Int {
 }
 
 fn load-part(m: Node, c: Int, k: Int) -> Node {
+  if c == 3 and not turned?(m) and loaded-singles?(m) {
+    let addr = place(m, k)
+    let low = ir.load-node!(mut graph, ir.T-I64, word(0), chain, addr)
+    chain = ir.load-node!(mut graph, ir.T-I64, word(0), low, windows.plus(addr, 8))
+    return ir.vpack64!(mut graph, ir.bitcast!(mut graph, ir.T-F64, low), ir.bitcast!(mut graph, ir.T-F64, chain))
+  }
   if read-halves?(m, c) {
     let addr = place(m, k)
     let low = ir.load-node!(mut graph, ir.T-F64, word(0), chain, addr)

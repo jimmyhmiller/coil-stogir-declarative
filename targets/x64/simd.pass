@@ -123,7 +123,15 @@ fn price(op: Int, c: Int) -> Int {
     if c >= 2 and op >= FROMS() and op <= TOU() { return 1 }
   }
   if op >= FADDS() and op <= TOU() {
-    if c < 2 or op == FROMU() or op == TOU() { return -1 }
+    if c < 2 { return -1 }
+    if c == 3 and (op == TOU() or op == TOS()) {
+      return if not avx2 or not flags-unseen then -1 else if op == TOU() then 5 else 9
+    }
+    if op == TOU() { return 4 }
+    if op == FROMU() and c == 2 { return if has-fma then 5 else 6 }
+    if c == 3 and (op == FROMU() or op == FROMS()) {
+      return (if sse41 then 5 else 6) + (if op == FROMS() then 2 else 1)
+    }
     if avx512 and (op == FMINNS() or op == FMAXNS()) { return 1 }
     if op >= FMINS() and op <= FMAXNS() {
       return if c == 3 and not sse41 then 25 else if avx2 then 15 else 23
@@ -131,7 +139,6 @@ fn price(op: Int, c: Int) -> Int {
     if op >= ROUNDS() and op < FROMS() {
       return if not sse41 then -1 else if op == ROUNDS() + 4 then 4 else 1
     }
-    if (op == FROMS() or op == TOS()) and c == 3 { return -1 }
     return if op == FDIVS() or op == FSQRTS() then 2 else 1
   }
   if op >= COUNTS() and op <= REVERSED() {
@@ -248,6 +255,55 @@ fn byte-bits(a: Node, op: Int, by: Int, turn: Bool) -> Node {
   ir.simd2!(mut graph, code, if combine then a.in(0) else a, fill(rows))
 }
 
+# Each half of an unsigned word converts exactly. Scaling the upper
+# one by a power of two is exact as well, so only the sum rounds.
+fn unsigned-singles(a: Node) -> Node {
+  let lo = op1(0, 0x5B, and(a, fill(each(2, word(65535)))))
+  let hi = op1(0, 0x5B, shift(SHRS(), 2, 16, a))
+  let scale = fill(each(2, word(0x47800000)))
+  if has-fma { return fused(2, hi, scale, lo) }
+  ir.vfadd32!(mut graph, ir.vfmul32!(mut graph, hi, scale), lo)
+}
+
+# At 2^52 a double has unit spacing, and at 2^84 it has spacing
+# 2^32. Put each half directly in a significand. The subtraction
+# cancels both offsets exactly, including the sign bit bias, before
+# the one rounding of the sum. Clear a possible -0 under round down.
+fn integer-doubles(a: Node, signed: Bool) -> Node {
+  let first = fill(word(0x4330000000000000))
+  let lo = if sse41 then ir.simd2!(mut graph, with-byte(word(0x90E), 0xCC), a, first)
+           else or(first, and(a, fill(word(0xFFFFFFFF))))
+  let bias = if signed then word(0x4530000080000000) else word(0x4530000000000000)
+  let hi = xor(shift(SHRS(), 3, 32, a), fill(bias))
+  let value = ir.vfadd64!(mut graph, ir.vfsub64!(mut graph, hi, fill(bias + word(0x100000))), lo)
+  if not signed { return and(value, fill(word(0x7FFFFFFFFFFFFFFF))) }
+  ir.vandnot!(mut graph, two(SAME(), 3, a, zeros()), value)
+}
+
+# In the upper half of the unsigned range every representable single
+# is already integral. Subtracting 2^32 there produces the signed
+# representative exactly. No lane converts an out-of-range operand.
+fn unsigned-words(a: Node) -> Node {
+  let high = compared(2, 2, fill(each(2, word(0x4F000000))), a)
+  let offset = and(high, fill(each(2, word(0x4F800000))))
+  op1(2, 0x5B, ir.vfsub32!(mut graph, a, offset))
+}
+
+# A finite double known to fit after truncation. Normalize its
+# significand with the implicit one at bit 63. VPSRLVQ shifts
+# counts >= 64 to zero, including subnormals and (-1, 0). This
+# bypasses the inexact exception, so it needs flags-unseen.
+fn truncated-integers(a: Node, signed: Bool) -> Node {
+  let abs = if signed then and(a, fill(word(0x7FFFFFFFFFFFFFFF))) else a
+  let exponent = shift(SHRS(), 3, 52, abs)
+  let distance = ir.vsub64!(mut graph, fill(word(1023 + 63)), exponent)
+  let fraction = or(shift(SHLS(), 3, 11, a), fill(top-bits(3)))
+  let magnitude = shift-each(SHRS(), 3, fraction, distance)
+  if not signed { return magnitude }
+  let sign = two(ABOVE(), 3, zeros(), a)
+  ir.vsub64!(mut graph, xor(magnitude, sign), sign)
+}
+
 fn one(op: Int, c: Int, a: Node) -> Node {
   if gfni and op == REVERSED() and (c == 0 or sse41) {
     let bytes = byte-bits(a, op, 0, false)
@@ -312,6 +368,10 @@ fn one(op: Int, c: Int, a: Node) -> Node {
   if op == FNEGS() { return xor(a, fill(top-bits(c))) }
   if op == FABSS() { return and(a, fill(top-bits(c) ^ word(-1))) }
   if op == FSQRTS() { return op1(if c == 3 then 1 else 0, 0x51, a) }
+  if op == FROMU() and c == 2 { return unsigned-singles(a) }
+  if c == 3 and (op == FROMU() or op == FROMS()) { return integer-doubles(a, op == FROMS()) }
+  if op == TOU() and c == 2 { return unsigned-words(a) }
+  if c == 3 and (op == TOU() or op == TOS()) { return truncated-integers(a, op == TOS()) }
   if op == FROMS() and c == 2 { return op1(0, 0x5B, a) }
   if op == TOS() and c == 2 { return op1(2, 0x5B, a) }
   panic("simd: no such operation on one vector")
@@ -921,6 +981,10 @@ fn of-pairs(c: Int, second: Bool, a: Node, b: Node) -> Node {
 # Count the scalar sequence for the same operation when deciding
 # whether a group is cheaper than the corresponding scalar rounds.
 fn extra-float(n: Node) -> Int {
+  # The scalar unsigned conversion chooses between two signed
+  # conversions. Even a signed conversion clears the upper lanes.
+  if n is UITOF and n.in(0).bits == 64 { return 11 }
+  if n is SITOF { return 1 }
   if n is FMIN or n is FMAX { return 9 }
   if n is FMIN-NUMBER or n is FMAX-NUMBER { return if avx512 then 0 else 15 }
   if n is ROUND-AWAY { return 3 }
