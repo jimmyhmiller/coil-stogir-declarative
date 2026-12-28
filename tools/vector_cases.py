@@ -1183,6 +1183,9 @@ def stress_cases():
                     yield Case(f"segment_{label}_{test}_{int(skip)}_{t}", "segmented prefix",
                                f"for (u64 i=1; i<n; ++i) {body} return 0;", t, t, t,
                                overlap=(test == "negative" and label == "add"))
+            yield Case(f"segment_edges_{label}_{t}", "segmented prefix",
+                       f"for (u64 i=1; i<n; ++i) if (a[i]) d[i]=d[i-1] {op} b[i]; return 0;",
+                       t, t, t, inputs="segment_edges")
             # The first d[i-1] is in the guard. The input always
             # starts with a reset, so it must never be read.
             for skip in (False, True):

@@ -13,7 +13,7 @@ typedef unsigned long long u64;
 typedef unsigned int u32;
 typedef u64 kernel(void *, const void *, const void *, u64, u32);
 
-enum inputs { ordinary, positive, search, equal, guarded_mask, guarded_zero, guarded_compact, reset_first, min_number, max_number };
+enum inputs { ordinary, positive, search, equal, guarded_mask, guarded_zero, guarded_compact, reset_first, segment_edges, min_number, max_number };
 struct array {
     unsigned size, step;
     int extra;
@@ -132,6 +132,19 @@ static void initialize(const struct test *t, struct data p, size_t n, u32 key,
         for (size_t i = 0; i < n; ++i) {
             u64 bit = i && (edges || (random_word(&seed) & 3));
             memcpy(p.a + i * t->a.size, &bit, t->a.size);
+        }
+    }
+    if (t->inputs == segment_edges) {
+        /* Sweep all combinations of the first, second, middle and
+           last lanes. Include empty groups before active ones and
+           runs that cross from the last lane to the next first. */
+        unsigned lanes = (edges ? 32 : 64) / t->a.size;
+        for (size_t i = 1; i < n; ++i) {
+            unsigned group = (i - 1) / lanes, lane = (i - 1) % lanes;
+            unsigned mask = (group + key) & 15;
+            u64 take = (lane == 0 && (mask & 1)) || (lane == 1 && (mask & 2)) ||
+                       (lane == lanes / 2 && (mask & 4)) || (lane + 1 == lanes && (mask & 8));
+            memcpy(p.a + i * t->a.size, &take, t->a.size);
         }
     }
     if (t->inputs == guarded_compact) {
