@@ -35,9 +35,15 @@ def sections(devices):
     return keys, present, groups
 
 
-def canvas(height, title, description):
+def target_label(device):
+    if device["info"]["arch"] == "arm64":
+        return "Arm64"
+    return "x86-64-v3 · AVX2" if device.get("folder") == "avx2" else "x86-64 native"
+
+
+def canvas(width, height, title, description):
     tags = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 {height}" width="1200" height="{height}" role="img" aria-labelledby="t d">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-labelledby="t d">',
         f'<title id="t">{escape(title)}</title>',
         f'<desc id="d">{escape(description)}</desc>',
         '<style>text{font-family:-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;font-variant-numeric:tabular-nums}</style>',
@@ -50,7 +56,7 @@ def canvas(height, title, description):
         anchor = "middle" if end == "middle" else "end" if end else "start"
         tags.append(f'<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" fill="{color}" text-anchor="{anchor}">{escape(str(value))}</text>')
 
-    rect(0, 0, 1200, height, "#ffffff")
+    rect(0, 0, width, height, "#ffffff")
     return tags, rect, text
 
 
@@ -58,11 +64,12 @@ def coverage_svg(devices, destination):
     """Each row partitions one family into four disjoint sets, in a common order."""
     keys, present, groups = sections(devices)
     height = 349 + len(groups) * 35 + len(present) * 28
-    tags, rect, text = canvas(height, "Packed SIMD operations in Stogir and LLVM",
+    page = 266 + 467 * len(devices)
+    tags, rect, text = canvas(page, height, "Packed SIMD operations in Stogir and LLVM",
                               "Rows count functions with packed operations in both compilers, Stogir alone, LLVM alone or neither.")
     text(32, 37, "STOGIR   /   LLVM      ·      SCALAR C      ·      SIMD COVERAGE", 13, muted, 700)
     text(32, 87, "Where each compiler emits packed operations", 35, weight=700)
-    text(32, 118, f"{len(keys):,} functions in {len(present)} families  ·  -O{devices[0]['info']['optimization']} native  ·  Each bar spans one family. Numbers count functions.", 16, muted)
+    text(32, 118, f"{len(keys):,} functions in {len(present)} families  ·  -O{devices[0]['info']['optimization']}  ·  Each bar spans one family. Numbers count functions.", 16, muted)
     text(32, 248, "Family", 14, muted, 600)
     text(219, 248, "Total", 14, muted, 600, True)
     counts = []
@@ -74,14 +81,14 @@ def coverage_svg(devices, destination):
         totals = [sum(values[f, j] for f in present) for j in range(4)]
         x = 248 + 467 * h
         rect(x - 12, 140, 452, 78, "#f0f5f6", 9)
-        text(x + 4, 165, dev["info"]["cpu"].split(" w/ ")[0] + "  ·  " + ["Arm64", "x86-64"][h], 15, muted, 600)
+        text(x + 4, 165, dev["info"]["cpu"].split(" w/ ")[0] + "  ·  " + target_label(dev), 15, muted, 600)
         a, b = totals[0] + totals[1], totals[0] + totals[2]
         text(x + 4, 198, f"Stogir {a:,}  ·  LLVM {b:,}", 23, weight=650)
         text(x + 423, 197, f"{a-b:+,} net", 17, colors[1 if a >= b else 2], 600, True)
         for j, (label, dx) in enumerate(zip(["Both", "Stogir only", "LLVM only", "Neither"], [190, 270, 351, 428])):
             text(x + dx, 248, label, 13, colors[j], 600, True)
         text(x, 248, "Overlap", 13, muted, 600)
-    rect(32, 258, 1136, 1, rule)
+    rect(32, 258, page - 64, 1, rule)
     y = 259
     for section, names in groups:
         text(32, y + 23, section.upper(), 12, muted, 700)
@@ -100,7 +107,7 @@ def coverage_svg(devices, destination):
                         rect(start, y + 7, width, 12, fills[j])
                         start += width
                     text(x + dx, y + 18, n if n else "–", 15, colors[j] if n else "#75858b", 650 if j in (1, 2) and n else 400, True)
-            rect(32, y + 26, 1136, 1, "#edf2f3")
+            rect(32, y + 26, page - 64, 1, "#edf2f3")
             y += 28
     text(32, y + 34, "Packed arithmetic or lane permutations on any reachable path count once. A wide memory transfer alone does not qualify.", 15, ink, 500)
     text(32, y + 60, "Coverage describes the code each compiler emits. Actual cycle counts depend on the path taken, array length and input values.", 14, muted)
@@ -127,7 +134,8 @@ def delta(r, decimals=0):
 def runtime_svg(devices, destination):
     keys, present, groups = sections(devices)
     height = 438 + len(groups) * 35 + len(present) * 30
-    tags, rect, text = canvas(height, "Stogir vs LLVM by loop family and length",
+    page = 266 + 467 * len(devices)
+    tags, rect, text = canvas(page, height, "Stogir vs LLVM by loop family and length",
                               "Percentage change in cycles per call. Negative values favor Stogir. "
                               "Each bar partitions the cases into Stogir leads, near ties and LLVM leads.")
     sizes = devices[0]["info"]["sizes"]
@@ -181,7 +189,7 @@ def runtime_svg(devices, destination):
 
     text(32, 36, "STOGIR   /   LLVM      ·      SCALAR C      ·      CPU CYCLES", 13, muted, 700)
     text(32, 84, "How loop shape and length affect speed", 35, weight=700)
-    text(32, 116, f"{len(keys):,} functions in {len(present)} families  ·  {len(table[0]['all']):,} standard cases per CPU  ·  -O{devices[0]['info']['optimization']} native", 16, muted)
+    text(32, 116, f"{len(keys):,} functions in {len(present)} families  ·  {len(table[0]['all']):,} standard cases per target  ·  -O{devices[0]['info']['optimization']}", 16, muted)
     text(32, 168, "Cycles per call", 18, ink, 650)
     text(32, 194, "Stogir relative to LLVM", 15, muted)
     for h, d in enumerate(devices):
@@ -190,7 +198,7 @@ def runtime_svg(devices, destination):
         build = d["builds"]["Kernels"]
         overall = geometric_mean(r for n, r in table[h]["all"])
         rect(x - 4, 139, 459, 78, "#f0f5f6", 9)
-        text(x + 12, 164, cpu + "  ·  " + ["Arm64", "x86-64"][h], 15, muted, 600)
+        text(x + 12, 164, cpu + "  ·  " + target_label(d), 15, muted, 600)
         color = colors[1] if overall < .97 else colors[2] if overall > 1.03 else ink
         text(x + 12, 198, delta(overall, 1) + " cycles", 24, color, 650)
         text(x + 438, 197, f"{build[1]/build[0]:.2f}× compile speed", 17, ink, 600, True)
@@ -207,7 +215,7 @@ def runtime_svg(devices, destination):
         text(x + 28, 259, label, 14, ink, 500)
     text(32, 298, "Family", 14, muted, 600)
     text(219, 298, "Kernels", 13, muted, 600, True)
-    rect(32, 308, 1136, 1, rule)
+    rect(32, 308, page - 64, 1, rule)
     y = 316
     dynamic = sum(not k[2] for k in devices[0]["kernels"])
     if dynamic:

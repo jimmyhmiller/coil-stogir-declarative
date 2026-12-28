@@ -445,7 +445,7 @@ def metadata(commands, opts, checked, directory):
            re.search(r"^model name\s*:\s*(.+)", Path("/proc/cpuinfo").read_text(), re.M)[1])
     return dict(
         utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        cpu=cpu,
+        cpu=cpu, target=FLAGS[0],
         os=platform.platform(), arch=platform.machine(), clang=capture(opts.clang, "--version").splitlines()[0],
         stogir=capture(opts.compiler, "--version").splitlines()[0],
         backend=capture("git", "-C", str(ROOT), "rev-parse", "HEAD") if checkout else opts.backend_revision,
@@ -605,6 +605,8 @@ def main():
     ap.add_argument("--polybench", type=Path, help="also measure PolyBench under this llvm-test-suite checkout")
     ap.add_argument("--tsvc", type=Path, help="also measure TSVC under this llvm-test-suite checkout")
     ap.add_argument("--dataset", choices=["medium", "large"], default="medium", help="PolyBench dataset")
+    ap.add_argument("--march", choices=["native", "x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"],
+                    help="Linux x86-64 ISA for both compilers and the scalar reference (default native)")
     ap.add_argument("--level", choices=[2, 3], type=int, default=3)
     ap.add_argument("--sizes", nargs="+", type=positive, default=[17, 128, 4096])
     ap.add_argument("--rounds", type=positive, default=9)
@@ -613,6 +615,10 @@ def main():
     opts = ap.parse_args()
     if not (APPLE_ARM or LINUX_X64):
         ap.error("requires an Apple Silicon Mac or a Linux x86-64 host")
+    if opts.march:
+        if not LINUX_X64:
+            ap.error("--march requires Linux x86-64")
+        FLAGS[0] = "-march=" + opts.march
     if opts.dataset != "medium" and not opts.polybench:
         ap.error("--dataset applies to --polybench")
     if len(set(opts.sizes)) != len(opts.sizes):

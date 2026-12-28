@@ -3,6 +3,7 @@
 import csv
 import hashlib
 import json
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -31,7 +32,10 @@ class Paired(unittest.TestCase):
             d.mkdir()
             src = b"int f(void) { return 3; }"
             (d / "kernels.c").write_bytes(src)
-            info = dict(backend="b", frontend="f", arch=arch, cpu="A < B & C", optimization=3,
+            target = "-mcpu=native" if arch == "arm64" else "-march=native"
+            info = dict(target=target, commands={arm: [arm, target] for arm in report.ARMS},
+                        compiler_sha256={arm: arm for arm in report.ARMS}, os="test", clang="test", stogir="test",
+                        backend="b", frontend="f", arch=arch, cpu="A < B & C", optimization=3,
                         source_sha256=hashlib.sha256(src).hexdigest(), sizes=[1, 31], scenarios=True,
                         rounds=3, us=50, compile_rounds=3, threads=1)
             (d / "manifest.json").write_text(json.dumps(info))
@@ -59,6 +63,36 @@ class Paired(unittest.TestCase):
                 for name in ("index.html", "performance.csv", "kernels.c", "manifest.json"):
                     z.write(d / name, name)
         self.x86 = self.root / "x86"
+
+    def test_avx2_target(self):
+        extra = self.root / "avx2"
+        shutil.copytree(self.x86, extra)
+        with self.assertRaisesRegex(ValueError, "must use -march=x86-64-v3"):
+            report.combine(self.root)
+        path = extra / "manifest.json"
+        config = json.loads(path.read_text())
+        config["target"] = "-march=x86-64-v3"
+        config["commands"]["Stogir"][1] = config["target"]
+        path.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "must use -march=x86-64-v3"):
+            report.combine(self.root)
+        config["commands"]["LLVM"][1] = config["target"]
+        path.write_text(json.dumps(config))
+        report.render(self.root)
+        self.assertEqual([d["folder"] for d in report.combine(self.root)], ["apple", "x86", "avx2"])
+        for name in ("runtime.svg", "coverage.svg"):
+            doc = ElementTree.parse(self.root / name)
+            self.assertIn("x86-64-v3", "".join(doc.getroot().itertext()))
+        with zipfile.ZipFile(self.root / "stogir-llvm.zip") as archive:
+            self.assertIn("avx2/index.html", archive.namelist())
+            self.assertIn("avx2/performance.csv", archive.namelist())
+        for key, value in [("cpu", "Different CPU"), ("compiler_sha256", {"LLVM": "different"}),
+                           ("commands", {"Stogir": ["c", "-march=x86-64-v3"]}),
+                           ("commands", {a: [a, config["target"], "-mavx512f"] for a in report.ARMS}),
+                           ("commands", {}), ("compiler_sha256", {})]:
+            path.write_text(json.dumps({**config, key: value}))
+            with self.assertRaises(ValueError):
+                report.combine(self.root)
 
     def test_views(self):
         a, b = report.combine(self.root)

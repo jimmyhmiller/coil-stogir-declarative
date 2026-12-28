@@ -2,7 +2,8 @@
 """Build an offline, two-architecture view of one Stogir and Clang comparison.
 
 Run vectorize.py once in apple/ and once in x86/ under the output directory.
-The standard input grid and all named kernels must agree. Per-machine reports
+An optional avx2/ directory holds the x86-64-v3 run on the same Linux host.
+The standard input grid and all named kernels must agree. Per-target reports
 and archives retain every repetition, input scenario, source and disassembly.
 """
 import argparse
@@ -171,14 +172,13 @@ def machine(root, arch):
     return dict(info=info, kernels=kernels, builds=builds, suites=suites, scenarios=scenarios), inputs
 
 
-def combine(root):
-    (a, x), (b, y) = [machine(root / directory, arch) for directory, arch in MACHINES]
+def check_pair(a, x, b, y):
     if x != y:
         raise ValueError("different scenarios, suite inputs or source hashes")
     for key in ("backend", "frontend", "optimization", "source_sha256", "sizes", "scenarios",
                 "rounds", "us", "compile_rounds", "threads"):
         if a["info"].get(key) in (None, "") or a["info"][key] != b["info"].get(key):
-            raise ValueError(f"the two reports must match on {key}")
+            raise ValueError(f"the reports must match on {key}")
     for suite in ("polybench", "tsvc"):
         first, second = (dict(d["info"].get(suite, {})) for d in (a, b))
         # The Linux checkout can be a source export. Check the source digest
@@ -194,7 +194,36 @@ def combine(root):
     for suite in a["suites"]:
         if [r[:2] for r in a["suites"][suite]] != [r[:2] for r in b["suites"][suite]]:
             raise ValueError(f"{suite} inputs differ")
-    return [a, b]
+
+
+def combine(root):
+    machines = list(MACHINES)
+    if (root / "avx2").exists():
+        machines.append(("avx2", "x86_64"))
+    measured = []
+    for folder, arch in machines:
+        dev, inputs = machine(root / folder, arch)
+        info = dev["info"]
+        expected = {"apple": "-mcpu=native", "x86": "-march=native", "avx2": "-march=x86-64-v3"}[folder]
+        commands = info.get("commands", {})
+        flags = [[arg for arg in cmd[1:] if arg.startswith("-m")] for cmd in commands.values()]
+        if (info.get("target", expected) != expected or set(commands) != set(ARMS)
+                or any(args != [expected] for args in flags)):
+            raise ValueError(f"{folder} must use {expected} for both compilers")
+        if measured:
+            check_pair(measured[0], reference, dev, inputs)
+        else:
+            reference = inputs
+        if folder == "avx2":
+            hashes = info.get("compiler_sha256", {})
+            if set(hashes) != set(ARMS) or not all(hashes.values()):
+                raise ValueError("missing x86 compiler hashes")
+            for key in ("cpu", "os", "compiler_sha256", "clang", "stogir"):
+                if not info.get(key) or info[key] != measured[1]["info"].get(key):
+                    raise ValueError(f"x86 targets must share {key}")
+        dev["folder"] = folder
+        measured.append(dev)
+    return measured
 
 
 def archive_host(archive, directory, folder):
@@ -232,20 +261,20 @@ def render(directory):
     out = directory / "index.html"
     page = template.replace("__PAIRED_RESULTS__", payload)
     # Publish only after both charts and the portable report are complete.
-    # The latter uses the same relative links and both raw data archives.
+    # The latter uses the same relative links and all raw data archives.
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         stage = Path(tmp)
         (stage / "index.html").write_text(page)
         coverage_svg(data, stage / "coverage.svg")
         runtime_svg(data, stage / "runtime.svg")
         bundle = "stogir-llvm.zip"
-        download = f'<a href="{bundle}" download>Both reports and all data ↓</a>'
+        download = f'<a href="{bundle}" download>All reports and data ↓</a>'
         with zipfile.ZipFile(stage / bundle, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("index.html", page.replace(download, ""))
             for name in ("coverage.svg", "runtime.svg"):
                 archive.write(stage / name, name)
-            for folder, _ in MACHINES:
-                archive_host(archive, directory, folder)
+            for dev in data:
+                archive_host(archive, directory, dev["folder"])
             for name in ("vector_map.py", "vector_coverage.py", "vector-map.html"):
                 archive.write(Path(__file__).with_name(name), f"tools/{name}")
         for file in ("coverage.svg", "runtime.svg", bundle, "index.html"):

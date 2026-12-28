@@ -130,7 +130,8 @@ compare` looks harder at a few programs: it moves the code about.
 build of `stogir-cc` and LLVM Clang. It checks the answers before measuring
 either compiler. A single machine gives a full report. A matched pair of
 Apple Silicon and Linux x86-64 runs also gives a [family view](vector_map.py)
-and portable comparison.
+and portable comparison. On an x86 host with AVX-512, an optional third
+column shows the same compiler pair restricted to x86-64-v3 (AVX2).
 
 Use the same clean backend and stogir-c revisions on both machines. Set
 `FRONT` to the stogir-c checkout using this backend and `CLANG` to LLVM
@@ -160,8 +161,14 @@ python3 tools/vectorize.py "$FRONT/out/bin/stogir-cc" --clang "$CLANG" \
     --polybench "$SUITE" --tsvc "$SUITE" --sources "$SOURCES"
 ```
 
+To include the AVX2 column, run the command again on the same Linux
+machine with `CPU=avx2` and add `--march x86-64-v3`. The target flag
+applies to both compilers and the scalar reference. Use the same
+executables for the two x86 targets. The combined report verifies their
+hashes and the target flags recorded in both compiler commands.
+
 When running from a source export, supply the corresponding commit
-with `--backend-revision`. Put the two complete output directories side by
+with `--backend-revision`. Put the complete output directories side by
 side, then run `python3 tools/vector_map.py out/vectorization`. Open
 `out/vectorization/index.html` or unpack `stogir-llvm.zip` and open the
 same page offline. The two SVG charts show runtime by length and SIMD
