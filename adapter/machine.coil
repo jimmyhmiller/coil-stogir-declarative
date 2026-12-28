@@ -2707,9 +2707,102 @@
       (set! (mut one) (i64-of o) (primitive/load (.value slot)))))
   (get one (i64-of o)))
 
+;;; Only after the tail calls have become loops, and only for code that will
+;;; actually be emitted. A copy for another caller stays small. Use the
+;;; module's call graph first so most functions need no further walk.
+(defn recursive? [(m (ptr Module)) (own i64)] (-> bool)
+  (block :done
+    (do
+      (for [i (range (get (.callees-at m) (* 2 own)) (get (.callees-at m) (+ (* 2 own) 1)))]
+        (when (= (get (.callees m) i) own) (break :done true)))
+      false)))
+
+;;; Copy whole levels, charging the body less the call it replaces. When
+;;; there are several calls the cost grows geometrically. Limit the depth
+;;; independently for a single call, and the graph even for cheap nodes.
+(const SELF-COST 320)
+(const SELF-DEPTH 18)
+(const SELF-NODES 768)
+(defn copy-levels! [(s (mut Adapter)) (g (mut graph/Graph)) (k (ptr in/Kept)) (calls (mut (ArrayList i32)))] (-> i64)
+  (let [settings (.settings s)
+        cold (in/seldom (mut g) (.a s))
+        nodes (graph/size (.g k))
+        limit (min SELF-NODES (.growth settings))
+        (mut left) SELF-COST
+        (mut cost) 1
+        (mut depth) 0
+        (mut done) 0]
+    (for [c calls]
+      (if (or (get cold (cast i64 c))
+              (!= (graph/shape-invoke g (cast i64 (graph/payload g c))) 0)
+              (not (in/agrees? (mut g) c k)))
+          (set! left 0)
+          (set! cost (max cost (in/price (mut g) c k SELF-COST false (.a s))))))
+    (while (and (< depth SELF-DEPTH) (> (len calls) 0)
+                (<= (* cost (len calls)) left)
+                (<= (+ (graph/size g) (* nodes (len calls))) limit))
+      (let [start (graph/size g)]
+        (set! left (- left (* cost (len calls))))
+        (set! depth (+ depth 1))
+        (for [c calls]
+          (let [first (graph/size g)]
+            (in/splice! (mut g) (mut (.places s)) c k (.a s))
+            (when (trace/on?) (trace/spliced! (cast i64 c) (.name (.f s)) first (graph/size g)))
+            (set! done (+ done 1))))
+        (clear! (mut calls))
+        (for [i (range start (graph/size g))]
+          (let [c (cast i32 i)]
+            (when (and (= (graph/op g c) ir/CALL) (in/of-itself? (mut g) c (.self s)))
+              ; A call through an argument can now have a known callee.
+              (when (or (!= (graph/shape-invoke g (cast i64 (graph/payload g c))) 0)
+                        (not (in/agrees? (mut g) c k)))
+                (set! left 0))
+              (push! (mut calls) c))))))
+    done))
+
+;;; Use a private snapshot. Another worker may already be using the one
+;;; kept for callers, or its graph may have been given back.
+(defn copy-self! [(s (mut Adapter)) (g (mut graph/Graph)) (objects (ArrayList i32)) (calls (mut (ArrayList i32)))] (-> bool)
+  (let [(mut shelves) (shelf/none)
+        (mut k) (in/kept-none)
+        started (if (timed? (mut s)) (clock/now) 0)
+        traced-from (trace/now)]
+    (in/keep! (mut k) (mut g) (.places s) objects true (.self s) (mut shelves) (.a s))
+    (let [done (if (and (.fits k) (.tells k) (not (.throws k)) (> (.returns k) 0) (<= (.size k) SMALL))
+                   (copy-levels! (mut s) (mut g) (mut k) (mut calls))
+                   0)]
+      (in/kept-free! (mut k))
+      (shelf/let-go! shelves)
+      (when (timed? (mut s)) (spent! (mut s) TOTAL-INLINED started))
+      (when (.calls (.settings s)) (eprintln "{}: {} recursive copies of size {}" (.name (.f s)) done (.size k)))
+      (when (and (> done 0) (trace/on?))
+        (trace/step! -1 "recursive" traced-from (clock/now))
+        (places-traced! (mut s))
+        (trace/graph! (mut g)))
+      (> done 0))))
+
+;;; Only a few direct calls in a small, read-only routine with a way to return.
+(defn expand-self! [(s (mut Adapter)) (g (mut graph/Graph)) (objects (ArrayList i32))] (-> bool)
+  (let [own (.self s) m (.module s) settings (.settings s)]
+    (and (>= own 0) (not (.light settings)) (= (.size settings) 0)
+         (graph/op-seen? g ir/CALL) (<= (graph/size g) 256)
+         (has-function? m own) (= (primitive/cast u64 (get (.functions m) own)) (primitive/cast u64 (.f s)))
+         (not (or (get (.never m) own) (get (.brief m) own) (.has-dynamic-alloca (.f s))))
+         (> (.small settings) BRIEF) (recursive? m own)
+         (let [(mut calls) (ArrayList::new [i32] (.a s))]
+           (graph/sync-ctrl! (mut g) ir/CONTROL)
+           (for [c (.ctrl-nodes g)]
+             (when (and (= (graph/op g c) ir/CALL) (in/of-itself? (mut g) c own))
+               (push! (mut calls) c)))
+           (and (> (len calls) 0) (<= (len calls) 3)
+                (copy-self! (mut s) (mut g) objects (mut calls)))))))
+
 ;;; The code of a simplified function, into `out`. `objects` are the nodes of
 ;;; its frame objects. The columns are done with the graph.
 (defn finish! [(s (mut Adapter)) (cx (ptr (st/State opt/Here))) (objects (ArrayList i32)) (out (ptr Compiled))] (-> void)
+  (when (and (= (& (.off cx) (<< 1 4)) 0) (expand-self! (mut s) (mut (.g cx)) objects))
+    (st/begin-bare! cx)
+    (run-plan! (mut s) cx true))
   (when (said/any? (.said (.g cx))) (parents-said! (mut s) (mut (.parents (.said (.g cx))))))
   (run-plan! (mut s) cx false)
   (finished! (mut s) cx objects out))

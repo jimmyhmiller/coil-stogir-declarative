@@ -98,6 +98,13 @@ frame live if an address into it escaped, even for a call without arguments.
 Set `Asm.no-sibling-calls` to keep ordinary calls and disable conversion
 of tail recursion to loops. Explicit CIR tail calls retain their semantics.
 
+When optimizing a module for speed, the backend can inline the remaining
+direct recursive calls of a small read-only function. It copies complete
+levels from one simplified body, subject to instruction, graph and depth
+limits. Other callers see the small body. Size optimization, the light
+plan, noinline and interposable definitions suppress this expansion.
+`DECLARATIVE_CALLS=1` shows the number of copies.
+
 ## Inline assembly
 
 [`adapter/inline-asm.coil`](adapter/inline-asm.coil) puts a program's `asm` in a function. It takes
