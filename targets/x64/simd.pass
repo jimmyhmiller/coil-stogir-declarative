@@ -180,8 +180,8 @@ fn price(op: Int, c: Int) -> Int {
     if c < 2 { return 1 }
     return if (c == 2 and sse41) or (c == 3 and avx512) then 2 else -1
   }
-  if op == HIGHS() { return if c == 1 then 1 else -1 }
-  if op == HIGHU() { return if c == 1 then 1 else if c == 2 then 5 else -1 }
+  if op == HIGHS() { return if c == 1 then 1 else if c == 2 and sse41 then 5 else -1 }
+  if op == HIGHU() { return if c == 1 then 1 else if c == 2 then 5 else if c == 3 and avx2 then 13 else -1 }
   if op == UAPART() { return if c < 2 then 3 else if c == 2 then 8 else -1 }
   if op == SWAPS() { return if c == 0 then 0 else if c == 1 then 3 else 5 }
   if op == ABSS() { return if c < 2 then 2 else if c == 2 then 3 else 5 }
@@ -508,6 +508,30 @@ fn comparison-code(op: Int, c: Int) -> Word {
   with-byte(mask, if op == SAME() then 0 else if op == ABOVEU() or op == ABOVE() then 6 else 5)
 }
 
+# The top 64 bits of each unsigned 64-by-64 product. VPMULUDQ
+# multiplies the low words. Add the high word of the low product
+# to one cross product, then only its low word to the other, so
+# neither sum can overflow. The two carries go to the high product.
+fn high-halves(a: Node, b: Node) -> Node {
+  let constant = b is VSPLAT64 and b.in(0) is CONST
+  let low = if constant then fill(b.in(0).payload & word(4294967295)) else b
+  let high = if constant then fill(b.in(0).payload >> word(32)) else shift(SHRS(), 3, 32, b)
+  let upper = shift(SHRS(), 3, 32, a)
+  let ll = op2(1, 0xF4, a, low)
+  let lh = op2(1, 0xF4, a, high)
+  let hl = op2(1, 0xF4, upper, low)
+  let hh = op2(1, 0xF4, upper, high)
+  let x = ir.vadd64!(mut graph, hl, shift(SHRS(), 3, 32, ll))
+  if constant and (b.in(0).payload & word(4294967295)) + (b.in(0).payload >> word(32)) <= word(4294967296) {
+    # Even with both input words maximal and the carry included,
+    # the two cross products together still fit in a single lane.
+    return ir.vadd64!(mut graph, hh, shift(SHRS(), 3, 32, ir.vadd64!(mut graph, x, lh)))
+  }
+  let y = ir.vadd64!(mut graph, lh, and(x, fill(word(4294967295))))
+  let upper-sum = ir.vadd64!(mut graph, hh, shift(SHRS(), 3, 32, x))
+  ir.vadd64!(mut graph, upper-sum, shift(SHRS(), 3, 32, y))
+}
+
 # Halving sums with no extra bit. In byte lanes PAVG rounds up.
 # Bias both signed inputs into unsigned order. Complement the inputs
 # and the result for rounding down, or just b to subtract it.
@@ -563,6 +587,17 @@ fn two(op: Int, c: Int, a: Node, b: Node) -> Node {
     return ir.vsub64!(mut graph, a, b)
   }
   if c == 3 and op == MULS() {
+    # Remainders often multiply a quotient by 2^k +/- 1. Stay in
+    # the original lanes instead of expanding the full product.
+    if b is VSPLAT64 and b.in(0) is CONST {
+      let k = b.in(0).payload
+      if k > word(1) and (k & (k + word(1))) == word(0) and k != word(-1) {
+        return ir.vsub64!(mut graph, shift(SHLS(), 3, highest-bit(k) + 1, a), a)
+      }
+      if k > word(1) and ((k - word(1)) & (k - word(2))) == word(0) {
+        return ir.vadd64!(mut graph, shift(SHLS(), 3, highest-bit(k - word(1)), a), a)
+      }
+    }
     # The product of the low words, plus both cross-products shifted
     # by 32. Only their low words survive.
     let mixed = ir.vmul32!(mut graph, a, words-as(0xB1, b))
@@ -597,11 +632,14 @@ fn two(op: Int, c: Int, a: Node, b: Node) -> Node {
   if op == SADD-SAT() { return op2(1, 0xEC + c, a, b) }
   if op == SSUB-SAT() { return op2(1, 0xE8 + c, a, b) }
   if op == HIGHS() and c == 1 { return op2(1, 0xE5, a, b) }
+  if op == HIGHU() and c == 3 { return high-halves(a, b) }
   if op == HIGHU() and c == 1 { return op2(1, 0xE4, a, b) }
-  if op == HIGHU() and c == 2 {
-    # The products of the lanes 0 and 2, and of 1 and 3; and of those the upper halves, in order.
-    let even = op2(1, 0xF4, a, b)
-    let odd = op2(1, 0xF4, words-as(0xF5, a), words-as(0xF5, b))
+  if (op == HIGHU() or op == HIGHS()) and c == 2 {
+    # PMULDQ and PMULUDQ take alternating words. Retain the high
+    # halves from both products, interleaved in the original order.
+    let code = if op == HIGHU() then sse(1, 0xF4) else sse(5, 0x28)
+    let even = ir.simd2!(mut graph, code, a, b)
+    let odd = ir.simd2!(mut graph, code, words-as(0xF5, a), words-as(0xF5, b))
     return words-as(0xD8, words-of(0xDD, even, odd))
   }
   if op == ANDS() { return and(a, b) }
@@ -1756,9 +1794,28 @@ fn settable(n: Node, depth: Int) -> Int {
   0xFFFF
 }
 
+# Select the high words of alternating doublewords from two
+# registers. In each pair the second index is in the other table.
+fn odd-words(a: Node, b: Node) -> Node {
+  var order: [Node] = []
+  for i in 0..4 {
+    let pair = word(1 + 4 * i) * word(0x100000001) + word(0x1000000000)
+    order.push(masks.constant-lanes(pair, pair + word(0x200000002)))
+  }
+  let lo = ir.wjoin!(mut graph, order[0], order[1])
+  let hi = ir.wjoin!(mut graph, order[2], order[3])
+  ir.ztable!(mut graph, word(2), a, ir.zjoin!(mut graph, lo, hi), b)
+}
+
 # But lanes that are each shifted by its own number (vpsllvd and the like), by as much every one,
 # are shifted by that: the number is then in no register.
 fn in-order-of(n: Node) -> Node {
+  if n is ZSIMD1 and n.payload == with-byte(sse(1, 0x70), 0xD8) {
+    let x = n.in(0)
+    if x is ZSIMD2 and x.payload == with-byte(sse(0, 0xC6), 0xDD) {
+      return odd-words(x.in(0), x.in(1))
+    }
+  }
   if n is SIMD1 and (n.payload & word(0x1FFF)) == word(0x1170) { return known-words(n.in(0), int(n.payload >> word(13)) & 255) }
   if not (n is SIMD2) { return none }
   if may-vanish?(n) {

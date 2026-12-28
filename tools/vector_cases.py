@@ -1032,6 +1032,11 @@ def stress_cases():
             1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 17, 19, 23, 27, 31, 37, 63, 100,
             127, 128, 129, 251, 255, 256, 257, 1000, top - 1, top, top + 1, top * 2 - 1,
         }
+        if bits == 64:
+            # Products with distinct carries at the 32-bit boundary
+            # and with large divisors near the top signed value.
+            divisors.update((2**31 + 1, 2**32 - 1, 2**32 + 1, 2**32 + 3,
+                             0x1999999999999999, 0x7fffffff00000001, top - 59))
         for power in range(9, bits - 1, 4):
             divisors.update((1 << power) + d for d in (-1, 0, 1))
         for signed in (False, True):
