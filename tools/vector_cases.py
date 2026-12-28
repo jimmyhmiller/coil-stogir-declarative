@@ -1037,6 +1037,21 @@ def stress_cases():
                         body = f"{LOOP} d[i] = {tests[0]} {join} {tests[1]} ? {arms}; return 0;"
                         yield Case(name, "compound predicates", body, t, t, t)
 
+    # The last group of a reverse traversal ends at the low guard.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for flags in range(1, 8):
+            a, b, d = ("n-i-1" if flags & bit else "i" for bit in (1, 2, 4))
+            body = f"{LOOP} d[{d}] = a[{a}] + b[{b}] + ({t})i; return n;"
+            yield Case(f"turn_constant_{flags}_{t}", "dynamic tails", body, t, t, t)
+            body = (f"i64 s = k&1 ? -1 : 1; i64 p = s < 0 ? (i64)n-1 : 0; "
+                    f"{LOOP} {{ u64 j = p + s*(i64)i; "
+                    f"d[{'j' if flags&4 else 'i'}] = a[{'j' if flags&1 else 'i'}] + b[{'j' if flags&2 else 'i'}]; }} return n;")
+            yield Case(f"turn_runtime_{flags}_{t}", "dynamic tails", body, t, t, t)
+            yield Case(f"turn_alias_{flags}_{t}", "dynamic tails", body, t, t, t, overlap=True)
+        for length in (17, 31, 33, 49, 63, 65, 95, 127):
+            body = f"for (u64 i=0; i<{length}; ++i) d[{length}-i-1] = a[i] + b[{length}-i-1]; return 0;"
+            yield Case(f"turn_short_{length}_{t}", "fixed loops", body, t, t, t, fixed=length)
+
     # Phase and direction both matter for aliases between records.
     # Include loads moved across a store of the very same iteration.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
