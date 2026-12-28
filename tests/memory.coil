@@ -15,6 +15,7 @@
 (target/machine-import "native-backend.targets.{}.{}.lower" :as opt)
 (import "native-backend.backend.plans.pipeline" :as plans)
 (import "native-backend.backend.alloc.pass" :as alloc)
+(import "native-backend.backend.halves.pass" :as halves)
 
 (defn barrier! [(g (mut graph/Graph)) (kind i64) (control i32) (ptr i32)] (-> i32)
   (cond (= kind 0) (ir/order! (mut g) control)
@@ -244,6 +245,106 @@
         (jit/release! at)
         (if (and (!= vol gone) (and (= a 0xaccd77ef) (= b 0x112233444f6677ef))) 0
             (do (println "overlap volatile={} eliminated={} results {:x} {:x}" vol gone a b) 1))))))
+
+;;; Both a float and the containing integer are visible. Put a float
+;;; into an arbitrary byte range, overwrite one of its bytes, then
+;;; read it again, including NaN payloads and the sign of zero.
+(defn float-field [(offset i64) (vol bool)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        start (ir/start! (mut g))
+        x (ir/param! (mut g) ir/T-U64 0)
+        y (ir/param! (mut g) ir/T-U32 1)
+        slot (ir/slot! (mut g) 8)
+        addr (if (= offset 0) slot (ir/add! (mut g) ir/T-PTR slot (ir/const! (mut g) ir/T-PTR (cast u64 offset))))
+        byte (ir/add! (mut g) ir/T-PTR slot (ir/const! (mut g) ir/T-PTR (cast u64 (+ offset 1))))
+        a (ir/store-node! (mut g) 0 start slot x)
+        b (ir/store-node! (mut g) 0 a addr (ir/bitcast! (mut g) ir/T-F32 y))
+        c (ir/store-node! (mut g) 0 b byte (ir/const! (mut g) ir/T-U8 0x4b))
+        d (ir/load-node! (mut g) ir/T-F32 (if vol 1 0) c addr)
+        e (ir/load-node! (mut g) ir/T-U64 0 d slot)
+        inverted (ir/fneg! (mut g) ir/T-F32 d)
+        bits (ir/zext! (mut g) ir/T-U64 (ir/bitcast! (mut g) ir/T-U32 inverted))
+        result (ir/add! (mut g) ir/T-U64 e bits)]
+    (graph/set-input! (mut g) (ir/return! (mut g) e 1) 1 result)
+    (let [(mut cx) (st/create (opt/Here) g (malloc-allocator))
+          (mut bad) 0]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (plans/default (mut cx))
+      (when (= vol (graph/dead? (.g cx) slot))
+        (println "float field at {} volatile={} wrong slot lifetime" offset vol)
+        (set! bad (+ bad 1)))
+      (let [at (jit/map-bytes (.code cx))
+            f (primitive/cast (fnptr (cc/NativeCc::C) [u64 u32] u64) (.base at))
+            n (cast u64 (* 8 offset))
+            original (: 0x193453685a87bcde u64)
+            mask (<< (: 0xffffffff u64) n)]
+        (for [input [0 0x80000000 0x7f800001 0xffc03412 0x47928677 0xffffffff]]
+          (let [changed (| (& (cast u64 input) 0xffff00ff) 0x4b00)
+                combined (| (& original (^ mask (: 0xffffffffffffffff u64))) (<< changed n))
+                want (+ combined (^ changed 0x80000000))
+                got (f original (cast u32 input))]
+            (when (!= got want)
+              (println "float field at {} volatile={} input {:x} got {:x} want {:x}" offset vol input got want)
+              (set! bad (+ bad 1)))))
+        (jit/release! at))
+      (load bad))))
+
+;;; Pack independent floats into a word on each incoming edge and
+;;; take them apart again after the join. Use distinct lane orders.
+;;; Reading the whole word as well must leave the integer join alone.
+(defn float-join [(whole bool)] (-> i64)
+  (let [(mut g) (graph/create (malloc-allocator))
+        start (ir/start! (mut g))
+        base (ir/param! (mut g) ir/T-PTR 0)
+        output (ir/param! (mut g) ir/T-PTR 1)
+        take (ir/param! (mut g) ir/T-U64 2)
+        four (ir/const! (mut g) ir/T-PTR 4)
+        by (ir/const! (mut g) ir/T-U64 32)
+        zero (ir/const! (mut g) ir/T-U64 0)
+        test (ir/if! (mut g) start (ir/eq! (mut g) take zero))
+        join (ir/region! (mut g) 2)
+        word (ir/block-param! (mut g) ir/T-U64 join)]
+    (for [i (range 0 2)]
+      (let [c (if (= i 0) (ir/true! (mut g) test) (ir/false! (mut g) test))
+            at (if (= i 0) base (ir/add! (mut g) ir/T-PTR base (ir/const! (mut g) ir/T-PTR 8)))
+            a (ir/load-node! (mut g) ir/T-F32 0 c at)
+            b (ir/load-node! (mut g) ir/T-F32 0 a (ir/add! (mut g) ir/T-PTR at four))
+            x (ir/zext! (mut g) ir/T-U64 (ir/bitcast! (mut g) ir/T-U32 a))
+            y (ir/zext! (mut g) ir/T-U64 (ir/bitcast! (mut g) ir/T-U32 b))
+            hi (ir/shl! (mut g) ir/T-U64 (if (= i 0) y x) by)
+            pair (if (= i 0) (ir/or! (mut g) ir/T-U64 x hi) (ir/or! (mut g) ir/T-U64 hi y))]
+        (graph/set-input! (mut g) join i b)
+        (graph/set-argument! (mut g) word i pair)))
+    (let [a (ir/bitcast! (mut g) ir/T-F32 (ir/trunc! (mut g) ir/T-U32 word))
+          b (ir/bitcast! (mut g) ir/T-F32 (ir/trunc! (mut g) ir/T-U32 (ir/shr! (mut g) ir/T-U64 word by)))
+          lo (ir/store-node! (mut g) 0 join output a)
+          hi (ir/store-node! (mut g) 0 lo (ir/add! (mut g) ir/T-PTR output four) b)]
+      (graph/set-input! (mut g) (ir/return! (mut g) hi 1) 1 (if whole word zero)))
+    (let [(mut cx) (st/create (opt/Here) g (malloc-allocator))
+          (mut bad) 0]
+      (st/begin! (mut cx))
+      (set! (.checking cx) true)
+      (halves/floats-in-parts (mut cx))
+      (when (= whole (graph/dead? (.g cx) word))
+        (println "wrong record join for whole={}" whole)
+        (set! bad (+ bad 1)))
+      (plans/default (mut cx))
+      (let [at (jit/map-bytes (.code cx))
+            f (primitive/cast (fnptr (cc/NativeCc::C) [(ptr u64) (ptr u64) i64] u64) (.base at))
+            input (primitive/cast (ptr u64) (primitive/alloc-static (array u64 2)))
+            out (primitive/cast (ptr u64) (primitive/alloc-static (array u64 1)))]
+        (store! input 0x800000007f800001)
+        (store! (primitive/index input 1) 0x40000000ffc01234)
+        (for [i (range 0 2)]
+          (store! out 0)
+          (let [want (if (= i 0) (: 0x800000007f800001 u64) (: 0xffc0123440000000 u64))
+                got (f input out i)]
+            (when (or (!= (load out) want) (!= got (if whole want 0)))
+              (println "packed record at {} whole={} stored {:x} returned {:x}" i whole (load out) got)
+              (set! bad (+ bad 1)))))
+        (jit/release! at))
+      (load bad))))
 
 ;;; A retained parameter store must remain observable across a branch
 ;;; and a subsequent assignment. Only a private slot with ordinary
@@ -806,6 +907,9 @@
   (let [(mut wrong) (+ (record-choice true) (record-choice false))]
     (set! wrong (+ (load wrong) (+ (address-choice false) (address-choice true))))
     (set! wrong (+ (load wrong) (+ (fields false) (fields true))))
+    (set! wrong (+ (load wrong) (float-join false) (float-join true)))
+    (for [offset (range 0 5)]
+      (set! wrong (+ (load wrong) (float-field offset false) (float-field offset true))))
     (set! wrong (+ (load wrong) (+ (fixed-frame) (volatile-round))))
     (for [kind (range 0 9)] (set! wrong (+ (load wrong) (word-sum kind))))
     (for [kind (range 0 7)] (set! wrong (+ (load wrong) (cut-sum kind))))
