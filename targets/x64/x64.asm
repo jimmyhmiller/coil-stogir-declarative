@@ -23,6 +23,9 @@ names HIGH 4 gpr = ah 0, ch 1, dh 2, bh 3
 names XMM 4 simd = xmm0..xmm15
 names YMM 4 simd = ymm0..ymm15
 names ZMM 4 simd = zmm0..zmm15
+names XMM-HIGH 5 simd clobber = xmm16..xmm31
+names YMM-HIGH 5 simd clobber = ymm16..ymm31
+names ZMM-HIGH 5 simd clobber = zmm16..zmm31
 # The byte that is before an instruction for each.
 names SEGMENT 8 = es 0x26, cs 0x2e, ss 0x36, ds 0x3e, fs 0x64, gs 0x65
 names CONTROL 4 = cr0 0, cr2 2, cr3 3, cr4 4, cr8 8
@@ -89,7 +92,7 @@ way att "movl ${1}, {k}"
 way intel "mov {k}, {1}"
 jump "jmp {0}"
 known cc flags eflags rflags dirflag fpsr fpcr mxcsr st "st(0)" "st(1)" "st(2)" "st(3)" "st(4)" "st(5)" "st(6)" "st(7)"
-    mm0..mm7 k0..k7 xmm16..xmm31 ymm16..ymm31 zmm16..zmm31 tmm0..tmm7
+    mm0..mm7 k0..k7 tmm0..tmm7
 
 prefix lock 0xf0
 prefix rep 0xf3
