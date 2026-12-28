@@ -1526,6 +1526,69 @@ fn table-columns(g: Int, c: Int, count: Int, at: Int) {
   }
 }
 
+# Eight overlapping 64-byte loads cover a full register of complete
+# records. Each pair covers a quarter of the rows. The first shuffle
+# puts one field from those rows into each 128-bit block. After that
+# only block shuffles are needed, with no more index vectors.
+fn block-columns?(count: Int, c: Int) -> Bool =
+  count > 4 and count <= 8 and avx512 and isa.WIDE-VECTORS != 0 and
+  (c > 0 or avx512vbmi) and many(c) == 4
+
+fn column-order(count: Int, c: Int, first: Int, shift: Int) -> Node {
+  let at = vecs.len
+  for i in 0..4 {
+    # No output uses a block beyond the last field.
+    let field = min(first + i, count - 1)
+    var left = word(0)
+    var right = word(0)
+    for j in 0..(8 >> c) {
+      let offset = word(j << (c + 3))
+      let lane = j * count + field
+      left = left | (word(lane) << offset)
+      right = right | (word(lane + (64 >> c) + shift) << offset)
+    }
+    vecs.push(masks.constant-lanes(left, right))
+  }
+  join-parts(at, 4)
+}
+
+fn block-columns(g: Int, c: Int, count: Int, at: Int) {
+  # Eight loads, eight table permutations sharing each first input,
+  # two block shuffles per pair of fields, and one per result.
+  cost = cost + 20 + 2 * ((count + 1) / 2) + count
+  if not making { return }
+  var pairs: [Node] = []
+  var orders: [Node] = []
+  for k in 0..4 {
+    let start = field-place(g, k)
+    # A load normally begins on a row boundary halfway through
+    # the group. End the final one exactly at the last field and
+    # adjust its indices by the number of leading lanes.
+    let shift = if k == 3 then 64 - 8 * count else 0
+    let address = windows.plus(start, 8 * count - shift)
+    let a = ir.load-node!(mut graph, ir.T-V512, word(0), chain, start)
+    chain = ir.load-node!(mut graph, ir.T-V512, word(0), a, address)
+    for h in 0..2 {
+      if k == 0 { orders.push(column-order(count, c, 4 * h, 0)) }
+      let order = if shift == 0 then orders[h] else column-order(count, c, 4 * h, shift >> c)
+      pairs.push(ir.ztable!(mut graph, word(c), a, order, chain))
+    }
+  }
+  for p in 0..(count + 1) / 2 {
+    let i = p / 2
+    let order = if p % 2 == 0 then word(0x44) else word(0xEE)
+    let a = ir.zblocks!(mut graph, order, pairs[i], pairs[i + 2])
+    let b = ir.zblocks!(mut graph, order, pairs[i + 4], pairs[i + 6])
+    for which in 0..min(2, count - 2 * p) {
+      let output = ir.zblocks!(mut graph, if which == 0 then word(0x88) else word(0xDD), a, b)
+      let temp = vecs.len
+      split-parts(output, 4)
+      for j in 0..4 { vecs[at + (2 * p + which) * 4 + j] = vecs[temp + j] }
+    }
+  }
+  grow-nodes()
+}
+
 # Two rows of doublewords or four rows of words. This keeps each
 # arithmetic operation in its original column, even for ordered sums.
 fn columns(g: Int, c: Int, count: Int, at: Int) {
@@ -1599,7 +1662,8 @@ fn read-fields(m: Node, c: Int) -> Int {
   let at = vecs.len
   for _ in 0..count * many(c) { vecs.push(none) }
   if count > 4 {
-    if c >= 2 { columns(g, c, count, at) }
+    if block-columns?(count, c) { block-columns(g, c, count, at) }
+    else if c >= 2 { columns(g, c, count, at) }
     else if avx512 and (c == 1 or avx512vbmi) { table-columns(g, c, count, at) }
     else if bundles(count, c) > 0 { bundled-columns(g, c, count, at, bundles(count, c)) }
     else { table-columns(g, c, count, at) }
@@ -6014,9 +6078,11 @@ fn pack-one(hn: Node) {
   # per field on machines with full-width two-vector permutations.
   if avx512 and isa.WIDE-VECTORS != 0 and (least > 0 or avx512vbmi) and
      n < 64 >> most and within == none and not down and sum-params.len == 0 and lane-params.len == 0 and
-     least == most and (any m in memory-nodes: field-stride?(m)) and
-     (all m in memory-nodes: every?(m.block-of) and goes(m.in(1)) <= 4 * size-of(m) and
-        (field-stride?(m) or goes(m.in(1)) == size-of(m))) {
+     least == most and (any m in memory-nodes: goes(m.in(1)) > size-of(m)) and
+     (all m in memory-nodes: every?(m.block-of) and
+        (goes(m.in(1)) == size-of(m) or (goes(m.in(1)) <= 4 * size-of(m) and field-stride?(m)) or
+         (m is LOAD and goes(m.in(1)) > 4 * size-of(m) and
+          goes(m.in(1)) <= 8 * size-of(m) and goes(m.in(1)) % size-of(m) == 0))) {
     n = 64 >> most
   }
   # For unit strides, keep at least one physical register in use
@@ -6074,7 +6140,7 @@ fn pack-one(hn: Node) {
   # A conditional or sparse write can take as many branches or stores
   # as it has lanes. Bound those too.
   while fine and n > 16 >> least and (in-pairs() > simd.REGISTERS() * 3 / 4 or
-        (any m in herds: m.fields * many(touched-class(m)) > 8 * (if m.fields > 4 then 1 else field-parts(touched-class(m)))) or
+        (any m in herds: m.fields * many(touched-class(m)) > 8 * (if m.fields > 4 and not block-columns?(m.fields, touched-class(m)) then 1 else field-parts(touched-class(m)))) or
         (n > 8 and ((any m in jumpers: m is STORE and not spaced-store?(m)) or
                     (any m in some-rounds: m is STORE and not simd.masked?(touched-class(m)) and
                       not (simd.reads-lanes?() and not jumps?(m) and goes(m.in(2)) == 0))))) {

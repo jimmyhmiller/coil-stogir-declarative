@@ -406,8 +406,11 @@ def cases():
         # Multiple independent lanes across a short inner loop, and a rolling stencil.
         yield kernel("nested", "columns", t, f"{LOOP} {{ {t} s=0; for (u64 j=0; j<7; ++j) s += a[j*n+i]; d[i]=s; }} return 0;",
                      extent=(7, 1, 1))
-        yield kernel("nested", "rows", t, f"{LOOP} {{ {t} s=0; for (u64 j=0; j<7; ++j) s += a[i*7+j]; d[i]=s; }} return 0;",
-                     extent=(7, 1, 1))
+        for fields in (5, 6, 7, 8):
+            name = "rows" if fields == 7 else f"rows{fields}"
+            yield kernel("nested", name, t,
+                         f"{LOOP} {{ {t} s=0; for (u64 j=0; j<{fields}; ++j) s += a[i*{fields}+j]; d[i]=s; }} return 0;",
+                         extent=(fields, 1, 1))
 
     for name, code in (
         ("two_products", "u64 p=k, q=19; "+LOOP+" { p*=a[i]; q*=b[i]; } return p+q;"),
@@ -831,6 +834,13 @@ def stress_cases():
             yield Case(f"columns_{width}_{t}", "nested",
                        f"{LOOP} d[i] = b[i] {expr}; return 0;", t, t, t,
                        extent=(width, 1, 1), overlap=(width in (7, 8)))
+            if 5 <= width <= 8:
+                # Distinct weights detect swaps even between columns with the
+                # same sign. For 16-bit lanes each intermediate still fits int.
+                expr = " + ".join(f"a[i*{width}+{j}] * {2*j + 3}" for j in reversed(range(width)))
+                yield Case(f"fields_weighted_{width}_{t}", "rows",
+                           f"{LOOP} d[i] = {expr}; return 0;", t, t, t,
+                           extent=(width, 1, 1))
             for skip in (False, True):
                 fields = [i for i in range(width) if not skip or i != width // 2]
                 expr = " ".join(f"{'+' if j % 2 == 0 else '-'} a[i*{width}+{j}]" for j in fields)
