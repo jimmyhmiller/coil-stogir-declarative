@@ -7088,13 +7088,71 @@ fn scan-end(width: Int, c: Int, backwards: Bool, x: Node) -> Node {
   ir.ztable!(mut graph, word(c), x, order, x)
 }
 
+# Fold the predicates of consecutive vectors into one mask. The
+# alias check covers every flag before any of the stores can run.
+fn folded-flags(p: Node, gate: Node, test: Node, inverted: Bool, c: Int, folds: Int) -> Node {
+  if folds == 0 {
+    chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, p)
+    return scan-flags(1, c, gate, test, inverted, chain)
+  }
+  let lo = folded-flags(p, gate, test, inverted, c, folds - 1)
+  let hi = folded-flags(windows.plus(p, 8 << folds), gate, test, inverted, c, folds - 1)
+  simd.narrow-mask(c - folds + 1, lo, hi)
+}
+
+fn join-paths(a: Node, b: Node) -> Node {
+  let r = ir.region!(mut graph, 2)
+  grow-nodes()
+  set-input(r, 0, a)
+  set-input(r, 1, b)
+  r
+}
+
+fn scan-lane(control: Node, old: Node, src: Node, dest: Node, kind: Int) -> Node {
+  let term = ir.load-node!(mut graph, old.type, word(0), control, src)
+  let x = if kind == simd.ADDS() then ir.add!(mut graph, old.type, old, term)
+          else if kind == simd.ORS() then ir.or!(mut graph, old.type, old, term)
+          else ir.xor!(mut graph, old.type, old, term)
+  chain = ir.store-node!(mut graph, word(0), term, dest, x)
+  x
+}
+
+# After a skipped element only a taken lane may read its predecessor.
+# Keep consecutive updates in a register instead of reloading the
+# result of the preceding store. Each lane branches on the same mask.
+fn scan-runs(prior: Node, a: Node, d: Node, bits: Node, kind: Int, c: Int, folds: Int) -> Node {
+  let each = simd.bits-a-lane(c - folds)
+  var missed: Node = none
+  var current: Node = none
+  for i in 0..(16 >> (c - folds)) {
+    let take = lane-set(bits, each, i)
+    let on = ir.if!(mut graph, chain, take)
+    let hit = ir.true!(mut graph, on)
+    var off = ir.false!(mut graph, on)
+    let dest = windows.plus(d, i << c)
+    let prev = windows.plus(dest, 0 - (1 << c))
+    if i == 0 {
+      current = ir.load-node!(mut graph, prior.type, word(0), hit, prev)
+      chain = current
+    } else {
+      let gap = ir.if!(mut graph, missed, take)
+      let start = ir.load-node!(mut graph, prior.type, word(0), ir.true!(mut graph, gap), prev)
+      off = join-paths(ir.false!(mut graph, gap), off)
+      current = value-after(hit, current, start, start)
+    }
+    current = scan-lane(chain, current, windows.plus(a, i << c), dest, kind)
+    missed = off
+  }
+  join-paths(chain, missed)
+}
+
 # Without fault-suppressing loads and stores, classify a group by
 # the bits of its predicate. The empty group does no work. For a
 # mixed group visit exactly the enabled addresses in increasing
 # order. A full group is an ordinary vector scan and can take the
 # carry directly from a preceding full group.
-fn sparse-scan(head: Node, carry: Node, prior: Node, a: Node, d: Node, active: Node, kind: Int, c: Int) {
-  let bits = simd.lane-bits(c, active)
+fn sparse-scan(head: Node, carry: Node, prior: Node, a: Node, d: Node, active: Node, kind: Int, c: Int, folds: Int) {
+  let bits = simd.lane-bits(c - folds, active)
   let full = ir.eq!(mut graph, bits, windows.constant(simd.all-lanes()))
   let valid = ir.block-param!(mut graph, ir.T-BOOL, head)
   grow-nodes()
@@ -7110,44 +7168,59 @@ fn sparse-scan(head: Node, carry: Node, prior: Node, a: Node, d: Node, active: N
   set-input(ready, 1, start)
   pass-arg(seed, 0, carry)
   pass-arg(seed, 1, spread(start, c))
-  let input = ir.load-node!(mut graph, ir.T-V128, word(0), ready, a)
-  var x = input
+  var whole = ready
+  var next = seed
   let blank = simd.zeros()
-  var step = 1 << c
-  while step < 16 {
-    x = simd.two(kind, c, x, simd.across-two(16 - step, blank, x))
-    step = step * 2
+  for j in 0..(1 << folds) {
+    let input = ir.load-node!(mut graph, ir.T-V128, word(0), whole, windows.plus(a, j * 16))
+    var x = input
+    var step = 1 << c
+    while step < 16 {
+      x = simd.two(kind, c, x, simd.across-two(16 - step, blank, x))
+      step = step * 2
+    }
+    let result = simd.two(kind, c, next, x)
+    whole = ir.store-node!(mut graph, word(0), input, windows.plus(d, j * 16), result)
+    next = simd.two(kind, c, next, simd.repeat-end(c, false, x))
   }
-  let result = simd.two(kind, c, seed, x)
-  let whole = ir.store-node!(mut graph, word(0), input, d, result)
-  let next = simd.two(kind, c, seed, simd.repeat-end(c, false, x))
   let some = ir.if!(mut graph, ir.false!(mut graph, test), ir.ne!(mut graph, bits, windows.constant(0)))
+  var sparse = ir.true!(mut graph, some)
+  var run: Node = none
+  if simd.reads-lanes?() {
+    # Four adjacent enabled lanes make repeated loads of the preceding
+    # store more expensive than testing the lanes in sequence.
+    let each = simd.bits-a-lane(c - folds)
+    let pairs = ir.and!(mut graph, ir.T-PTR, bits, ir.shr!(mut graph, ir.T-PTR, bits, windows.constant(each)))
+    let four = ir.and!(mut graph, ir.T-PTR, pairs, ir.shr!(mut graph, ir.T-PTR, pairs, windows.constant(each * 2)))
+    let split = ir.if!(mut graph, sparse, ir.ne!(mut graph, four, windows.constant(0)))
+    sparse = ir.false!(mut graph, split)
+    chain = ir.true!(mut graph, split)
+    run = scan-runs(prior, a, d, bits, kind, c, folds)
+  }
   let visit = ir.loop!(mut graph, 2)
   let pending = ir.block-param!(mut graph, ir.T-PTR, visit)
   grow-nodes()
-  set-input(visit, 0, ir.true!(mut graph, some))
-  pass-arg(pending, 0, first-bits(bits, c))
-  let offset = first-offset(pending, 0)
+  set-input(visit, 0, sparse)
+  pass-arg(pending, 0, first-bits(bits, c - folds))
+  let offset = first-offset(pending, folds)
   let dest = ir.add!(mut graph, ir.T-PTR, d, offset)
   let old = ir.load-node!(mut graph, prior.type, word(0), visit, windows.plus(dest, 0 - (1 << c)))
-  let term = ir.load-node!(mut graph, prior.type, word(0), old, ir.add!(mut graph, ir.T-PTR, a, offset))
-  let y = if kind == simd.ADDS() then ir.add!(mut graph, prior.type, old, term)
-          else if kind == simd.ORS() then ir.or!(mut graph, prior.type, old, term)
-          else ir.xor!(mut graph, prior.type, old, term)
-  let store = ir.store-node!(mut graph, word(0), term, dest, y)
+  scan-lane(old, old, ir.add!(mut graph, ir.T-PTR, a, offset), dest, kind)
   let less = ir.and!(mut graph, ir.T-PTR, pending, windows.plus(pending, -1))
-  let more = ir.if!(mut graph, store, ir.ne!(mut graph, less, windows.constant(0)))
+  let more = ir.if!(mut graph, chain, ir.ne!(mut graph, less, windows.constant(0)))
   grow-nodes()
   set-input(visit, 1, ir.true!(mut graph, more))
   pass-arg(pending, 1, less)
   not-again.push(visit)
   of-groups.push(visit)
+  let end = ir.false!(mut graph, more)
+  let mixed = if run == none then end else join-paths(run, end)
   chain = ir.region!(mut graph, 3)
   let saved = ir.block-param!(mut graph, ir.T-V128, chain)
   grow-nodes()
   set-input(chain, 0, whole)
   set-input(chain, 1, ir.false!(mut graph, some))
-  set-input(chain, 2, ir.false!(mut graph, more))
+  set-input(chain, 2, mixed)
   pass-arg(saved, 0, next)
   pass-arg(saved, 1, carry)
   pass-arg(saved, 2, carry)
@@ -7217,7 +7290,9 @@ fn segmented(h: Block, s: Node, prior: Node, input: Node, gate: Node, test: Node
              inverted: Bool, skip: Bool, separate: Bool, separate-flags: Bool) {
   let c = touched-class(s)
   let width = if avx512 and isa.WIDE-VECTORS != 0 then 4 else 1
-  let bytes = 16 * width
+  let sparse = skip and not simd.masked?(c)
+  let folds = if sparse and simd.reads-lanes?() then min(c, 2) else 0
+  let bytes = (16 * width) << folds
   let lanes = bytes >> c
   save-parameters(h.head)
   no-herds()
@@ -7225,7 +7300,6 @@ fn segmented(h: Block, s: Node, prior: Node, input: Node, gate: Node, test: Node
   # reserve 1..lanes steps for one masked group. This also keeps
   # the lookahead of every earlier group within the input.
   let tail = width == 4
-  let sparse = skip and not simd.masked?(c)
   let lookahead = skip and not sparse
   leave-one = lookahead and not tail
   abreast = lanes
@@ -7267,10 +7341,13 @@ fn segmented(h: Block, s: Node, prior: Node, input: Node, gate: Node, test: Node
   let a = scan-pointer(head, src, bytes)
   let d = scan-pointer(head, dst, bytes)
   let p = scan-pointer(head, flags, bytes)
-  chain = ir.load-node!(mut graph, carry.type, word(0), head, p)
-  let active = scan-flags(width, c, gate, test, inverted, chain)
-  if sparse { sparse-scan(head, carry, prior, a, d, active, kind, c) }
-  else {
+  if sparse {
+    chain = head
+    let active = folded-flags(p, gate, test, inverted, c, folds)
+    sparse-scan(head, carry, prior, a, d, active, kind, c, folds)
+  } else {
+    chain = ir.load-node!(mut graph, carry.type, word(0), head, p)
+    let active = scan-flags(width, c, gate, test, inverted, chain)
     let result = segmented-group(width, c, carry, a, d, p, active, kind, gate, test, inverted, skip, blank, ones, none)
     grow-nodes()
     pass-arg(carry, 1, scan-end(width, c, false, result))
