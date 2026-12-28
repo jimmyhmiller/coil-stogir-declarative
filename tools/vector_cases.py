@@ -1247,6 +1247,16 @@ def scenarios(case, expanded):
         assert case.a == case.b == case.d
         for delta in (0, -1, 1, 16):
             yield Scenario(f"left{delta:+d}", alias=1, distance=delta)
+        if case.family == "alias" and case.extent[1] > 1:
+            # Distance is in elements. Probe both sides of a full
+            # record boundary and the load-to-store forwarding window.
+            fields = case.extent[1]
+            for records in (1, 4, 8, 16, 32, 64):
+                for delta in range(records * fields - 1, records * fields + 2):
+                    if delta not in (0, 1, 16):
+                        yield Scenario(f"left{delta:+d}", alias=1, distance=delta)
+            yield Scenario(f"left{-fields:+d}", alias=1, distance=-fields)
+            yield Scenario(f"right{fields:+d}", alias=2, distance=fields)
         if case.name.startswith("scan_alias_"):
             # Dependences inside a register, just past a register and
             # across several registers exercise different carry paths.
