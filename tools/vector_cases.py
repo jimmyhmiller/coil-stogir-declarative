@@ -524,6 +524,20 @@ def stress_cases():
                     "d[n+1]=x; return i;")
             yield Case(f"do_bound_{name}_{t}", "post-tested loop", code, t, t, t, extra=(1, 2, 1))
 
+    # Multiple matches, no match, nonzero defaults and steps other
+    # than one. A second live result must prevent early termination.
+    for t in ("u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"):
+        for relation, op in (("eq", "=="), ("ne", "!="), ("lt", "<"), ("ge", ">=")):
+            for seed, value in (("offset", "3*i+21"), ("down", "n-i"), ("same", "i")):
+                comparison = f"a[i] {op} ({t})k" if t[0] == "u" else f"a[i] {op} 0"
+                code = f"u64 x=k+17ULL; {LOOP} if ({comparison}) x={value}; return x;"
+                yield Case(f"match_{relation}_{seed}_{t}", "control", code, t, t, t,
+                           inputs="search" if t[0] == "u" else "ordinary")
+        code = f"u64 x=17, y=0; {LOOP} {{ if (a[i] != 0) x=i; y+=a[i]<1; }} return x+123*y;"
+        yield Case(f"match_count_{t}", "control", code, t, t, t)
+        code = f"u64 x=17; {LOOP} {{ if (a[i] != 0) x=i; d[i]=a[i]; }} return x;"
+        yield Case(f"match_copy_{t}", "control", code, t, t, t)
+
     # Only the values read in each loop may be carried through its
     # new test. The other loop, the trailing load and the guarded
     # division are observable only after the corresponding exit.
