@@ -1237,6 +1237,9 @@ def scenarios(case, expanded):
         yield Scenario("shift_zero", key=0)
         yield Scenario("shift_max", key=int(case.a[1:]) - 1)
 
+    if name == "running_max" and case.a in ("u32", "u64"):
+        for i, kind in enumerate(("descending", "ascending", "alternating", "sparse")):
+            yield Scenario(f"records_{kind}", predicate="new_maximum", density=i)
     predicate = None
     if name == "select":
         predicate = "below_zero" if case.a.startswith("f") else "below_key"

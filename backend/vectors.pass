@@ -6615,6 +6615,7 @@ fn scan-shift(width: Int, step: Int, blank: Node, x: Node) -> Node =
 
 fn scan-end(width: Int, c: Int, backwards: Bool, x: Node) -> Node {
   if width == 1 { return simd.repeat-end(c, backwards, x) }
+  if width == 2 { return simd.four-fields(if backwards then 0 else 0xFF, x) }
   if c == 0 and not avx512vbmi {
     let end = if backwards then ir.wlow!(mut graph, ir.zlow!(mut graph, x)) else ir.whigh!(mut graph, ir.zhigh!(mut graph, x))
     return all-parts(width, simd.repeat-end(c, backwards, end))
@@ -6841,6 +6842,42 @@ fn segmented(h: Block, s: Node, prior: Node, input: Node, gate: Node, test: Node
   vectored = vectored + 1
 }
 
+# AVX2 lacks qword min/max. A group that cannot improve the
+# current extreme just writes the carry to all four destinations.
+# Otherwise the last value of its own prefix is necessarily the
+# new carry. It can be computed independently of the old one.
+fn improves(op: Int, x: Node, old: Node) -> Node {
+  let mask = if op == simd.SMAXS() then simd.packed(2, simd.ABOVE(), 3, x, old)
+             else simd.packed(2, simd.ABOVE(), 3, old, x)
+  ir.if!(mut graph, chain, ir.wany!(mut graph, word(0), mask))
+}
+
+fn scan-records(op: Int, backwards: Bool, sign: Node, carry: Node, dest: Node) -> Node {
+  let x = if sign == none then chain else simd.packed(2, simd.XORS(), 3, chain, sign)
+  let changed = improves(op, x, carry)
+  let unchanged = ir.false!(mut graph, changed)
+  chain = ir.true!(mut graph, changed)
+  # The first endpoint compares with itself. A sorted group
+  # already contains its local prefix. Otherwise combine adjacent
+  # lanes, then combine the two pairs ending at each position.
+  let prior = simd.four-fields(if backwards then 0xF9 else 0x90, x)
+  let unsorted = improves(op, prior, x)
+  let pairs = if op == simd.SMAXS() then simd.packed(2, op, 3, prior, x)
+              else simd.packed(2, op, 3, x, prior)
+  let other = simd.four-fields(if backwards then 0xEE else 0x44, pairs)
+  let full = simd.packed(2, op, 3, pairs, other)
+  let local = value-after(ir.false!(mut graph, unsorted), x, ir.true!(mut graph, unsorted), full)
+  let last = scan-end(2, 3, backwards, local)
+  let merged = value-after(unchanged, carry, chain, simd.packed(2, op, 3, carry, local))
+  let next = ir.block-param!(mut graph, ir.T-V256, chain)
+  grow-nodes()
+  pass-arg(next, 0, carry)
+  pass-arg(next, 1, last)
+  let result = if sign == none then merged else simd.packed(2, simd.XORS(), 3, merged, sign)
+  chain = ir.store-node!(mut graph, word(0), chain, dest, result)
+  next
+}
+
 fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separate: Bool, runtime: Bool) {
   let c = touched-class(s)
   let group = c + (if lag == 1 then 0 else if lag == 2 then 1 else 2)
@@ -6848,10 +6885,14 @@ fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separa
   # When the shifts are whole words, VALIGN can cross all four
   # pieces of the register in one step. Otherwise keep several
   # short prefixes in flight, connected by one carry per block.
-  let wide = avx512 and isa.WIDE-VECTORS != 0 and group >= 2
-  let width = if wide then 4 else 1
+  let width = if avx512 and isa.WIDE-VECTORS != 0 and group >= 2 then 4
+              else if avx2 and isa.WIDE-VECTORS != 0 and group == 3 then 2 else 1
+  let wide = width != 1
+  let records = width == 2 and c == 3 and kind >= simd.SMINS() and kind <= simd.UMAXS()
+  let unsigned = records and (kind == simd.UMINS() or kind == simd.UMAXS())
+  let op = if not unsigned then kind else if kind == simd.UMINS() then simd.SMINS() else simd.SMAXS()
   let bytes = 16 * width
-  let blocks = if not backwards and not wide and group >= 2 then 1 << (group - 1) else 1
+  let blocks = if records then 2 else if not backwards and not wide and group >= 2 then 1 << (group - 1) else 1
   let lanes = (bytes * blocks) >> c
   save-parameters(h.head)
   no-herds()
@@ -6885,8 +6926,8 @@ fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separa
   if not separate {
     # On AArch64 a partially overlapping read can replay even when
     # the matching store is dozens of registers ahead. Elsewhere
-    # allow four to six registers and at least 32 scalar operations.
-    let span = if isa.MEMORY-OPERANDS == 0 then 32 * bytes else max((if wide then 6 else 4) * bytes, 32 << c)
+    # allow four to six registers and five scalar groups of eight.
+    let span = if isa.MEMORY-OPERANDS == 0 then 32 * bytes else max((if wide then 6 else 4) * bytes, 40 << c)
     let safe = if backwards then not-between(src, dst, 0, span) else not-between(dst, src, 0, span)
     let test = ir.if!(mut graph, chain, safe)
     ways.push(ir.false!(mut graph, test))
@@ -6900,41 +6941,48 @@ fn scan(h: Block, s: Node, prior: Node, input: Node, kind: Int, lag: Int, separa
   chain = ir.load-node!(mut graph,
     if group == 0 then ir.T-U8 else if group == 1 then ir.T-U16 else if group == 2 then ir.T-U32 else ir.T-PTR,
     word(0), chain, first)
+  # Map unsigned qwords to signed order once per input register
+  # and leave the carry in that order through the whole loop.
+  let sign = if unsigned then all-parts(width, spread(windows.constant(int(word(1) << word(63))), c)) else none
   let seed = all-parts(width, spread(chain, group))
   let head = ir.loop!(mut graph, 2)
   let left = ir.block-param!(mut graph, ir.T-PTR, head)
-  let carry = ir.block-param!(mut graph, if wide then ir.T-V512 else ir.T-V128, head)
+  let carry = ir.block-param!(mut graph, seed.type, head)
   grow-nodes()
   set-input(head, 0, chain)
   pass-arg(left, 0, n)
-  pass-arg(carry, 0, seed)
+  pass-arg(carry, 0, if unsigned then simd.packed(width, simd.XORS(), c, seed, sign) else seed)
   let stride = if backwards then 0 - bytes else bytes
   let a = scan-pointer(head, past-leading(src, front, c), blocks * stride)
   let d = scan-pointer(head, past-leading(dst, front, c), blocks * stride)
-  let apply = if s.in(2) is SUB then simd.SUBS() else kind
+  let apply = if s.in(2) is SUB then simd.SUBS() else op
   var next = carry
   chain = head
   for k in 0..blocks {
     chain = ir.load-node!(mut graph, carry.type, word(0), chain, windows.plus(a, stride * k))
-    var x = chain
-    var total: Node = none
-    if group == 3 and not wide {
-      total = simd.two(kind, c, x, ir.vswap64!(mut graph, x))
-      x = if backwards then simd.in-pairs(3, true, total, x) else simd.in-pairs(3, false, x, total)
-    } else {
-      let blank = all-parts(width, identity-for(kind, c))
-      var distance = 1 << group
-      while distance < bytes {
-        let previous = if backwards then scan-shift(width, bytes - distance, x, blank) else scan-shift(width, distance, blank, x)
-        x = simd.packed(width, kind, c, x, previous)
-        distance = distance * 2
+    let dest = windows.plus(d, stride * k)
+    if records { next = scan-records(op, backwards, sign, next, dest) }
+    else {
+      var x = chain
+      var total: Node = none
+      if group == 3 and not wide {
+        total = simd.two(kind, c, x, ir.vswap64!(mut graph, x))
+        x = if backwards then simd.in-pairs(3, true, total, x) else simd.in-pairs(3, false, x, total)
+      } else {
+        let blank = all-parts(width, identity-for(kind, c))
+        var distance = 1 << group
+        while distance < bytes {
+          let previous = if backwards then scan-shift(width, bytes - distance, x, blank) else scan-shift(width, distance, blank, x)
+          x = simd.packed(width, kind, c, x, previous)
+          distance = distance * 2
+        }
+        total = scan-end(width, group, backwards, x)
       }
-      total = scan-end(width, group, backwards, x)
+      # A chain of subtractions subtracts each prefix of the sum.
+      let result = simd.packed(width, apply, c, next, x)
+      next = simd.packed(width, apply, c, next, total)
+      chain = ir.store-node!(mut graph, word(0), chain, dest, result)
     }
-    # A chain of subtractions subtracts each prefix of the sum.
-    let result = simd.packed(width, apply, c, next, x)
-    next = simd.packed(width, apply, c, next, total)
-    chain = ir.store-node!(mut graph, word(0), chain, windows.plus(d, stride * k), result)
   }
   let step = windows.plus(left, 0 - lanes)
   let again = ir.if!(mut graph, chain, ir.ne!(mut graph, step, windows.constant(0)))
