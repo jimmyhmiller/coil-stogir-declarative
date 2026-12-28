@@ -524,6 +524,24 @@ def stress_cases():
                     "d[n+1]=x; return i;")
             yield Case(f"do_bound_{name}_{t}", "post-tested loop", code, t, t, t, extra=(1, 2, 1))
 
+    # Hand-unrolled operations and near misses. The original copies
+    # can see earlier stores when the input and output overlap.
+    for t in ("u32", "u64", "f32", "f64"):
+        for step in (2, 3, 4, 5, 6, 7, 8, 12, 16):
+            bound = 19 * step
+            for variant in ("update", "alias", "mismatch", "reorder", "partial", "extra"):
+                count = bound - (variant == "partial")
+                body = []
+                for j in range(step):
+                    source = step - 1 - j if variant == "reorder" else j
+                    op = "-" if variant == "mismatch" and j == step - 1 else "+"
+                    body.append(f"d[i+{j}] {op}= ({t})(k & 15) * a[i+{source}];")
+                    if variant == "extra" and j == 1:
+                        body.append(f"d[i] += b[i+{j}];")
+                code = f"int i; for (i=0; i<{count}; i+={step}) {{ {' '.join(body)} }} return i;"
+                yield Case(f"unrolled_{variant}_{step}_{t}", "loop form", code, t, t, t,
+                           fixed=bound, overlap=variant == "alias")
+
     # A four-field shuffle selects any input for each output.
     # Include repeated fields and every order of in-place loads.
     for order in product(range(4), repeat=4):
