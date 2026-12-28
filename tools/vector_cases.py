@@ -878,6 +878,13 @@ def stress_cases():
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
         lanes = 512 // int(t[1:])
         for limit in range(lanes + 2):
+            # A gap can straddle the guard page, including at the end
+            # of a completely active group. No trailing padding is valid.
+            for offset in (0, 1):
+                count = 2 * limit - 1 + offset if limit else 0
+                yield Case(f"masked_stride2_{offset}_{t}_{limit}", "guarded access",
+                           f"{LOOP} if (a[i]) d[2*i+{offset}] = b[i]; return 0;", "u"+t[1:], t, t,
+                           extent=(1, 0, 0), extra=(0, count, limit), inputs="guarded_mask")
             for tag, statement in (("read", "d[i] = a[i] ? b[i] : 13;"),
                                    ("update", "if (a[i]) d[i] += b[i];"),
                                    ("write", "if (a[i]) d[i] = k;"),
