@@ -135,9 +135,9 @@ def cases():
                 yield reduce(f"sum_to{wide}", t, acc, f"s += ({acc})a[i];", "k", "widening")
                 yield reduce(f"dot_to{wide}", t, acc, f"s += ({acc})a[i] * ({acc})b[i];", "k", "widening")
             yield reduce(f"sad_to{wide}", u, acc, "s += a[i] > b[i] ? a[i]-b[i] : b[i]-a[i];", family="widening")
+        yield store("saturation", "sat_add", u, f"({u})(a[i] + b[i]) < a[i] ? ({u})-1 : a[i] + b[i]")
+        yield store("saturation", "sat_sub", u, "a[i] > b[i] ? a[i]-b[i] : 0")
         if bits < 64:
-            yield store("saturation", "sat_add", u, f"({u})(a[i] + b[i]) < a[i] ? ({u})-1 : a[i] + b[i]")
-            yield store("saturation", "sat_sub", u, "a[i] > b[i] ? a[i]-b[i] : 0")
             yield store("saturation", "avg_round", u, f"((u{2*bits})a[i] + b[i] + 1) >> 1")
             yield store("saturation", "avg", u, f"((u{2*bits})a[i] + b[i]) >> 1")
             yield store("saturation", "absdiff", u, "a[i] > b[i] ? a[i]-b[i] : b[i]-a[i]")
@@ -582,6 +582,35 @@ def stress_cases():
         ):
             yield Case(f"full_product_{op}_{left}_{right}", "widening",
                        body, left, "u64", right)
+
+    # Unsigned carries may compare the sum with either input.
+    # Check also cases where the fallback is not a saturation limit,
+    # and a subtraction whose threshold differs by one.
+    for bits in (8, 16, 32, 64):
+        t = f"u{bits}"
+        top = (1 << bits) - 1
+        for arg, (name, cmp), diff in product(("a", "b"), (("lt", "<"), ("le", "<=")), range(2)):
+            yield Case(f"carry_{arg}_{name}_{diff}_{t}", "saturation",
+                       f"{LOOP} {{ {t} x = a[i]+b[i]; d[i] = x {cmp} {arg}[i] ? {top-diff}ULL : x; }} return 0;", t, t, t)
+        for arg, (name, cmp), diff in product(("b[i]", "k", "17ULL", f"{top-1}ULL", f"{top}ULL"),
+                                             (("gt", ">"), ("ge", ">=")), range(2)):
+            label = "input" if arg == "b[i]" else arg
+            yield Case(f"borrow_{label}_{name}_{diff}_{t}", "saturation",
+                       f"{LOOP} d[i] = a[i] {cmp} {arg} ? a[i] - {arg} - {diff} : 0; return 0;", t, t, t)
+
+    # Exercise both clamp orders and both operand orders. One-sided
+    # tighter limits still require a min or max after saturation.
+    for bits in (8, 16, 32):
+        t, wide = f"i{bits}", f"i{bits * 2}"
+        for (op, sign), swap, low_first, lower, upper in product(
+                (("add", "+"), ("sub", "-")), range(2), range(2), range(2), range(2)):
+            lo, hi = -(1 << (bits - 1)) + lower, (1 << (bits - 1)) - 1 - upper
+            a, b = ("b", "a") if swap else ("a", "b")
+            less, more = f"x < {lo}LL ? {lo}LL : ", f"x > {hi}LL ? {hi}LL : "
+            clamp = (less + more if low_first else more + less) + "x"
+            yield Case(f"clamp_{op}_{swap}{low_first}_{lower}{upper}_{t}", "saturation",
+                       f"{LOOP} {{ {wide} x = ({wide}){a}[i] {sign} {b}[i]; "
+                       f"d[i] = {clamp}; }} return 0;", t, t, t)
 
     # A widened signed sum or difference at a lane boundary. Only
     # strict overflow and its complement can compare with a saturated
