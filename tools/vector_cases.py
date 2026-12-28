@@ -1281,8 +1281,10 @@ def scenarios(case, expanded):
                 for delta in range(records * fields - 1, records * fields + 2):
                     if delta not in (0, 1, 16):
                         yield Scenario(f"left{delta:+d}", alias=1, distance=delta)
-            yield Scenario(f"left{-fields:+d}", alias=1, distance=-fields)
-            yield Scenario(f"right{fields:+d}", alias=2, distance=fields)
+                    if delta != 1:
+                        yield Scenario(f"right{delta:+d}", alias=2, distance=delta)
+            for source, number in (("left", 1), ("right", 2)):
+                yield Scenario(f"{source}{-fields:+d}", alias=number, distance=-fields)
         if case.name.startswith("scan_alias_"):
             # Dependences inside a register, just past a register and
             # across several registers exercise different carry paths.
