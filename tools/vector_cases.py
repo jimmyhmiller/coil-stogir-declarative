@@ -1217,6 +1217,11 @@ def scenarios(case, expanded):
         assert case.a == case.b == case.d
         for delta in (0, -1, 1, 16):
             yield Scenario(f"left{delta:+d}", alias=1, distance=delta)
+        if case.name.startswith("scan_alias_"):
+            # Dependences inside a register, just past a register and
+            # across several registers exercise different carry paths.
+            for delta in (2, 3, 4, 5, 7, 8, 9, 15, 17, 20, 24, 31, 32, 33, 48, 63, 64, 65):
+                yield Scenario(f"left{delta:+d}", alias=1, distance=delta)
         yield Scenario("right+1", alias=2, distance=1)
     if case.inputs in ("equal", "search"):
         for i, where in enumerate(("first", "middle", "last")):

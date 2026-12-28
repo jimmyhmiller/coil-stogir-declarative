@@ -420,7 +420,12 @@ static int exercise(size_t count, unsigned rounds, unsigned us, unsigned *checke
     for (const struct test *t = tests; t->name; ++t) {
         if ((t->fixed != 0) != (count == 0)) continue;
         size_t n = t->fixed ? t->fixed : count;
-        struct comparison *c = space_for(capacity(t, n, 64) + 5 * 8);
+        size_t distance = 0;
+        for (const struct scenario *s = t->scenarios; s->name; ++s) {
+            size_t span = (size_t)abs(s->distance);
+            if (span > distance) distance = span;
+        }
+        struct comparison *c = space_for(capacity(t, n, distance) + 5 * 8);
         for (const struct scenario *s = t->scenarios; s->name; ++s) {
             /* Check the exact timing inputs too, including the selected
                path, data distribution, alignment, alias and trip count. */
