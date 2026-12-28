@@ -1037,6 +1037,22 @@ def stress_cases():
                         body = f"{LOOP} d[i] = {tests[0]} {join} {tests[1]} ? {arms}; return 0;"
                         yield Case(name, "compound predicates", body, t, t, t)
 
+    # Phase and direction both matter for aliases between records.
+    # Include loads moved across a store of the very same iteration.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        for step in (2, 3, 4):
+            hi = step - 1
+            for read, write in ((0, 0), (0, hi), (hi, 0), (hi, 1)):
+                body = f"d[{step}*i+{write}] = a[{step}*i+{read}] + b[{step}*i+{hi-read}];"
+                yield Case(f"phase_{step}_{read}_{write}_{t}", "record alias", f"{LOOP} {{ {body} }} return 0;",
+                           t, t, t, extent=(step, step, step), overlap=True)
+            for flip in (False, True):
+                for rev in (False, True):
+                    body = " ".join(f"d[{step}*i+{hi-j if flip else j}] = a[{step}*i+{hi-j if rev else j}] + b[{step}*i+{j}];"
+                                    for j in range(step))
+                    yield Case(f"phase_full_{step}_{int(flip)}_{int(rev)}_{t}", "record alias",
+                               f"{LOOP} {{ {body} }} return 0;", t, t, t, extent=(step, step, step), overlap=True)
+
     # A final vector may repeat assignments only if they cannot influence
     # any of the loads. Vary the alignment, count and alias displacement.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
