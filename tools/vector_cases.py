@@ -1213,6 +1213,12 @@ def stress_cases():
             # End exactly at the final store, with no trailing padding.
             # The input can share storage in either direction.
             for field in range(stride):
+                # The read and write may name different fields of one
+                # record. Test both directions around the vector boundary.
+                src = (field + 1) % stride
+                yield Case(f"update_gap_{stride}_{field}_{t}", "strided",
+                           f"{LOOP} d[{stride}*i+{field}] = d[{stride}*i+{src}] + b[i]; return 0;", t, t, t,
+                           extent=(1, stride, 1), extra=(0, max(field, src) + 1 - stride, 0))
                 for alias in (False, True):
                     yield Case(f"gap_{stride}_{field}_{int(alias)}_{t}", "strided",
                                f"{LOOP} d[{stride}*i+{field}] = a[i] - b[i]; return 0;", t, t, t,
