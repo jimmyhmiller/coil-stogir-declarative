@@ -1229,6 +1229,22 @@ def stress_cases():
                 yield Case(f"finish_row_{stride}_{int(update)}_{t}", "dynamic tails",
                            f"{LOOP} {{ {fields} }} return n;", t, t, t, extent=(stride, stride, 1))
 
+    # For either order of a packed comparison, keep each input
+    # live separately and then together. Include a second observable
+    # use after the write and unqualified pointers with both aliases.
+    for bits in (8, 16, 32, 64):
+        for t in (f"i{bits}", f"u{bits}"):
+            for name, op in zip(("lt", "gt", "le", "ge", "eq", "ne"), ("<", ">", "<=", ">=", "==", "!=")):
+                for tag, value in (("left", "a[i]"), ("right", "b[i]"), ("constant", "19")):
+                    yield Case(f"compare_store_{name}_{tag}_{t}", "predicated store",
+                               f"{LOOP} if (a[i] {op} b[i]) d[i] = {value}; return 0;", t, t, t)
+                yield Case(f"compare_store_{name}_live_{t}", "predicated store",
+                           f"{LOOP} {{ if (a[i] {op} b[i]) d[i] = b[i]; d[n+i] = a[i] ^ b[i]; }} return 0;",
+                           t, t, t, extent=(1, 2, 1))
+                yield Case(f"compare_store_{name}_overlap_{t}", "predicated store",
+                           f"{LOOP} if (a[i+1] {op} b[i]) d[i] = a[i+1]; return 0;",
+                           t, t, t, extra=(1, 0, 0), overlap=True)
+
     # Every possible page boundary through a 512-bit vector, including
     # masks with no accessible input or output lanes at all.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):

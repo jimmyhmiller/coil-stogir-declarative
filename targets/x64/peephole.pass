@@ -776,6 +776,132 @@ fn read-in-place(p: Inst, i: Inst) -> Bool {
   true
 }
 
+# Each vector in this batch must be an independent ordinary read.
+# The paired operands of a comparison can then be fetched in either
+# order, with the second read in the comparison itself.
+fn vector-read?(i: Inst, width: Int) -> Bool {
+  let op = i.inst-op
+  if i.exact or i.come-after or i.also-reads != word(0) or i.also-writes != word(0) { return false }
+  if width == 2 then op == isa.ZLOAD or op == isa.ZLOADX
+  else if width == 1 then op == isa.WLOAD or op == isa.WLOADX
+  else op == isa.LOADV or op == isa.LOADVX
+}
+
+# Only discard a loaded value if neither a following instruction nor
+# any successor can need its register. Count reads even across later
+# redefinitions. Unknown exits and internal branches rule out folding.
+fn read-after(end: Int, outgoing: Block) -> Word {
+  var needed = emit.live-out-regs(outgoing)
+  for k in end..Inst.count + 1 {
+    let ins = id(k)
+    if ins.calling or ins.come-after or ins.exact or ins.kind == 3 { return word(-1) }
+    if mach.label-of(ins) != 0 and (k + 1 < Inst.count or (ins.inst-op != isa.JCC and ins.inst-op != isa.JMP)) { return word(-1) }
+    needed = needed | ins.also-reads | isa.implicit-reads(ins.inst-op)
+    for a in 0..isa.operand-count(ins.inst-op) {
+      let kind = isa.operand-kind(ins.inst-op, a)
+      if kind == isa.K-USE or kind == isa.K-MOD { needed = set-bit(needed, 0 - mach.arg(ins, a) - 1) }
+    }
+  }
+  needed
+}
+
+# A signed greater-than without an immediate has no less-than form.
+# Use the corresponding VPCMP predicate before reversing it. Older
+# equality encodings are already symmetric. Keep floating predicates
+# in place to preserve exception order.
+fn comparison-for-store(how: Int) -> Int {
+  let code = how & 0x3FFFFF
+  if (code & 0x1FDE) == 0x191E { return code }
+  let op = code & 0xFFF
+  if (op >= 0x174 and op <= 0x176) or op == 0x529 { return code }
+  if (op >= 0x164 and op <= 0x166) or op == 0x537 {
+    return int(simd.comparison-code(simd.ABOVE(), (how >> 22) & 3)) & 0x3FFFFF
+  }
+  -1
+}
+
+# Read one input into a vector and the other in the comparison.
+# Reversing a pair interchanges LT and GT, or LE and GE. The other
+# integer predicates are symmetric.
+fn read-and-compare(a: Inst, b: Inst, store: Inst, mask: Int, needed: Word) {
+  let take-first = has-bit(needed, 0 - b.a0 - 1)
+  let folded = if take-first then a else b
+  let keep = if take-first then b.a0 else a.a0
+  let base = folded.a1
+  let indexed = folded.inst-op == isa.LOADVX or folded.inst-op == isa.WLOADX or folded.inst-op == isa.ZLOADX
+  let index = if indexed then folded.a2 else 0
+  let scale = if indexed then folded.a3 else 0
+  let disp = if indexed then folded.a4 else folded.a2
+  let code = comparison-for-store(store.a0)
+  let predicate = (code >> 13) & 7
+  let reverse = keep == store.a3 and (predicate == 1 or predicate == 2 or predicate == 5 or predicate == 6)
+  let compare = if reverse then code ^ (7 << 13) else code
+  let how = store.a0
+  if take-first {
+    let source = a.came-from
+    let value = a.computes
+    move-instruction(a, b)
+    b.came-from = source
+    b.computes = value
+  }
+  b.inst-op = if indexed then isa.MASK-FROMX else isa.MASK-FROM
+  b.a0 = compare | (((how >> 24) & 3) << 22) | (mask << 24) | (scale << 27)
+  b.a1 = keep
+  b.a2 = base
+  b.a3 = if indexed then index else disp
+  b.a4 = if indexed then disp else 0
+  store.inst-op = isa.STORE-SELECTED
+  store.a0 = ((how >> 22) & 15) | (mask << 4)
+  store.a2 = store.a4
+  store.a3 = how >> 26
+  store.a4 = 0
+}
+
+# Do not move a load across a write. Instead put the comparisons
+# in the read group, leaving the stores at their original positions.
+# The group is closed: only unmasked loads and possibly a final LEA
+# separate the mask producers and consumers. No mask escapes it.
+fn compare-from-memory(first: Int, at: Int, outgoing: Block) {
+  if at == first or id(at - 1).inst-op == isa.COMPARE-STORE { return }
+  var end = at
+  while end <= Inst.count and id(end).inst-op == isa.COMPARE-STORE { end = end + 1 }
+  let count = end - at
+  if count > 7 or end + 32 < Inst.count { return }
+  var past = at
+  let addr = id(at - 1)
+  if addr.inst-op == isa.LEA or addr.inst-op == isa.LEA-INDEXED {
+    if addr.exact or addr.come-after or addr.also-reads != word(0) or addr.also-writes != word(0) { return }
+    past = past - 1
+  }
+  let start = past - 2 * count
+  if start < first { return }
+  var seen = word(0)
+  var needed = word(0)
+  for j in 0..count {
+    let store = id(at + j)
+    let a = id(start + j)
+    let b = id(start + count + j)
+    let width = (store.a0 >> 24) & 3
+    if comparison-for-store(store.a0) < 0 or
+       store.exact or store.come-after or store.also-reads != word(0) or store.also-writes != word(0) or
+       not vector-read?(a, width) or not vector-read?(b, width) { return }
+    if not ((a.a0 == store.a2 and b.a0 == store.a3) or (a.a0 == store.a3 and b.a0 == store.a2)) { return }
+    let x = 0 - a.a0 - 1
+    let y = 0 - b.a0 - 1
+    if x == y or has-bit(seen, x) or has-bit(seen, y) { return }
+    seen = set-bit(set-bit(seen, x), y)
+    needed = set-bit(needed, 0 - store.a1 - 1)
+  }
+  needed = needed | read-after(end, outgoing)
+  for j in 0..count {
+    let store = id(at + j)
+    if has-bit(needed, 0 - store.a2 - 1) and has-bit(needed, 0 - store.a3 - 1) { return }
+  }
+  for j in 0..count {
+    read-and-compare(id(start + j), id(start + count + j), id(at + j), j + 1, needed)
+  }
+}
+
 fn run(first: Int, follow: Bool, outgoing: Block) {
   for at in first..Inst.count + 1 {
     let i = id(at)
@@ -841,6 +967,7 @@ fn run(first: Int, follow: Bool, outgoing: Block) {
     read-there(at, first)
     if avx { join-copy(at, first) }
     if bmi2 { join-turn(at, first) }
+    if avx512 and id(at).inst-op == isa.COMPARE-STORE { compare-from-memory(first, at, outgoing) }
   }
 }
 
