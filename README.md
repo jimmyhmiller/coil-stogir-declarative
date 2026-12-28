@@ -170,6 +170,23 @@ publish the sum before the overlap, run the conflicting group in scalar
 order and resume vector work. The target descriptions set the minimum
 number of groups needed to justify the setup.
 
+## Vectorization
+
+The [loop vectorizer](backend/vectors.pass) chooses a group size from the
+widths of the loads, arithmetic and reductions. It can check distances
+between streams before entering a vector loop. For example, an update to
+`dst[i]` can be safe when the buffers coincide and unsafe when `dst` starts
+one element after `src`. Short trips, tails and failed guards can still take
+a scalar path. [Straight-line packing](backend/straight.pass) and
+[combining adjacent vectors](backend/pairs.pass) also affect the generated
+instructions.
+
+Use the [vectorization comparison](tools/README.md#comparing-vectorization-with-llvm)
+to find which loops use SIMD, where the generated code spends more cycles
+than Clang, and what compiling each input costs. Start with a family and
+input length, then select a kernel to inspect its scalar C and both
+disassemblies.
+
 ## Reading and writing CIR
 
 [Textual CIR](cir/README.md) has a flat SSA syntax (`.cir`) and an

@@ -424,6 +424,18 @@ def compile_sources(opts, stage):
     return manifest, rows, samples
 
 
+def suite_digest(directory):
+    # An exported llvm-test-suite tree may have no .git directory.
+    # Cover the wrappers' includes as well as the computational kernels.
+    digests = {}
+    for path in sorted(directory.rglob("*")):
+        if path.is_file() and path.suffix in {".h", ".c", ".inc"}:
+            digests[path.relative_to(directory).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if not digests:
+        raise ValueError(f"no suite sources under {directory}")
+    return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+
+
 def metadata(commands, opts, checked, directory):
     def digest(path):
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -551,10 +563,12 @@ def compare(opts, items, directory):
     if sources:
         info["sources"] = dict(files=len(sources), source_bytes=sum(s["source_bytes"] for s in sources))
     if applications:
-        info["polybench"] = dict(dataset=opts.dataset, revision=poly["revision"], programs=len(applications))
+        info["polybench"] = dict(dataset=opts.dataset, revision=poly["revision"], programs=len(applications),
+                                 input_sha256=suite_digest(opts.polybench / "SingleSource/Benchmarks/Polybench"))
     if loops:
         info["tsvc"] = dict(revision=tsvc["revision"], programs=len(tsvc["programs"]), codelets=len(loops),
-                            row_corrections=tsvc["row_corrections"])
+                            row_corrections=tsvc["row_corrections"],
+                            input_sha256=suite_digest(opts.tsvc / "MultiSource/Benchmarks/TSVC"))
     (directory / "manifest.json").write_text(json.dumps(info, indent=2) + "\n")
     for name, rows in [("compile", compilation), ("coverage", coverage), ("performance", runtime), ("groups", overview)]:
         write_table(directory / (name + ".csv"), rows)

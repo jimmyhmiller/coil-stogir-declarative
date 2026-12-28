@@ -124,6 +124,86 @@ a fix that made one program 25% slower, with 2% more instructions, had landed
 unseen. Programs left untimed when its minutes are over are named. `flip.py
 compare` looks harder at a few programs: it moves the code about.
 
+## Comparing vectorization with LLVM
+
+[vectorize.py](vectorize.py) compiles ordinary scalar C with a release
+build of `stogir-cc` and LLVM Clang. It checks the answers before measuring
+either compiler. A single machine gives a full report. A matched pair of
+Apple Silicon and Linux x86-64 runs also gives a [family view](vector_map.py)
+and portable comparison.
+
+Use the same clean backend and stogir-c revisions on both machines. Set
+`FRONT` to the stogir-c checkout using this backend and `CLANG` to LLVM
+Clang with `llvm-objdump`, `llvm-nm` and `llvm-size` alongside it. Linux
+timing needs permission to read hardware cycles and instructions with
+`perf_event_open`. For a quick check without hardware counters or report
+files, run the first command. The optional stress set adds combinations
+that would give particular operators too much weight in the timing grid.
+
+```sh
+python3 tools/vectorize.py "$FRONT/out/bin/stogir-cc" --clang "$CLANG" --check --scenarios --stress
+python3 tests/vector-evidence.py
+python3 tests/vector-map.py
+```
+
+For the full comparison set `CPU` to `apple` on the Mac or `x86` on the
+Linux host, `SUITE` to a matching llvm-test-suite checkout, and `SOURCES`
+to stogir-bench's `out/sources` directory. Omit the last three options to
+measure only the generated kernels. Run one benchmark at a time.
+
+```sh
+python3 tools/vectorize.py "$FRONT/out/bin/stogir-cc" --clang "$CLANG" \
+    --frontend-revision "$(git -C "$FRONT" rev-parse HEAD)" \
+    --out "out/vectorization/$CPU" --level 3 --scenarios --stress \
+    --rounds 9 --us 250 --compile-rounds 7 \
+    --sizes 1 7 16 17 31 64 127 128 1024 4096 65537 \
+    --polybench "$SUITE" --tsvc "$SUITE" --sources "$SOURCES"
+```
+
+When running from a source export, supply the corresponding commit
+with `--backend-revision`. Put the two complete output directories side by
+side, then run `python3 tools/vector_map.py out/vectorization`. Open
+`out/vectorization/index.html` or unpack `stogir-llvm.zip` and open the
+same page offline. The two SVG charts show runtime by length and SIMD
+coverage. The combined report checks revisions, source hashes, case sets,
+measurement settings and input lengths. Avoid combining files from
+different experiments.
+
+### Interpreting the results
+
+- For each case, divide the Stogir median by the LLVM median on the same
+  machine. A cycle change of −20% means Stogir used 80% as many cycles.
+  The overall result is the geometric mean of these ratios. Each
+  variable-length kernel has one case per requested length. Fixed loops
+  and straight-line blocks each count once. Alternate inputs, TSVC and
+  PolyBench are shown separately. The ±10% band describes the distribution
+  of costs. It is not a confidence interval.
+- The driver alternates compiler order and times batches. Per-call costs
+  include the call and driver loop. Absolute measurements are host-specific.
+  Apple uses process counters and Linux uses hardware events in user mode.
+  Use the raw samples and median absolute deviations to investigate small
+  differences. Elapsed times are particularly sensitive to other work on
+  the machine.
+- Packed operations or permutations on a reachable path count as SIMD.
+  A wide copy alone does not count. A kernel may have several paths or
+  spend most of its time outside the vector loop. Use the generated source
+  and disassembly to check the explanation for a timing difference.
+- Compile speed is Clang elapsed time divided by Stogir elapsed time.
+  Both compilers target the host with contraction disabled and math errno
+  disabled. Stogir uses one compiler thread. The headline compilation
+  processes all generated kernels in one translation unit. Application
+  source files measure compilation only. Linking is excluded.
+- Correctness checks use an independent scalar build, end-of-buffer guard
+  pages, offset buffers, overlapping streams where legal, edge values and
+  whole-output comparisons. Equal-zero min/max ties are reported separately
+  when the backend selects a different sign from scalar Clang. The
+  permitted result is checked against Stogir's bit-level semantics.
+- [PolyBench](vector_polybench.py) checks binary output using the original
+  computational kernels. [TSVC](vector_tsvc.py) checks that the work ran
+  and records its row-index corrections, iteration counts and source hashes.
+  The archives include the raw timings, compiler metrics, exact commands,
+  generated C, and both compilers' instruction evidence.
+
 ## Measuring the size of code
 
 `size.py` compiles whole programs and compares the bytes of their code, for
