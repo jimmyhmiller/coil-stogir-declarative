@@ -676,6 +676,145 @@ fn read-whole(at: Node, addr: Node, bytes: Int) -> Node {
   if bytes == 16 then l else if bytes == 8 then ir.vany64!(mut graph, l) else ir.vany32!(mut graph, l)
 }
 
+# Several packed columns can come from the same four records. A
+# conditional chooses each record independently. Keep the columns
+# that were actually made, so the last decision can span groups.
+state packed-column: [Node]
+state field-in: [Node]                    # the four parameters of each column
+
+fn record-column(v: Node, start: Int) {
+  for i in 0..4 {
+    let p = each-lane[start + i]
+    if not (p is BLOCK-PARAM and p.in(0) is REGION and p.ways == 2 and p.type == ir.T-F32) { return }
+    var reads = false
+    for side in 0..2 {
+      let arg = p.arg(side)
+      if arg is LOAD and arg.payload == 0 { reads = true }
+      else if not (arg is CONST) { return }
+    }
+    if not reads { return }
+  }
+  packed-column.push(v)
+  for i in 0..4 { field-in.push(each-lane[start + i]) }
+}
+
+# A wider read stays at the first field's read, in the very same
+# arm. Between it and each other field there can be only ordinary
+# reads. In particular never cross a store, call or control split.
+fn after-reads?(l: Node, earlier: Node) -> Bool {
+  var x = l
+  for i in 0..FARTHEST() {
+    if not (x is LOAD) or x.payload != 0 { return false }
+    x = x.in(0)
+    if x == earlier { return true }
+  }
+  false
+}
+
+fn next-column?(a: Int, b: Int, by: Int) -> Bool {
+  for row in 0..4 {
+    let first = field-in[4 * a + row]
+    let next = field-in[4 * b + row]
+    if first.in(0) != next.in(0) { return false }
+    for side in 0..2 {
+      let x = first.arg(side)
+      let y = next.arg(side)
+      if x is CONST or y is CONST {
+        if not (x is CONST and y is CONST) { return false }
+      } else if not next-to?(x.in(1), y.in(1), by) or not (after-reads?(x, y) or after-reads?(y, x)) { return false }
+    }
+  }
+  true
+}
+
+fn constant-fields(a: Int, b: Int, row: Int, side: Int) -> Node {
+  let low = bits-in(field-in[4 * a + row].arg(side), 2)
+  let high = bits-in(field-in[4 * b + row].arg(side), 2)
+  ir.make-const!(mut graph, ir.T-F64, low | (high << word(32)))
+}
+
+fn row-value(cols: [Int], row: Int, side: Int) -> Node {
+  let l = field-in[4 * cols[0] + row].arg(side)
+  if l is CONST {
+    let low = constant-fields(cols[0], cols[1], row, side)
+    let high = if cols.len == 4 then constant-fields(cols[2], cols[3], row, side) else low
+    return ir.vpack64!(mut graph, low, high)
+  }
+  # The default record can be shared across several joins.
+  # read-whole puts its new read immediately before l.
+  let prev = l.in(0)
+  if prev is LOAD and prev.payload == 0 and prev.in(1) == l.in(1) {
+    if cols.len == 4 and prev.type == ir.T-V128 { return prev }
+    if cols.len == 2 and prev.type == ir.T-F64 { return ir.vany64!(mut graph, prev) }
+  }
+  from(l)
+  let v = read-whole(l, l.in(1), 4 * cols.len)
+  from(none)
+  v
+}
+
+# Four rows of two or four floats. Interleaving rows 0 and 2,
+# then 1 and 3, puts each pair of columns in two registers.
+fn transpose-records(cols: [Int]) {
+  var rows: [Node] = []
+  let first = 4 * cols[0]
+  for row in 0..4 {
+    let p = field-in[first + row]
+    let r = ir.block-param!(mut graph, ir.T-V128, p.in(0))
+    grow-nodes()
+    for side in 0..2 {
+      let value = row-value(cols, row, side)
+      grow-nodes()
+      pass-arg(r, side, value)
+    }
+    rows.push(r)
+  }
+  for pair in 0..cols.len / 2 {
+    let even = simd.by-turns(pair, rows[0], rows[2])
+    let odd = simd.by-turns(pair, rows[1], rows[3])
+    grow-nodes()
+    for i in 0..2 {
+      let col = cols[pair * 2 + i]
+      let v = simd.by-turns(i, even, odd)
+      grow-nodes()
+      replace-uses(packed-column[col], v)
+      packed-column[col] = none
+      # Other uses of a field still want that one float.
+      for row in 0..4 {
+        let p = field-in[4 * col + row]
+        if p.uses > 1 {
+          let scalar = vectors.lane-value(2, pair * 2 + i, rows[row], p)
+          grow-nodes()
+          replace-uses(p, scalar)
+        }
+      }
+    }
+  }
+}
+
+fn use-records() {
+  # Prefer complete rows. A pair uses only the eight bytes proved
+  # present, even when a third field was followed by padding.
+  for step in 0..2 {
+    let count = if step == 0 then 4 else 2
+    for a in 0..packed-column.len {
+      if packed-column[a] != none {
+        var cols: [Int] = []
+        cols.push(a)
+        for i in 1..count {
+          for b in max(a - 32, 0)..min(a + 33, packed-column.len) {
+            if packed-column[b] != none and next-column?(a, b, 4 * i) { cols.push(b)  break }
+          }
+          if cols.len == i { break }
+        }
+        if cols.len == count { transpose-records(cols) }
+      }
+    }
+  }
+  packed-column.clear()
+  field-in.clear()
+}
+
 fn make(g: Int) -> Node {
   if g-made[g] != none { return g-made[g] }
   let from = g-from[g]
@@ -731,6 +870,7 @@ fn make(g: Int) -> Node {
     v = simd.choose(z, x, make(g-y[g]))
   } else { v = simd.shift(g-op[g], c, int(n.in(1).payload), make(g-x[g])) }
   grow-nodes()
+  if does == DOES-PACK() and c == 2 and many == 4 and n is BLOCK-PARAM { record-column(v, from) }
   g-made[g] = v
   v
 }
@@ -1881,6 +2021,7 @@ fn run() {
   let rows = kept-back.len
   find-apart(chain-ends, false)
   kept-for-later = if kept-back.len > rows then 2 else rows
+  if packed-column.len > 0 { use-records() }
 }
 
 # Those that are with all they share groups with.
@@ -1893,6 +2034,7 @@ fn together() {
   find-apart(chain-ends, true)
   if kept-back.len > 0 { done-together() }
   forget-kept-back()
+  if packed-column.len > 0 { use-records() }
 }
 
 # Writes of eight or four bytes, and what is not written but added up or divided.
@@ -1910,4 +2052,5 @@ fn halves() {
   if has-sum { add-up-rows(upto, chain-ends) }
   if ordered { ordered-terms(upto, chain-ends) }
   if has-fdiv { divide-together(upto) }
+  if packed-column.len > 0 { use-records() }
 }
