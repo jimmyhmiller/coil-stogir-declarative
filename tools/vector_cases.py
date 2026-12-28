@@ -469,7 +469,7 @@ def cases():
 
 def stress_cases():
     """Cross products checked separately to keep timing weights meaningful."""
-    from itertools import permutations
+    from itertools import permutations, product
 
     # Predicates have a different natural width from the accumulator.
     # Random initial high bits must survive OR and XOR. A mask with
@@ -523,6 +523,15 @@ def stress_cases():
             code = (f"u64 i=0; {t} x=0; do {{ x=a[i]; d[i]=b[i]+x; ++i; }} while ({test}); "
                     "d[n+1]=x; return i;")
             yield Case(f"do_bound_{name}_{t}", "post-tested loop", code, t, t, t, extra=(1, 2, 1))
+
+    # A four-field shuffle selects any input for each output.
+    # Include repeated fields and every order of in-place loads.
+    for order in product(range(4), repeat=4):
+        name = "".join(map(str, order))
+        reads = " ".join(f"u64 t{j}=d[4*i+{j}];" for j in range(4))
+        writes = " ".join(f"d[4*i+{j}]=t{k};" for j, k in enumerate(order))
+        yield Case(f"record4_{name}", "permutations", f"{LOOP} {{ {reads} {writes} }} return 0;",
+                   "u64", "u64", "u64", extent=(1, 4, 1))
 
     # Multiple matches, no match, nonzero defaults and steps other
     # than one. A second live result must prevent early termination.
