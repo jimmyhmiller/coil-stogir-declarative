@@ -1,0 +1,338 @@
+# VPlan-inspired vectorization planner: candidate generation, unified cost
+# comparison, register-pressure accounting, and short-loop crossover selection.
+#
+# Instead of committing greedily to one group size or traversal, this pass
+# builds a small, bounded set of legal candidate plans (keeping compile cost
+# near-linear), scores each plan on steady-state throughput + setup + epilogue
+# + register pressure, and selects the winning plan and break-even trip count.
+pass in unit
+use cfg as cfg
+use loops as loops
+use forward as forward
+use windows as windows
+use simd as simd
+use vectors as vectors
+use vec-scans as vec-scans
+import target as isa
+
+fn PLAN-SCALAR() -> Int = 0
+fn PLAN-PACK() -> Int = 1
+fn PLAN-ROW-REDUCE() -> Int = 2
+fn PLAN-UNIT-STRIDE() -> Int = 3
+fn PLAN-DELAYED-STREAM() -> Int = 4
+
+# Reusable candidate-plan arrays (cleared per loop, zero per-loop heap churn).
+state plan-kind: [Int]
+state plan-abreast: [Int]
+state plan-small: [Int]
+state plan-cost: [Int]
+state plan-small-cost: [Int]
+state plan-setup: [Int]
+state plan-min-trips: [Int]
+state plan-score: [Int]
+
+fn plan-clear() {
+  plan-kind.clear()
+  plan-abreast.clear()
+  plan-small.clear()
+  plan-cost.clear()
+  plan-small-cost.clear()
+  plan-setup.clear()
+  plan-min-trips.clear()
+  plan-score.clear()
+}
+
+# Scaled cost per 64 source iterations (integer fixed-point, lower is better).
+fn per-64(group-cost: Int, group-size: Int) -> Int =
+  if group-size <= 0 then 1 << 30 else (group-cost * 64 + group-size / 2) / group-size
+
+fn plan-record(kind: Int, main-n: Int, ep-n: Int, main-c: Int, ep-c: Int, setup-c: Int, min-t: Int) -> Int {
+  let id = plan-kind.len
+  plan-kind.push(kind)
+  plan-abreast.push(main-n)
+  plan-small.push(ep-n)
+  plan-cost.push(main-c)
+  plan-small-cost.push(ep-c)
+  plan-setup.push(setup-c)
+  plan-min-trips.push(min-t)
+  plan-score.push(per-64(main-c + herds.len + 2, main-n))
+  id
+}
+
+# Compute break-even trip count where total vector work (setup + main groups +
+# average scalar/vector remainder) beats scalar execution.
+fn plan-crossover(known: Bool, main-n: Int, main-c: Int, ep-n: Int, ep-c: Int) -> Int {
+  let asks = vectors.first-asked(known)
+  let saved-ep = (plain-cost - read-within + 2) * ep-n - ep-c - herds.len - 2
+  if saved-ep <= 0 { return 1 << 30 }
+  let few = max(ep-n, (asks * ep-n + saved-ep - 1) / saved-ep)
+  let saved-main = (plain-cost - read-within + 2) * main-n - main-c - herds.len - 2
+  if saved-main <= 0 or few <= main-n then few else min(few, max(main-n, (asks * main-n + saved-main - 1) / saved-main))
+}
+
+# Select a smaller secondary vector group for loop remainders when it saves work.
+fn choose-epilogue(h: Block, main-n: Int, main-c: Int, least: Int, most: Int, target-parts: Int) -> Int {
+  small = main-n
+  small-cost = main-c
+  small-sums.clear()
+  if main-n <= 16 >> least { return main-n }
+  var candidate = 16 >> least
+  # On wide streams one YMM still covers short rows of words
+  # while halving the number of branches in the remainder loop.
+  # For expensive 64-bit operations (e.g. constant division/remainder) on AVX-512,
+  # keep one full ZMM epilogue instead of repeating narrow YMM sequences.
+  if avx512 and target-parts >= 8 and least >= 1 {
+    if most == 3 and main-c * 8 >= main-n * 6 { candidate = max(candidate, 64 >> most) }
+    else { candidate = max(candidate, 32 >> most) }
+  } else if avx2 and not avx512 and target-parts >= 4 and most >= 2 and main-c * 4 >= main-n * 3 {
+    candidate = max(candidate, 32 >> most)
+  }
+  while candidate < main-n {
+    if vectors.try(candidate, h) {
+      small = candidate
+      small-cost = cost
+      if vectors.saved-by-group() > 0 { break }
+    }
+    candidate = candidate * 2
+  }
+  if candidate < main-n {
+    for k in sum-used { small-sums.push(k) }
+  }
+  if candidate == main-n {
+    small = main-n
+    small-cost = main-c
+  }
+  small
+}
+
+fn pack(hn: Node, both: Bool) {
+  let took = if both then vectors.take-up-both(hn) else vectors.take-up(hn, true, true)
+  if not took { return }
+  let before = vectored
+  pack-one(hn)
+  if vectored != before and not both and assumptions.len == 1 and plain-cost <= 16 and held.len == 0 {
+    other-step = vectors.alternate(assumptions[0])
+    if other-step != 0 and vectors.take-up(hn, true, true) { pack-one(hn) }
+    other-step = 0
+  }
+}
+
+fn pack-one(hn: Node) {
+  let h = packing
+  plan-clear()
+  planned-min = 0
+  # The preliminary survey runs before range analysis. Check here,
+  # even for unused results, that signed division and remainder cannot
+  # trap at INT_MIN / -1. The survey already excluded zero divisors.
+  for n in lane-divisions {
+    if (n.payload & word(1)) == word(0) and vectors.signed-width(n.in(1)) >= 32 and vectors.width(n.in(2)) >= 32 {
+      vectors.because(n, vectors.WHY-BODY())
+      vectors.clean()
+      return
+    }
+  }
+  for p in block-params(hn) {
+    if vectors.goes(p) == vectors.no-way() and not vectors.summed?(p) and not vectors.set-now-and-then?(p) and not vectors.brings?(p) {
+      vectors.because(p, vectors.WHY-BLOCK-PARAM())
+      vectors.clean()
+      return
+    }
+  }
+  if sum-params.len > 8 or bringers.len > 8 {
+    vectors.because(none, vectors.WHY-ROOM())
+    vectors.clean()
+    return
+  }
+  var least = 3
+  var most = 0
+  down = false
+  var any-moves = false
+  var direction = 0
+  var moving = 0
+  for m in memory-nodes {
+    let by = vectors.goes(m.in(1))
+    if by != 0 { moving = moving + 1 }
+    if by == vectors.no-way() or moving > 64 or (by == 0 and not (m is LOAD) and not vectors.memory-extreme?(m)) or (by != 0 and by != vectors.size-of(m) and by != 0 - vectors.size-of(m) and not vectors.by-two?(m) and not vectors.field-stride?(m) and not vectors.may-jump?(m)) {
+      vectors.because(m, vectors.WHY-PLACE())
+      vectors.clean()
+      return
+    }
+    let before = plain-cost
+    if by != 0 {
+      # Minimize reversed vector transfers. A wide stream needs as
+      # many more registers turned as it has more bytes per element.
+      if by == vectors.size-of(m) or by == 0 - vectors.size-of(m) { direction = direction + by }
+      any-moves = true
+      least = min(least, vectors.touched-class(m))
+      most = max(most, vectors.touched-class(m))
+      plain-cost = plain-cost + 1
+      if m is LOAD and not vectors.of-within?(vectors.home(m)) and vectors.taken-in?(m) { read-within = read-within + 1 }
+      if m is STORE { vectors.count-plain(m.in(2)) }
+    } else if vectors.of-within?(vectors.home(m)) { plain-cost = plain-cost + 1 }
+    if vectors.of-within?(vectors.home(m)) { plain-cost = before + vectors.OFTEN() * (plain-cost - before) }
+  }
+  down = direction < 0
+  vectors.prune-modular-spans(h)
+  let input-class = least
+  for p in lane-params {
+    least = min(least, vectors.lane-class(p))
+    most = max(most, vectors.lane-class(p))
+    let before = plain-cost
+    vectors.count-plain(p.arg(1))
+    plain-cost = before + vectors.OFTEN() * (plain-cost - before)
+  }
+  for i in 0..sum-params.len {
+    least = min(least, sum-class[i])
+    most = max(most, sum-class[i])
+    # What is worked out only to be added now and then is had for nothing the other times.
+    for j in 0..link-param.len {
+      if link-param[j] == sum-params[i] and link-when[j] != none {
+        vectors.count-plain(link-when[j])
+        let was = plain-cost
+        vectors.count-plain(link-term[j])
+        if link-times[j] != none { vectors.count-plain(link-times[j]) }
+        plain-cost = was + (plain-cost - was + 1) / 2
+      }
+    }
+    if sum-params[i] == extreme-load { plain-cost = plain-cost + 2  vectors.count-plain(extreme-term) }
+    else { vectors.count-plain(sum-params[i].arg(1)) }
+  }
+  for p in bringers {
+    least = min(least, vectors.class-of(p.bits))
+    most = max(most, vectors.class-of(p.bits))
+    vectors.count-plain(p.arg(1))
+  }
+  for b in h.loop-blocks { if b != h and b.last is IF {
+    plain-cost = plain-cost + 1
+    vectors.count-plain(b.last.in(1))
+  } }
+
+  # Candidate group-size generation.
+  var n = max(16 >> least, 64 >> most)
+  let four-fit = within == none and (plain-cost <= simd.REGISTERS() * 3 / 8 or
+                 (plain-cost <= simd.REGISTERS() and vectors.room-for?(4)))
+  if within == none and not four-fit { n = max(16 >> least, 32 >> most) }
+  else if (any k in sum-kinds: k == simd.ADDS()) and not (any m in memory-nodes: m is STORE) {
+    n = max(n, min(64 >> least, (4 * simd.REGISTERS()) >> most))
+    let max-acc = if simd.REGISTERS() >= 32 and sum-params.len == 1 and memory-nodes.len == 1 and plain-cost <= 4 and input-class < most then 8 else 4
+    let wide-n = if max-acc == 8 then 128 >> least else 64 >> least
+    if n < wide-n and vectors.try(wide-n, h) and (all k in sum-used: k <= max-acc) { n = wide-n }
+    else if n < 64 >> least and vectors.try(64 >> least, h) and (all k in sum-used: k <= 4) { n = 64 >> least }
+  }
+  # A full run of interleaved records can use a single register
+  # per field on machines with full-width two-vector permutations.
+  if avx512 and isa.WIDE-VECTORS != 0 and (least > 0 or avx512vbmi) and
+     n < 64 >> most and within == none and not down and sum-params.len == 0 and lane-params.len == 0 and
+     least == most and (any m in memory-nodes: vectors.goes(m.in(1)) > vectors.size-of(m)) and
+     (all m in memory-nodes: vectors.every?(m.block-of) and
+        (vectors.goes(m.in(1)) == vectors.size-of(m) or (vectors.goes(m.in(1)) <= 4 * vectors.size-of(m) and vectors.field-stride?(m)) or
+         (m is LOAD and vectors.goes(m.in(1)) > 4 * vectors.size-of(m) and
+          vectors.goes(m.in(1)) <= 8 * vectors.size-of(m) and vectors.goes(m.in(1)) % vectors.size-of(m) == 0))) {
+    n = 64 >> most
+  }
+  let pairs = least == most and sum-params.len == 0 and plain-cost <= 8 and memory-nodes.len <= 3
+  var target-parts = 0
+  if avx2 and isa.WIDE-VECTORS != 0 and within == none and lane-params.len == 0 and not down and
+     not (any k in sum-kinds: k == simd.FADDS() or k == vectors.LAST()) and
+     (all m in memory-nodes: (vectors.goes(m.in(1)) == vectors.size-of(m) or vectors.goes(m.in(1)) == 0 or
+        (pairs and m is LOAD and vectors.by-two?(m) and vectors.every?(m.block-of)) or
+        (vectors.goes(m.in(1)) == 0 - vectors.size-of(m) and vectors.every?(m.block-of))) and
+        (vectors.every?(m.block-of) or simd.masked?(vectors.touched-class(m)))) {
+    let bytes = if avx512 then 64 else 32
+    var copies = 1
+    if plain-cost <= 8 {
+      copies = if four-fit and sum-params.len <= 2 and bringers.len <= 2 then 4 else 2
+    } else if least == most and sum-params.len == 0 and bringers.len == 0 and
+              plain-cost <= simd.division-takes() + 8 and
+              (any m in memory-nodes: m is STORE and (m.in(2) is FDIV or m.in(2) is FSQRT)) and vectors.room-for?(2) {
+      copies = if vectors.room-for?(4) then 4 else 2
+    } else if flags-unseen and least == most and sum-params.len == 0 and bringers.len == 0 and
+              (any m in memory-nodes: m is STORE and vectors.checked-extreme?(m.in(2))) and vectors.room-for?(2) {
+      copies = if vectors.room-for?(4) then 4 else 2
+    } else if plain-cost <= 12 and four-fit and least == most and
+              sum-params.len == 0 and bringers.len == 0 {
+      let one = bytes >> most
+      if vectors.try(one, h) and to-lanes == 0 and cost <= 12 * (bytes / 16) { copies = 4 }
+    }
+    target-parts = copies * (bytes / 16)
+    n = max(n, (copies * bytes) >> most)
+  }
+  let row = if within == none then vectors.row-rounds() else 0
+  if row > 0 {
+    while n > 16 >> least and n * 2 > row and row % n != 0 { n = n / 2 }
+  }
+  var fine = vectors.try(n, h)
+  # Pairwise sums and dot products combine several inputs per
+  # accumulator. Scale by the actual number of parts they used,
+  # bounded by four registers of the narrowest input as well.
+  if fine and target-parts > 0 and row == 0 and sum-used.len == 1 and
+     sum-used[0] > 0 and sum-used[0] < target-parts and not (any m in memory-nodes: m is STORE) {
+    var more = n
+    var parts = sum-used[0]
+    while parts * 2 <= target-parts and more * 2 <= (target-parts * 16) >> input-class {
+      more = more * 2
+      parts = parts * 2
+    }
+    if more > n {
+      if vectors.try(more, h) and sum-used[0] <= target-parts { n = more }
+      else { fine = vectors.try(n, h) }
+    }
+  }
+  while not fine and n > 16 >> least {
+    n = n / 2
+    fine = vectors.try(n, h)
+  }
+  # Avoid keeping a whole set of structure loads live across stores.
+  # A conditional or sparse write can take as many branches or stores
+  # as it has lanes. Bound those too.
+  while fine and n > 16 >> least and (vectors.in-pairs() > simd.REGISTERS() * 3 / 4 or
+        (any m in herds: vectors.field-registers(m) > 8) or
+        (n > 8 and (((retained-cost < 0 or n > 32 >> least) and
+                    not vectors.single-column?(n, least) and
+                    (any m in jumpers: m is STORE and not vectors.spaced-store?(m) and not vectors.periodic-store?(m) and not vectors.indexed-jumps?(vectors.touched-class(m)))) or
+                    (any m in some-rounds: m is STORE and not simd.masked?(vectors.touched-class(m)) and
+                      not (simd.reads-lanes?() and not vectors.jumps?(m) and vectors.goes(m.in(2)) == 0))))) {
+    n = n / 2
+    fine = vectors.try(n, h)
+  }
+  # Where more places are gone through at once than a set of the cache has room for, lines go
+  # as others come, and one that two groups read is fetched twice. So a group is as long as a
+  # line, if what is in hand meanwhile has room.
+  if fine and within == none and n < 64 >> most and herds.len > simd.WAYS() and vectors.room-for?(4) {
+    let was = n
+    n = 64 >> most
+    if not vectors.try(n, h) {
+      n = was
+      fine = vectors.try(n, h)
+    }
+  }
+  # Epilogue selection & VPlan recording.
+  if fine {
+    let main-c = cost
+    let ep = choose-epilogue(h, n, main-c, least, most, target-parts)
+    let ep-c = small-cost
+    fine = vectors.try(n, h)
+    if ep == n {
+      small = n
+      small-cost = cost
+    }
+    if fine {
+      plan-record(PLAN-PACK(), n, small, cost, small-cost, 0, 0)
+    }
+  }
+  if fine and tracing {
+    print("; vectors: loop {}: {} a round, {} of them reads within, {} for {} rounds, {} pairs, {} to lanes", int(hn), plain-cost, read-within, small-cost, small, meet-count, to-lanes)
+  }
+  if fine and row > 0 and row < 16 and vectors.adds-in-turn?(h) and not (any m in memory-nodes: m is STORE) {
+    vectors.because(none, vectors.WHY-PRICE())
+    fine = false
+  }
+  if fine and vectors.saved-by-group() <= 0 {
+    vectors.because(none, vectors.WHY-PRICE())
+    fine = false
+  }
+  if fine { vectors.check-apart(none) }
+  if fine and meet-count <= vectors.MEETINGS() and spans.len <= 4 and assumptions.len <= 4 and (any-moves or sum-params.len > 0) { vectors.build(h) }
+  else if fine { vectors.because(none, vectors.WHY-CHECKS()) }
+  vectors.clean()
+}
