@@ -870,7 +870,34 @@ fn word-shifts(op: Int, a: Node, counts: Node, turn: Bool) -> Node {
   narrow(2, lo, hi)
 }
 
+# A byte product by 2^k is a left shift provided that no bit
+# crosses the top. Mask off those bits first. For a right shift,
+# clear the low k bits instead. The input is then exactly divisible
+# by 2^k, so the inverse factors recover the unshifted quotient.
+# Each inverse follows from (p >> 1) ^ (if p & 1 then 0x8D else 0).
+fn shift-bytes(op: Int, a: Node, counts: Node) -> Node {
+  let left = op == SHLS()
+  let signed = op == SARS()
+  let keep = masks.constant-lanes(if left then word(0x0103070F1F3F7FFF) else word(0x80C0E0F0F8FCFEFF), word(0))
+  let times = masks.constant-lanes(if left then word(0x8040201008040201) else word(0x831D3A74E8CB8D01), word(0))
+  grow-nodes()
+  # PSHUFB uses only the low nibble. Clamp larger counts to
+  # a zero entry so they cannot wrap back into the first eight.
+  let small = counts is VAND and (masks.number?(counts.in(1), each(0, word(7))) or
+                                  masks.number?(counts.in(0), each(0, word(7))))
+  let by = if small then counts else two(UMINS(), 0, counts, fill(each(0, word(8))))
+  let mask = ir.simd2!(mut graph, word(0x500), keep, by)
+  let factor = ir.simd2!(mut graph, word(0x500), times, by)
+  # A complemented negative input shifts in zeros. Complement
+  # the result back to restore sign extension, even for k >= 8.
+  let sign = if signed then above(0, zeros(), a) else none
+  let x = if signed then xor(a, sign) else a
+  let result = ir.simd2!(mut graph, word(0x5CF), and(x, mask), factor)
+  if signed then xor(result, sign) else result
+}
+
 fn shift-each-price(op: Int, c: Int) -> Int {
+  if c == 0 and gfni and sse41 { return if op == SARS() then 8 else 5 }
   if avx512 { return if c == 0 then 6 else 1 }
   if c == 0 and sse41 { return if op == SHLS() then 8 else if op == SARS() then 12 else 11 }
   if not avx2 { return -1 }
@@ -879,6 +906,7 @@ fn shift-each-price(op: Int, c: Int) -> Int {
 }
 
 fn shift-each(op: Int, c: Int, a: Node, counts: Node) -> Node {
+  if c == 0 and gfni and sse41 { return shift-bytes(op, a, counts) }
   if not avx512 {
     if c == 0 { return byte-shifts(op, a, counts) }
     if c == 1 { return word-shifts(op, a, counts, false) }
@@ -916,7 +944,9 @@ fn rotate-price(c: Int, immediate: Bool) -> Int {
     return -1
   }
   if c >= 2 or (c == 1 and avx512vbmi2) { return 1 }
-  if c == 0 and not immediate { return 9 }
+  # Four unpacks, two variable shifts, optionally reverse the
+  # counts and take the low bytes with one table or two masks and a pack.
+  if c == 0 and not immediate { return if avx512vbmi then 8 else 10 }
   -1
 }
 
@@ -1510,7 +1540,7 @@ fn packed-evex(k: Int, one: Bool) -> Int {
     let c = if op == 0x529 or op == 0x537 or op == 0x1C2 then 3 else if op == 0xC2 then 2 else (op & 15) - 4
     return k | (1 << 29) | (c << 22) | (if c == 3 then 1 << 21 else 0)
   }
-  if op == 0x9CE { return k }
+  if op == 0x9CE or op == 0x5CF { return k }
   if op == 0x1C6 {
     # SHUFPD has two index bits per 128 bits.
     return k | (1 << 21) | (((k >> 13) & 15) << 17)
@@ -1530,6 +1560,7 @@ fn wide-code(n: Node) -> Int {
   let k = int(n.payload)
   # Extended operations here work on each lane independently.
   if (n is SIMD1 or n is SIMD2 or n is SIMD-ON2) and (k >> 31) & 1 == 1 { return k }
+  if n is SIMD2 and k == 0x5CF { return k }
   if n is SIMD2 and (k & 0xFFF) == 0x9CE { return k | (1 << 21) }
   if n is SIMD1 { return if lane-wise?(k, (k >> 25) & 1 == 0, (k >> 25) & 1 == 1) then on-both(k) else -1 }
   # Each lane shifted by as much as the same one of another says, which is AVX2's own.
@@ -1917,30 +1948,43 @@ fn odd-words(a: Node, b: Node) -> Node {
   ir.ztable!(mut graph, word(2), a, ir.zjoin!(mut graph, lo, hi), b)
 }
 
-# Interleave the low bytes of two sets of words. VBMI takes
-# alternative entries from each 64-byte table in a single step.
-fn weave-bytes(lo: Node, hi: Node) -> Node {
-  if not (lo is ZSIMD2) or (lo.payload & word(0x3FFFFFFF)) != word(0x1DB) or
-     not (hi is ZSIMD1) or hi.payload != count-code(0x71, 6, 8) { return none }
-  let i = if lo.in(1) is ZSPLAT then 1 else 0
-  let mask = lo.in(i)
+# The low byte in each word, before a mask cleared the high one.
+fn masked-bytes(n: Node) -> Node {
+  if not (n is ZSIMD2) or (n.payload & word(0x3FFFFFFF)) != word(0x1DB) { return none }
+  let i = if n.in(1) is ZSPLAT then 1 else 0
+  let mask = n.in(i)
   if not (mask is ZSPLAT) or not (mask.in(0) is WSPLAT) or
      not masks.number?(mask.in(0).in(0), each(1, word(255))) { return none }
+  n.in(1 - i)
+}
+
+# A byte table can interleave the low bytes of two sets of words
+# or concatenate them in each 128-bit part like PACKUSWB. In the
+# latter case both masks are necessary to rule out saturation.
+fn take-bytes(lo: Node, hi: Node, pack: Bool) -> Node {
+  let a = masked-bytes(lo)
+  if a == none { return none }
+  let b = if pack then masked-bytes(hi) else
+          if hi is ZSIMD1 and hi.payload == count-code(0x71, 6, 8) then hi.in(0) else none
+  if b == none { return none }
   var order: [Node] = []
   for j in 0..4 {
-    let start = word(0x4606440442024000) + each(0, word(16 * j))
-    order.push(masks.constant-lanes(start, start + each(0, word(8))))
+    let start = (if pack then word(0x0E0C0A0806040200) else word(0x4606440442024000)) + each(0, word(16 * j))
+    order.push(masks.constant-lanes(start, start + each(0, if pack then word(64) else word(8))))
   }
   let first = ir.wjoin!(mut graph, order[0], order[1])
   let last = ir.wjoin!(mut graph, order[2], order[3])
-  ir.ztable!(mut graph, word(0), lo.in(1 - i), ir.zjoin!(mut graph, first, last), hi.in(0))
+  ir.ztable!(mut graph, word(0), a, ir.zjoin!(mut graph, first, last), b)
 }
 
 # But lanes that are each shifted by its own number (vpsllvd and the like), by as much every one,
 # are shifted by that: the number is then in no register.
 fn in-order-of(n: Node) -> Node {
+  if n is ZSIMD2 and avx512vbmi and (n.payload & word(0x3FFFFFFF)) == word(0x167) {
+    return take-bytes(n.in(0), n.in(1), true)
+  }
   if n is ZSIMD2 and avx512vbmi and (n.payload & word(0x3FFFFFFF)) == word(0x1EB) {
-    return if n.in(0) is ZSIMD1 then weave-bytes(n.in(1), n.in(0)) else weave-bytes(n.in(0), n.in(1))
+    return if n.in(0) is ZSIMD1 then take-bytes(n.in(1), n.in(0), false) else take-bytes(n.in(0), n.in(1), false)
   }
   if n is ZSIMD1 and n.payload == with-byte(sse(1, 0x70), 0xD8) {
     let x = n.in(0)
