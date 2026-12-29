@@ -736,6 +736,35 @@ def stress_cases():
                            f"{LOOP} d[i] = {expr}; return 0;", t, t, t,
                            extent=(count, 1, count), overlap=name in ("diff", "sum"))
 
+    # Component products divided by full scale. Keep input reads
+    # interleaved with writes for the overlap checks. Include reversed
+    # products, different rounding, wrap and signed inputs.
+    for count in (2, 4):
+        for channel in range(count):
+            for kind in ("floor", "nearest", "ceil", "cycle", "squared", "other",
+                         "reverse", "mixed", "wrap", "signed", "different"):
+                bias = {"floor": 0, "ceil": 254, "wrap": 255}.get(kind, 127)
+                terms = []
+                for i in range(count):
+                    src = f"a[{count}*i+{i}]"
+                    j = (i + 1) % count if kind == "cycle" else i if kind == "squared" else channel
+                    rhs = f"a[{count}*i+{j}]"
+                    if kind == "signed":
+                        rhs = f"(i8){rhs}"
+                    if kind == "different":
+                        rhs = f"b[i]"
+                    if kind == "other" and i == channel:
+                        src = f"a[{count}*i+{(i+1)%count}]"
+                    add = bias + int(kind == "mixed" and i == channel)
+                    term = f"{rhs}*{src}" if kind == "reverse" else f"{src}*{rhs}"
+                    expr = f"({term} + {add}u) / 255u"
+                    if i == channel and kind in ("floor", "nearest", "ceil", "reverse"):
+                        expr = src
+                    terms.append(f"d[{count}*i+{i}] = {expr};")
+                yield Case(f"scaled_{count}_{channel}_{kind}", "image",
+                           LOOP + " { " + " ".join(terms) + " } return 0;",
+                           "u8", "u8", "u8", extent=(count, count, 1), overlap=True)
+
     # A horizontal difference has an order. Check each orientation,
     # an extra use of one field, and a separate use of the sum.
     for t in ("u16", "u32"):

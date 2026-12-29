@@ -3411,6 +3411,111 @@ fn keep-fields?() -> Bool {
   true
 }
 
+# A byte field divided by its full scale after multiplication.
+# For 0 <= t <= 255*255+254, write t = 255*q + r. Then
+# (t+1)*257 = q*65536 + (r+1)*257 - q. The last two terms
+# together lie in [0,65535], so the high half gives q exactly.
+fn scaled-bytes(data: Node, count: Int, order: Int, copies: Int, bias: Node, high: Bool) -> Node {
+  let part = if high then 1 else 0
+  let x = if high then simd.shift(simd.SHRS(), 1, 8, data)
+          else simd.two(simd.ANDS(), 1, data, spread(windows.constant(255), 1))
+  # Zero-extend the factors directly with a byte shuffle. An
+  # unchanged field has an implicit factor of 255 for every bias.
+  var fixed = word(0)
+  var indices = word(0)
+  for i in 0..4 {
+    let lane = 2 * i + part
+    if (copies & (1 << (lane % count))) != 0 { fixed = fixed | (word(255) << word(16 * i)) }
+    indices = indices | (word(0x8000 + source-field(order, count, lane)) << word(16 * i))
+  }
+  if fixed == word(0x00FF00FF00FF00FF) { return x }
+  let fields = masks.constant-lanes(indices, indices + word(0x0008000800080008))
+  let y = simd.pick-bytes(data, fields)
+  let factors = if fixed == word(0) then y else simd.two(simd.ORS(), 1, y, masks.constant-lanes(fixed, fixed))
+  let product = simd.two(simd.MULS(), 1, x, factors)
+  simd.two(simd.HIGHU(), 1, simd.two(simd.ADDS(), 1, product, bias), spread(windows.constant(257), 1))
+}
+
+fn byte-field(n: Node, g: Int) -> Int {
+  if not (n is LOAD) or n.touched-at >= memory-nodes.len or memory-nodes[n.touched-at] != n or n.herd-of != g { return -1 }
+  field-index(n)
+}
+
+# Each output is the corresponding input, optionally scaled by
+# another byte of that record. Keep the bytes in memory order.
+# take-fields and record-distance check the complete transfers,
+# including the order of any interleaved scalar loads and stores.
+fn scale-records?() -> Bool {
+  if not simd.split-fields?() or not sse41 or many(0) == 0 or within != none or down or changed-order or
+     sum-params.len != 0 or bringers.len != 0 or jumpers.len != 0 or herds.len > 2 or
+     (memory-nodes.len != 4 and memory-nodes.len != 8) { return false }
+  let read = memory-nodes[0]
+  let count = memory-nodes.len / 2
+  if not (read is LOAD) or size-of(read) != 1 or goes(read.in(1)) != count { return false }
+  let g = read.herd-of
+  var write: Node = none
+  var order = 0
+  var copies = 0
+  var bias = -1
+  var covered = 0
+  for m in memory-nodes {
+    if size-of(m) != 1 or goes(m.in(1)) != count or field-count(m) != count { return false }
+    let field = field-index(m)
+    if m is LOAD {
+      if m.herd-of != g { return false }
+      covered = covered | (1 << field)
+    } else {
+      if write != none and m.herd-of != write.herd-of { return false }
+      write = m
+      let v = low-of(m.in(2), 0)
+      var factor = field
+      if byte-field(v, g) == field { copies = copies | (1 << field) }
+      else {
+        if not (v is UDIV or (v is SDIV and v.bits >= 32)) or v.bits < 16 or
+           not (v.in(1) is CONST) or v.in(1).payload != word(255) { return false }
+        var x = v.in(0)
+        var add = 0
+        if x is ADD {
+          if not (x.in(1) is CONST) or x.in(1).payload > word(254) { return false }
+          add = int(x.in(1).payload)
+          x = x.in(0)
+        }
+        if bias >= 0 and bias != add { return false }
+        bias = add
+        if not (x is MUL and x.in(0) is ZEXT and x.in(1) is ZEXT) { return false }
+        let a = byte-field(x.in(0).in(0), g)
+        let b = byte-field(x.in(1).in(0), g)
+        if a < 0 or b < 0 or (a != field and b != field) { return false }
+        factor = if a == field then b else a
+      }
+      order = order | (factor << (2 * field))
+    }
+  }
+  if bias < 0 or write == none or covered != (1 << count) - 1 { return false }
+  let parts = many(0) * count
+  cost = cost + parts * 16
+  if not making { return true }
+  let was = make-for(read)
+  let at = vecs.len
+  for i in 0..parts {
+    chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(herd-at[g], 16 * i))
+    vecs.push(chain)
+  }
+  make-for-again(was)
+  let previous = make-for(write)
+  let round = spread(windows.constant(bias + 1), 1)
+  for i in 0..parts {
+    let a = vecs[at + i]
+    let lo = scaled-bytes(a, count, order, copies, round, false)
+    let hi = scaled-bytes(a, count, order, copies, round, true)
+    let value = simd.two(simd.ORS(), 1, lo, simd.shift(simd.SHLS(), 1, 8, hi))
+    chain = ir.store-node!(mut graph, word(0), chain, windows.plus(herd-at[write.herd-of], 16 * i), value)
+  }
+  grow-nodes()
+  make-for-again(previous)
+  true
+}
+
 fn write-jumps(m: Node, c: Int) {
   let x = vec(m.in(2), c)
   if periodic-store?(m) {
@@ -6532,7 +6637,7 @@ fn room-for?(many: Int) -> Bool {
 
 # One time over the body: the loads, the stores and the sums, with all they are made of.
 fn body() {
-  if keep-fields?() { return }
+  if keep-fields?() or scale-records?() { return }
   if within == none { accesses(0, memory-nodes.len) }
   else {
     accesses(0, within-from)
