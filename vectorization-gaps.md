@@ -1,55 +1,62 @@
-# Closing the vectorization gaps with LLVM
+# Vectorization coverage and remaining work
 
-**First coordinate the x86 work. Then optimize the paths that cost cycles even when both compilers use SIMD.** The first diagnostic for a slow loop is which path it takes at the failing length. The widest instruction anywhere in the function answers a different question.
+The x86 work from the handoff is integrated in the backend, the C frontend, the LLVM IR adapter and the benchmark checkout. The adapter uses the same backend as the C driver. The measurements below use direct C input.
 
-## Work already in progress
+**Prioritize loops where a measured loss affects an application.** Start with the path taken at the problem length. A vector instruction elsewhere in the function can hide a costly alias check, short scalar path or remainder loop.
 
-The inspected Stogir pair uses the `vectorization` branches of this backend and `stogir-c`. The shared work on packing expressions with multiple users and hoisting loop bounds is already in its ancestry. I also found two related branches outside the inspected pair. Their effects on these workloads are unmeasured.
+## What the objects contain
 
-| Area | Work to reuse | What to reconcile |
-| --- | --- | --- |
-| x86 instruction selection | `vector-constants` in `.worktrees/build-speed` handles AVX encodings, memory operands, 32-byte arithmetic, widening and combining vector halves. | Keep the checks for operand order, masking and inactive lanes when combining its rules with the 512-bit paths here. An AVX2 instruction is not necessarily valid at twice the width. |
-| Vector formation | The same branch recognizes float records and matches the halves of vector values. | In `backend/pairs.pass`, prove the **whole** value is available at its new use. A later input to the high half can make moving the pair across a store invalid. Check this with an intervening aliasing store and with a disjoint store. |
-| CPU selection | `avx-said` in the C frontend carries feature overrides, BMI2 and whether floating-point exceptions are observable. | Preserve native CPU detection, per-function switches, GFNI and the individual AVX-512 feature bits. Check both switch orders and that disabling AVX suppresses dependent operations. Keep exception observability separate from permission to reassociate sums. |
+This table covers the same 1,337 standard functions at `-O3` on each target. The four columns are mutually exclusive. A function qualifies if its reachable code contains a packed operation or permutation. Whole-vector loads and stores, structure transfers and lane moves alone are recorded separately. Counts describe the presence of instructions and say nothing about how frequently those instructions run.
 
-### Suggested order for the combined checkout
+| Target | Both | Stogir only | LLVM only | Neither |
+| --- | ---: | ---: | ---: | ---: |
+| Apple M2 Max, Apple M2 target | 994 | 97 | 23 | 223 |
+| Ryzen AI Max+ 395, x86-64-v3 | 1,085 | 113 | 10 | 129 |
+| Ryzen AI Max+ 395, native | 1,152 | 87 | 16 | 82 |
 
-1. **Unify the feature contract.** Resolve `compiler/bridge/backend.coil`, `src/driver/driver.loom`, `src/driver/x64_machine.loom` and `src/lower/cir.loom` in the C driver together with `adapter/output-target.coil` here. Verify the flags arriving at the backend for baseline x86-64, v2, v3, v4, Sandy Bridge and native, including explicit disables.
-2. **Keep the encoder and decoder in agreement.** Resolve `targets/x64/x64.isa`, `x64.lower`, `x64.opcodes`, `simd.pass` and `sim/decode-x64.pass` together. Check VEX versus EVEX, preserved operands, mask reads, zeroing versus merging, and compressed displacements in `tests/read-back-x64.coil`. Inspect the resulting objects with an independent disassembler. Masked-off addresses must remain untouched.
-3. **Reconcile pairing last.** Review `backend/pairs.pass` and the scheduling dependencies together. Run the memory-order tests and the coupled recurrence in `tests/vector-lanes.coil` before judging profitability. Keep one release of the module in `check-from-large-table` in `tests/optimized.coil`. A textual merge alone does not establish correct worker lifetime.
-4. **Remeasure the combined source.** The graph and tables should always compare one clean Stogir source pair with LLVM. Do not add projected gains from overlapping changes. Use the same generated C, targets and inputs for both compilers.
+The measured release uses backend `cddafe41` and C frontend `2c4a56c`. Clang is 23.1.4 on macOS and 23.1.8 on Linux. Both sides use the same target, `-ffp-contract=off` and `-fno-math-errno`. The [comparison guide](tools/README.md#comparing-vectorization-with-llvm) covers reproducing the tests and collecting timings.
+
+### Where the counts need interpretation
+
+- **Apple.** Twelve of the 23 LLVM-only cases use structure transfers or lane moves in Stogir. Eight others are signed and unsigned remainders. In `rempair_u32`, LLVM sets the low bits of four divisors with one `orr.4s`. Both compilers use scalar `udiv` and `msub` for each lane. Time that sequence before adding more packing or unpacking.
+- **AVX2.** The ten cases include leading-zero counts, conversion to signed 64-bit integers, row operations, indirect reads and a delayed scan. Verify the floating-point domain, the behavior at zero, exact tail bounds and the real iteration dependency before choosing a substitute sequence.
+- **Native Ryzen.** Twelve of the sixteen cases involve indexed transfers. In `gather_u64`, LLVM masks indices and issues `vpgatherdq`. For every indexed case, distinguish packed index calculations from the actual reads and writes. Check duplicate indices before changing a scatter. Preserve the last writer and all intervening reads.
+- **All three targets.** `delayed_scan_f32` appears on each list. Follow the dependency across iterations and compare the two-step recurrence with the scalar chain at small sizes. Preserve the order of floating-point additions and test odd lengths.
+
+## Compile time on application code
+
+The comparison here is Stogir against its own merged handoff. Each build compiles 174 C files from 15 programs. The total compares sums of per-program medians. The equal-weight result is the geometric mean of each program's median paired ratio. Negative values mean less time. Measurements include startup, preprocessing, parsing, optimization and writing object files. They exclude linking and execution.
+
+| Target | Total at -O2 | Total at -O3 | Equal weight at -O2 | Equal weight at -O3 |
+| --- | ---: | ---: | ---: | ---: |
+| M2 Max, default | −4.0% | −3.4% | −2.5% | −2.2% |
+| Ryzen, default | −4.3% | −4.6% | −3.2% | −3.0% |
+| M2 Max, Apple M2 target | −4.1% | −3.4% | −2.3% | −2.2% |
+| Ryzen, x86-64-v3 | −3.8% | −3.9% | −2.0% | −2.1% |
+| Ryzen, native | −2.0% | −1.8% | +0.4% | +0.8% |
+
+The default runs have no CPU or thread overrides. Explicit targets use one worker. On Linux, `-march=native` discovers usable features across the processors and enables AVX-512 on this host. The handoff treated that option as an unspecified target. Use `x86-64-v3` to hold AVX2 availability fixed.
+
+With `-march=native -O3` on Ryzen, SQLite and QuickJS each saved about 46 ms. LodePNG added 23.5 ms and stb_image added 25.6 ms. In a separate paired test of the same release with AVX-512 enabled or disabled, enabling it added 11.9 ms to LodePNG and 3.1 ms to stb_image. For stb_image, investigate the processing common to narrower widths first.
+
+Generated tests show a different cost. The 15,609-function stress file takes about 18% longer at Apple M2 `-O3` and 46% longer on native Ryzen. Compiling the Apple functions by emitted instruction type localized most of the extra time to the 5,222 functions that gained packed operations. The 3,253 that stayed scalar also took more time. The 6,858 packed by both builds got cheaper. The remaining 276 functions include changed transfer patterns. These partitions are diagnostic builds, so they do not sum exactly to the original translation unit.
+
+In three instrumented runs on native Ryzen, the two invocations of vector pairing accounted for about 379 ms of extra work on the stress file. The same passes added about 8 ms in LodePNG and 7 ms in stb_image. On this processor even the 6,855 functions that already contained packed operations cost 20.5% more to compile as a separate group. Investigate the work of selecting and lowering additional widths in that group.
+
+The private measurement report in `out/compile-cost/report/compile-time.md` includes absolute times, intervals and links to the underlying measurements. It uses a discarded warm-up and 10 or 12 alternating pairs per application. The handoff could not compile libdeflate on either host, so it is excluded throughout. Large generated suites have their own results.
 
 ## Recommended engineering order
 
-This review uses the latest generated objects. A complete paired timing run is still pending. The order reflects the scope of each change and the evidence in the assembly.
+1. **Find the expensive functions in the two image libraries.** Start with lowering, simplification, scheduling and register allocation. Count extra blocks, duplicated tails, spill slots and instruction bytes. Check the runtime paths before trading a runtime win for a cheaper compile. For a decline at both AVX2 and native widths, inspect the common transformations first.
+2. **Keep the cost of failed vectorization low.** Use the scalar stress group to isolate analysis work. In [pairs.pass](backend/pairs.pass), candidates are already collected once per width. Prefer an early check using facts the compiler already has if it avoids another full graph traversal. Preserve candidate order, shared uses and the original memory dependencies. Compare generated object bytes whenever the change should affect only compilation cost.
+3. **Use register pressure and short-loop costs to select a width.** Track simultaneous data and index vectors, the permutations needed at each width, setup, masking and scalar tails. Look at `mix3_u16`, small segmented scans and sparse record updates. Avoid running all optimization passes at every width. Keep the simpler path if widening adds spills without a measured benefit.
+4. **Treat irregular memory separately.** Measure independent gathers with different table sizes, duplicate indices and access locality. Avoid out-of-bounds wide reads for byte or halfword elements. Check invalid masked addresses behind guard pages, repeated writes, in-place updates and shifted overlap. A histogram has a read-modify-write dependency even if the target can scatter.
+5. **Check effects beyond the hot loop.** Test lengths around each vector boundary, different predicates and alternate input distributions. Track real applications separately from the standard kernels, stress cases, TSVC and PolyBench. For comparisons with LLVM use one current source pair and the same CPU flags and input. Keep all measured metrics. Report the geometric mean, 95th percentile and cases above 1.10× and 1.50× LLVM cycles.
 
-1. **Remove redundant shuffles for interleaved data.** In `distance_squared_f32`, Stogir separates the three coordinates of both inputs before subtracting. LLVM subtracts and squares contiguous vectors, then separates the results for summation. Teach [the record handling in vectors.pass](backend/vectors.pass) to move identical lane-wise operations ahead of a common permutation when every field participates and both layouts match. Preserve the order of the final additions. Use `cross_product_f32` as a counterexample because it mixes coordinates. Check permutation counts, stack accesses and cycles.
-2. **Account for setup and tails in short loops.** Start at `worth-from`, `enter` and `segmented` in [vectors.pass](backend/vectors.pass). The segmented scan currently enters at one full group. Price mask setup, dependent shifts and the remainder. On Apple, `two_tests_u8` has a scalar tail with branches. LLVM has a four-element path and uses conditional compare and select at the end. Test 7, 16, 17, 31, 127 and 128 elements, predictable and mixed predicates, plus zero length. Avoid speculative reads where the scalar code skips a load.
-3. **Account for register pressure when selecting a width.** Inspect `mix3_u16` on x86. Wide permutation constants, insertions and stack transfers add setup work to a 512-bit loop. Count the simultaneously live data and index vectors when choosing a group. Reuse the cost walk in [pairs.pass](backend/pairs.pass). Limit alternative plans to those that change the expected number of shuffles or spills. Avoid compiling every loop at every width.
-4. **Let runtime evidence decide which coverage gaps to close.** Inspect the paths below. Favor a change when the affected lengths cost more cycles and the new path preserves memory and floating-point semantics.
+## Verification
 
-### How to decide whether a change is worth keeping
+Across the three targets and two optimization levels, the generated suites completed 76,543,584 comparisons with no failing kernels. On each x86 target at each level, 7,710 min/max ties differed in the sign of zero from scalar Clang. The tests checked the exact sign against Stogir’s specified result.
 
-Follow the [comparison instructions](tools/README.md#comparing-vectorization-with-llvm). Count each standard function and length once. Track the geometric mean, the 95th percentile and counts above 1.10× and 1.50× LLVM cycles separately for each CPU. Split losses by whether both functions use packed instructions. Inspect the branch taken at each slow length. Check alternate inputs, TSVC and PolyBench separately.
+Use [the generated cases](tools/vector_cases.py), the [scalar oracle](tests/vector-driver.c) and [the lane tests](tests/vector-lanes.coil). Run `tools/vectorize.py` with `--check --stress --scenarios --sizes 17 128 4096` at optimization levels 2 and 3 on Apple Silicon and at both x86 targets. For opposite-signed zero ties the oracle checks LLVM against scalar Clang and Stogir against the exact sign required by [rt/bits.coil](rt/bits.coil).
 
-Require correct outputs and untouched guard bytes. Review signed-zero ties separately. Preserve elapsed time, instructions, generated bytes, compiler CPU and wall time, peak memory and raw repetitions. Check compilation of application files alongside the generated kernels. Treat changes within run-to-run noise as inconclusive.
-
-## Which SIMD gaps are real?
-
-The table counts functions containing a reachable packed arithmetic operation or permutation. A wide load, lane transfer or interleaving store alone is outside that definition. The four columns are mutually exclusive.
-
-| Processor | Both | Stogir only | LLVM only | Neither | Functions |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Apple M2 Max | 975 | 94 | 14 | 204 | 1,287 |
-| Ryzen AI Max+ 395 | 1,088 | 61 | 37 | 101 | 1,287 |
-
-**Apple.** Twelve of the 14 LLVM-only entries already move multiple elements with NEON. For instance, `stride3_u8` uses `ld3` and `duplicate4_u8` uses `st4`. A shuffle added to either could increase the count without saving a cycle. The two scalar candidates are worth separate experiments.
-
-- `delayed_scan_f32` computes `d[i] = d[i-2] + a[i]`. Carry the even and odd sums in two lanes, preserving the addition order within each chain. Compare against the existing two independent scalar chains. Test lengths 0 through 5, odd final counts, signed zero, infinities and alias rejection. Only use a 64-bit load when both lanes are live.
-- `update_last4_f32` updates only field 3 from field 0 and a second input. Price a structure load plus lane stores against four scalar updates. Preserve the three untouched fields and reject any read past the last valid field.
-
-**x86-64.** All 37 LLVM-only entries are scalar in the Stogir object. Twelve are indexed gathers or scatters. Isolate the index calculation from the transfer when reading LLVM's assembly. Packed masking of indices does not prove that the loads or stores themselves were vectorized.
-
-- Start with independent reads of 32- and 64-bit elements, known index range and legal scale. Compare the unrolled scalar loop with a gather on the actual target. Vary table size, locality, duplicate indices, and offsets. Do not widen a byte or halfword load beyond the object to make a gather possible.
-- Treat writes separately. Prove that the last writer wins for repeated indices, or retain ordered stores. A histogram also has a read-modify-write dependency. Never turn it into independent gather/add/scatter steps without handling collisions.
-- For sparse record updates, compare masked transfers with the existing scalar path. Verify first and last fields, incomplete records, in-place swaps and shifted overlap. Keep invalid or excluded addresses behind guard pages in the tests.
+In the C checkout, `tools/test.py` covers feature switches, masks, aliases and tail behavior. Run `coil run tests/x64_switches/features.coil` to check repeated, different and malformed Linux processor flag lists. Keep BMI1 and BMI2 permissions independent, and check explicit enables and disables in both orders. From the backend's `tests` directory, run `coil run narrow.coil`, `coil run vector-lanes.coil` and `coil run read-back-x64.coil` for arithmetic, memory and instruction encoding checks.
