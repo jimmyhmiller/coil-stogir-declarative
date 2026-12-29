@@ -1004,6 +1004,13 @@ def stress_cases():
                         yield Case(f"interval_{t}_{index}_{j}_{exterior}", "condition",
                                    f"{LOOP} d[i] = ({expr}) ? b[i] : 0; return 0;", t, t, t)
 
+    # Exercise the sign transition from the high word to the low
+    # word for every constant count, both with and without narrowing.
+    for count in range(1, 64):
+        for dest in ("i32", "i64"):
+            yield Case(f"sar_{count}_to_{dest}", "shift",
+                       f"{LOOP} d[i] = a[i] >> {count}; return 0;", "i64", dest, "i64")
+
     # A complementary pair of shifts of promoted values can be a
     # rotate. The wrong mask, a different source, arithmetic fill
     # or a wider right input can all change a surviving bit.
@@ -1122,7 +1129,8 @@ def stress_cases():
         # away. A wider constant also tests narrowing after C promotions.
         divisors = set(range(1, 257)) if bits == 8 else {
             1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 17, 19, 23, 27, 31, 37, 63, 100,
-            127, 128, 129, 251, 255, 256, 257, 1000, top - 1, top, top + 1, top * 2 - 1,
+            127, 128, 129, 251, 255, 256, 257, 1000, top - 1, top, top + 1,
+            top + 3, top + top // 2, top * 2 - 2, top * 2 - 1,
         }
         if bits == 64:
             # Products with distinct carries at the 32-bit boundary
