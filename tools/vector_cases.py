@@ -243,6 +243,9 @@ def cases():
                          extent=(1, 0, 1), extra=(0, 1, 0))
         yield reduce("count", t, "u32", "s += a[i] > b[i];", family="mask reduction")
         yield store("conversion", "change_precision", t, "a[i]", dst="f64" if t == "f32" else "f32")
+        for name, step in (("exact_step", "2"), ("fraction_step", "-0.046875"), ("rounded_step", "0.1")):
+            yield kernel("loop form", name, t, f"{t} x=0; for (u64 i=0; i<1025; ++i) {{ "
+                         f"x+=({t})({step}); d[i]=x*a[i]; }} return 0;", fixed=1025)
         for width in (8, 16, 32, 64):
             for prefix in ("i", "u"):
                 integer = prefix + str(width)
