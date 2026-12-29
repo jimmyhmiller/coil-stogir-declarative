@@ -310,6 +310,12 @@ def cases():
         yield kernel("alias", "unqualified", t, LOOP + " " + body + " return 0;", overlap=True)
         yield kernel("alias", "in_place", t, LOOP + " d[i] += a[i]; return 0;", overlap=True)
         yield kernel("memory", "stencil", t, LOOP + " d[i] = a[i] + a[i+1] + a[i+2]; return 0;", extra=(2, 0, 0))
+        if t in ("u32", "u64", "f32", "f64"):
+            yield store("strided", "stride17", t, "a[17*i]", extent=(17, 1, 1), extra=(-16, 0, 0))
+            yield kernel("strided", "store17", t, LOOP + " d[17*i] = a[i]; return 0;",
+                         extent=(1, 17, 1), extra=(0, -16, 0))
+            yield kernel("strided", "column17", t, LOOP + " d[17*i] = a[17*i] + b[17*i]; return 0;",
+                         extent=(17, 17, 17), extra=(-16, -16, -16))
         yield kernel("strided", "diagonal", t,
                      f"{LOOP} (d+8*i)[i] += (a+8*i)[i] + (b+8*i)[i]; return 0;",
                      extent=(9, 9, 9), extra=(-8, -8, -8))
@@ -1301,6 +1307,20 @@ def stress_cases():
             yield Case(f"frame_pack_{size}_{width}", "short rows",
                        f"u8 local[{size}]; for (int i=0;i<{size};++i) local[i]=a[i]^b[i]; {picks} return 0;",
                        "u8", "u8", "u8", fixed=size)
+
+    # Forwards and backwards, with independent signs on the offsets.
+    # Include collisions between different logical iterations when the
+    # output overlaps either input. All three arrays end at a guard page.
+    for t in ("u32", "u64", "f32", "f64"):
+        for strides in ((17, 17, 17), (13, 15, 1), (1, 32, 52)):
+            for direction in range(8):
+                a, d, b = [f"{s}*(n-1-i)" if direction >> j & 1 else f"{s}*i"
+                           for j, s in enumerate(strides)]
+                for alias in (False, True):
+                    label = "_".join(map(str, strides))
+                    yield Case(f"column_{label}_{direction}_{int(alias)}_{t}", "strided",
+                               f"{LOOP} d[{d}] = a[{a}] + b[{b}]; return 0;", t, t, t,
+                               extent=strides, extra=tuple(1-s for s in strides), overlap=alias)
 
     # A minimum or maximum kept in memory can alias an input midway
     # through a group. Include both traversals, non-unit strides, and
