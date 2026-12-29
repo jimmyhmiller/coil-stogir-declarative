@@ -1324,6 +1324,22 @@ def stress_cases():
                        f" + b[pick]*a[i*{step}+col]; ++pick; }} ++pick; }} return pick;",
                        t, t, t, extent=(step, step, 3), extra=(3-step, 3-step, 0))
 
+    # Source unrolling may hide a contiguous stencil. Also vary the
+    # direction of the subtraction on one lane and feed an updated
+    # element into the following operation to exercise rejection.
+    for t in ("u32", "u64", "f32", "f64"):
+        for step in (2, 3, 4, 5, 7, 8, 16):
+            for kind in ("add", "product", "subtract", "reverse", "mixed", "carry"):
+                ops = []
+                for j in range(step):
+                    x, y = f"d[i+{j}]", f"d[i+{j+1}]"
+                    op = "+" if kind == "add" else "*" if kind == "product" else "-"
+                    rev = kind == "reverse" or (kind == "mixed" and j == step // 2)
+                    ops.append(f"{y if kind == 'carry' else x} = {y if rev else x} {op} {x if rev else y};")
+                body = f"for (u64 i=0; i<n*{step}; i+={step}) {{ {' '.join(ops)} }} return 0;"
+                yield Case(f"unrolled_{kind}_{step}_{t}", "strided", body, t, t, t,
+                           extent=(1, step, 1), extra=(0, 1, 0))
+
     # Forwards and backwards, with independent signs on the offsets.
     # Include collisions between different logical iterations when the
     # output overlaps either input. All three arrays end at a guard page.
