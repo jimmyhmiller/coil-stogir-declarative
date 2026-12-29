@@ -1691,6 +1691,23 @@ def stress_cases():
             yield Case(f"overwrite_{name}_{t}", "carried", code, t, t, t, extra=(0, 1, 0))
         code = "for (u64 i=n; i>1; --i) { d[i-2]=d[i-1]+a[i-2]; d[i-1]=b[i-2]; } return 0;"
         yield Case(f"overwrite_descending_{t}", "carried", code, t, t, t)
+        # A load on a mutually exclusive path can cross an earlier
+        # conditional store. Keep the original lane when nesting an
+        # additional branch, and the newly stored value when reading
+        # on the same path. Offset writes can affect a different lane.
+        for mode, operation in (
+            ("other", "if (a[i]>42) { d[i]+=b[i]; } else { d[257+i]=d[i]+a[i]; }"),
+            ("nested", "if (a[i]>42) { d[i]+=b[i]; } else if (b[i]>8) { d[257+i]+=d[i]; } "
+                       "else { d[i]=d[i]+a[i]; }"),
+            ("reload", "if (a[i]>42) { d[i]+=b[i]; } else { d[257+i]=d[i]; } "
+                       "if (b[i]>8) { d[257+i]+=d[i]; }"),
+            ("offset", "if (a[i]>42) { d[i+1]+=b[i]; } else { d[257+i]+=d[i]; }"),
+            ("prior", "if (a[i]>42) { d[i]+=b[i]; } else { d[257+i]+=d[i+1]; }"),
+        ):
+            for alias in (False, True):
+                yield Case(f"branch_read_{mode}_{'overlap' if alias else 'apart'}_{t}", "guarded reads",
+                           "for (u64 i=0; i<257; ++i) { " + operation + " } return 0;",
+                           t, t, t, fixed=257, extent=(1, 2, 1), overlap=alias)
         for form in ("select", "blend", "readwrite"):
             choice = {"select": "d[i] = a[i] > 2 ? b[i] : 0;", "blend": "d[i] = a[i] > 2 ? b[i] : a[i];",
                       "readwrite": "if (a[i] > 2) d[i] += b[i];"}[form]
