@@ -757,6 +757,20 @@ def stress_cases():
             writes = " ".join(f"d[3*i+{j}]=t{k};" for j, k in enumerate(order))
             yield Case(f"trio_{name}_{t}", "permutations", f"{LOOP} {{ {reads} {writes} }} return 0;",
                        t, t, t, extent=(3, 3, 1), extra=(max(order) - 2, 0, 0), overlap=True)
+        # Mix a computed field with two plain copies. Vary which
+        # destination receives it and the field order on both sides.
+        # The source records can end just after the last field used.
+        for dest in range(3):
+            x, y = (dest + 1) % 3, (dest + 2) % 3
+            for left, right in product(permutations(range(3)), repeat=2):
+                body = (f"d[3*i+{dest}] = a[3*i+{left[0]}] - b[3*i+{right[0]}]; "
+                        f"d[3*i+{x}] = a[3*i+{left[1]}]; d[3*i+{y}] = b[3*i+{right[1]}];")
+                fields = f"{left[0]}{left[1]}_{right[0]}{right[1]}"
+                yield Case(f"mixed_fields_{dest}_{fields}_{t}", "interleaved",
+                           f"{LOOP} {{ {body} }} return 0;", t, t, t,
+                           extent=(3, 3, 3), extra=(max(left[:2])-2, 0, max(right[:2])-2),
+                           overlap=left[0] == dest)
+
         # A computed value may feed every field or just a subset.
         # Leave one different at each position to catch overmatching.
         for count in (2, 3, 4):
