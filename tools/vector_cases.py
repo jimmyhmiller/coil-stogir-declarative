@@ -1302,6 +1302,32 @@ def stress_cases():
                        f"u8 local[{size}]; for (int i=0;i<{size};++i) local[i]=a[i]^b[i]; {picks} return 0;",
                        "u8", "u8", "u8", fixed=size)
 
+    # A minimum or maximum kept in memory can alias an input midway
+    # through a group. Include both traversals, non-unit strides, and
+    # a wider comparison whose result is truncated only after the test.
+    for bits in (8, 16, 32, 64):
+        for t in (f"u{bits}", f"i{bits}"):
+            for label, op in (("min", "<"), ("max", ">=")):
+                for stride in (1, 3, 17):
+                    for rev in (False, True):
+                        index = "n - 1 - i" if rev else "i"
+                        term = f"({t})((u{bits})a[i] + (u{bits})b[{stride} * ({index})])"
+                        body = f"{{ {t} x = {term}; d[0] = d[0] {op} x ? d[0] : x; }}"
+                        yield Case(f"memory_{label}_{stride}_{int(rev)}_{t}", "memory reduction",
+                                   f"for (u64 i=0; i<n; ++i) {body} return 0;", t, t, t,
+                                   extent=(1, 1, stride), extra=(0, 0, 1-stride), overlap=True)
+                yield Case(f"memory_{label}_one_{t}", "memory reduction",
+                           f"for (u64 i=0; i<n; ++i) d[0]=d[0] {op} a[i]?d[0]:a[i]; return 0;",
+                           t, t, t, overlap=True)
+                yield Case(f"memory_{label}_revisit_{t}", "memory reduction",
+                           f"for (u64 i=0; i<n; ++i) d[0]=d[0] {op} d[i]?d[0]:d[i]; return 0;",
+                           t, t, t)
+                if bits < 64:
+                    wide = "i64" if t[0] == "i" else "u64"
+                    body = f"{{ {wide} x = ({wide})a[i] + b[i]; d[0] = d[0] {op} x ? d[0] : x; }}"
+                    yield Case(f"memory_{label}_wider_{t}", "memory reduction",
+                               f"for (u64 i=0; i<n; ++i) {body} return 0;", t, t, t, overlap=True)
+
     # The trip count may be zero when the end lies below a nonzero
     # lower bound. Signed, widened, and inclusive comparisons use
     # different guards even when the loop body is identical.
