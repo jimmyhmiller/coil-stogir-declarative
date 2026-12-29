@@ -1369,7 +1369,8 @@ def stress_cases():
     # stop at the last writable element and never replay an update.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
         width = 128 // int(t[1:])
-        for length in sorted({width + 1, 2*width - 1, 2*width, 3*width + 1, 4*width - 1, 7*width + 1}):
+        for length in sorted({width + 1, 2*width - 1, 2*width, 3*width + 1, 4*width - 1, 7*width + 1,
+                              8*width, 8*width + 1, 16*width - 1, 16*width, 16*width + 1}):
             for tag, body in (
                 ("induction", "d[i] = a[i] + i;"),
                 ("in_place", "d[i] += b[i];"),
