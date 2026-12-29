@@ -1211,6 +1211,23 @@ def stress_cases():
                             " return 0;")
                     yield Case(f"update_alias_{count}_{src}_{dst}_{t}", "interleaved", body, t, t, t,
                                extent=(count,)*3, extra=(last+1-count,)*3, overlap=True)
+        # A contiguous input alongside strided loads and one sparse
+        # output. End each array exactly at the last scalar access.
+        # The no-restrict forms also exercise both overlap directions.
+        for src, dst, other in product(range(2), repeat=3):
+            left = f"d[2*i+{src}]"
+            right = f"b[2*i+{other}]"
+            for kind, expr in (("add", f"{left} + (a[i] + {right})"),
+                               ("sub", f"(a[i] - {left}) - {right}"),
+                               ("copy", f"{right} + a[i]")):
+                last = dst if kind == "copy" else max(src, dst)
+                for alias in (False, True):
+                    name = f"mixed_stride_{kind}_{src}{dst}{other}_{int(alias)}_{t}"
+                    if kind == "copy" and src != 0:
+                        continue
+                    yield Case(name, "interleaved",
+                               f"{LOOP} d[2*i+{dst}] = {expr}; return 0;", t, t, t,
+                               extent=(1, 2, 2), extra=(0, last-1, other-1), overlap=alias)
         # Vary loop-carried distances, including non-divisors of the
         # unroll factor. An intervening store can invalidate a later seed.
         for lag in (1, 2, 3, 4, 5):
