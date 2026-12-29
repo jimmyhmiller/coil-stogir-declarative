@@ -736,6 +736,14 @@ def stress_cases():
                            f"{LOOP} d[i] = {expr}; return 0;", t, t, t,
                            extent=(count, 1, count), overlap=name in ("diff", "sum"))
 
+    # A horizontal difference has an order. Check each orientation,
+    # an extra use of one field, and a separate use of the sum.
+    for t in ("u16", "u32"):
+        for k, expr in enumerate(("x+y", "x-y", "y-x", "(x+y)^x", "(x-y)^y", "(x+y)^(x-y)")):
+            yield Case(f"horizontal_{k}_{t}", "interleaved",
+                       f"{LOOP} {{ {t} x=a[2*i], y=a[2*i+1]; d[i]={expr}; }} return 0;",
+                       t, t, t, extent=(2, 1, 1), overlap=True)
+
     # Extension before a pairwise operation, extension afterwards,
     # and a separate use of one member must remain distinguishable.
     for t in ("i16", "u16"):

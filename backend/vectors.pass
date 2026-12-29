@@ -1961,10 +1961,7 @@ fn read-field-sums(g: Int, c: Int, sum: Node) {
         for i in 0..left / 2 {
           let a = row[2 * i]
           let b = row[2 * i + 1]
-          let across = left <= (16 >> c)
-          let x = if across then simd.of-pairs(c, false, a, b) else a
-          let y = if across then simd.of-pairs(c, true, a, b) else b
-          row[i] = simd.two(simd.ADDS(), c, x, y)
+          row[i] = if left <= (16 >> c) then simd.adjacent(c, false, a, b) else simd.two(simd.ADDS(), c, a, b)
         }
         left = left / 2
       }
@@ -2638,6 +2635,51 @@ fn rearrange-records(ops: [Node]) {
   }
 }
 
+# Both columns are used only once by the same horizontal operation.
+# The unpacks and the arithmetic may then be replaced together.
+fn pair-result(read: Node, c: Int) -> Node {
+  var op: Node = none
+  for r in users(read) {
+    if r is RESULT {
+      if r.uses != 1 { return none }
+      for u in users(r) {
+        if op != none and u != op { return none }
+        op = u
+      }
+    }
+  }
+  if op == none { return none }
+  let kind = per-field(op, c)
+  if kind != simd.ADDS() and kind != simd.SUBS() { return none }
+  let x = op.in(0)
+  let y = op.in(1)
+  if not (x is RESULT and y is RESULT) or x.in(0) != read or y.in(0) != read or x.payload == y.payload { return none }
+  if kind == simd.SUBS() and x.payload != word(0) then none else op
+}
+
+fn replace-pair(op: Node, value: Node) {
+  let x = op.in(0)
+  let y = op.in(1)
+  replace-uses(op, value)
+  drop(op)
+  drop(x)
+  drop(y)
+}
+
+fn sum-field-pairs(ops: [Node], at: Int, inputs: [Node], c: Int) -> Bool {
+  let lo = pair-result(ops[at], c)
+  if lo == none { return false }
+  let hi = pair-result(ops[at + 1], c)
+  if hi == none or hi.op != lo.op { return false }
+  let sums = simd.adjacent(c, per-field(lo, c) == simd.SUBS(), inputs[0], inputs[1])
+  let lower = ir.wlow!(mut graph, sums)
+  let upper = ir.whigh!(mut graph, sums)
+  grow-nodes()
+  replace-pair(lo, lower)
+  replace-pair(hi, upper)
+  true
+}
+
 fn wide-transfer(ops: [Node], at: Int, width: Int) {
   let n = ops[at]
   let count = int(n.payload) >> 2
@@ -2651,22 +2693,24 @@ fn wide-transfer(ops: [Node], at: Int, width: Int) {
       next = ir.load-node!(mut graph, if width == 4 then ir.T-V512 else ir.T-V256, word(0), next, windows.plus(n.in(1), 16 * width * i))
       inputs.push(next)
     }
-    let start = wide-fields(inputs, c, width, false)
-    for i in 0..count {
-      let value = vecs[start + i]
-      let first = vecs.len
-      split-parts(value, width)
-      grow-nodes()
-      for j in 0..width {
-        for u in users(ops[at + j]) {
-          if u is RESULT and int(u.payload) == i {
-            if u.uses > 0 { replace-uses(u, vecs[first + j]) }
-            results.push(u)
+    let together = count == 2 and width == 2 and (c == 1 or c == 2) and sum-field-pairs(ops, at, inputs, c)
+    if not together {
+      let start = wide-fields(inputs, c, width, false)
+      for i in 0..count {
+        let first = vecs.len
+        split-parts(vecs[start + i], width)
+        grow-nodes()
+        for j in 0..width {
+          for u in users(ops[at + j]) {
+            if u is RESULT and int(u.payload) == i {
+              if u.uses > 0 { replace-uses(u, vecs[first + j]) }
+              results.push(u)
+            }
           }
         }
       }
+      for r in results { drop(r) }
     }
-    for r in results { drop(r) }
   } else if all j in 0..width: replicating?(ops[at + j]) {
     let first = vecs.len
     for j in 0..width { vecs.push(ops[at + j].in(2)) }
@@ -3093,6 +3137,12 @@ fn split-transfer(n: Node) {
       next = ir.load-node!(mut graph, ir.T-V128, word(0), next, windows.plus(n.in(1), 16 * i))
       parts.push(next)
     }
+    let op = if count == 2 and (c == 1 or c == 2) then pair-result(n, c) else none
+    if op != none {
+      let together = simd.adjacent(c, per-field(op, c) == simd.SUBS(), parts[0], parts[1])
+      grow-nodes()
+      replace-pair(op, together)
+    }
     for u in users(n) { if u is RESULT { results.push(u) } }
     for r in results {
       if r.uses > 0 {
@@ -3442,10 +3492,19 @@ fn read-pairs(m: Node, c: Int, sum: Node) -> Int {
         vecs[sums + 2 * k] = sum-adjacent(sum, a)
         vecs[sums + 2 * k + 1] = sum-adjacent(sum, chain)
       }
-      # Keep the original columns available for an operation that
-      # asks for fewer bits. Only live results reach instruction selection.
-      vecs[at + k] = simd.of-pairs(c, false, a, chain)
-      vecs[at + many(c) + k] = simd.of-pairs(c, true, a, chain)
+      if c < 2 and sum == none and field-count(m) == 2 and simd.split-fields?() {
+        # One column suffices. Pick the low or high half of each
+        # element and pack. The low-half masks can read memory.
+        let second = second?(m)
+        let x = if second then simd.shift(simd.SHRS(), c + 1, 8 << c, a) else a
+        let y = if second then simd.shift(simd.SHRS(), c + 1, 8 << c, chain) else chain
+        vecs[at + k + (if second then many(c) else 0)] = simd.narrow(c + 1, x, y)
+      } else {
+        # Keep the original columns available to other uses of the
+        # pair even when a widening sum has already been formed.
+        vecs[at + k] = simd.of-pairs(c, false, a, chain)
+        vecs[at + many(c) + k] = simd.of-pairs(c, true, a, chain)
+      }
     }
   }
   # All that read either, in this round, have it by that.
@@ -7355,10 +7414,14 @@ fn pack-one(hn: Node) {
   # For unit strides, keep at least one physical register in use
   # even for costly instructions such as packed division. On simple
   # streams there is room for four, including independent reductions.
+  # A pair of interleaved columns can feed a pack or a horizontal
+  # operation. Four results can still fit with their eight inputs.
+  let pairs = least == most and sum-params.len == 0 and plain-cost <= 8 and memory-nodes.len <= 3
   var target-parts = 0
   if avx2 and isa.WIDE-VECTORS != 0 and within == none and lane-params.len == 0 and not down and
      not (any k in sum-kinds: k == simd.FADDS() or k == LAST()) and
      (all m in memory-nodes: (goes(m.in(1)) == size-of(m) or goes(m.in(1)) == 0 or
+        (pairs and m is LOAD and by-two?(m) and every?(m.block-of)) or
         (goes(m.in(1)) == 0 - size-of(m) and every?(m.block-of))) and
         (every?(m.block-of) or simd.masked?(touched-class(m)))) {
     let bytes = if avx512 then 64 else 32
@@ -7632,26 +7695,28 @@ fn begin-anew() {
 # How many of the rounds there are whole groups of `size` do.
 fn in-groups(size: Int) -> Node = ir.and!(mut graph, ir.T-PTR, counts, windows.constant(0 - size))
 
-# Where memory is read at a base and a scaled index as well as at a base alone, and there are more
-# than two places gone over by the size of an index's scale, one count is the index of them all:
-# each its own pointer would be stepped every group, and take a register besides that of what it
-# started from, which the loop of the rounds left over still reads.
+# A single index can step three or more streams, or two streams with
+# different scales. Otherwise each pointer takes an update and a
+# register in addition to the original base needed after the loop.
 fn by-index?() -> Bool {
   if isa.MEMORY-OPERANDS == 0 or not cfg.on?(37) { return false }
   var many-places = 0
+  var first = 0
+  var different = false
   common-by = 0
   for m in herds {
     if not of-within?(home(m)) {
       let by = goes(m.in(1))
       # A step that is no scale is counted in bytes, by an index for those that all go by it.
-      if by != 2 and by != 4 and by != 8 {
+      if many-places == 0 { first = by } else if first != by { different = true }
+      if by != 1 and by != 2 and by != 4 and by != 8 {
         if by <= 0 or (many-places > 0 and common-by != by) { return false }
         common-by = by
       } else if common-by != 0 { return false }
       many-places = many-places + 1
     }
   }
-  many-places > 2
+  many-places > 2 or different
 }
 
 # That step, or 0, and the bytes gone by so far.
@@ -7682,8 +7747,9 @@ fn group-pointer(g: Int, head: Node, indexed: Bool) {
   let from = group-origin(g)
   if indexed {
     herd-start.push(from)
-    herd-at.push(ir.add!(mut graph, ir.T-PTR, from,
-      if common-by != 0 then byte-index else ir.shl!(mut graph, ir.T-PTR, group-index, windows.constant(if by == 8 then 3 else by / 2))))
+    let offset = if common-by != 0 then byte-index else if by == 1 then group-index
+                 else ir.shl!(mut graph, ir.T-PTR, group-index, windows.constant(if by == 8 then 3 else by / 2))
+    herd-at.push(ir.add!(mut graph, ir.T-PTR, from, offset))
     grow-nodes()
     return
   }
