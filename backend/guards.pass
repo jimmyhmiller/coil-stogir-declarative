@@ -176,15 +176,18 @@ fn include(n: Node) {
   selected.push(n)
 }
 
-fn collect(n: Node, h: Block, depth: Int) -> Bool {
+fn collect(n: Node, h: Block, depth: Int, limit: Int) -> Bool {
   if n.selected-at == loop-serial or fixed?(n, h) { return true }
-  if loops.pinned?(n) or depth == 0 or selected.len >= 80 { return false }
+  if loops.pinned?(n) or depth == 0 or selected.len >= limit { return false }
   include(n)
   # Every one, whatever the first of them says: each is marked.
-  (count i in inputs(n): i != none and not collect(i, h, depth - 1)) == 0
+  (count i in inputs(n): i != none and not collect(i, h, depth - 1, limit)) == 0
 }
 
-fn body?(h: Block, out: Node) -> Bool {
+fn body?(h: Block, out: Node) -> Bool = chosen?(h, out, none, -1)
+
+fn chosen?(h: Block, out: Node, r: Node, slot: Int) -> Bool {
+  let limit = if r == none then 80 else 256
   selected.clear()
   for b in h.loop-blocks {
     include(b.head)
@@ -194,19 +197,27 @@ fn body?(h: Block, out: Node) -> Bool {
       include(c)
       c = if cfg.chain?(c) then cfg.follower(c) else none
     }
-    if selected.len > 64 { return false }
+    if selected.len > (if r == none then 64 else 160) { return false }
   }
   include(out)
   let count = selected.len
   for k in 0..count {
     let x = selected[k]
-    for i in dependencies(x) { if i != none and not collect(i, h, 20) { return false } }
+    for i in dependencies(x) { if i != none and not collect(i, h, 20, limit) { return false } }
   }
-  # Only memory and control flow out. Live scalar results would need
-  # block parameters at the join between the two copies. Rotation can leave an
-  # unused pure conversion of the value before the final update.
+  # Live scalar results may only feed parameters on the exit edge
+  # whose arguments we will join. Rotation can also leave an unused
+  # pure conversion before the final update.
   for x in selected {
-    if x != out and (any u in users(x): u.selected-at != loop-serial and (u.uses != 0 or loops.pinned?(u))) { return false }
+    if x != out {
+      for e in edges(x) {
+        let u = edge-user(e)
+        if u.selected-at != loop-serial and (u.uses != 0 or loops.pinned?(u)) and
+           not (r != none and u is BLOCK-PARAM and u.in(0) == r and edge-slot(e) == slot + 1) {
+          return false
+        }
+      }
+    }
   }
   true
 }
@@ -225,7 +236,7 @@ fn initial-store(s: Node) {
 }
 
 # Two of what was chosen: the one there was, if `ok`, and a copy of it as it was, else.
-fn two-ways(h: Block, out: Node, ok: Node) {
+fn two-ways(h: Block, out: Node, ok: Node) -> Node {
   # The selection lists each head before its parameters.
   for x in selected { x.duplicate = if x is BLOCK-PARAM then copy-param(x, x.in(0).duplicate) else copy(x) }
   grow-nodes()
@@ -251,6 +262,7 @@ fn two-ways(h: Block, out: Node, ok: Node) {
   loops.follow(out, join)
   set-input(join, 0, out)
   set-input(join, 1, out.duplicate)
+  join
 }
 
 fn version(h: Block, out: Node, s: Node, done: Node) {
@@ -482,6 +494,106 @@ fn carry-round(h: Block) {
   rounds-checked = rounds-checked + 1
 }
 
+# Pull a prefix of ordinary invariant reads through a fixed entry
+# branch. Keep the same branch before the new reads, so a pointer
+# absent from the skipped arm need not be valid.
+tally guarded-prefixes: Int
+
+# A short diamond containing only ordinary reads on either path
+# is guaranteed to reach its single join.
+fn read-arm(b: Block) -> Block {
+  if b.succs.len != 1 { return none }
+  var p = cfg.follower(b.head)
+  while p != none {
+    if not (p is LOAD) or p.payload != 0 { return none }
+    p = cfg.follower(p)
+  }
+  b.succs[0]
+}
+
+# Clone only for an invariant branch with at least two invariant
+# loads on the chosen side. Stop at the first effect or exit. One
+# read-only diamond can intervene before the last such loads.
+state guarded-reads: [Node]
+
+fn read-prefix?(h: Block, arm: Node) -> Bool {
+  guarded-reads.clear()
+  var start = arm
+  for part in 0..2 {
+    if start != none {
+      var c = cfg.follower(start)
+      while c != none and c is LOAD and c.payload == 0 and guarded-reads.len < 4 {
+        if not c.float and c.bits <= 64 and fixed?(c.in(1), h) and
+           (all s in loop-accesses: s is LOAD or loops.spares-read?(s, c, true)) {
+          guarded-reads.push(c)
+        }
+        c = cfg.follower(c)
+      }
+      let b = start.block-of
+      start = none
+      if part == 0 and c != none and c is IF and b.succs.len == 2 {
+        let next = read-arm(b.succs[0])
+        if next != none and next == read-arm(b.succs[1]) and next.head is REGION and
+           next.member == loop-serial and next.preds.len == 2 { start = next.head }
+      }
+    }
+  }
+  guarded-reads.len >= 2
+}
+
+fn guarded-branch(h: Block) {
+  if h.touched or not loops.one-way-in?(h) or h.head.arity != 2 or h.preds[0].touched { return }
+  let test = cfg.follower(h.head)
+  if test == none or not (test is IF) or test.in(1) is CONST { return }
+  let out = loops.gather-exit(h, true)
+  if out == none or not fixed?(test.in(1), h) { return }
+  # The exit and the set of nodes to copy are common to both arms.
+  # Pick an arm first so we only collect the loop once. A failed
+  # selection can leave a partially marked graph for this loop.
+  var arm: Node = none
+  for b in h.succs {
+    if arm == none and (b.head is TRUE or b.head is FALSE) and b.head.in(0) == test and
+        b.member == loop-serial and read-prefix?(h, b.head) { arm = b.head }
+  }
+  if arm == none { return }
+  let r = first u in users(out): u is REGION
+  if r == none or r.block-of == none or r.block-of.touched { return }
+  let slot = loops.region-slot(r, out)
+  if slot < 0 { return }
+  if not chosen?(h, out, r, slot) { return }
+  let pred = test.in(1)
+  let join = two-ways(h, out, pred)
+  # Each value leaving the loop now arrives from one of the two
+  # copies. Other inputs of the original region are unchanged.
+  for p in block-params(r) {
+    let one = p.arg(slot)
+    if one.selected-at == loop-serial {
+      let q = ir.block-param!(mut graph, p.type, join)
+      grow-nodes()
+      pass-arg(q, 0, one)
+      pass-arg(q, 1, one.duplicate)
+      pass-arg(p, slot, q)
+    }
+  }
+  let yes = ir.make-const!(mut graph, pred.type, word(1))
+  let no = ir.make-const!(mut graph, pred.type, word(0))
+  grow-nodes()
+  set-input(test, 1, yes)
+  set-input(test.duplicate, 1, no)
+  let head = if arm is TRUE then h.head else h.head.duplicate
+  for v in guarded-reads {
+    let read = if arm is TRUE then v else v.duplicate
+    loops.follow(read, read.in(0))
+    set-input(read, 0, head.in(0))
+    set-input(head, 0, read)
+  }
+  r.block-of.touched = true
+  out.block-of.touched = true
+  for b in h.loop-blocks { b.touched = true }
+  h.preds[0].touched = true
+  guarded-prefixes = guarded-prefixes + 1
+}
+
 fn run() {
   if debugging or not loops-settled or not cfg.on?(20) { return }
   for h in order {
@@ -490,7 +602,12 @@ fn run() {
   for h in order {
     if h.head is LOOP and rounds-checked < 8 and not vectors.made?(h.head) { carry-round(h) }
   }
-  if versioned > 0 or local-sums > 0 or rounds-checked > 0 {
+  if not cfg.small?() and cfg.on?(1) {
+    for h in order {
+      if h.head is LOOP and guarded-prefixes < 3 and not vectors.made?(h.head) { guarded-branch(h) }
+    }
+  }
+  if versioned > 0 or local-sums > 0 or rounds-checked > 0 or guarded-prefixes > 0 {
     start-over()
     cfg.build()
     loops-settled = true
