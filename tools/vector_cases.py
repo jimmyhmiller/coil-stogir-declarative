@@ -1637,6 +1637,12 @@ def stress_cases():
                 for tag, value in (("left", "a[i]"), ("right", "b[i]"), ("constant", "19")):
                     yield Case(f"compare_store_{name}_{tag}_{t}", "predicated store",
                                f"{LOOP} if (a[i] {op} b[i]) d[i] = {value}; return 0;", t, t, t)
+                for tag, use in (("stores", ""), ("value", "d[2*n+i]=x;"),
+                                 ("later", "total+=x;")):
+                    body = (f"u64 total=0; {LOOP} {{ int x = a[i] {op} b[i]; "
+                            f"if (x) {{ d[i]=a[i]; d[n+i]=b[i]; }} {use} }} return total;")
+                    yield Case(f"predicate_{name}_{tag}_{t}", "predicated store", body,
+                               t, t, t, extent=(1, 3 if tag == "value" else 2, 1))
                 yield Case(f"compare_store_{name}_live_{t}", "predicated store",
                            f"{LOOP} {{ if (a[i] {op} b[i]) d[i] = b[i]; d[n+i] = a[i] ^ b[i]; }} return 0;",
                            t, t, t, extent=(1, 2, 1))
