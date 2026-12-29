@@ -398,6 +398,10 @@ inst [Op U C in sshr 0 00000, ushr 1 00000, ssra 0 00010, usra 1 00010, sri 1 01
 inst [Op U C in shl 0 01010, sli 1 01010, sqshl 0 01110, uqshl 1 01110; T Q in 2s 0, 4s 1] Op d:V.T, n:V.T, s:0..31 = 0 Q U 011110 (s + 32)[6:0] C 1 n d
 inst [Op U C in sshr 0 00000, ushr 1 00000, ssra 0 00010, usra 1 00010, sri 1 01000; T Q in 2d 1] Op d:V.T, n:V.T, s:1..64 = 0 Q U 011110 (128 - s)[6:0] C 1 n d
 inst [Op U C in shl 0 01010, sli 1 01010, sqshl 0 01110, uqshl 1 01110; T Q in 2d 1] Op d:V.T, n:V.T, s:0..63 = 0 Q U 011110 (s + 64)[6:0] C 1 n d
+# Right shifts that narrow to the low or high half of the result.
+inst [Op Q T R in shrn 0 8b 0, shrn2 1 16b 0, rshrn 0 8b 1, rshrn2 1 16b 1] Op d:V.T, n:V.8h, s:1..8 = 0 Q 0 011110 (16 - s)[6:0] 1000 R 1 n d
+inst [Op Q T R in shrn 0 4h 0, shrn2 1 8h 0, rshrn 0 4h 1, rshrn2 1 8h 1] Op d:V.T, n:V.4s, s:1..16 = 0 Q 0 011110 (32 - s)[6:0] 1000 R 1 n d
+inst [Op Q T R in shrn 0 2s 0, shrn2 1 4s 0, rshrn 0 2s 1, rshrn2 1 4s 1] Op d:V.T, n:V.2d, s:1..32 = 0 Q 0 011110 (64 - s)[6:0] 1000 R 1 n d
 inst [Op Q T U Z in xtn 0 8b 8h 00, xtn2 1 16b 8h 00, xtn 0 4h 4s 01, xtn2 1 8h 4s 01, xtn 0 2s 2d 10, xtn2 1 4s 2d 10] Op d:V.T, n:V.U = 0 Q 0 01110 Z 10000 10010 10 n d
 inst [Op Q T U h in uxtl 0 8h 8b 0001, uxtl2 1 8h 16b 0001, uxtl 0 4s 4h 0010, uxtl2 1 4s 8h 0010, uxtl 0 2d 2s 0100, uxtl2 1 2d 4s 0100] Op d:V.T, n:V.U = 0 Q 1 011110 h 000 10100 1 n d
 inst [Op Q T U h in sxtl 0 8h 8b 0001, sxtl2 1 8h 16b 0001, sxtl 0 4s 4h 0010, sxtl2 1 4s 8h 0010, sxtl 0 2d 2s 0100, sxtl2 1 2d 4s 0100] Op d:V.T, n:V.U = 0 Q 0 011110 h 000 10100 1 n d
@@ -443,6 +447,13 @@ inst [Op k in ld1 1, st1 0; T Q Z in 8b 0 00, 16b 1 00, 4h 0 01, 8h 1 01, 2s 0 1
 inst [Op k in ld1 1, st1 0; T Q Z K in 8b 0 00 8, 16b 1 00 16, 4h 0 01 8, 8h 1 01 16, 2s 0 10 8, 4s 1 10 16, 2d 1 11 16] Op "{" t:V.T "}", [n:XSP], K = 0 Q 0011001 k 0 11111 0111 Z n t
 inst [Op k in ld1 1, st1 0; T Q Z K in 8b 0 00 16, 16b 1 00 32, 4h 0 01 16, 8h 1 01 32, 2s 0 10 16, 4s 1 10 32, 2d 1 11 32] Op "{" t:V.T, u:V.T after t "}", [n:XSP], K = 0 Q 0011001 k 0 11111 1010 Z n t
 inst [Op k in ld1 1, st1 0; T Q Z K in 8b 0 00 32, 16b 1 00 64, 4h 0 01 32, 8h 1 01 64, 2s 0 10 32, 4s 1 10 64, 2d 1 11 64] Op "{" t:V.T, u:V.T after t, v:V.T after u, w:V.T after v "}", [n:XSP], K = 0 Q 0011001 k 0 11111 0010 Z n t
+# Interleaved fields run through successive SIMD registers.
+inst [Op k in ld2 1, st2 0; T Q Z in 8b 0 00, 16b 1 00, 4h 0 01, 8h 1 01, 2s 0 10, 4s 1 10, 2d 1 11] Op "{" t:V.T, u:V.T after t "}", [n:XSP] = 0 Q 0011000 k 0 00000 1000 Z n t
+inst [Op k in ld3 1, st3 0; T Q Z in 8b 0 00, 16b 1 00, 4h 0 01, 8h 1 01, 2s 0 10, 4s 1 10, 2d 1 11] Op "{" t:V.T, u:V.T after t, v:V.T after u "}", [n:XSP] = 0 Q 0011000 k 0 00000 0100 Z n t
+inst [Op k in ld4 1, st4 0; T Q Z in 8b 0 00, 16b 1 00, 4h 0 01, 8h 1 01, 2s 0 10, 4s 1 10, 2d 1 11] Op "{" t:V.T, u:V.T after t, v:V.T after u, w:V.T after v "}", [n:XSP] = 0 Q 0011000 k 0 00000 0000 Z n t
+inst [Op k in ld2 1, st2 0; T Q Z K in 8b 0 00 16, 16b 1 00 32, 4h 0 01 16, 8h 1 01 32, 2s 0 10 16, 4s 1 10 32, 2d 1 11 32] Op "{" t:V.T, u:V.T after t "}", [n:XSP], K = 0 Q 0011001 k 0 11111 1000 Z n t
+inst [Op k in ld3 1, st3 0; T Q Z K in 8b 0 00 24, 16b 1 00 48, 4h 0 01 24, 8h 1 01 48, 2s 0 10 24, 4s 1 10 48, 2d 1 11 48] Op "{" t:V.T, u:V.T after t, v:V.T after u "}", [n:XSP], K = 0 Q 0011001 k 0 11111 0100 Z n t
+inst [Op k in ld4 1, st4 0; T Q Z K in 8b 0 00 32, 16b 1 00 64, 4h 0 01 32, 8h 1 01 64, 2s 0 10 32, 4s 1 10 64, 2d 1 11 64] Op "{" t:V.T, u:V.T after t, v:V.T after u, w:V.T after v "}", [n:XSP], K = 0 Q 0011001 k 0 11111 0000 Z n t
 inst [T Q Z in 8b 0 00, 16b 1 00, 4h 0 01, 8h 1 01, 2s 0 10, 4s 1 10, 2d 1 11] ld1r "{" t:V.T "}", [n:XSP] = 0 Q 0011010 1 0 00000 1100 Z n t
 
 # Ciphers and digests.
