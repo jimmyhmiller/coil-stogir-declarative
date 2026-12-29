@@ -1691,6 +1691,26 @@ def stress_cases():
             yield Case(f"overwrite_{name}_{t}", "carried", code, t, t, t, extra=(0, 1, 0))
         code = "for (u64 i=n; i>1; --i) { d[i-2]=d[i-1]+a[i-2]; d[i-1]=b[i-2]; } return 0;"
         yield Case(f"overwrite_descending_{t}", "carried", code, t, t, t)
+        # A narrow counter may wrap either before or after adding
+        # the offset. Test at the sign bit and at the unsigned limit,
+        # including wrap on the very first increment.
+        for it, limit, offset in (("u8", 256, 0), ("i8", 128, 128)):
+            for start in (0, limit - 1, limit - 21):
+                for gap in (1, 3, 17):
+                    code = (f"u8 i={start}; for (u32 j=0; j<99; ++j,++i) {{ "
+                            f"d[{offset}+({it})(i+{gap})]=d[{offset}+({it})i]+a[j]; }} return 0;")
+                    yield Case(f"wrap_index_{it}_{start}_{gap}_{t}", "carried", code, t, t, t,
+                               fixed=99, extent=(1, 0, 1), extra=(0, 256, 0))
+        for index in ("u32", "i32", "u64"):
+            for mode, actions in (
+                ("advance", "if (d[i]<8) { if (d[i+257]<8) d[i]+=a[i]; d[i+258]=a[i]+b[i]; }"),
+                ("unrelated", "if (d[i]<8) d[257+i]=a[i]; if (b[i]>2) d[i]=a[i];"),
+                ("both", "if (d[i]<8) { d[257+i]=a[i]; if (b[i]<8) d[i]+=a[i]; }"),
+                ("after", "if (d[i]<8) { d[257+i]=a[i]; if (b[i]<8) d[i]+=a[i]; } d[i]+=b[i];"),
+            ):
+                yield Case(f"branch_guard_{mode}_{index}_{t}", "guarded reads",
+                           f"for ({index} i=0; i<257; ++i) {{ {actions} }} return 0;",
+                           t, t, t, fixed=257, extent=(1, 2, 1), extra=(0, 1, 0), overlap=True)
         # A load on a mutually exclusive path can cross an earlier
         # conditional store. Keep the original lane when nesting an
         # additional branch, and the newly stored value when reading
