@@ -480,6 +480,26 @@ def stress_cases():
     """Cross products checked separately to keep timing weights meaningful."""
     from itertools import permutations, product
 
+    # Parallel stores which share an input vector. Vary the distance
+    # and order across the 16-, 32- and 64-byte boundaries. In the
+    # overlapping cases a later write must still win, byte for byte.
+    for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
+        lanes = 128 // int(t[1:])
+        for width in (2, 4):
+            n = lanes * width
+            reads = " ".join(f"{t} x{i} = a[{i}] + b[{i}];" for i in range(n))
+            for order in ("forward", "reverse", "nested", "alias", "partial", "same", "variable"):
+                gap = {"partial": n - 1, "same": 0, "variable": f"(k % {n+1})"}.get(order, n)
+                writes = []
+                for i in range(n):
+                    j = n - 1 - i if order == "nested" else i
+                    first = f"d[{i}] = x{i} + a[{i}];"
+                    second = f"d[{gap} + {j}] = x{j} - b[{j}];"
+                    writes.extend((second, first) if order == "reverse" else (first, second))
+                yield Case(f"shared_stores_{width}_{order}_{t}", "SLP",
+                           reads + " " + " ".join(writes) + " return 0;", t, t, t,
+                           fixed=n, extent=(1, 2, 1), overlap=order == "alias")
+
     # Vary the destination so we exercise intermediate packs and shifts
     # on both sides of the last bit that can be discarded.
     for bits in (16, 32, 64):
