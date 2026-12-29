@@ -1618,6 +1618,16 @@ def stress_cases():
                     yield Case(f"same_gaps_{stride}_{field}_{int(alias)}_{t}", "strided",
                                f"{LOOP} d[{stride}*i+{src}] = a[{stride}*i+{field}] - b[{stride}*i+{j}]; return 0;",
                                t, t, t, extent=(stride, stride, stride), extra=ends, overlap=alias)
+                if t in ("u32", "u64", "f32", "f64") and stride >= 3:
+                    # Shift the result within the record. At a triple
+                    # boundary its source may be in the previous vector.
+                    for first in range(field):
+                        for other in range(stride):
+                            for alias in (False, True):
+                                yield Case(f"shifted_field_{stride}_{first}_{field}_{other}_{int(alias)}_{t}", "strided",
+                                           f"{LOOP} d[{stride}*i+{field}] = d[{stride}*i+{first}] + "
+                                           f"b[{stride}*i+{other}]; return 0;", t, t, t, extent=(1, stride, stride),
+                                           extra=(0, field+1-stride, other+1-stride), overlap=alias)
                 yield Case(f"same_gap_update_{stride}_{field}_{t}", "strided",
                            f"{LOOP} d[{stride}*i+{field}] = (d[{stride}*i+{src}] + b[{stride}*i+{j}]) * 3; return 0;",
                            t, t, t, extent=(1, stride, stride), extra=(0, max(field, src) + 1 - stride, ends[2]))
