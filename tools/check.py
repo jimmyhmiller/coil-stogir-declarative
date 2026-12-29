@@ -185,8 +185,9 @@ PARTS = {
 OWN = {"variadic", "passing", "direct", "optimized", "inline-asm", "tiers-crew", "far", "link", "cir-fuzz", "outputs"}
 
 
-# What building one test may take at most. A test with --debug-checks takes about 7, and a machine of CI has 16
-# for two of them: one that runs out is shut down without a word of what it did.
+# What building one test may take at most: a machine of CI has 16 for two of them, and one that runs out is shut
+# down without a word of what it did. A test with --debug-checks is built with -O0: the checks are the same, and
+# with -O1 the optimizer takes more than twice the memory, 10 for the largest, and longer than the test then saves.
 BUILD_GIGABYTES = 9
 
 
@@ -995,7 +996,7 @@ def main() -> int:
                 ahead[name, None, 1, False] = pool.submit(build_now, name, None, 1, False)
         for name in ("optimized", "cir-fuzz"):
             if checks.wants(name) and not args.own:
-                ahead[name, None, 1, True] = pool.submit(build_now, name, None, 1, True)
+                ahead[name, None, 0, True] = pool.submit(build_now, name, None, 0, True)
         if checks.wants("toy"):
             ahead["toy", "native", 0, False] = pool.submit(build_now, "toy", "native", 0, False)
 
@@ -1022,7 +1023,7 @@ def main() -> int:
         if name == "thumb-words":
             check_refused_operands(exe)
         if name == "optimized" and not args.own:
-            run([build(name, checked=True)], "optimized, checked", {"DECLARATIVE_CHECK": "1"})
+            run([build(name, level=0, checked=True)], "optimized, checked", {"DECLARATIVE_CHECK": "1"})
             print("ok   optimized with bounds and graph checks")
             report = run([exe], "optimized timing", {"DECLARATIVE_TIMES": "1", "DECLARATIVE_THREADS": "2"})
             for step in ("optimized: 2 functions", ".simplify.run ", ".alloc.run ", ".emit.run "):
@@ -1078,7 +1079,7 @@ def main() -> int:
 
             # With the bounds of the backend's own lists checked. In seed 63918 a row of writes that
             # took a vector made already was weighed by what lies past the end of one.
-            checked = build("cir-fuzz", checked=True)
+            checked = build("cir-fuzz", level=0, checked=True)
             few = min(args.count, 1000)
             in_parts("cir-fuzz, checked, COUNT, FIRST", checked, [((min(100, few + 1 - start), start), 300) for start in range(1, few + 1, 100)])
             run([checked, 1, 63918], "cir-fuzz seed 63918, checked", timeout=60)
