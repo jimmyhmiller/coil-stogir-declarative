@@ -1,10 +1,34 @@
 """Test the measurement and disassembly rules without requiring a target CPU."""
 import sys
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import vector_tsvc
 from vectorize import cases, evidence, groups, reachable, scenarios, stress_cases, x86_evidence
+
+
+class TsvcObservations(unittest.TestCase):
+    @patch("vector_tsvc.subprocess.run")
+    def test_check_and_time_use_distinct_measurements(self, run):
+        with TemporaryDirectory() as d:
+            path = Path(d)
+            (path / "state.bin").write_bytes(b"123")
+            run.return_value.stderr = b"s331 256 3\n"
+            rows, _, state = vector_tsvc.invoke(path, "check", 256, True)
+            self.assertEqual(rows, {"s331": {"calls": 256, "size": 3}})
+            self.assertEqual(state, b"123")
+            run.return_value.stderr = b"s331 12 30 40\n"
+            rows, _, state = vector_tsvc.invoke(path, "time", 256, False)
+            self.assertEqual(rows, {"s331": {"ns": 12, "cycles": 30, "instructions": 40}})
+            self.assertEqual(state, b"")
+            for check, payload in [(True, b"0 3"), (True, b"1 2"), (True, b"1 3\ns331 1 3"),
+                                   (False, b"0 30 40"), (False, b"1 0 40"), (False, b"1 30 0")]:
+                run.return_value.stderr = b"s331 " + payload + b"\n"
+                with self.assertRaises(ValueError):
+                    vector_tsvc.invoke(path, "test", 256, check)
 
 
 class Evidence(unittest.TestCase):

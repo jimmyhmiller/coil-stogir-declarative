@@ -56,14 +56,17 @@ def invoke(directory, name, repeat, check):
     run = subprocess.run([directory / name, str(repeat), "17"], check=True, cwd=directory,
                          capture_output=True, timeout=300)
     rows = {}
+    # Only the timed binary samples counters. The check binary reports
+    # observations even when its codelet is shorter than a clock tick.
+    fields = ("calls", "size") if check else ("ns", "cycles", "instructions")
     for line in run.stderr.decode().splitlines():
-        kernel, calls, size, ns, cy, ins = line.split()
-        if kernel in rows or (check and (not int(calls) or not int(size))):
-            raise ValueError(f"duplicate or empty TSVC test in {directory.name} ({line})")
-        values = dict(ns=int(ns), cycles=int(cy), instructions=int(ins))
-        if values["ns"] <= 0 or (not check and min(values.values()) <= 0):
+        kernel, *raw = line.split()
+        if kernel in rows:
+            raise ValueError(f"duplicate TSVC test in {directory.name} ({line})")
+        values = dict(zip(fields, map(int, raw), strict=True))
+        if min(values.values()) <= 0:
             raise ValueError(f"invalid counters in {directory.name} ({line})")
-        rows[kernel] = dict(calls=int(calls), size=int(size)) if check else values
+        rows[kernel] = values
     if not rows:
         raise ValueError(f"no clock boundaries for {directory.name}")
     state = (directory / "state.bin").read_bytes() if check else b""
@@ -139,9 +142,10 @@ def measure(opts, stage, flags, compile_pair, disassemble):
             name = target.name
             family, suffix = name.rsplit("-", 1)
             precision = {"flt": "f32", "dbl": "f64"}[suffix]
-            # s176 does 4 * (ntimes / LEN) whole repetitions. Other groups
-            # divide by at most LEN2. Validate that every codelet calls dummy.
-            repeat = 32000 if family == "Symbolics" else 256
+            # s176 does 4 * (ntimes / LEN) whole repetitions. s331 can
+            # stop at the last vector, so give that group enough iterations
+            # to measure the search above the cost of sampling the counters.
+            repeat = 32000 if family in ("Symbolics", "Searching") else 256
             directory = base / name
             commands, reference = prepare(opts, directory, target, flags)
             print(f"TSVC {i}/{len(groups)}   {name}", flush=True)

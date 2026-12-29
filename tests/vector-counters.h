@@ -47,7 +47,13 @@ static uint64_t event_value(int fd) {
 
 static uint64_t elapsed_ns(void) {
     struct timespec time;
-    if (clock_gettime(CLOCK_MONOTONIC, &time)) {
+#ifdef __APPLE__
+    /* CLOCK_MONOTONIC rounds short batches to whole microseconds on Darwin. */
+    const clockid_t source = CLOCK_MONOTONIC_RAW;
+#else
+    const clockid_t source = CLOCK_MONOTONIC;
+#endif
+    if (clock_gettime(source, &time)) {
         perror("clock_gettime");
         exit(2);
     }

@@ -6,11 +6,9 @@
 #include "types.h"
 #include "vector-counters.h"
 
-static struct counters start;
+#ifdef CHECK_TSVC
 static uint64_t calls;
 static size_t bytes;
-
-#ifdef CHECK_TSVC
 extern TYPE array[LEN2*LEN2], x[LEN], temp, *xx;
 extern int indx[LEN], temp_int;
 extern X_TYPE X[LEN], Y[LEN], Z[LEN], U[LEN], V[LEN];
@@ -34,15 +32,19 @@ static void record(const void *data, size_t size) {
     bytes += size;
 }
 #define RECORD(var) record(&(var), sizeof(var))
+#else
+static struct counters start;
 #endif
 
 void vector_begin(void) {
+#ifdef CHECK_TSVC
     calls = bytes = 0;
+#else
     start = sample();
+#endif
 }
 
 void vector_end(const char *name, const void *globals, unsigned long long size) {
-    struct counters end = sample();
 #ifdef CHECK_TSVC
     if (!output && !(output = fopen("state.bin", "wb"))) {
         perror("TSVC state.bin");
@@ -59,10 +61,11 @@ void vector_end(const char *name, const void *globals, unsigned long long size) 
         perror("TSVC verification");
         exit(2);
     }
+    fprintf(stderr, "%s %" PRIu64 " %zu\n", name, calls, bytes);
 #else
+    struct counters end = sample();
     (void)globals; (void)size;
+    fprintf(stderr, "%s %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+            name, end.ns - start.ns, end.cycles - start.cycles, end.instructions - start.instructions);
 #endif
-    fprintf(stderr, "%s %" PRIu64 " %zu %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
-            name, calls, bytes, end.ns - start.ns,
-            end.cycles - start.cycles, end.instructions - start.instructions);
 }
