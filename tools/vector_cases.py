@@ -736,6 +736,18 @@ def stress_cases():
                            f"{LOOP} d[i] = {expr}; return 0;", t, t, t,
                            extent=(count, 1, count), overlap=name in ("diff", "sum"))
 
+    # Extension before a pairwise operation, extension afterwards,
+    # and a separate use of one member must remain distinguishable.
+    for t in ("i16", "u16"):
+        for wide in ("i32", "i64"):
+            for k, op in enumerate(("+", "-", "-")):
+                a, b = (0, 1) if k < 2 else (1, 0)
+                pair = f"({wide})a[2*i+{a}] {op} a[2*i+{b}]"
+                for form, expr in enumerate((pair, f"({t})({pair})", f"({pair}) + b[i]",
+                                             f"({pair}) ^ a[2*i]", f"({pair}) >> 1")):
+                    yield Case(f"pair_sum_{k}_{form}_{wide}_{t}", "interleaved",
+                               f"{LOOP} d[i] = {expr}; return 0;", t, wide, t, extent=(2, 1, 1))
+
     # The input records can have different field orders. Keep a noncommutative
     # operator so interchanging the streams or any pair of fields is visible.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
@@ -840,6 +852,15 @@ def stress_cases():
                 terms = f"({wide}){x} + 1 + {y}" if k % 2 else f"({wide}){x} + {y}"
                 yield Case(f"average_{k}_{t}", "halving",
                            f"{LOOP} d[i] = ({terms}) >> 1; return 0;", t, t, t)
+            # The bias can be placed anywhere in an associative
+            # sum. Narrowing a partial sum first changes the rounding.
+            for bias in range(4):
+                outer, inner = f"({wide})a[i] + a[i+2]", f"2 * ({wide})b[i]"
+                for order, terms in enumerate((f"{outer} + {inner} + {bias}",
+                                               f"{bias} + {inner} + a[i] + a[i+2]",
+                                               f"({t})({outer}) + {inner} + {bias}")):
+                    yield Case(f"quarter_{bias}_{order}_{t}", "halving",
+                               f"{LOOP} d[i] = ({terms}) >> 2; return 0;", t, t, t, extra=(2, 0, 0))
             if signed:
                 yield Case(f"half_reverse_{t}", "halving",
                            f"{LOOP} d[i] = (({wide})b[i] - a[i]) >> 1; return 0;", t, t, t)

@@ -1977,10 +1977,14 @@ fn read-field-sums(g: Int, c: Int, sum: Node) {
 fn read-fields(m: Node, c: Int) -> Int {
   let g = m.herd-of
   let count = field-count(m)
+  if count == 2 and c == 1 and simd.split-fields?() {
+    let sum = adjacent-sum(m)
+    if sum != none { return read-pairs(m, c, sum) }
+  }
   # When only one side of a pair is needed, two contiguous reads and
   # one unzip avoid defining a second register the structure load needs.
   if count == 2 and field-parts(c) == 1 and not (any o in memory-nodes: o is LOAD and goes(o.in(1)) != 0 and o.herd-of == g and o.herd-off != m.herd-off) and simd.pairs-price(c) >= 0 {
-    return read-pairs(m, c)
+    return read-pairs(m, c, none)
   }
   let at = vecs.len
   for _ in 0..count * many(c) { vecs.push(none) }
@@ -3363,15 +3367,60 @@ fn anchored(m: Node, offset: Int) -> Int =
 
 fn pair-place(m: Node, k: Int) -> Node = windows.plus(herd-at[m.herd-of], anchored(m, pair-off(m)) + 16 * k)
 
-fn read-pairs(m: Node, c: Int) -> Int {
+# Both fields are extended before a sum or a difference. A signed
+# halfword dot product with coefficients +1 or -1 performs both
+# extensions and the addition, without first sorting the columns.
+fn extended-field(m: Node) -> Node {
+  if m == none or not (m is LOAD) or m.uses != 2 { return none }
+  for u in users(m) {
+    if (u is SEXT or u is ZEXT) and u.bits >= 32 and u.uses == 1 { return u }
+  }
+  none
+}
+
+fn adjacent-sum(m: Node) -> Node {
+  let a = extended-field(m)
+  if a == none { return none }
+  let b = extended-field(other-of(m))
+  if b == none or a.op != b.op { return none }
+  for u in users(a) {
+    if (u is ADD or u is SUB) and (u.in(0) == b or u.in(1) == b) { return u }
+  }
+  none
+}
+
+fn sum-adjacent(n: Node, data: Node) -> Node {
+  let coeff = if n is ADD then 0x00010001 else if second?(n.in(0).in(0)) then 0x0001FFFF else 0xFFFF0001
+  let signed = n.in(0) is SEXT
+  # Unsigned inputs are shifted down by 32768. The biases cancel
+  # in a difference and contribute exactly -65536 in a sum.
+  let x = if signed then data else simd.two(simd.XORS(), 1, data, spread(windows.constant(32768), 1))
+  let value = ir.vdot16!(mut graph, x, spread(windows.constant(coeff), 2))
+  if signed or n is SUB then value else simd.two(simd.ADDS(), 2, value, spread(windows.constant(65536), 2))
+}
+
+fn read-pairs(m: Node, c: Int, sum: Node) -> Int {
   let unpacks = simd.pairs-price(c)
-  cost = cost + many(c) * (2 + (if field-count(m) == 2 then (unpacks + 1) / 2 else unpacks))
+  let work = if sum != none then (if sum.in(0) is SEXT then 2 else if sum is SUB then 4 else 6)
+             else if field-count(m) == 2 then (unpacks + 1) / 2 else unpacks
+  cost = cost + many(c) * (2 + work)
   let at = vecs.len
   for _ in 0..2 * many(c) { vecs.push(none) }
+  let sums = vecs.len
+  if sum != none {
+    for _ in 0..many(2) { vecs.push(none) }
+    known-as(sum, 2, sums)
+  }
   if making {
     for k in 0..many(c) {
       let a = ir.load-node!(mut graph, ir.T-V128, word(0), chain, pair-place(m, 2 * k))
       chain = ir.load-node!(mut graph, ir.T-V128, word(0), a, pair-place(m, 2 * k + 1))
+      if sum != none {
+        vecs[sums + 2 * k] = sum-adjacent(sum, a)
+        vecs[sums + 2 * k + 1] = sum-adjacent(sum, chain)
+      }
+      # Keep the original columns available for an operation that
+      # asks for fewer bits. Only live results reach instruction selection.
       vecs[at + k] = simd.of-pairs(c, false, a, chain)
       vecs[at + many(c) + k] = simd.of-pairs(c, true, a, chain)
     }
@@ -4819,6 +4868,48 @@ fn halved(n: Node, c: Int) -> Int {
   resize(do-two(op, w, vec(a, w), vec(b, w)), w, c, signed)
 }
 
+# floor((a + 2*b + d + bias) / 4) is a pair of halving adds.
+# The low bit of the bias controls the inner rounding, the high
+# bit the outer rounding. Require two spare bits for the sum.
+fn weighted-quarter(n: Node, c: Int) -> Int {
+  if not (n.in(0) is ADD) { return -1 }
+  var pending: [Node] = []
+  pending.push(n.in(0))
+  var a: Node = none
+  var b: Node = none
+  var d: Node = none
+  var bias = 0
+  var adds = 0
+  while pending.len > 0 {
+    let term = pending.pop()
+    if b == none and term is SHL and term.in(1) is CONST and term.in(1).payload == word(1) {
+      b = term.in(0)
+    } else if b == none and term is ADD and term.in(0) == term.in(1) {
+      b = term.in(0)
+    } else if term is ADD {
+      if adds == 3 { return -1 }
+      adds = adds + 1
+      pending.push(term.in(0))
+      pending.push(term.in(1))
+    } else if term is CONST and term.payload <= word(3) and bias == 0 { bias = int(term.payload) }
+    else if a == none { a = term }
+    else if d == none { d = term }
+    else { return -1 }
+  }
+  if a == none or b == none or d == none { return -1 }
+  let w = max(fits(a), max(fits(b), fits(d)))
+  let signed = n is SAR and (8 << w) + 2 >= n.bits
+  let lane = if signed then max(fits-signed(a), max(fits-signed(b), fits-signed(d))) else w
+  if lane > 1 or (8 << lane) + 2 > n.bits { return -1 }
+  let up = if signed then simd.SROUND() else simd.UROUND()
+  let down = if signed then simd.SHALF() else simd.UHALF()
+  let inner = if bias & 1 == 0 then down else up
+  let outer = if bias & 2 == 0 then down else up
+  if simd.price(inner, lane) < 0 or simd.price(outer, lane) < 0 { return -1 }
+  let x = do-two(inner, lane, vec(a, lane), vec(d, lane))
+  resize(do-two(outer, lane, x, vec(b, lane)), lane, c, signed)
+}
+
 # A known set bit bounds the trailing zero count even if higher bits need
 # wider lanes. Without such a bit zero must give the full operand width.
 fn trailing-class(a: Node) -> Int {
@@ -5009,6 +5100,9 @@ fn whole-value(n: Node, c: Int) -> Int {
     if k == 1 {
       let half = halved(n, c)
       if half >= 0 { return half }
+    } else if k == 2 {
+      let quarter = weighted-quarter(n, c)
+      if quarter >= 0 { return quarter }
     }
     # Only bits k through k + the result width can contribute.
     let needed = class-of(round-up(k + (8 << c)))
@@ -6472,7 +6566,7 @@ fn read-group(m: Node, c: Int) -> Int {
   }
   if field-count(m) != 0 { return read-fields(m, c) }
   if jumps?(m) { return read-jumps(m, c) }
-  if paired?(m) { return read-pairs(m, c) }
+  if paired?(m) { return read-pairs(m, c, none) }
   # What was just written is not read back: the machine waits to read what was written in two parts.
   let s = written-last(m)
   if s != none {
