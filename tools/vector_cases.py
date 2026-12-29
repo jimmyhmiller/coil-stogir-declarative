@@ -1308,6 +1308,22 @@ def stress_cases():
                        f"u8 local[{size}]; for (int i=0;i<{size};++i) local[i]=a[i]^b[i]; {picks} return 0;",
                        "u8", "u8", "u8", fixed=size)
 
+    # A store in one row supplies the next row. Exercise a second
+    # counter and a running column offset along with the scaled index.
+    for t in ("f32", "f64", "u32", "u64"):
+        for step in (4, 17, 32, 256):
+            for skip in (False, True):
+                test = "if (b[j] > 0)" if skip else ""
+                body = (f"for (u64 j=0, i=1; i<n; ++i, ++j) {test} "
+                        f"d[i*{step}] = d[(i-1)*{step}] + b[j]*a[i*{step}]; return 0;")
+                yield Case(f"row_carry_{step}_{int(skip)}_{t}", "prefix", body, t, t, t,
+                           extent=(step, step, 1), extra=(1-step, 1-step, 0))
+            yield Case(f"row_carry_nested_{step}_{t}", "prefix",
+                       f"u64 pick=0; for (u64 col=0; col<3; ++col) {{ "
+                       f"for (u64 i=1; i<n; ++i) {{ d[i*{step}+col] = d[(i-1)*{step}+col]"
+                       f" + b[pick]*a[i*{step}+col]; ++pick; }} ++pick; }} return pick;",
+                       t, t, t, extent=(step, step, 3), extra=(3-step, 3-step, 0))
+
     # Forwards and backwards, with independent signs on the offsets.
     # Include collisions between different logical iterations when the
     # output overlaps either input. All three arrays end at a guard page.
