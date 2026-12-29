@@ -748,6 +748,26 @@ def stress_cases():
                     yield Case(f"pair_sum_{k}_{form}_{wide}_{t}", "interleaved",
                                f"{LOOP} d[i] = {expr}; return 0;", t, wide, t, extent=(2, 1, 1))
 
+    # A common 32-bit multiplier can be replicated in the high and
+    # low words. Products need both cross terms if its high word is set.
+    for form, factor in enumerate(("k", "k | 0x80000000u", "(i32)(k | 0x80000000u)",
+                                   "0xf3122481ull", "0x100000001ull", "0x8000000080000001ull")):
+        for side in range(2):
+            term = f"a[i] * ({factor})" if side else f"({factor}) * a[i]"
+            yield Case(f"factor_word_{side}_{form}", "multiply",
+                       f"{LOOP} d[i] = {term}; return 0;", "u64", "u64", "u64")
+
+    # Different orders of the same columns recur in a cross product.
+    # Include repeated input fields, an identity and an exchanged pair.
+    for t in ("u32", "u64", "f32", "f64"):
+        for order in product(range(3), repeat=3):
+            name = "".join(map(str, order))
+            terms = " ".join(
+                f"d[3*i+{j}]=a[3*i+{order[j]}]*b[3*i+{(j+2)%3}]"
+                f"-a[3*i+{(j+2)%3}]*b[3*i+{(j+1)%3}];" for j in range(3))
+            yield Case(f"cross_fields_{name}_{t}", "interleaved",
+                       f"{LOOP} {{ {terms} }} return 0;", t, t, t, extent=(3, 3, 3))
+
     # The input records can have different field orders. Keep a noncommutative
     # operator so interchanging the streams or any pair of fields is visible.
     for t in ("u8", "u16", "u32", "u64", "f32", "f64"):
