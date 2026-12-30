@@ -4,6 +4,7 @@
 # of the routine the unit was told of.
 pass in unit
 import target as isa
+import native-backend.rt.graph as rt-graph
 use cfg as cfg
 use forward as forward
 
@@ -614,9 +615,133 @@ fn strings(n: Node) {
   known-calls = known-calls + 1
 }
 
+fn non-negative-float?(n: Node, depth: Int) -> Bool {
+  if n is CONST {
+    if n.bits == 32 {
+      return (n.payload & word(0x80000000)) == word(0) or (n.payload & word(0x7FFFFFFF)) == word(0)
+    }
+    if n.bits == 64 {
+      return (n.payload >> word(63)) == word(0) or (n.payload & word(0x7FFFFFFFFFFFFFFF)) == word(0)
+    }
+    return false
+  }
+  if n is FABS or n is FSQRT or n is UITOF { return true }
+  if depth <= 0 { return false }
+  if n is FMUL {
+    return n.in(0) == n.in(1) or (non-negative-float?(n.in(0), depth - 1) and non-negative-float?(n.in(1), depth - 1))
+  }
+  if n is FADD or n is FDIV or n is FMIN or n is FMIN-NUMBER {
+    return non-negative-float?(n.in(0), depth - 1) and non-negative-float?(n.in(1), depth - 1)
+  }
+  if n is FMAX or n is FMAX-NUMBER {
+    return non-negative-float?(n.in(0), depth - 1) or non-negative-float?(n.in(1), depth - 1)
+  }
+  if n is FMA {
+    return (n.in(0) == n.in(1) or (non-negative-float?(n.in(0), depth - 1) and non-negative-float?(n.in(1), depth - 1))) and
+           non-negative-float?(n.in(2), depth - 1)
+  }
+  if n is COND {
+    return non-negative-float?(n.in(1), depth - 1) and non-negative-float?(n.in(2), depth - 1)
+  }
+  if n is FEXT or n is FTRUNC { return non-negative-float?(n.in(0), depth - 1) }
+  false
+}
+
+fn guarded-non-negative?(ctrl: Node, x: Node) -> Bool {
+  var at = ctrl
+  for _ in 0..8 {
+    if at == none { return false }
+    if at is TRUE and at.in(0) is IF {
+      let cond = at.in(0).in(1)
+      if (cond is FLT or cond is FLE or cond is FSLT or cond is FSLE) and cond.in(1) == x and non-negative-float?(cond.in(0), 3) {
+        return true
+      }
+      if cond is FEQ and ((cond.in(0) == x and non-negative-float?(cond.in(1), 3)) or (cond.in(1) == x and non-negative-float?(cond.in(0), 3))) {
+        return true
+      }
+      at = at.in(0).in(0)
+    } else if at is FALSE and at.in(0) is IF {
+      let cond = at.in(0).in(1)
+      if (cond is FLT or cond is FLE or cond is FSLT or cond is FSLE) and cond.in(0) == x and non-negative-float?(cond.in(1), 3) {
+        return true
+      }
+      at = at.in(0).in(0)
+    } else if cfg.chain?(at) {
+      at = at.in(0)
+    } else {
+      return false
+    }
+  }
+  false
+}
+
+# A call of C's sqrt/sqrtf matches hardware FSQRT for every non-negative or NaN input.
+# When the operand is proven not strictly negative, emit FSQRT directly; otherwise guard
+# the fallback libm call behind a cold `x < 0.0` branch so the hot path stays call-free.
+fn square-root(n: Node) {
+  if not cfg.on?(7) or not plainly?(n) or n.arity != 3 or not (n.in(1) is SYMBOL or n.in(1) is EXTERN) { return }
+  if routine-kind(n.in(1).payload) != 18 { return }
+  let x = n.in(2)
+  if not x.float or (x.bits != 32 and x.bits != 64) { return }
+  var results: [Node] = []
+  for u in users(n) { if u is RESULT { results.push(u) } }
+  if any r in results: not r.float or r.type != x.type or int(r.payload) != 0 { return }
+  if non-negative-float?(x, 4) or guarded-non-negative?(n.in(0), x) {
+    if results.len > 0 {
+      let s = ir.fsqrt!(mut graph, x.type, x)
+      grow-nodes()
+      for r in results {
+        replace-uses(r, s)
+        drop(r)
+      }
+    }
+    replace-uses(n, n.in(0))
+    drop(n)
+    known-calls = known-calls + 1
+    return
+  }
+  if only-small { return }
+  if n.in(0) is TRUE and n.in(0).in(0) is IF {
+    let cond = n.in(0).in(0).in(1)
+    if cond is FLT and cond.in(0) == x and cond.in(1) is CONST and cond.in(1).payload == word(0) { return }
+  }
+  var ctrl-users: [Node] = []
+  var ctrl-slots: [Int] = []
+  for e in edges(n) {
+    let u = edge-user(e)
+    if not (u is RESULT) {
+      ctrl-users.push(u)
+      ctrl-slots.push(edge-slot(e))
+    }
+  }
+  let zero = ir.make-const!(mut graph, x.type, word(0))
+  let br = ir.if!(mut graph, n.in(0), ir.flt!(mut graph, x, zero))
+  let slow = ir.true!(mut graph, br)
+  let fast = ir.false!(mut graph, br)
+  let fast-res = ir.fsqrt!(mut graph, x.type, x)
+  let merge = joined(fast, n)
+  let phi = if results.len > 0 then ir.block-param!(mut graph, x.type, merge) else none
+  grow-nodes()
+  set-input(n, 0, slow)
+  for i in 0..ctrl-users.len { set-input(ctrl-users[i], ctrl-slots[i], merge) }
+  if phi != none {
+    let slow-res = results[0]
+    replace-uses(slow-res, phi)
+    pass-arg(phi, 0, fast-res)
+    pass-arg(phi, 1, slow-res)
+    for i in 1..results.len {
+      replace-uses(results[i], phi)
+      drop(results[i])
+    }
+  }
+  rt-graph.cold!(mut graph, slow)
+  rt-graph.branch-profile!(mut graph, br, slow, fast, word(0), word(1), word(1023), word(0), word(0))
+  known-calls = known-calls + 1
+}
+
 fn known(n: Node) {
   let kind = routine(n)
-  if kind == 5 { compare(n) } else if kind != 0 { known-call(n) } else { strings(n) }
+  if kind == 5 { compare(n) } else if kind != 0 { known-call(n) } else { strings(n)  square-root(n) }
 }
 
 # The calls of known routines whose sizes have become known since `run`.
