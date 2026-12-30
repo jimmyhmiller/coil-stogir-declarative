@@ -292,6 +292,11 @@ fails the request. Tool diagnostics also fail the request, with one
 exception. LLVM 21's LoongArch32 advisory on the standardization status
 of `ilp32s`, `ilp32f` or `ilp32d` is reported to stderr when it is
 the only diagnostic. The default deadline is 300,000 ms per invocation. Set `.llvm-timeout-ms` to zero to remove that deadline.
+`.llvm-warnings` prints what a tool warns of on stderr and goes on, for a
+client whose IR has loop hints LLVM may not be able to follow.
+`.llvm-passes` names passes to run after the level's own, such as
+`asan<use-after-scope>`. `.llvm-sections` gives each function and datum
+of the object a section of its own.
 
 For a microcontroller, select its actual CPU before resolving the target.
 For example, use `avr-unknown-none` and `.cpu = "atmega328p"`. The AVR
