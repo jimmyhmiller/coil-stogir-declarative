@@ -2702,6 +2702,277 @@ fn finish() {
 fn skipped?() -> Bool = skipped > 0
 fn expanded?() -> Bool = extra-work > 0
 
+fn unwrap32(x: Node) -> Node =
+  if (x is TRUNC or x is BITCAST) and x.bits == 32 and x.in(0).bits == 32 then x.in(0) else x
+
+fn in-loop-branch?(branch: Node, want-true: Bool) -> Bool {
+  var stays = false
+  var exits = false
+  for u in users(branch) {
+    let b = u.block-of
+    if u is TRUE {
+      if b != none and b.member == loop-serial { if want-true { stays = true } else { return false } }
+      else { if not want-true { exits = true } else { return false } }
+    } else if u is FALSE {
+      if b != none and b.member == loop-serial { if not want-true { stays = true } else { return false } }
+      else { if want-true { exits = true } else { return false } }
+    }
+  }
+  stays and exits
+}
+
+fn no-wrap32?(h: Block, p: Node, next: Node, unsigned: Bool) -> Bool {
+  let start = p.arg(0)
+  let init-const = start is CONST
+  let init-s32 = if init-const then (int(start.payload) << 32) >> 32 else 0
+  let nonneg = init-const and init-s32 >= 0
+  let below-smax = init-const and init-s32 < 2147483647
+  let below-umax = init-const and (start.payload & word(4294967295)) < word(4294967295)
+  let nsw = next.payload != word(0) and int(next.payload) <= 32
+  if nsw and (not unsigned or nonneg) { return true }
+  if h.last is IF {
+    let c = h.last.in(1)
+    if in-loop-branch?(h.last, true) {
+      if (c is LT and unwrap32(c.in(0)) == p and (not unsigned or nonneg)) or
+         (unsigned and c is ULT and unwrap32(c.in(0)) == p) { return true }
+    } else if in-loop-branch?(h.last, false) {
+      if (c is LE and unwrap32(c.in(1)) == p and (not unsigned or nonneg)) or
+         (unsigned and c is ULE and unwrap32(c.in(1)) == p) { return true }
+    }
+  }
+  let back = h.head.in(1)
+  if back is TRUE and back.in(0) is IF {
+    let c = back.in(0).in(1)
+    if c is LT and unwrap32(c.in(0)) == next and (below-smax or below?(start, c.in(1), true, h.head)) and
+       (not unsigned or nonneg) { return true }
+    if unsigned and c is ULT and unwrap32(c.in(0)) == next and
+       (below-umax or below?(start, c.in(1), false, h.head)) { return true }
+  }
+  if back is FALSE and back.in(0) is IF {
+    let c = back.in(0).in(1)
+    if c is LE and unwrap32(c.in(1)) == next and (below-smax or below?(start, c.in(0), true, h.head)) and
+       (not unsigned or nonneg) { return true }
+    if unsigned and c is ULE and unwrap32(c.in(1)) == next and
+       (below-umax or below?(start, c.in(0), false, h.head)) { return true }
+  }
+  false
+}
+
+fn not-smin32?(x: Node) -> Bool {
+  let y = unwrap32(x)
+  if y is SAR and y.in(1) is CONST and y.in(1).payload >= word(1) { return true }
+  if y is TRUNC and y.in(0) is SAR and y.in(0).in(1) is CONST and y.in(0).in(1).payload >= word(1) { return true }
+  false
+}
+
+# For an unrolled loop (step in {2, 4, 8}) whose counter starts at 0 and whose
+# sibling down-counter counts down by `step` from `SEXT(y) & -step` under a
+# guard proving `step <= y <= INT32_MAX`, `p + k` (0 <= k < step) stays in
+# [0, INT32_MAX - 1] and never wraps signed or unsigned 32-bit.
+fn unrolled-no-wrap32?(h: Block, p: Node, step: Int) -> Bool {
+  if step <= 1 or (step & (step - 1)) != 0 { return false }
+  if not (p.arg(0) is CONST and p.arg(0).payload == word(0)) { return false }
+  let l = h.head
+  let back = l.in(1)
+  if not ((back is TRUE or back is FALSE) and back.in(0) is IF) { return false }
+  let c = back.in(0).in(1)
+  if not ((back is TRUE and c is NE) or (back is FALSE and c is EQ)) { return false }
+  if not (c.in(1) is CONST and c.in(1).payload == word(0)) { return false }
+  let dn = c.in(0)
+  if not (dn is ADD and dn.bits == 64 and dn.in(1) is CONST and int(dn.in(1).payload) == 0 - step) { return false }
+  let d = dn.in(0)
+  if not (d is BLOCK-PARAM and d.in(0) == l and d.ways == 2 and d.arg(1) == dn) { return false }
+  let d0 = d.arg(0)
+  if not (d0 is AND and d0.in(1) is CONST and int(d0.in(1).payload) == 0 - step) { return false }
+  if not (d0.in(0) is SEXT and d0.in(0).in(0).bits == 32) { return false }
+  let y = d0.in(0).in(0)
+  var enter = l.in(0)
+  while cfg.chain?(enter) { enter = enter.in(0) }
+  if not (enter is TRUE and enter.in(0) is IF) { return false }
+  let g = enter.in(0).in(1)
+  if not (g is ULE and g.in(0).bits == 32 and g.in(1) is CONST) { return false }
+  let lhs = unwrap32(g.in(0))
+  if not (lhs is ADD and lhs.bits == 32 and unwrap32(lhs.in(0)) == unwrap32(y) and
+          lhs.in(1) is CONST and ((int(lhs.in(1).payload) << 32) >> 32) == 0 - step) { return false }
+  let lim = g.in(1).payload & word(4294967295)
+  lim < word(2147483648 - step) or (lim == word(2147483648 - step) and not-smin32?(y))
+}
+
+fn collect-const-muls(idx: Node, k: Int, ext-kind: Int, muls: [Node], ks: [Int], strides: [Int], kinds: [Int]) {
+  for u in users(idx) {
+    if not u.dead {
+      if u is MUL and u.bits == 64 and u.in(1) is CONST {
+        let s = int(u.in(1).payload)
+        if s > 0 and s != 1 and s != 2 and s != 4 and s != 8 and s <= 65536 {
+          muls.push(u)
+          ks.push(k)
+          strides.push(s)
+          kinds.push(ext-kind)
+        }
+      } else if u is BITCAST and u.bits == 64 {
+        for v in users(u) {
+          if not v.dead and v is MUL and v.bits == 64 and v.in(1) is CONST {
+            let s = int(v.in(1).payload)
+            if s > 0 and s != 1 and s != 2 and s != 4 and s != 8 and s <= 65536 {
+              muls.push(v)
+              ks.push(k)
+              strides.push(s)
+              kinds.push(ext-kind)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn collect-ext-muls(val: Node, k: Int, ok-sext: Bool, ok-zext: Bool, muls: [Node], ks: [Int], strides: [Int], kinds: [Int]) {
+  for u in users(val) {
+    if not u.dead {
+      if u is SEXT and u.bits == 64 and ok-sext {
+        collect-const-muls(u, k, 1, muls, ks, strides, kinds)
+      } else if u is ZEXT and u.bits == 64 and ok-zext {
+        collect-const-muls(u, k, 2, muls, ks, strides, kinds)
+      } else if (u is TRUNC or u is BITCAST) and u.bits == 32 {
+        for v in users(u) {
+          if not v.dead {
+            if v is SEXT and v.bits == 64 and ok-sext { collect-const-muls(v, k, 1, muls, ks, strides, kinds) }
+            else if v is ZEXT and v.bits == 64 and ok-zext { collect-const-muls(v, k, 2, muls, ks, strides, kinds) }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn replace-offset-mul(m: Node, off: Node, delta: Int) {
+  if delta == 0 {
+    replace-uses(m, off)
+    return
+  }
+  var addrs: [Node] = []
+  for u in users(m) {
+    if not u.dead and u is ADD and u.bits == 64 and u.in(0) != u.in(1) { addrs.push(u) }
+  }
+  for a in addrs {
+    if not a.dead {
+      let base = if a.in(0) == m then a.in(1) else a.in(0)
+      var offs: [Node] = []
+      for u in users(a) {
+        if not u.dead and u is ADD and u.bits == 64 and u.in(1) is CONST { offs.push(u) }
+      }
+      for a2 in offs {
+        if not a2.dead {
+          let sum0 = ir.add!(mut graph, a.type, base, off)
+          let sum1 = ir.add!(mut graph, a2.type, sum0, ir.make-const!(mut graph, a2.type, word(delta + int(a2.in(1).payload))))
+          grow-nodes()
+          replace-uses(a2, sum1)
+        }
+      }
+      if a.uses > 0 {
+        let sum0 = ir.add!(mut graph, a.type, base, off)
+        let sum1 = ir.add!(mut graph, a.type, sum0, ir.make-const!(mut graph, a.type, word(delta)))
+        grow-nodes()
+        replace-uses(a, sum1)
+      }
+    }
+  }
+  if m.uses > 0 {
+    let shifted = ir.add!(mut graph, m.type, off, ir.make-const!(mut graph, m.type, word(delta)))
+    grow-nodes()
+    replace-uses(m, shifted)
+  }
+}
+
+# Strength-reduce shared `counter * stride` (and `(counter + k) * stride` in
+# unrolled loops) into a single stepped byte-offset block parameter `off += stride * step`,
+# folding `stride * k` into address displacements instead of repeating `imul`.
+fn step-mul-offsets(h: Block) {
+  let l = h.head
+  if l.arity != 2 or not one-way-in?(h) { return }
+  mark-members(h)
+  var made = 0
+  for p in block-params(l) {
+    if made < 2 and p.ways == 2 and (p.bits == 64 or p.bits == 32) and not p.float {
+      let next = p.arg(1)
+      if next is ADD and next.bits == p.bits and next.in(0) == p and next.in(1) is CONST {
+        let step = int(next.in(1).payload)
+        if step >= 1 and step <= 8 {
+          var muls: [Node] = []
+          var ks: [Int] = []
+          var strides: [Int] = []
+          var kinds: [Int] = []
+          if p.bits == 64 {
+            collect-const-muls(p, 0, 0, muls, ks, strides, kinds)
+            if step > 1 {
+              for u in users(p) {
+                if not u.dead and u is ADD and u.bits == 64 and u.in(0) == p and u.in(1) is CONST {
+                  let k = int(u.in(1).payload)
+                  if k > 0 and k < step { collect-const-muls(u, k, 0, muls, ks, strides, kinds) }
+                }
+              }
+            }
+          } else {
+            let ok-s = if step == 1 then no-wrap32?(h, p, next, false) else unrolled-no-wrap32?(h, p, step)
+            let ok-z = if step == 1 then no-wrap32?(h, p, next, true) else unrolled-no-wrap32?(h, p, step)
+            if ok-s or ok-z {
+              collect-ext-muls(p, 0, ok-s, ok-z, muls, ks, strides, kinds)
+              if step > 1 {
+                for u in users(p) {
+                  if not u.dead and u is ADD and u.bits == 32 and u.in(0) == p and u.in(1) is CONST {
+                    let k = int(u.in(1).payload)
+                    if k > 0 and k < step { collect-ext-muls(u, k, ok-s, ok-z, muls, ks, strides, kinds) }
+                  }
+                }
+              }
+            }
+          }
+          var seen-strides: [Int] = []
+          for i in 0..muls.len {
+            let s = strides[i]
+            if made < 2 and not (any prev in seen-strides: prev == s) {
+              seen-strides.push(s)
+              var group: [Int] = []
+              var addr-uses = 0
+              for j in i..muls.len {
+                if strides[j] == s and not muls[j].dead {
+                  group.push(j)
+                  for u in users(muls[j]) {
+                    if not u.dead and u is ADD and u.bits == 64 and u.in(0) != u.in(1) { addr-uses = addr-uses + 1 }
+                  }
+                }
+              }
+              if (group.len >= 2 and addr-uses >= 2) or (group.len == 1 and step == 1 and addr-uses >= 2) {
+                let before = p.arg(0)
+                let kind = kinds[group[0]]
+                var start: Node = none
+                if before is CONST and before.payload == word(0) {
+                  start = ir.make-const!(mut graph, ir.T-PTR, word(0))
+                } else {
+                  let b64 = if kind == 0 then before
+                            else if kind == 1 then ir.sext!(mut graph, ir.T-PTR, before)
+                            else ir.zext!(mut graph, ir.T-PTR, before)
+                  start = ir.mul!(mut graph, ir.T-PTR, b64, ir.make-const!(mut graph, ir.T-PTR, word(s)))
+                }
+                let off = ir.block-param!(mut graph, ir.T-PTR, l)
+                let onward = ir.add!(mut graph, ir.T-PTR, off, ir.make-const!(mut graph, ir.T-PTR, word(s * step)))
+                grow-nodes()
+                pass-arg(off, 0, start)
+                pass-arg(off, 1, onward)
+                for idx in group {
+                  if not muls[idx].dead { replace-offset-mul(muls[idx], off, s * ks[idx]) }
+                }
+                made = made + 1
+                reduced = reduced + 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 # Strength-reduce `base + (counter * stride)` (and `base + ((counter * stride) << sh)`)
 # into a stepped pointer when the counter itself stays alive or `stride` is a loop-invariant
 # register or non-address-scaled constant.
@@ -3799,6 +4070,9 @@ fn any-moved?() -> Bool = bases-moved > 0
 
 fn bases() {
   bases-moved = 0
+  if not debugging and cfg.on?(18) {
+    for h in order { if h.head is LOOP and not h.cold { step-mul-offsets(h) } }
+  }
   if isa.MEMORY-OPERANDS != 0 or debugging or not cfg.on?(18) { return }
   for h in order {
     if h.head is LOOP and not h.cold {
