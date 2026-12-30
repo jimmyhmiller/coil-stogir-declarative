@@ -231,6 +231,74 @@ fn instead(n: Node, x: Node) {
   kept-whole = kept-whole + 1
 }
 
+fn splat-byte(n: Node) -> Int {
+  var k = word(0)
+  if n is VSPLAT64 and n.in(0) is CONST { k = n.in(0).payload }
+  else if n is VPACK64 and n.in(0) is CONST and n.in(1) is CONST and n.in(0).payload == n.in(1).payload { k = n.in(0).payload }
+  else if n is CONST and n.payload == word(0) { return 0 }
+  else { return -1 }
+  let b = k & word(255)
+  if b * word(0x0101010101010101) == k then int(b) else -1
+}
+
+fn merge-two-eqs(a: Node, b: Node) -> Node {
+  if not (a is VCEQ8) or not (b is VCEQ8) or a.uses != 1 or b.uses != 1 { return none }
+  var ax: Node = none
+  var ca = splat-byte(a.in(1))
+  if ca >= 0 { ax = a.in(0) } else {
+    ca = splat-byte(a.in(0))
+    if ca >= 0 { ax = a.in(1) }
+  }
+  if ax == none { return none }
+  var bx: Node = none
+  var cb = splat-byte(b.in(1))
+  if cb >= 0 { bx = b.in(0) } else {
+    cb = splat-byte(b.in(0))
+    if cb >= 0 { bx = b.in(1) }
+  }
+  if bx != ax { return none }
+  let diff = ca ^ cb
+  if diff == 0 or (diff & (diff - 1)) != 0 { return none }
+  let mask = word(255 ^ diff) * word(0x0101010101010101)
+  let want = word(ca & cb) * word(0x0101010101010101)
+  let masked = ir.vand!(mut graph, ax, constant-lanes(mask, mask))
+  grow-nodes()
+  ir.vceq8!(mut graph, masked, constant-lanes(want, want))
+}
+
+# Combine `(x == a) | (x == b)` when `a` and `b` differ in a single bit
+# into `(x & ~(a ^ b)) == (a & b)`.
+fn merge-byte-eqs(n: Node) -> Node {
+  if not (n is VOR) { return none }
+  let direct = merge-two-eqs(n.in(0), n.in(1))
+  if direct != none { return direct }
+  if n.in(1) is VOR and n.in(1).uses == 1 {
+    let m0 = merge-two-eqs(n.in(0), n.in(1).in(0))
+    if m0 != none {
+      grow-nodes()
+      return ir.vor!(mut graph, m0, n.in(1).in(1))
+    }
+    let m1 = merge-two-eqs(n.in(0), n.in(1).in(1))
+    if m1 != none {
+      grow-nodes()
+      return ir.vor!(mut graph, m1, n.in(1).in(0))
+    }
+  }
+  if n.in(0) is VOR and n.in(0).uses == 1 {
+    let m0 = merge-two-eqs(n.in(1), n.in(0).in(0))
+    if m0 != none {
+      grow-nodes()
+      return ir.vor!(mut graph, m0, n.in(0).in(1))
+    }
+    let m1 = merge-two-eqs(n.in(1), n.in(0).in(1))
+    if m1 != none {
+      grow-nodes()
+      return ir.vor!(mut graph, m1, n.in(0).in(0))
+    }
+  }
+  none
+}
+
 # What `n` asks the low bit of each byte of: (x & 1) == 1; or none.
 fn asked-of(n: Node) -> Node {
   if not (n is VCEQ8) { return none }
@@ -462,6 +530,57 @@ fn choose-lanes() {
   }
 }
 
+# Single-bit byte test `(x & (1 << k)) == 0` (or `!= 0`) fed into VSIGNS8:
+# shifting each 16-bit lane left by `7 - k` puts bit `k` of every byte directly
+# into its sign bit without cross-byte bleed (for odd bytes bit 15 comes from bit 8+k).
+fn single-bit-byte(k: Word) -> Int {
+  let b = int(k & word(255))
+  if b == 0 or (b & (b - 1)) != 0 or k != word(b) * ones() { return -1 }
+  var bit = 0
+  var v = b
+  while v > 1 {
+    v = v >> 1
+    bit = bit + 1
+  }
+  bit
+}
+
+fn single-bit-signs(n: Node) -> Node {
+  if not (n is VSIGNS8) { return none }
+  var eq = n.in(0)
+  var negated = false
+  if eq is VANDNOT and eq.uses == 1 and written?(eq.in(1)) and lower(eq.in(1)) == word(-1) and upper(eq.in(1)) == word(-1) {
+    eq = eq.in(0)
+    negated = true
+  } else if eq is VXOR and eq.uses == 1 {
+    if written?(eq.in(1)) and lower(eq.in(1)) == word(-1) and upper(eq.in(1)) == word(-1) {
+      eq = eq.in(0)
+      negated = true
+    } else if written?(eq.in(0)) and lower(eq.in(0)) == word(-1) and upper(eq.in(0)) == word(-1) {
+      eq = eq.in(1)
+      negated = true
+    }
+  }
+  if not (eq is VCEQ8) or eq.uses != 1 { return none }
+  let m = if nothing?(eq.in(1)) then eq.in(0) else if nothing?(eq.in(0)) then eq.in(1) else none
+  if m == none or not (m is VAND) or m.uses != 1 { return none }
+  var x: Node = none
+  var bit = -1
+  if written?(m.in(1)) and lower(m.in(1)) == upper(m.in(1)) {
+    bit = single-bit-byte(lower(m.in(1)))
+    x = m.in(0)
+  } else if written?(m.in(0)) and lower(m.in(0)) == upper(m.in(0)) {
+    bit = single-bit-byte(lower(m.in(0)))
+    x = m.in(1)
+  }
+  if bit < 0 { return none }
+  let shifted = if bit == 7 then x else simd.shift(simd.SHLS(), 1, 7 - bit, x)
+  if shifted == none { return none }
+  let signs = ir.vsigns8!(mut graph, shifted)
+  if negated { return signs }
+  ir.xor!(mut graph, signs.type, signs, ir.make-const!(mut graph, signs.type, word(65535)))
+}
+
 fn run() -> Int {
   if not rt-graph.has-type?(graph, ir.T-V128) { return 0 }
   let before = kept-whole
@@ -471,9 +590,15 @@ fn run() -> Int {
       let x = asked-of(n)
       let together = if has-signs then signs-together(n) else none
       let ucmp = if n is VCGT8 then simd.unsigned-byte-cmp(n) else none
+      let bit-signs = if has-signs and n is VSIGNS8 then single-bit-signs(n) else none
+      let merged-eq = if n is VOR then merge-byte-eqs(n) else none
       # An integer compares equal to itself. Floating lanes can be
       # NaNs, so only fold their equality for known zeros.
-      if ((n is VCEQ8 or n is VCEQ16 or n is VCEQ32) and n.in(0) == n.in(1)) or
+      if bit-signs != none {
+        instead(n, bit-signs)
+      } else if merged-eq != none {
+        instead(n, merged-eq)
+      } else if ((n is VCEQ8 or n is VCEQ16 or n is VCEQ32) and n.in(0) == n.in(1)) or
          (simd.equality-of-zeros?(n) and nothing?(n.in(0)) and nothing?(n.in(1))) {
         instead(n, constant-lanes(word(-1), word(-1)))
       } else if simd.unsigned-sign-of(n) != none {
