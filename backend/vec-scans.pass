@@ -7,6 +7,7 @@ use forward as forward
 use windows as windows
 use simd as simd
 use vectors as vectors
+use masks as masks
 import target as isa
 import native-backend.rt.graph as rt-graph
 
@@ -1157,6 +1158,95 @@ fn delayed-stream(h: Block, s: Node, prior: Node, input: Node, op: Int, lag: Int
   ways.push(ir.false!(mut graph, again))
   grow-nodes()
   set-input(h.head, 0, vectors.goes-on(ways, ways.len - 1, n))
+  not-again.push(head)
+  of-groups.push(head)
+  of-groups.push(h.head)
+  from(none)
+  made-for = none
+  vectored = vectored + 1
+}
+
+fn to-acc(x: Node, target: Node) -> Node {
+  if target.bits == 32 then ir.trunc!(mut graph, target.type, x)
+  else if x.type == target.type then x
+  else ir.bitcast!(mut graph, target.type, x)
+}
+
+# Second-order byte sum reduction (Adler-32): s1 += b[i]; s2 += s1 (or s2 += old s1).
+# Over M 16-byte chunks:
+#   s1' = s1_0 + sum(S_m)
+#   s2' = s2_0 + 16 * (M * s1_0 + sum_{m} sum_{r<m} S_r) + sum(W_m)
+# where S_m = sum(b[0..15]) via VSAD8 and W_m = sum((16-j)*b[j]) via VDOT16.
+# Exact modulo 2^32 and 2^64 for all trip counts and inputs.
+fn adler(h: Block, load: Node, s1: Node, s2: Node, inclusive: Bool) {
+  vectors.save-parameters(h.head)
+  vectors.no-herds()
+  abreast = 16
+  let n = vectors.enter(h, 16, 16)
+  var ways: [Node] = []
+  ways.push(way-past)
+  if way-denied != none { ways.push(way-denied) }
+  let src = vectors.at-first(load.in(1))
+  let zero = ir.make-const!(mut graph, ir.T-V128, word(0))
+  let c-lo = if inclusive then masks.constant-lanes(word(0x000D000E000F0010), word(0x0009000A000B000C))
+             else masks.constant-lanes(word(0x000C000D000E000F), word(0x00080009000A000B))
+  let c-hi = if inclusive then masks.constant-lanes(word(0x0005000600070008), word(0x0001000200030004))
+             else masks.constant-lanes(word(0x0004000500060007), word(0x0000000100020003))
+  let head = ir.loop!(mut graph, 2)
+  let left = ir.block-param!(mut graph, ir.T-PTR, head)
+  let v-s1 = ir.block-param!(mut graph, ir.T-V128, head)
+  let v-ps = ir.block-param!(mut graph, ir.T-V128, head)
+  let v-w = ir.block-param!(mut graph, ir.T-V128, head)
+  grow-nodes()
+  set-input(head, 0, chain)
+  pass-arg(left, 0, n)
+  pass-arg(v-s1, 0, zero)
+  pass-arg(v-ps, 0, zero)
+  pass-arg(v-w, 0, zero)
+  let ptr = scan-pointer(head, src, 16)
+  let v = ir.load-node!(mut graph, ir.T-V128, word(0), head, ptr)
+  let sum16 = ir.vsad8!(mut graph, v, zero)
+  let lo16 = simd.widen(0, false, false, v)
+  let hi16 = simd.widen(0, false, true, v)
+  let w = ir.vadd32!(mut graph, ir.vdot16!(mut graph, lo16, c-lo), ir.vdot16!(mut graph, hi16, c-hi))
+  let next-ps = ir.vadd64!(mut graph, v-ps, v-s1)
+  let next-s1 = ir.vadd64!(mut graph, v-s1, sum16)
+  let next-w = if s2.bits == 32 then ir.vadd32!(mut graph, v-w, w) else ir.vadd64!(mut graph, v-w, ir.vpairsum32!(mut graph, w))
+  let step = windows.plus(left, -16)
+  let again = ir.if!(mut graph, v, ir.ne!(mut graph, step, windows.constant(0)))
+  grow-nodes()
+  pass-arg(left, 1, step)
+  pass-arg(v-s1, 1, next-s1)
+  pass-arg(v-ps, 1, next-ps)
+  pass-arg(v-w, 1, next-w)
+  set-input(head, 1, ir.true!(mut graph, again))
+  ways.push(ir.false!(mut graph, again))
+  let s-tot = ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, next-s1), ir.vhigh64!(mut graph, next-s1))
+  let ps-tot = ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, next-ps), ir.vhigh64!(mut graph, next-ps))
+  let wp = if s2.bits == 32 then ir.vpairsum32!(mut graph, next-w) else next-w
+  let w-tot = ir.add!(mut graph, ir.T-I64, ir.vlow64!(mut graph, wp), ir.vhigh64!(mut graph, wp))
+  let s1-init = s1.arg(0)
+  let s2-init = s2.arg(0)
+  let s1-final = ir.add!(mut graph, s1.type, s1-init, to-acc(s-tot, s1))
+  let ps-scaled = ir.shl!(mut graph, s2.type, to-acc(ps-tot, s2), ir.make-const!(mut graph, s2.type, word(4)))
+  let init-contrib = ir.mul!(mut graph, s2.type, to-acc(n, s2), s1-init)
+  let s2-final = ir.add!(mut graph, s2.type, ir.add!(mut graph, s2.type, s2-init, ir.add!(mut graph, s2.type, init-contrib, ps-scaled)), to-acc(w-tot, s2))
+  let at = ir.region!(mut graph, ways.len)
+  grow-nodes()
+  for k in 0..ways.len { set-input(at, k, ways[k]) }
+  var now: [Node] = []
+  for p in own-params {
+    now.push(if p == s1 then s1-final else if p == s2 then s2-final else vectors.after(p, n))
+  }
+  for i in 0..own-params.len {
+    let p = own-params[i]
+    let resume = ir.block-param!(mut graph, p.type, at)
+    grow-nodes()
+    for k in 0..ways.len { pass-arg(resume, k, if k == ways.len - 1 then now[i] else at-start[i]) }
+    now[i] = resume
+  }
+  for i in 0..own-params.len { pass-arg(own-params[i], 0, now[i]) }
+  set-input(h.head, 0, at)
   not-again.push(head)
   of-groups.push(head)
   of-groups.push(h.head)
