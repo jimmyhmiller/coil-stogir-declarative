@@ -2328,7 +2328,7 @@ fn take(p: Piece, best: Int) {
 # definition, in addition to any loads. Avoid exchanging it for a
 # temporary with fewer uses, especially in another arm of the loop.
 fn evict-cost(v: Vreg, pos: Int) -> Int {
-  if v.induction { return far() }
+  if v.induction and not goes-past?(v, pos) { return far() }
   let cost = waiting-cost(v, pos)
   if not cfg.on?(46) or v.slot != 0 or cost <= 1 { return cost }
   max(cost, v.weight)
@@ -2456,7 +2456,7 @@ fn keep-across-arms(p: Piece) -> Bool {
   for r in (if p.owner.class == 0 then gpr-cal-phys else simd-cal-phys) {
     let reg = int(r) - 1
     if fits-class?(p.owner, reg) and
-       r.live != none and not r.live.owner.induction and not clash?(r.idle, p) {
+       r.live != none and (not r.live.owner.induction or goes-past?(r.live.owner, pos)) and not clash?(r.idle, p) {
       let need = needed-next(r.live, pos)
       if need > last and meeting(r.fixed, p.ranges, far()) == 0 {
         best = reg
@@ -2648,7 +2648,24 @@ fn wait-for-arm(b: Block, join: Bool) {
     # on most incoming paths would instead need a store on each one.
     # So would one that most arms leave another in for the next round.
     let sparse = v.writes.len * 4 < b.preds.len and (if join then v.reads.len * 4 < b.preds.len else v.reads.len < b.succs.len) or (shared and not join)
-    if not v.induction and a.pstart < pos and sparse and next-need(a, pos) > 2 * b.last-inst + 1 {
+    let passing = b.head is LOOP and v.slot != 0 and not used-in?(v, b)
+    if (not v.induction or passing) and a.pstart < pos and (sparse or passing) and next-need(a, pos) > 2 * b.last-inst + 1 {
+      to-frame-from(a, pos)
+    }
+  }
+}
+
+# A wide invariant defined before a calling loop and not read in the loop
+# header would otherwise be reloaded on every back edge even on fast paths
+# that never use it. Leave it in its spill slot until the arm that reads it.
+fn wait-for-wide-arm(b: Block) {
+  let pos = 2 * b.first-inst
+  advance(pos)
+  for a in active {
+    let v = a.owner
+    if v.wide and not v.induction and v.writes.len == 1 and a.pstart < pos and
+       not isa.in-set?(frames.preserved(), a.reg - 1) and called-in?(v) and
+       next-need(a, pos) > 2 * b.last-inst + 1 {
       to-frame-from(a, pos)
     }
   }
@@ -2659,40 +2676,44 @@ fn wait-for-arm(b: Block, join: Bool) {
 # Let the allocator prefer keeping it through the individual arms.
 fn favor-induction() {
   for b in order {
-    if b.head is LOOP and b.succs.len >= 16 {
-      # An invariant read throughout the switch is valuable even if it
-      # is never defined in the loop. Count distinct hot blocks, so a
-      # long routine behind a single arm cannot displace the loop state.
-      for k in b.live-start..b.live-end {
-        let v = live-flat[k]
-        let limit = max(12, b.succs.len / 3)
-        if v.reads.len >= limit {
-          var touched = 0
-          var previous: Block = none
-          for at in v.reads {
-            let use-block = id(at).home
-            let h = use-block.loop-head
-            if h != none and h.loop-first >= b.loop-first and h.loop-first < b.loop-first + b.loop-count and
-               use-block != previous and not use-block.cold {
-              touched = touched + 1
-              previous = use-block
+    if b.head is LOOP {
+      var sw = b.succs.len
+      for lb in b.loop-blocks { if lb.loop-head == b and not lb.cold and lb.succs.len > sw { sw = lb.succs.len } }
+      if sw >= 12 {
+        # An invariant read throughout the switch is valuable even if it
+        # is never defined in the loop. Count distinct hot blocks, so a
+        # long routine behind a single arm cannot displace the loop state.
+        for k in b.live-start..b.live-end {
+          let v = live-flat[k]
+          let limit = max(12, sw / 3)
+          if v.class == 0 and v.reads.len >= limit {
+            var touched = 0
+            var previous: Block = none
+            for at in v.reads {
+              let use-block = id(at).home
+              let h = use-block.loop-head
+              if h != none and h.loop-first >= b.loop-first and h.loop-first < b.loop-first + b.loop-count and
+                 use-block != previous and not use-block.cold {
+                touched = touched + 1
+                previous = use-block
+              }
             }
+            if touched >= limit { v.induction = true }
           }
-          if touched >= limit { v.induction = true }
         }
-      }
-      for n in block-params(b.head) {
-        if n.ways >= 2 {
-          let raw = vreg-of(n)
-          if raw != none {
-            let v = same(raw)
-            # A threaded interpreter can feed its program counter and
-            # stack pointer back through many independent arms. Splitting
-            # a coalesced value here spills every defining arm even if
-            # only one of them needs an extra register.
-            if (n.ways == 2 and (n.arg(1) is ADD or n.arg(1) is SUB)) or
-               (v.writes.len * 4 >= b.succs.len and v.reads.len >= 8) {
-              v.induction = true
+        for n in block-params(b.head) {
+          if n.ways >= 2 {
+            let raw = vreg-of(n)
+            if raw != none {
+              let v = same(raw)
+              # A threaded interpreter can feed its program counter and
+              # stack pointer back through many independent arms. Splitting
+              # a coalesced value here spills every defining arm even if
+              # only one of them needs an extra register.
+              let stepped = any i in 1..n.ways: (n.arg(i) is ADD or n.arg(i) is SUB) and (n.arg(i).in(0) == n or (n.arg(i) is ADD and n.arg(i).in(1) == n))
+              if stepped or (v.writes.len * 4 >= sw and v.reads.len >= 8) {
+                v.induction = true
+              }
             }
           }
         }
@@ -2863,6 +2884,7 @@ fn scan() {
     if b != none and int(i) == b.first-inst and cfg.on?(39) and (frame-at == none or b.framed) {
       if b.succs.len >= 16 and b.head is LOOP { wait-for-arm(b, false) }
       else if b.preds.len >= 12 and b.succs.len <= 2 { wait-for-arm(b, true) }
+      else if b.head is LOOP and b.preds.len == 2 and b.succs.len >= 2 and not b.cold { wait-for-wide-arm(b) }
     }
     if b != none and int(i) == b.first-inst and b.head is LOOP and b.succs.len < 16 and not b.cold and cfg.on?(9) and (frame-at == none or b.framed) { fetch-before(b) }
     if continuing and b != none and int(i) == b.first-inst and b.head is LOOP {
