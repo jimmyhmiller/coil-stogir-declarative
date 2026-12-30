@@ -396,9 +396,16 @@ fn folded-offset(n: Node, earliest: Block, latest: Block) -> Block {
 }
 
 fn indexed-term?(idx: Node, bytes: Int) -> Bool {
-  if (idx is SEXT or idx is ZEXT) and idx.in(0).bits == 32 { return true }
-  if idx is SHL and idx.in(1) is CONST and idx.in(1).payload > word(0) and idx.in(1).payload <= word(4) and
-     (1 << int(idx.in(1).payload)) == bytes {
+  if isa.REACH-SCALED != 0 {
+    if (idx is SEXT or idx is ZEXT) and idx.in(0).bits == 32 { return true }
+    if idx is SHL and idx.in(1) is CONST and idx.in(1).payload > word(0) and idx.in(1).payload <= word(4) and
+       (1 << int(idx.in(1).payload)) == bytes {
+      let base = idx.in(0)
+      return not (base is CONST)
+    }
+    return false
+  }
+  if idx is SHL and idx.in(1) is CONST and idx.in(1).payload > word(0) and idx.in(1).payload <= word(3) {
     let base = idx.in(0)
     return not (base is CONST)
   }
@@ -409,10 +416,11 @@ fn foldable-in-add?(x: Node) -> Bool =
   x is SHL or x is SEXT or x is ZEXT or x is AND
 
 # Same as `folded-offset` for indexed addresses `base + idx` folded into scaled or
-# extended-register loads/stores (e.g. `ldr w, [x8, w4, uxtw]`): split off the folded
-# memory accesses so the `ADD` sinks out of a hot loop into shallower or cold uses.
+# extended-register loads/stores (e.g. `ldr w, [x8, w4, uxtw]` or `mov (%rbx,%r13,1)`):
+# split off the folded memory accesses so the `ADD` sinks out of a hot loop into
+# shallower or cold uses.
 fn folded-indexed(n: Node, earliest: Block, latest: Block) -> Block {
-  if isa.REACH-SCALED == 0 or not (n is ADD) or n.bits != 64 or
+  if (isa.REACH-SCALED == 0 and isa.MEMORY-OPERANDS == 0) or not (n is ADD) or n.bits != 64 or
      n.in(0) is CONST or n.in(1) is CONST or n.in(0) is SLOT or n.in(1) is SLOT or
      n.uses < 2 or n.uses > 32 { return latest }
   let a = n.in(0)
@@ -431,7 +439,8 @@ fn folded-indexed(n: Node, earliest: Block, latest: Block) -> Block {
       let bits = if u is STORE then u.in(2).bits else u.bits
       let bytes = (bits + 7) / 8
       let mem = (u is LOAD or u is STORE) and s == 1 and
-                (bits == 1 or bits == 8 or bits == 16 or bits == 32 or bits == 64 or bits == 128)
+                (bits == 1 or bits == 8 or bits == 16 or bits == 32 or bits == 64 or bits == 128 or
+                 (isa.MEMORY-OPERANDS != 0 and bits == 256))
       let direct = mem and (indexed-term?(a, bytes) or indexed-term?(b, bytes))
       if direct or (mem and plain-ok) {
         if not direct { needs-once = true }
@@ -667,9 +676,9 @@ fn wanted-on-some?(n: Node, earliest: Block, at: Block) -> Bool {
   if way-steps < 0 { return false }
   out-walk = out-walk + 1
   if not goes-without?(at, at.loop-depth) { return false }
-  # In a loop even two nearby uses can both occur on the hot path.
-  # Keep their shared expression when either can reach the other.
-  if at.loop-depth == 0 and way-roots.len <= 3 { return true }
+  # Even outside loops, two uses where one reaches the other can both run on
+  # the hot path (e.g. sequential bounds checks). Keep their shared expression
+  # whenever either way can reach the other.
   out-walk = out-walk + 1
   not (any r in way-roots: meets-way?(r, at))
 }
@@ -885,6 +894,37 @@ fn work-ahead() {
       var those: [Node] = []
       for n in b.members { if held-apart?(n) { those.push(n) } }
       for n in those { if n.block-of == b { before-parting(n, b, d) } }
+    }
+    # When a loop block produces many 256-bit masks whose only remaining uses
+    # past a loop-exit check are WSIGNS8 (vpmovmskb), extract the scalar masks
+    # right where the vectors are produced so the 256-bit intermediates die
+    # before spilling loop-invariant vector constants.
+    if b.loop-depth > 0 and not b.cold and b.preds.len == 1 and b.members.len > 0 {
+      let p1 = b.preds[0]
+      let p2 = if p1.preds.len == 1 and not p1.hot-call and p1.loop-head == b.loop-head then p1.preds[0] else none
+      var ready: [Node] = []
+      for n in b.members {
+        if n is WSIGNS8 and n.in(0) != none and n.in(0).uses <= 4 {
+          let v = n.in(0)
+          let d = v.block-of
+          if (d == p1 or d == p2) and d != none and d != b and not d.cold and not d.hot-call and
+             d.loop-head == b.loop-head and (any s in d.succs: s.loop-depth < d.loop-depth or s.cold) and
+             (all u in users(v): u == n or u.block-of == d) {
+            ready.push(n)
+          }
+        }
+      }
+      if ready.len >= 2 {
+        for n in ready {
+          let d = n.in(0).block-of
+          n.block-of = d
+          d.members.push(n)
+        }
+        var rest: [Node] = []
+        for m in b.members { if m.block-of == b { rest.push(m) } }
+        b.members.clear()
+        for m in rest { b.members.push(m) }
+      }
     }
   }
 }
@@ -1242,6 +1282,13 @@ fn place(n: Node, b: Block) {
     }
   }
   seq-flat.push(n)
+  # Extract vector sign masks immediately after the vector they read so the
+  # wide vector register dies right away instead of overlapping later streams.
+  if n.bits >= 128 {
+    for u in users(n) {
+      if (u is WSIGNS8 or u is VSIGNS8 or u is ZSIGNS8) and not placed?(u) and u.block-of == b { place(u, b) }
+    }
+  }
   # Keep same-block COND users whose operands are already ready right after a
   # shared comparison (or min/max comparing the same operands) so both share
   # flags without re-comparing. Skip blocks with calls so values are never
