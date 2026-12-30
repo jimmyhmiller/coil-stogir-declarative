@@ -220,6 +220,73 @@ static CirImage *alone(CirTarget *t, CirFunction *f, CirDefinitionOptions option
     return image;
 }
 
+/* Ackermann's function on C's ints, which calls itself in the place of its own argument. */
+static CirFunction *ackermann(void) {
+    CirError err;
+    CirBuilder *f = cir_begin("ackermann", CIR_I64, &err);
+    CirValue a = cir_arg(f, CIR_I64), b = cir_arg(f, CIR_I64), m = cir_sext(f, a, 32), n = cir_sext(f, b, 32);
+    CirValue zero = cir_iconst(f, 0), one = cir_iconst(f, 1);
+    CirBlock more = cir_block(f), both = cir_block(f), first = cir_block(f), none = cir_block(f);
+    cir_condbr(f, cir_icmp(f, CIR_ICMP_EQ, m, zero), cir_edge(none, NULL, 0), cir_edge(more, NULL, 0));
+    cir_at(f, more);
+    cir_condbr(f, cir_icmp(f, CIR_ICMP_EQ, n, zero), cir_edge(first, NULL, 0), cir_edge(both, NULL, 0));
+    cir_at(f, both);
+    CirValue inner[] = {m, cir_sub(f, n, one)};
+    CirValue outer[] = {cir_sub(f, m, one), cir_call(f, cir_direct(cir_symbol(f, "ackermann"), inner, 2), CIR_I64)};
+    cir_ret(f, cir_call(f, cir_direct(cir_symbol(f, "ackermann"), outer, 2), CIR_I64));
+    cir_at(f, first);
+    CirValue last[] = {cir_sub(f, m, one), one};
+    cir_ret(f, cir_call(f, cir_direct(cir_symbol(f, "ackermann"), last, 2), CIR_I64));
+    cir_at(f, none);
+    cir_ret(f, cir_add(f, n, one));
+    CirFunction *fn = cir_finish(f, &err);
+    if (!fn) fprintf(stderr, "%s\n", err.message);
+    assert(fn);
+    return fn;
+}
+
+static void recursion(CirTarget *t) {
+    CirError err;
+    CirFunction *f = ackermann();
+    CirImage *image = alone(t, f, (CirDefinitionOptions){0}, &err);
+    if (!image) fprintf(stderr, "%s\n", err.message);
+    assert(image && ((int64_t (*)(int64_t, int64_t))cir_image_find(image, "ackermann"))(2, 5) == 13);
+    cir_image_free(image);
+    cir_function_free(f);
+}
+
+/* A module's own routine that only it can see, with the name of one the backend calls by itself. Put in place
+ * of the only call that is written, it comes to be called for what it does there. */
+static void own_routines(CirTarget *t) {
+    CirError err;
+    static const char *names[] = {"bzero", "memset"};
+    for (int which = 0; which < 2; which++) {
+        CirModule *m = cir_module(t, &err);
+        CirBuilder *f = cir_begin_many(names[which], NULL, 0, &err);
+        CirValue p = cir_arg(f, CIR_I64), second = cir_arg(f, CIR_I64), n = which ? cir_arg(f, CIR_I64) : second;
+        CirValue byte = which ? second : cir_iconst(f, 0);
+        cir_memsetv(f, p, byte, n);
+        cir_ret_with(f, NULL, 0, 0);
+        cir_module_take(m, cir_finish(f, &err), (CirDefinitionOptions){.linkage = CIR_LINKAGE_LOCAL});
+        f = cir_begin_many("clear", NULL, 0, &err);
+        CirValue to = cir_arg(f, CIR_I64), size = cir_arg(f, CIR_I64);
+        CirValue two[] = {to, size}, three[] = {to, cir_iconst(f, 0), size};
+        cir_call_many(f, cir_direct(cir_symbol(f, names[which]), which ? three : two, which ? 3 : 2), NULL, 0, NULL);
+        cir_ret_with(f, NULL, 0, 0);
+        cir_module_take(m, cir_finish(f, &err), (CirDefinitionOptions){0});
+        CirImage *image = cir_module_load(m, NULL, 0, true, &err);
+        if (!image) fprintf(stderr, "%s\n", err.message);
+        assert(image);
+        static char bytes[3002];
+        memset(bytes, 'x', sizeof bytes);
+        ((void (*)(char *, int64_t))cir_image_find(image, "clear"))(bytes + 1, 3000);
+        assert(bytes[0] == 'x' && bytes[3001] == 'x');
+        for (int i = 1; i <= 3000; i++) assert(!bytes[i]);
+        cir_image_free(image);
+        cir_module_free(m);
+    }
+}
+
 /* Finished for a target: one function in many modules, and all that has to be as it was taken to be. */
 static void for_a_target(CirTarget *t, CirTargetOptions options) {
     CirError err;
@@ -277,6 +344,8 @@ int main(int argc, char **argv) {
     if (!t) { fprintf(stderr, "%s\n", err.message); return 1; }
     mistakes(t);
     for_a_target(t, options);
+    recursion(t);
+    own_routines(t);
     for (int way = 1; way < 5; way++) {
         CirTarget *same = cir_resolve(options, &err);
         aim = same, aim_apart = way > 2, aim_some = way % 2;
