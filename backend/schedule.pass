@@ -320,11 +320,33 @@ fn address-argument?(n: Node, latest: Block) -> Bool {
   calls == 1
 }
 
+# Pure vector constants and splats have no callee-saved vector registers across
+# calls. Keeping them inside a loop that calls avoids spilling or reloading them
+# at the loop header before conditional branches or switch arms.
+fn vector-const?(n: Node) -> Bool =
+  vector-value?(n) and (
+    n is CONST or
+    ((n is VSPLAT64 or n is VSPLAT32 or n is VSPLAT16) and n.in(0) is CONST) or
+    (n is VPACK64 and n.in(0) is CONST and n.in(1) is CONST) or
+    ((n is WSPLAT or n is ZSPLAT) and vector-const?(n.in(0))) or
+    ((n is WJOIN or n is ZJOIN) and vector-const?(n.in(0)) and vector-const?(n.in(1)))
+  )
+
+fn vector-splat?(n: Node) -> Bool =
+  vector-value?(n) and not vector-const?(n) and (
+    n is VSPLAT64 or n is VSPLAT32 or n is VSPLAT16 or
+    ((n is WSPLAT or n is ZSPLAT) and vector-splat?(n.in(0)))
+  )
+
 # Between two blocks it may be in, `n` is in the one in the fewest loops, and of
 # those the latest.
 fn settle(n: Node, earliest: Block, latest: Block) {
   var best = latest
-  while best.shallower != none and best.shallower.dom-depth >= earliest.dom-depth { best = best.shallower }
+  let keep-in-call-loop = vector-splat?(n) or (vector-const?(n) and not every-round?(latest))
+  while best.shallower != none and best.shallower.dom-depth >= earliest.dom-depth {
+    if keep-in-call-loop and loop-calls?(best.loop-head) { break }
+    best = best.shallower
+  }
   if best != latest and cfg.on?(62) and address-argument?(n, latest) { best = latest }
   n.block-of = best
   best.members.push(n)
@@ -570,8 +592,10 @@ fn address-outside(n: Node) {
 
 # What an instruction or a few make of values, whatever they are, reading no memory.
 fn remakeable?(n: Node) -> Bool =
-  plain?(n) or n is COND or n is EQ or n is NE or n is LT or n is LE or n is ULT or n is ULE or
-  n is UMULH or n is SMULH or n is SITOF or n is UITOF
+  plain?(n) or vector-const?(n) or vector-splat?(n) or n is COND or n is EQ or n is NE or n is LT or n is LE or n is ULT or n is ULE or
+  n is UMULH or n is SMULH or n is SITOF or n is UITOF or
+  n is WSIMD1 or n is WSIMD2 or n is WSIGNS8 or n is ZSIMD1 or n is ZSIMD2 or n is ZSIGNS8 or
+  n is VCEQ8 or n is VCEQ16 or n is VCEQ32 or n is VCGT8 or n is VCGT16 or n is VCGT32 or n is VSIGNS8
 
 state way-starts: [Block]             # the ways that want the value in hand, by the block each begins with
 state way-roots: [Block]              # and where on each its uses there meet
@@ -619,7 +643,9 @@ fn goes-without?(b: Block, depth: Int) -> Bool {
 # register of its caller's for that alone.
 fn wanted-on-some?(n: Node, earliest: Block, at: Block) -> Bool {
   if at.cold or at.succs.len < 2 or n.uses < 2 or n.uses > 32 or cfg.small?() or debugging or
-     not remakeable?(n) or (at.shallower != none and at.shallower.dom-depth >= earliest.dom-depth) { return false }
+     not remakeable?(n) or
+     (at.shallower != none and at.shallower.dom-depth >= earliest.dom-depth and
+      not ((vector-const?(n) or vector-splat?(n)) and loop-calls?(at.loop-head))) { return false }
   way-starts.clear()
   way-roots.clear()
   for e in edges(n) {
@@ -924,6 +950,51 @@ fn sink(l: Node, s: Block) {
 }
 
 state blk-chain: [Node]
+state sink-work: [Block]
+
+fn block-clean?(x: Block) -> Bool {
+  var c = x.last
+  while c != none and c != x.head {
+    if writes-memory?(c) or c is TRAP or c is NEVER or c is XDIV { return false }
+    c = c.in(0)
+  }
+  true
+}
+
+# Whether every path from `b` to `to` stays inside `b`'s dominance region and
+# loop without writing memory or trapping, so a load at the end of `b` can sink
+# across a pure diamond directly into `to` (right next to its consumers).
+fn diamond-clean?(b: Block, to: Block) -> Bool {
+  if to.head is LOOP or to.loop-head != b.loop-head or not cfg.dominates(b, to) { return false }
+  out-walk = out-walk + 1
+  sink-work.clear()
+  for p in to.preds {
+    if p != b {
+      if not cfg.dominates(b, p) or p.loop-head != b.loop-head { return false }
+      if p.out-seen != out-walk {
+        p.out-seen = out-walk
+        sink-work.push(p)
+      }
+    }
+  }
+  var i = 0
+  while i < sink-work.len {
+    if sink-work.len > 16 { return false }
+    let x = sink-work[i]
+    i = i + 1
+    if x.head is LOOP or not block-clean?(x) { return false }
+    for p in x.preds {
+      if p != b {
+        if not cfg.dominates(b, p) or p.loop-head != b.loop-head { return false }
+        if p.out-seen != out-walk {
+          p.out-seen = out-walk
+          sink-work.push(p)
+        }
+      }
+    }
+  }
+  true
+}
 
 fn sink-loads(b: Block) {
   if b.succs.len < 2 { return }
@@ -953,9 +1024,14 @@ fn sink-loads(b: Block) {
     }
     if ok and to != none and to != b {
       # The way out of `b` that leads there.
+      var sunk = false
       for s in b.succs {
-        if s.preds.len == 1 and s.loop-depth <= b.loop-depth and cfg.dominates(s, to) { sink(l, s) }
+        if s.preds.len == 1 and s.loop-depth <= b.loop-depth and cfg.dominates(s, to) {
+          sink(l, s)
+          sunk = true
+        }
       }
+      if not sunk and diamond-clean?(b, to) { sink(l, to) }
     }
   }
 }
@@ -1166,6 +1242,34 @@ fn place(n: Node, b: Block) {
     }
   }
   seq-flat.push(n)
+  # Keep same-block COND users whose operands are already ready right after a
+  # shared comparison (or min/max comparing the same operands) so both share
+  # flags without re-comparing. Skip blocks with calls so values are never
+  # hoisted across a call or safepoint.
+  if not block-has-call {
+    if (n is EQ or n is NE or n is LT or n is LE or n is ULT or n is ULE) and n.uses >= 2 and n.uses <= 8 {
+      for other in users(n) {
+        if other is COND and other.in(0) == n and not placed?(other) and other.block-of == b and
+           (all i in inputs(other): i == none or i == n or placed?(i) or i.block-of != b or (i is CONST and i.payload != word(0))) {
+          place(other, b)
+        }
+      }
+    } else if (n is UMIN or n is UMAX or n is SMIN or n is SMAX) and n.in(0).uses <= 8 {
+      let a = n.in(0)
+      let c = n.in(1)
+      for cmp in users(a) {
+        if (cmp is LT or cmp is LE or cmp is ULT or cmp is ULE) and cmp.block-of == b and
+           ((cmp.in(0) == a and cmp.in(1) == c) or (cmp.in(0) == c and cmp.in(1) == a)) {
+          for other in users(cmp) {
+            if other is COND and other.in(0) == cmp and not placed?(other) and other.block-of == b and
+               (all i in inputs(other): i == none or i == cmp or placed?(i) or i.block-of != b or (i is CONST and i.payload != word(0))) {
+              place(other, b)
+            }
+          }
+        }
+      }
+    }
+  }
   # Low and high unpacking steps in a transpose read the same
   # two vectors. Making both together frees those registers before
   # starting the next pair, even with no other ready instructions.
@@ -1306,6 +1410,8 @@ fn vector-results(b: Block, start: Int) {
   }
 }
 
+state block-has-call: Bool
+
 fn order-block(b: Block) {
   let h = b.head
   place(h, b)
@@ -1326,6 +1432,7 @@ fn order-block(b: Block) {
     blk-chain.push(cur)
     cur = cur.in(0)
   }
+  block-has-call = any c in blk-chain: c is CALL or c is FRESH or c is AGAIN
   if eager and blk-chain.len == 0 and seq-flat.len > params-start { make-ready-dfs(params-start, b) }
   let on43 = cfg.on?(43) and not debugging
   let on46 = cfg.on?(46) and not debugging
