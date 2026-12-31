@@ -4,16 +4,187 @@
 # goes on. Integers only: with floats the order is part of the answer.
 pass in unit
 use bits as widths
+use cfg as cfg
 
 state chain-leaves: [Node]
 state chain-seen: Int                  # how often what goes round was met among them
+state chain-inner: [Node]
+state chain-blks: [Block]
+state chain-depths: [Int]
 tally chains-shortened: Int
+tally chains-accumulated: Int
 
 fn any?() -> Bool = chains-shortened > 0
+fn accumulated?() -> Bool = chains-accumulated > 0
 
 fn orderless?(n: Node) -> Bool =
   n is ADD or n is MUL or n is AND or n is OR or n is XOR or n is SMIN or n is SMAX or n is UMIN or n is UMAX or
   n is VADD8 or n is VADD16 or n is VADD32 or n is VADD64 or n is VMUL16 or n is VMUL32 or n is VAND or n is VOR or n is VXOR
+
+fn accum-op?(n: Node) -> Bool =
+  not n.float and n.bits >= 8 and n.bits <= 64 and (n is OR or n is XOR or n is ADD or n is AND)
+
+fn identity-const?(v: Node, op: Int, w: Int) -> Bool {
+  if not (v is CONST) or v.float { return false }
+  if op == int(ir.AND) { return (v.payload & widths.low(w)) == widths.low(w) }
+  v.payload == word(0)
+}
+
+fn leaf-block(x: Node, depth: Int) -> Block {
+  if x is CONST { return none }
+  if x is BLOCK-PARAM {
+    let r = x.in(0)
+    return if r != none and not r.dead then r.block-of else none
+  }
+  if x.block-of != none { return x.block-of }
+  if depth <= 0 or x.arity == 0 { return none }
+  var best: Block = none
+  for i in 0..x.arity {
+    let b = leaf-block(x.in(i), depth - 1)
+    if b != none and (best == none or b.dom-depth > best.dom-depth) { best = b }
+  }
+  best
+}
+
+fn id-arm(x: Node, op: Int) -> Int {
+  if not (x is BLOCK-PARAM) or x.uses != 1 or not (x.in(0) is REGION) or x.in(0).arity != 2 { return -1 }
+  let r = x.in(0)
+  if r.dead or r.block-of == none or r.block-of.preds.len != 2 { return -1 }
+  if identity-const?(x.arg(0), op, x.bits) and not (x.arg(1) is CONST and identity-const?(x.arg(1), op, x.bits)) { return 0 }
+  if identity-const?(x.arg(1), op, x.bits) and not (x.arg(0) is CONST and identity-const?(x.arg(0), op, x.bits)) { return 1 }
+  -1
+}
+
+fn gather-chain(n: Node, root: Node, depth: Int) -> Bool {
+  if n != root and (n.op != root.op or n.type != root.type or n.uses != 1 or depth > 96 or chain-leaves.len >= 96) {
+    chain-leaves.push(n)
+    return chain-leaves.len <= 96
+  }
+  if n != root { chain-inner.push(n) }
+  gather-chain(n.in(0), root, depth + 1) and gather-chain(n.in(1), root, depth + 1)
+}
+
+# A right-associated chain `s0 | (s1 | (s2 | ...))` of values produced by sequential
+# branches keeps every early result live across all later branches and spills them.
+# Reassociate in dominator order and fold identity-arm phis into the running accumulator
+# so each inactive branch leaves the accumulator untouched.
+fn order-chain(root: Node) {
+  if root.dead or not accum-op?(root) or root.uses == 0 { return }
+  if root.uses == 1 {
+    for u in users(root) { if u.op == root.op and u.type == root.type { return } }
+  }
+  chain-leaves.clear()
+  chain-inner.clear()
+  if not gather-chain(root, root, 0) or chain-leaves.len < 4 { return }
+  let op = int(root.op)
+  var bp-count = 0
+  for x in chain-leaves {
+    if id-arm(x, op) >= 0 { bp-count = bp-count + 1 }
+  }
+  if bp-count < 2 { return }
+  chain-blks.clear()
+  chain-depths.clear()
+  for x in chain-leaves {
+    let b = leaf-block(x, 4)
+    chain-blks.push(b)
+    chain-depths.push(if x is CONST then -1 else if b == none then 0 else b.dom-depth + 1)
+  }
+  # Insertion sort by (dom-depth, rpo) ascending so earlier dominators combine first.
+  for i in 1..chain-leaves.len {
+    let lx = chain-leaves[i]
+    let lb = chain-blks[i]
+    let ld = chain-depths[i]
+    let lr = if lb == none then -1 else lb.rpo
+    var j = i
+    while j > 0 {
+      let pd = chain-depths[j - 1]
+      let pb = chain-blks[j - 1]
+      let pr = if pb == none then -1 else pb.rpo
+      if pd < ld or (pd == ld and pr <= lr) { break }
+      chain-leaves[j] = chain-leaves[j - 1]
+      chain-blks[j] = pb
+      chain-depths[j] = pd
+      j = j - 1
+    }
+    chain-leaves[j] = lx
+    chain-blks[j] = lb
+    chain-depths[j] = ld
+  }
+  var acc-blk = if chain-leaves[0] is CONST then cfg.entry() else chain-blks[0]
+  var can-fold = 0
+  for i in 1..chain-leaves.len {
+    let x = chain-leaves[i]
+    let xb = chain-blks[i]
+    let k = id-arm(x, op)
+    var done = false
+    if k >= 0 and acc-blk != none {
+      let r = x.in(0)
+      let rb = r.block-of
+      if rb != none and acc-blk != rb and cfg.dominates(acc-blk, rb) and
+         cfg.dominates(acc-blk, rb.preds[0]) and cfg.dominates(acc-blk, rb.preds[1]) {
+        acc-blk = rb
+        can-fold = can-fold + 1
+        done = true
+      }
+    }
+    if not done and xb != none {
+      if acc-blk == none or cfg.dominates(acc-blk, xb) { acc-blk = xb }
+      else if not cfg.dominates(xb, acc-blk) { acc-blk = none }
+    }
+  }
+  if can-fold < 2 { return }
+  var acc = chain-leaves[0]
+  acc-blk = if chain-leaves[0] is CONST then cfg.entry() else chain-blks[0]
+  var folded: [Node] = []
+  for i in 1..chain-leaves.len {
+    let x = chain-leaves[i]
+    let xb = chain-blks[i]
+    let k = id-arm(x, op)
+    var done = false
+    if k >= 0 and acc-blk != none {
+      let r = x.in(0)
+      let rb = r.block-of
+      if rb != none and acc-blk != rb and cfg.dominates(acc-blk, rb) and
+         cfg.dominates(acc-blk, rb.preds[0]) and cfg.dominates(acc-blk, rb.preds[1]) {
+        let step = copy(root)
+        grow-nodes()
+        set-input(step, 0, acc)
+        set-input(step, 1, x.arg(1 - k))
+        widths.unsaid(step)
+        let q = ir.block-param!(mut graph, root.type, r)
+        grow-nodes()
+        pass-arg(q, k, acc)
+        pass-arg(q, 1 - k, step)
+        acc = q
+        acc-blk = rb
+        folded.push(x)
+        done = true
+      }
+    }
+    if not done {
+      let step = copy(root)
+      grow-nodes()
+      set-input(step, 0, acc)
+      set-input(step, 1, x)
+      widths.unsaid(step)
+      acc = step
+      if xb != none {
+        if acc-blk == none or cfg.dominates(acc-blk, xb) { acc-blk = xb }
+        else if not cfg.dominates(xb, acc-blk) { acc-blk = none }
+      }
+    }
+  }
+  replace-uses(root, acc)
+  drop(root)
+  for k in 0..chain-inner.len {
+    let m = chain-inner[chain-inner.len - 1 - k]
+    if not m.dead and m.uses == 0 { drop(m) }
+  }
+  for x in folded {
+    if not x.dead and x.uses == 0 { drop(x) }
+  }
+  chains-accumulated = chains-accumulated + 1
+}
 
 # The values the chain of operations like `root` from `n` is made of, from the left; false if
 # there are too many, or what goes round is met at more than one step down.
@@ -62,4 +233,11 @@ fn run() {
   var params: [Node] = []
   for n in Node { if n is BLOCK-PARAM and not n.dead and n.ways == 2 and n.in(0) is LOOP and (n.bits > 64 or not n.float) { params.push(n) } }
   for p in params { if not p.dead { shorten(p) } }
+}
+
+fn accumulate() {
+  if debugging { return }
+  var roots: [Node] = []
+  for n in Node { if not n.dead and accum-op?(n) and n.uses > 0 { roots.push(n) } }
+  for r in roots { if not r.dead { order-chain(r) } }
 }
