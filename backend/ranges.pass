@@ -55,6 +55,8 @@ state need-recheck: Bool
 # 1024-entry L1 direct-mapped cache for find(n, depth) packed into 1 cache line per slot.
 record FindEntry { tag: Int, lo: Word, hi: Word, slo: Int, shi: Int, node: Node, depth: Byte }
 persist find-epoch: Int
+persist bool-epoch: Int
+state find-used-said: Bool
 persist fc: [FindEntry]
 tally foreseen: Int
 tally brief: [Node]                     # the loops that go round three times at most
@@ -373,6 +375,8 @@ fn low-zero-mask(n: Node) -> Word {
 # When `low < high` and both are multiples of 2^z, `low + 2^z <= high`.
 fn aligned-less(low: Node, high: Node) -> Int {
   if low.bits <= 1 or low.bits != high.bits { return 1 }
+  if (low is CONST and (low.payload & word(1)) != word(0)) or
+     (high is CONST and (high.payload & word(1)) != word(0)) { return 1 }
   let lz = low-zero-mask(low)
   if (lz & word(1)) == word(0) { return 1 }
   let shared = lz & low-zero-mask(high)
@@ -488,11 +492,16 @@ fn compare?(n: Node) -> Bool = n is ULT or n is ULE or n is LT or n is LE or n i
 # Fast path (CONST, depth==0/leaf, FindCache hit) stays tiny and shrink-wrapped
 # (zero callee-saved spills) while `find-miss` is `noinline` so `intervals.computed`
 # stays compact in L1 I-cache.
-noinline fn find-miss(n: Node, w: Int, depth: Int, slot: Int, tag: Int) {
+noinline fn find-miss(n: Node, w: Int, depth: Int, slot: Int) {
+  let prev-said = find-used-said
+  find-used-said = w == 1
   intervals.computed(n, w, depth - 1)
   let sp = int(n.span)
   if sp != 0 { within(sp) }
   if w > 1 { agree(w) }
+  let dep-said = find-used-said
+  find-used-said = prev-said or dep-said
+  let tag = if dep-said then (bool-epoch << 2) | (if w == 1 and relating then 3 else 2) else (find-epoch << 2)
   fc[slot] = FindEntry(tag: tag, lo: from-bits, hi: to-bits, slo: from-signed, shi: to-signed, node: n, depth: byte(depth))
 }
 
@@ -508,6 +517,7 @@ fn find(n: Node, depth: Int) {
     return
   }
   if depth == 0 or leaf-tbl[int(n.op)] {
+    if w == 1 { find-used-said = true }
     let sp = int(n.span)
     if sp != 0 {
       take-span(sp)
@@ -520,16 +530,27 @@ fn find(n: Node, depth: Int) {
     return
   }
   let slot = int(n) & 1023
-  let tag = (find-epoch << 1) | (if w == 1 and relating then 1 else 0)
+  let span-tag = find-epoch << 2
+  let bool-tag = (bool-epoch << 2) | (if w == 1 and relating then 3 else 2)
   let ent = fc[slot]
-  if ent.tag == tag and ent.node == n and (int(ent.depth) == depth or (w > 1 and int(ent.depth) > depth)) {
-    from-bits = ent.lo
-    to-bits = ent.hi
-    from-signed = ent.slo
-    to-signed = ent.shi
-    return
+  if ent.node == n and (int(ent.depth) == depth or (w > 1 and int(ent.depth) > depth)) {
+    if ent.tag == span-tag {
+      from-bits = ent.lo
+      to-bits = ent.hi
+      from-signed = ent.slo
+      to-signed = ent.shi
+      return
+    }
+    if ent.tag == bool-tag {
+      find-used-said = true
+      from-bits = ent.lo
+      to-bits = ent.hi
+      from-signed = ent.slo
+      to-signed = ent.shi
+      return
+    }
   }
-  find-miss(n, w, depth, slot, tag)
+  find-miss(n, w, depth, slot)
 }
 
 # Of a choice, what is chosen if that is known, and else as far as both go.
@@ -588,6 +609,7 @@ fn note(n: Node, depth: Int) {
     narrowed-was.push(int(n.span))
     n.span = now
     find-epoch = find-epoch + 1
+    bool-epoch = bool-epoch + 1
   }
   if depth == 0 { return }
   if n is ZEXT and ranged?(n.in(0)) {
@@ -660,9 +682,9 @@ fn bit?(n: Node) -> Bool = n.bits == 1 or (n is ZEXT and n.in(0).bits == 1)
 # `a` is below `b`, or `or-equal`, as numbers or as `signed` ones.
 fn below(a: Node, b: Node, or-equal: Bool, signed: Bool) {
   let w = a.bits
-  let less = if or-equal then 0 else aligned-less(a, b)
   if b is CONST {
     if a is CONST { return }
+    let less = if or-equal then 0 else aligned-less(a, b)
     let kb = b.payload & bits.low(w)
     anything(w)
     if signed {
@@ -675,6 +697,7 @@ fn below(a: Node, b: Node, or-equal: Bool, signed: Bool) {
     return
   }
   if a is CONST {
+    let less = if or-equal then 0 else aligned-less(a, b)
     let ka = a.payload & bits.low(w)
     anything(w)
     if signed {
@@ -686,19 +709,41 @@ fn below(a: Node, b: Node, or-equal: Bool, signed: Bool) {
     note(b, 5)
     return
   }
-  both(a, b, 4)
-  let low-a = a-from
-  let low-a-signed = a-from-signed
-  let high-b = to-bits
-  let high-b-signed = to-signed
-  anything(w)
-  if signed { if or-equal or high-b-signed >= from-signed + less { within-signed(from-signed, high-b-signed - less) } }
-  else if or-equal or high-b >= word(less) { within-bits(word(0), high-b - word(less)) }
-  note(a, 5)
-  anything(w)
-  if signed { if or-equal or low-a-signed <= to-signed - less { within-signed(low-a-signed + less, to-signed) } }
-  else if or-equal or (to-bits >= word(less) and low-a <= to-bits - word(less)) { within-bits(low-a + word(less), to-bits) }
-  note(b, 5)
+  let need-a = not (a.uses <= 1 and leaf-tbl[int(a.op)])
+  let need-b = not (b.uses <= 1 and leaf-tbl[int(b.op)])
+  if not need-a and not need-b { return }
+  let less = if or-equal then 0 else aligned-less(a, b)
+  if need-a and need-b {
+    both(a, b, 4)
+    let low-a = a-from
+    let low-a-signed = a-from-signed
+    let high-b = to-bits
+    let high-b-signed = to-signed
+    anything(w)
+    if signed { if or-equal or high-b-signed >= from-signed + less { within-signed(from-signed, high-b-signed - less) } }
+    else if or-equal or high-b >= word(less) { within-bits(word(0), high-b - word(less)) }
+    note(a, 5)
+    anything(w)
+    if signed { if or-equal or low-a-signed <= to-signed - less { within-signed(low-a-signed + less, to-signed) } }
+    else if or-equal or (to-bits >= word(less) and low-a <= to-bits - word(less)) { within-bits(low-a + word(less), to-bits) }
+    note(b, 5)
+  } else if need-a {
+    find(b, 4)
+    let high-b = to-bits
+    let high-b-signed = to-signed
+    anything(w)
+    if signed { if or-equal or high-b-signed >= from-signed + less { within-signed(from-signed, high-b-signed - less) } }
+    else if or-equal or high-b >= word(less) { within-bits(word(0), high-b - word(less)) }
+    note(a, 5)
+  } else {
+    find(a, 4)
+    let low-a = from-bits
+    let low-a-signed = from-signed
+    anything(w)
+    if signed { if or-equal or low-a-signed <= to-signed - less { within-signed(low-a-signed + less, to-signed) } }
+    else if or-equal or (to-bits >= word(less) and low-a <= to-bits - word(less)) { within-bits(low-a + word(less), to-bits) }
+    note(b, 5)
+  }
 }
 
 # `a` is not the constant `b`: it is not the first or last it could be.
@@ -728,7 +773,7 @@ fn suppose(c: Node, yes: Bool, depth: Int) {
     if c0 is ADD { m = m | (word(1) << word(int(c0.in(0)) & 63)) }
     if c1 is ADD { m = m | (word(1) << word(int(c1.in(0)) & 63)) }
     said-mask = m
-    find-epoch = find-epoch + 1
+    bool-epoch = bool-epoch + 1
   }
   if c.bits == 1 and not (compare?(c) and ranged?(c.in(0))) {
     let k = if yes then word(1) else word(0)
@@ -868,6 +913,7 @@ fn gather(p: Node, loop: Bool) {
     narrowed-was.push(0)
     p.span = s
     find-epoch = find-epoch + 1
+    bool-epoch = bool-epoch + 1
     p-throughout[pi] = s
     return
   }
@@ -1036,7 +1082,12 @@ fn give(b: Block, s: Block) {
 # ---------------------------------------------------------------- the walk
 
 fn unwind(mark: Int, heard: Int) {
-  if narrowed.len > mark or said.len > heard { find-epoch = find-epoch + 1 }
+  if narrowed.len > mark {
+    find-epoch = find-epoch + 1
+    bool-epoch = bool-epoch + 1
+  } else if said.len > heard {
+    bool-epoch = bool-epoch + 1
+  }
   while narrowed.len > mark {
     let n = narrowed.pop()
     n.span = narrowed-was.pop()
@@ -1152,7 +1203,12 @@ fn walk(b: Block) {
     if (if deciding then decide-walk-arr[ch] else guess-walk-arr[ch]) == ep { walk(id(ch)) }
     ch = int(dom-next[ch])
   }
-  if narrowed.len > mark or said.len > heard { find-epoch = find-epoch + 1 }
+  if narrowed.len > mark {
+    find-epoch = find-epoch + 1
+    bool-epoch = bool-epoch + 1
+  } else if said.len > heard {
+    bool-epoch = bool-epoch + 1
+  }
   while narrowed.len > mark {
     let n = narrowed.pop()
     n.span = narrowed-was.pop()
@@ -1221,6 +1277,7 @@ fn swap(n: Node, v: Node) {
   grow-nodes()
   replace-uses(n, v)
   find-epoch = find-epoch + 1
+  bool-epoch = bool-epoch + 1
   foreseen = foreseen + 1
 }
 
@@ -1366,6 +1423,7 @@ fn run() {
   rng-spans.clear()
   rng-spans.push(SpanRow(lo: word(0), hi: word(0), slo: 0, shi: 0))
   find-epoch = find-epoch + 1
+  bool-epoch = bool-epoch + 1
   said-mask = word(0)
   said-masks.clear()
   let root-b = cfg.entry()
@@ -1475,6 +1533,7 @@ fn run() {
   }
   for pi in 0..all-params.len { all-params[pi].span = p-throughout[pi] }
   find-epoch = find-epoch + 1
+  bool-epoch = bool-epoch + 1
   for n in Node {
     if plainly-tbl[int(n.op)] and n.uses > 0 and ranged?(n) { plainly(n) }
   }
