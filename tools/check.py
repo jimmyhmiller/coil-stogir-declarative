@@ -650,8 +650,10 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         '"nd.direct.regs" = "direct/regs.pass"\n"nd.direct.walk" = "direct/walk.pass"\n'
         '"nd.m.isa" = "m/m.isa"\n"nd.m.abi" = "m/m.abi"\n"nd.m.lower" = "m/m.lower"\n'
         '"nd.m.direct.select" = "m/direct/m.select"\n')
-    for fname in ("direct.unit", "mach.pass", "frames.pass", "regs.pass", "walk.pass"):
+    for fname in ("direct.unit", "mach.pass", "frames.pass", "regs.pass"):
         shutil.copy(SOURCES / "direct" / fname, nd / "direct" / fname)
+    for wf in (SOURCES / "direct").glob("walk*.pass"):
+        shutil.copy(wf, nd / "direct" / wf.name)
     shutil.copy(SOURCES / "targets/riscv64/riscv64.isa", nd / "m/m.isa")
     shutil.copy(SOURCES / "targets/riscv64/riscv64.abi", nd / "m/m.abi")
     shutil.copy(SOURCES / "targets/riscv64/riscv64.lower", nd / "m/m.lower")
@@ -777,7 +779,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         SOURCES / "backend" / "vec-scans.pass",
         SOURCES / "backend" / "rounds.pass",
         SOURCES / "backend" / "vec-plan.pass",
-        SOURCES / "backend" / "pairs.pass",
+        *(SOURCES / "backend").glob("pairs*.pass"),
         SOURCES / "backend" / "searches.pass",
         SOURCES / "backend" / "masks.pass",
     ]

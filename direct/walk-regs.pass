@@ -1,0 +1,508 @@
+part walk-regs
+
+# ---------------------------------------------------------------- variables kept in registers
+
+# A stack variable that is only ever loaded and stored whole keeps a register for
+# the whole function, so that neither is an instruction: a load is what is in the
+# register, and what is stored is made there if nothing else reads it. That takes no
+# account of where the variable is alive, which is all that finding it would cost. The
+# ones read and written the most have them, counting a loop as eight rounds.
+# A debugger is told of the register as it is of a place in the frame (object-place).
+# None has one where a call that returns twice may come back to what they were.
+# `kept-in` (regs) is which.
+column wide-as: Value -> Int8          # how many bytes each load and store of it is of
+column taken-as: Value -> Int8         # what loads and stores take it for: 1 unsigned, 2 signed, 4 floating, 8 a word
+column worth: Value -> Int32
+column pinned: Value -> Bool           # something else is done with it
+state variables: [Int]
+
+fn of-variable?(v: Value) -> Bool = (v is LOAD or v is STORE) and v.in(0).kept-in != 0
+
+fn touched(o: Value, v: Value, bytes: Int, as: Int, worth: Int) {
+  if o.pinned { return }
+  if v.imm != 0 or volatile?(v) or (o.wide-as != 0 and o.wide-as != bytes) {
+    o.pinned = true
+    return
+  }
+  if o.wide-as == 0 {
+    o.wide-as = bytes
+    variables.push(int(o))
+  }
+  o.taken-as = o.taken-as | as
+  o.worth = min(o.worth + worth, 1073741824)
+}
+
+fn pin(x: Value) {
+  if x is ALLOCA { x.pinned = true }
+}
+
+fn keep-variables() {
+  if returns-twice() { return }
+  var calls = false
+  # Whether an argument on the stack may want it aligned as the caller's is not, and the
+  # frame then found from a register of its own (room-for-arguments).
+  var moving = false
+  for i in 0..layout.len {
+    let b = block-at(i)
+    let worth = 1 << (3 * min(b.depth, 7))
+    for k in b.first..b.end {
+      let v = inst-at(k)
+      if v is LOAD and v.in(0) is ALLOCA {
+        let bytes = v.imm2 & 255
+        if v.float and not regs.vector?(v) { touched(v.in(0), v, bytes, 4, worth) }
+        else if v.type == I64 and not regs.wide?(v) and bytes <= 8 { touched(v.in(0), v, bytes, if bytes == 8 then 8 else if (v.imm2 >> 8) & 1 == 1 then 2 else 1, worth) }
+        else { pin(v.in(0)) }
+      } else if v is STORE and v.in(0) is ALLOCA {
+        let x = v.in(1)
+        pin(x)
+        if x.float and not regs.vector?(x) and v.imm2 == bytes-of(x) { touched(v.in(0), v, v.imm2, 4, worth) }
+        else if x.type == I64 and not regs.wide?(x) and v.imm2 <= 8 { touched(v.in(0), v, v.imm2, 8, worth) }
+        else { pin(v.in(0)) }
+      } else {
+        # A frame laid out as it runs, and registers written by name, are left alone.
+        if v is SHIMCALL or v is DYNALLOCA or v is STACKSAVE or v is STACKRESTORE or calls-unkept?(v) { return }
+        if calls?(v) or v is TAILCALL { calls = true }
+        if abi.ALIGN-OUTGOING-DYNAMIC and (v is CALL or v is TAILCALL) and may-stack?(v) { moving = true }
+        for j in 0..v.arity { pin(v.in(j)) }
+      }
+    }
+    for k in 0..exits(b) {
+      for p in block-params(b.term.target(k)) { pin(target-arg(b.term, k, p.imm)) }
+    }
+  }
+  if variables.len == 0 { return }
+  let kept-out = word(fixed-registers) | passed()
+  let mine = regs.without(isa.ALLOCATABLE, if moving then set-bit(kept-out, frames.anchor()) else kept-out)
+  for c in 0..2 {
+    var saved = mine & isa.CALLEE-SAVED & isa.class-registers(c)
+    for k in 0..left-over(c) { if saved != word(0) { saved = clear-bit(saved, highest-bit(saved)) } }
+    var free = if calls then word(0) else mine & isa.CALLER-SAVED & isa.class-registers(c)
+    # One is left for what is computed between them.
+    if free != word(0) { free = clear-bit(free, highest-bit(free)) }
+    while free | saved != word(0) {
+      let o = most-wanted(c)
+      if o == none { break }
+      if free == word(0) and o.worth < 3 { break }
+      let r = if free != word(0) then lowest-bit(free) else lowest-bit(saved)
+      free = clear-bit(free, r)
+      saved = clear-bit(saved, r)
+      o.kept-in = r + 1
+      reserved = set-bit(reserved, r)
+    }
+  }
+}
+
+# The variable of class `c` that is worth the most of those with no register yet; none
+# that loads take now for signed and now for unsigned, or for an integer and for another thing.
+fn most-wanted(c: Int) -> Value {
+  var best: Value = none
+  for x in variables {
+    let o: Value = id(x)
+    if not o.pinned and o.kept-in == 0 and (best == none or o.worth > best.worth) {
+      let as = o.taken-as
+      if (if c == 1 then as == 4 else as & 4 == 0 and as & 3 != 3) { best = o }
+    }
+  }
+  best
+}
+
+# The value that `v`, the `k`-th instruction, stores is made in the variable's register if
+# it is computed just before: nothing reads the variable between.
+fn make-there(v: Value, k: Int, b: Block) {
+  let x = v.in(1)
+  if k > b.first and inst-at(k - 1) == x and not of-variable?(x) and x.uses == 1 { x.into = v.in(0).kept-in }
+}
+
+fn read-variable(v: Value) {
+  let r = v.in(0).kept-in - 1
+  if v.uses == 0 { return }
+  if v.shared or v.fixed != 0 {
+    let to = 0 - regs.write(v) - 1
+    frames.copy(to, r)
+    regs.finish(v, 0)
+  } else { regs.borrow(v, r) }
+}
+
+fn write-variable(v: Value) {
+  let o = v.in(0)
+  let r = o.kept-in - 1
+  let x = v.in(1)
+  let signed = if o.taken-as & 2 != 0 then 1 else 0
+  if x.reg == r + 1 {
+    # Made here, or what was here already.
+    if x.into == r + 1 and not whole?(x, o) { lower.extend(marker(r), marker(r), o.wide-as, signed) }
+    regs.done(x)
+  } else {
+    regs.give-back(r)
+    if regs.remade?(x) {
+      sel.emit(x, sel.choose(x), marker(r))
+      if not whole?(x, o) { lower.extend(marker(r), marker(r), o.wide-as, signed) }
+    } else {
+      let from = sel.read-value(x)
+      if whole?(x, o) { frames.copy(r, 0 - from - 1) }
+      else { lower.extend(marker(r), from, o.wide-as, signed) }
+    }
+    regs.done(x)
+  }
+  busy = word(0)
+  forbidden = word(0)
+  mach.done-temps()
+}
+
+# Whether the whole word `x` is what a load of variable `o` it was stored in would make of it.
+fn whole?(x: Value, o: Value) -> Bool {
+  if x.float or o.wide-as == 8 or o.taken-as & 3 == 0 { return true }
+  let signed = o.taken-as & 2 != 0
+  let bits = o.wide-as * 8
+  if x is CONST {
+    let k = x.imm
+    return if signed then k >= 0 - (1 << (bits - 1)) and k < 1 << (bits - 1) else k >= 0 and k < 1 << bits
+  }
+  if x is ICMP or x is FCMP { return true }
+  if x is SEXT { return signed and x.imm <= bits }
+  if x is ZEXT { return x.imm < bits or (not signed and x.imm == bits) }
+  if x is LOAD {
+    let wide = (x.imm2 & 255) * 8
+    return if (x.imm2 >> 8) & 1 == 1 then signed and wide <= bits else wide < bits or (not signed and wide == bits)
+  }
+  false
+}
+
+# ---------------------------------------------------------------- fixed registers
+
+# A value read in more than one region keeps a register of its own wherever it
+# is alive, so that neither a call nor a block's start puts it back in its
+# slot: in a function that calls, one the callee saves, two of each kind of
+# those being left for values that live across a call within their block; in
+# one that calls nothing, one no argument or result is passed in, which nothing
+# else writes. The values read in the most loops are given one first, and no
+# more than 64 are tried.
+fn fixable?(v: Value) -> Bool =
+  v.shared and v.uses > 0 and not regs.remade?(v) and not regs.wide?(v) and not regs.vector?(v)
+
+fn pool(c: Int) -> Word {
+  var set = isa.ALLOCATABLE & isa.class-registers(c)
+  if dynamic { set = clear-bit(set, frames.anchor()) }
+  set = regs.without(set, pinned-writes | word(fixed-registers) | reserved)
+  # A machine whose every register that a call may write is one for arguments has none of the
+  # second kind: a function that calls nothing takes the first there, for what its loops read.
+  let others = regs.without(set & isa.CALLER-SAVED, passed())
+  if not calling and (isa.REGISTER-BITS == 64 or others != word(0) or not loops) { return others }
+  set = regs.without(set & isa.CALLEE-SAVED, passed())
+  for k in 0..left-over(c) { if set != word(0) { set = clear-bit(set, highest-bit(set)) } }
+  set
+}
+
+# How many registers of class `c` that the callee saves no value keeps for itself: two. Where a
+# whole number of CIR has two registers, what computes one such from two others, with a few to work
+# in, may want nine at once: there five are left in a function that does.
+fn left-over(c: Int) -> Int = if isa.REGISTER-BITS < 64 and c == 0 and pairs-computed?() then 5 else 2
+fn pairs-computed?() -> Bool =
+  any v in Value: chosen-by-remade?(v) or not passes-only?(v) and (regs.wide?(v) or (any j in 0..v.arity: regs.wide?(v.in(j)) and not regs.remade?(v.in(j))))
+# A choice by a constant or an address, which is made in two registers for it: the two it chooses from may be too.
+fn chosen-by-remade?(v: Value) -> Bool = v is SELECT and regs.remade?(v.in(0))
+# What makes no number of what it is given, but hands it on or makes it longer.
+fn passes-only?(v: Value) -> Bool =
+  regs.remade?(v) or v is ZEXT or v is SEXT or v is TRUNC or v is COPY or v is BLOCK-PARAM or v is CALL or v is CALLRES or v is RET
+
+# The registers arguments and results are passed in.
+fn passed() -> Word {
+  var set = abi.ARGUMENTS
+  if abi.INDIRECT-RESULT >= 0 { set = set-bit(set, abi.INDIRECT-RESULT) }
+  for k in 0..abi.FLOAT-ARGS { set = set-bit(set, abi.float-arg(k)) }
+  if unkept { for k in 0..abi.INT-ARGS { set = set-bit(set, abi.unkept-arg(k)) } }
+  var k = 0
+  while abi.int-result(k) >= 0 {
+    set = set-bit(set, abi.int-result(k))
+    k = k + 1
+  }
+  k = 0
+  while abi.float-result(k) >= 0 {
+    set = set-bit(set, abi.float-result(k))
+    k = k + 1
+  }
+  set
+}
+
+fn fix-registers() {
+  if refusal != 0 { return }
+  var top = 0
+  for c in sharing {
+    let v: Value = id(c)
+    if fixable?(v) {
+      candidates.push(c)
+      top = max(top, v.deep)
+    }
+  }
+  if candidates.len > 0 and loops {
+    let ints = pool(0)
+    let floats = pool(1)
+    var tries = 0
+    for level in reverse 0..top + 1 {
+      for c in candidates {
+        let v: Value = id(c)
+        if v.deep == level and tries < 64 {
+          tries = tries + 1
+          fix(v, if v.float then floats else ints)
+        }
+      }
+    }
+  }
+  if candidates.len > 0 and not loops { fix-spans() }
+  for c in sharing {
+    let v: Value = id(c)
+    if v.fixed == 0 { with-frame = true }
+  }
+  # Registers the caller expects back are saved where the frame opens.
+  if reserved & frames.preserved() != word(0) { with-frame = true }
+}
+
+# The register each parameter of a block that starts a region arrives in: one the
+# caller does not expect back, so none is saved for it, no fixed value's and
+# none an argument is passed in first. A 128-bit or vector parameter, one with a
+# fixed register and one nothing reads arrive in their slots alone. What a
+# jump into the block reads last for a parameter is made in that parameter's register.
+fn choose-entries() {
+  if refusal != 0 { return }
+  # The calling convention already supplies the entry block.
+  for i in 1..layout.len {
+    let s = block-at(i)
+    if s.param-count > 0 and s.region == s {
+      var open0 = entry-pool(0)
+      var open1 = entry-pool(1)
+      for p in block-params(s) {
+        if p.fixed == 0 and p.uses > 0 and not regs.wide?(p) and not regs.vector?(p) {
+          let open = if p.float then open1 else open0
+          if open != word(0) {
+            let first = regs.without(open, abi.ARGUMENTS)
+            let r = if first != word(0) then lowest-bit(first) else lowest-bit(open)
+            p.entry = r + 1
+            if p.float { open1 = clear-bit(open1, r) } else { open0 = clear-bit(open0, r) }
+          }
+        }
+      }
+    }
+  }
+  # Hint the final read on an unconditional edge with the register chosen
+  # at its destination. Visit each edge once, even for a large join.
+  for i in 0..layout.len {
+    let b = block-at(i)
+    if exits(b) > 0 and b.term is BR {
+      for p in block-params(b.term.target(0)) {
+        let x = target-arg(b.term, 0, p.imm)
+        if p.entry != 0 and not regs.remade?(x) and last-read?(x, b.end) { x.hint = p.entry }
+      }
+    }
+  }
+}
+
+fn entry-pool(c: Int) -> Word {
+  var set = isa.ALLOCATABLE & isa.class-registers(c) & isa.CALLER-SAVED
+  if dynamic { set = clear-bit(set, frames.anchor()) }
+  regs.without(set, pinned-writes | word(fixed-registers) | reserved)
+}
+
+# Without loops, every way from where a value is computed to where it is read
+# goes through blocks written between the two: each value has a span of
+# blocks, in written order, from where it is computed (for a parameter, the first
+# block that sets it) to where it is last read. Taken in the order their spans
+# start, each is given the first register of its pool that the last value
+# given it is no longer alive by then.
+column starts: Block -> Int32          # the last value whose span starts there, + 1, in `candidates`
+state starts-next: [Int]               # and for each one, the one before it there, + 1
+state free-from: [Int]                 # for each register, the last block in a span given it, by order
+
+fn span-low(v: Value) -> Int =
+  if v is BLOCK-PARAM and v.low > 0 then min(v.low, v.home.order) else v.home.order
+
+fn fix-spans() {
+  let ints = pool(0)
+  let floats = pool(1)
+  free-from.zeros(isa.REGISTERS)
+  for i in 0..candidates.len {
+    let v: Value = id(candidates[i])
+    let b = block-at(span-low(v) - 1)
+    starts-next.push(b.starts)
+    b.starts = i + 1
+  }
+  for i in 0..layout.len {
+    var e = block-at(i).starts
+    while e > 0 {
+      let v: Value = id(candidates[e - 1])
+      fix-span(v, if v.float then floats else ints)
+      e = starts-next[e - 1]
+    }
+  }
+}
+
+fn fix-span(v: Value, pool: Word) {
+  let lo = span-low(v)
+  var open = pool
+  while open != word(0) {
+    let r = lowest-bit(open)
+    if free-from[r] < lo {
+      v.fixed = r + 1
+      v.reg = r + 1
+      reserved = set-bit(reserved, r)
+      free-from[r] = max(v.reach, v.home.order)
+      return
+    }
+    open = clear-bit(open, r)
+  }
+}
+
+# `v` given a register of `pool` that no value already given one is alive in
+# where `v` is: from its block to each block that reads it, and for a parameter, the
+# blocks that set it as well.
+fn fix(v: Value, pool: Word) {
+  stamp = stamp + 1
+  live.clear()
+  let home = v.home
+  home.seen = stamp
+  live.push(int(home))
+  var at = v.use-head
+  while at > 0 {
+    let u: Block = id(use-block[at - 1])
+    if u.seen != stamp {
+      u.seen = stamp
+      live.push(int(u))
+      stack.push(int(u))
+    }
+    at = use-next[at - 1]
+  }
+  while stack.len > 0 {
+    let b: Block = id(stack.pop())
+    for j in b.pred-at..b.pred-at + b.ways-in {
+      let p: Block = id(preds[j])
+      if p.seen != stamp {
+        p.seen = stamp
+        live.push(int(p))
+        stack.push(int(p))
+      }
+    }
+  }
+  if v is BLOCK-PARAM {
+    for j in home.pred-at..home.pred-at + home.ways-in {
+      let p: Block = id(preds[j])
+      if p.seen != stamp {
+        p.seen = stamp
+        live.push(int(p))
+      }
+    }
+  }
+  var taken = word(0)
+  for k in live {
+    let b: Block = id(k)
+    taken = taken | b.taken
+  }
+  let open = regs.without(pool, taken)
+  if open == word(0) { return }
+  let r = lowest-bit(open)
+  v.fixed = r + 1
+  v.reg = r + 1
+  reserved = set-bit(reserved, r)
+  for k in live {
+    let b: Block = id(k)
+    b.taken = set-bit(b.taken, r)
+  }
+}
+
+column ways-in: Block -> Int32         # how many ways lead into it
+column way-from: Block -> Block        # where one of them comes from
+column region: Block -> Block          # the first block of the run it belongs to
+column region-calls: Block -> Int      # of a region's first block: how many instructions in the region call
+column inherits: Block -> Block        # the block it is gone to from alone, written before it but not just before
+column passes-on: Block -> Bool        # a block inherits from it
+column kept-at: Block -> Int32         # of one that passes on: where what its registers held starts in `kept-reg`, + 1,
+column kept-end: Block -> Int32        # and ends
+state kept-reg: [Int]                  # registers, and the value each held, as a block that passes on ended
+state kept-val: [Int]
+
+# Rules chosen as the survey first saw each instruction took what read each
+# operand then; one that computes in place a value read again later is chosen
+# again, now that every read is known. Then where values last read by a call or
+# a return would rather be made.
+state exits-at: [Int]                  # where the calls and returns are
+
+fn settle-rules() {
+  for f in folds {
+    let x: Value = id(f)
+    if x.folded and x.uses > 1 { choose-again(x.folder) }
+  }
+  for k in exits-at {
+    let v = inst-at(k)
+    if v is RET { hint-results(v, k) } else { hint-arguments(v, k) }
+  }
+}
+
+# Root `r`'s rule chosen again, what its rule computed in place let go of first.
+fn choose-again(r: Value) {
+  for i in 0..r.arity {
+    let x = r.in(i)
+    if x.folder == r {
+      x.folded = false
+      x.folder = none
+    }
+  }
+  r.rule = sel.choose(r)
+  if r.rule != 0 { sel.fold(r, r.rule) }
+  else if refusal == 0 {
+    refused-op = r.op
+    refuse(10)
+  }
+}
+
+# Value `v`, about to be computed: read in no other region, its reads are all
+# it has, and it lives across a call if one comes before its last read.
+inline fn defined(v: Value) {
+  v.written = true
+  if not v.shared {
+    v.left = v.uses
+    v.across = v.read-calls > v.def-calls
+  }
+}
+
+# Whether `x`'s read at `at` is its last in the region, as far as is known: a
+# value read in more than one region is taken to be read again.
+fn last-read?(x: Value, at: Int) -> Bool = not x.shared and x.last-use == at
+
+# The `i`-th block written.
+fn block-at(i: Int) -> Block = id(layout[layout.len - 1 - i])
+
+# A value last read as an argument of call `v` would rather be made where the
+# argument goes.
+fn hint-arguments(v: Value, at: Int) {
+  let first = if v.imm < 0 then 1 else 0
+  begin-placing(calls-unkept?(v))
+  for i in first..v.arity {
+    let x = v.in(i)
+    let r = place-operand(v, i)
+    if r >= 0 and not regs.wide?(x) and last-read?(x, at) { x.hint = r + 1 }
+  }
+}
+
+# And one last read as what is returned, where it is returned.
+fn hint-results(v: Value, at: Int) {
+  var ints-out = 0
+  var floats-out = 0
+  for i in 0..v.arity {
+    let x = v.in(i)
+    let r = if x.float then abi.float-result(floats-out) else abi.int-result(ints-out)
+    if x.float { floats-out = floats-out + 1 } else { ints-out = ints-out + (if regs.wide?(x) then 2 else 1) }
+    if r >= 0 and not regs.wide?(x) and last-read?(x, at) { x.hint = r + 1 }
+  }
+}
+
+# An instruction this compile writes by a procedure of its own, not a rule.
+fn unruled?(v: Value) -> Bool =
+  v is CALL or v is RET or v is BR or v is SWITCH or v is TAILCALL or v is MEMCPY or v is MEMZERO or
+  v is MEMCPYV or v is MEMMOVEV or v is MEMSETV or v is DYNALLOCA or v is STACKSAVE or v is STACKRESTORE or v is SHIMCALL or wide-division?(v) or
+  of-variable?(v)
+
+# A division or remainder of numbers in two registers: a routine of the runtime's.
+fn wide-division?(v: Value) -> Bool =
+  (v is SDIV or v is UDIV or v is SREM or v is UREM) and regs.wide?(v)
+
+column read-calls: Value -> Int32      # how many calls come before its last read in its region (one read in one)
+column def-calls: Value -> Int32       # and before it is computed
+
