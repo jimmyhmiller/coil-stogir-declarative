@@ -531,6 +531,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("a64/macho.layout", 'prefix "_"\n', "", "say what a symbol's name has before it"),
         ("a64/macho.layout", "addends stored\n", "", "say where what is added to an address is"),
         ("a64/macho.layout", "addends stored", "addends lost", "addends are listed or stored"),
+        ("a64/macho.layout", "addends stored\n", 'addends stored\ninclude "missing.layout"\n', "cannot read included layout fragment"),
         ("wasm/wasm.abi", "", "", None),
         ("wasm/wasm.abi", "I128 = i64 i64\n", "I128 = i64 i64\nI1 = i32\n", "said already: I1"),
         ("wasm/wasm.abi", "F32 = f32\n", "F32 = address\n", "a type is not an address by itself"),
