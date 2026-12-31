@@ -287,7 +287,7 @@ def check_split() -> None:
     for source in (SOURCES / "native").glob("*.pass"):
         declarations = [line.strip() for line in source.read_text().splitlines()
                         if line.strip() and not line.lstrip().startswith("#")]
-        if not declarations or declarations[0] != "library declarative":
+        if not declarations or not (declarations[0] == "library declarative" or declarations[0].startswith("part declarative ")):
             fail(f"native infrastructure must use the strict declarative language: {source.name}")
     print("ok   the split: no Coil outside lang/, rt/, adapter/, jit/ and tests/")
 
