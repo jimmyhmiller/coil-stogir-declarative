@@ -693,7 +693,8 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     shutil.copy(SOURCES / "targets/a64/a64.abi", pb / "m/m.abi")
     shutil.copy(SOURCES / "targets/a64/a64.lower", pb / "m/m.lower")
     shutil.copy(SOURCES / "targets/a64/room.pass", pb / "m/room.pass")
-    shutil.copy(SOURCES / "targets/a64/simd.pass", pb / "m/simd.pass")
+    for sp in (SOURCES / "targets/a64").glob("simd*.pass"):
+        shutil.copy(sp, pb / "m" / sp.name)
     (pb / "check.coil").write_text('(module pb.check)\n(import "pb.m.peephole" :as p)\n')
     peep_base = (SOURCES / "targets/a64/peephole.pass").read_text() + "\n"
     peep_cases = [
@@ -707,6 +708,8 @@ def check_machine_boundary(coil: str, work: Path) -> None:
          "has register class gpr, expected simd in FADD"),
         (peep_base + "table bad-tbl(op: Int) -> Bool default false { BOGUS }\n",
          "no instruction named bogus"),
+        (peep_base + "include \"missing.pass\"\n",
+         "cannot read included pass part"),
     ]
     for src, diag in peep_cases:
         (pb / "m/peephole.pass").write_text(src)

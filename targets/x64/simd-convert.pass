@@ -1,0 +1,406 @@
+part simd-convert
+
+# ---------------------------------------------------------------- lanes of other sizes
+
+# Codes for one instruction converting a whole register into
+# another of twice or half its size. Fourfold expansion on AVX2
+# reads only the low eight bytes of a half register.
+fn conversion-code(c: Int, to: Int, floating: Bool, to-float: Bool, signed: Bool) -> Int {
+  if not avx2 or c == to { return -1 }
+  if not floating and not to-float {
+    if not avx512 and to < c { return -1 }
+    let small = min(c, to)
+    let large = max(c, to)
+    if large - small > 2 and not (avx512 and c == 3 and to == 0) and (avx512 or c != 0) { return -1 }
+    let offset = if small == 0 then large - 1 else if small == 1 then large + 1 else 5
+    return offset + (if c > to then 0x630 else if signed then 0x520 else 0x530)
+  }
+  if c < 2 or to < 2 { return -1 }
+  if floating and to-float { return if c == 2 then 0x5A else 0x20015A }
+  if to-float {
+    if c == 2 and signed { return 0x2E6 }
+    if not avx512 { return -1 }
+    if c == 2 { return 0x27A }
+    return if signed then 0x20005B else 0x20037A
+  }
+  if c == 3 and signed { return 0x2001E6 }
+  if not avx512 { return -1 }
+  if c == 3 { return 0x200078 }
+  if signed then 0x17A else 0x178
+}
+
+# The saturating narrowings have the same lane order and opcode
+# offsets as truncation. Both operands have the same signedness.
+fn clip-code(c: Int, to: Int, signed: Bool) -> Int {
+  if not avx512 or c <= to { return -1 }
+  let code = conversion-code(c, to, false, false, signed)
+  if code < 0 then -1 else code - (if signed then 0x10 else 0x20)
+}
+
+# The lower or the upper half of the lanes, each twice as wide.
+fn widen-price(c: Int, signed: Bool) -> Int = if signed then 2 else 1
+fn widen(c: Int, signed: Bool, high: Bool, a: Node) -> Node {
+  if c == 0 {
+    if signed { return if high then ir.vsxhi8!(mut graph, a) else ir.vsxlo8!(mut graph, a) }
+    return if high then ir.vzxhi8!(mut graph, a) else ir.vzxlo8!(mut graph, a)
+  }
+  if c == 1 {
+    if signed { return if high then ir.vsxhi16!(mut graph, a) else ir.vsxlo16!(mut graph, a) }
+    return if high then ir.vzxhi16!(mut graph, a) else ir.vzxlo16!(mut graph, a)
+  }
+  let above = if signed then shift(vop.SARS(), 2, 31, a) else zeros()
+  if high then ir.vziphi32!(mut graph, a, above) else ir.vziplo32!(mut graph, a, above)
+}
+
+# The lanes of two vectors, of which the lower half of each is kept: one vector.
+fn narrow-price(c: Int) -> Int = if c == 3 then 1 else if c == 2 and not sse41 then 5 else 3
+fn narrow(c: Int, a: Node, b: Node) -> Node {
+  # Select the upper words directly instead of shifting both sources.
+  if c == 3 {
+    if a is SIMD1 and b is SIMD1 and a.payload == count-code(0x73, 2, 32) and b.payload == a.payload {
+      return words-of(0xDD, a.in(0), b.in(0))
+    }
+    return words-of(0x88, a, b)
+  }
+  # After a logical shift by half a lane the high bits are already zero.
+  if c == 1 and a is SIMD1 and b is SIMD1 and a.payload == count-code(0x71, 2, 8) and b.payload == a.payload {
+    return op2(1, 0x67, a, b)
+  }
+  if sse41 and c == 2 {
+    if a is VLSHR32 and b is VLSHR32 and a.payload == word(16) and b.payload == word(16) { return op2(5, 0x2B, a, b) }
+    let low = fill(each(2, word(65535)))
+    return op2(5, 0x2B, and(a, low), and(b, low))
+  }
+  # (What does it keeps a number that fits, so they are made to.)
+  if c == 2 { return op2(1, 0x6B, shift(vop.SARS(), 2, 16, shift(vop.SHLS(), 2, 16, a)), shift(vop.SARS(), 2, 16, shift(vop.SHLS(), 2, 16, b))) }
+  let low = fill(each(1, word(255)))
+  op2(1, 0x67, and(a, low), and(b, low))
+}
+# The same of lanes that are all ones or all zeros.
+fn narrow-mask(c: Int, a: Node, b: Node) -> Node =
+  if c == 3 then words-of(0x88, a, b) else op2(1, if c == 2 then 0x6B else 0x63, a, b)
+
+# Sixteen bytes of two vectors one after the other, from byte `at` on.
+fn repeat-end(c: Int, low: Bool, a: Node) -> Node {
+  if c == 3 { return words-as(if low then 0x44 else 0xEE, a) }
+  let order = if low then 0 else 0xFF
+  if c == 2 { return words-as(order, a) }
+  let halves = if c == 0 then op2(1, if low then 0x60 else 0x68, a, a) else a
+  words-as(order, ir.simd1!(mut graph, with-byte(sse(if low then 3 else 2, 0x70), order), halves))
+}
+
+# Toggling bit 2 complements the comparison, including the result
+# on unordered inputs. Leave the predicate in a form the selector
+# can use directly as a store mask or a set of scalar flags.
+fn packed-test(width: Int, op: Int, c: Int, x: Node, y: Node, invert: Bool) -> Node {
+  if width == 1 {
+    let test = two(op, c, x, y)
+    return if invert then one(vop.NOTS(), c, test) else test
+  }
+  if width != 4 { panic("simd: unrecognized comparison width") }
+  if op == vop.FSAME() or op == vop.FABOVE() or op == vop.FLEAST() {
+    let which = if op == vop.FSAME() then 0 else if op == vop.FABOVE() then 1 else 2
+    let code = with-byte(sse(if c == 3 then 1 else 0, 0xC2), if invert then which + 4 else which)
+    return ir.zsimd2!(mut graph, word(packed-evex(int(code), false)), y, x)
+  }
+  let code = comparison-code(op, c)
+  ir.zsimd2!(mut graph, if invert then code ^ word(4 << 13) else code, x, y)
+}
+
+# Counters and prefix operations can already be full registers
+# before pairs. Set EVEX.W for qword arithmetic on a ZMM register.
+fn packed-code(width: Int, op: Int, c: Int) -> Word {
+  if op == vop.FADDS() or op == vop.FSUBS() or op == vop.FMULS() {
+    let opcode = if op == vop.FADDS() then 0x58 else if op == vop.FSUBS() then 0x5C else 0x59
+    return word(opcode | (if c == 2 then 0 else if width == 4 then 0x200100 else 0x100))
+  }
+  if op == vop.ADDS() or op == vop.SUBS() {
+    let code = word(if op == vop.SUBS() then 0x1F8 + c else if c == 3 then 0x1D4 else 0x1FC + c)
+    return if width == 4 and c == 3 then code | word(0x200000) else code
+  }
+  if op == vop.ANDS() or op == vop.ORS() or op == vop.XORS() {
+    return word(if op == vop.ANDS() then 0x1DB else if op == vop.ORS() then 0x1EB else 0x1EF)
+  }
+  if op >= vop.SMINS() and op <= vop.UMAXS() and (c < 3 or width == 4) { return min-max-code(op, c) }
+  if op == vop.MULS() and c > 0 and (c < 3 or avx512) {
+    return if c == 1 then word(0x1D5) else if c == 2 then word(0x540) else extended(0x200540)
+  }
+  if width == 2 and c == 3 and op == vop.ABOVE() { return word(0x537) }
+  if width == 4 and (op == vop.SAME() or op == vop.LEAST() or op == vop.LEASTU() or op == vop.ABOVE() or op == vop.ABOVEU()) {
+    return comparison-code(op, c)
+  }
+  panic("simd: unrecognized wide operation")
+}
+
+fn packed(width: Int, op: Int, c: Int, a: Node, b: Node) -> Node {
+  if width == 1 { return two(op, c, a, b) }
+  if width == 2 and op >= vop.FMINS() and op <= vop.FMAXNS() { return wide-extreme(op, c, a, b) }
+  if width == 2 and c == 3 and (op == vop.SMINS() or op == vop.SMAXS()) {
+    let test = ir.wsimd2!(mut graph, word(0x537), a, b)
+    return if op == vop.SMINS() then ir.wsimd-on2!(mut graph, word(0x1000094A), test, b, a)
+           else ir.wsimd-on2!(mut graph, word(0x1000094A), test, a, b)
+  }
+  let code = packed-code(width, op, c)
+  if width == 2 then ir.wsimd2!(mut graph, code, a, b) else ir.zsimd2!(mut graph, code, a, b)
+}
+
+fn unmasked(width: Int, c: Int, mask: Node, value: Node) -> Node =
+  if width == 4 then ir.zsimd2!(mut graph, word(0x1DF), mask, value) else ir.vandnot!(mut graph, mask, value)
+
+# Align across the entire width. VALIGND selects a window of
+# consecutive words. For a smaller offset, line up the two adjacent
+# 128-bit pieces and use PALIGNR in each. AVX2 always needs that
+# step, with the two middle pieces permuted into a temporary.
+fn across-wide(width: Int, at: Int, a: Node, b: Node) -> Node {
+  if avx512 and at % 4 == 0 {
+    let code = with-byte(extended(0x903), at / 4)
+    return if width == 4 then ir.zsimd2!(mut graph, code, b, a) else ir.wsimd2!(mut graph, code, b, a)
+  }
+  let high = at >= 16
+  let join = if width == 4 then ir.zsimd2!(mut graph, with-byte(extended(0x903), if high then 12 else 4), b, a)
+             else ir.wsimd2!(mut graph, with-byte(word(0x946), 0x21), a, b)
+  if width == 2 and at == 16 { return join }
+  let lo = if high then join else a
+  let hi = if high then b else join
+  let code = with-byte(word(0x90F), at % 16)
+  if width == 4 then ir.zsimd2!(mut graph, code, hi, lo) else ir.wsimd2!(mut graph, code, hi, lo)
+}
+
+fn across-two-price() -> Int = 3
+fn across-two(at: Int, a: Node, b: Node) -> Node =
+  if a is VSPLAT64 and a.in(0) is CONST and a.in(0).payload == word(0) then by-count(0x73, 7, 16 - at, b)
+  else if b is VSPLAT64 and b.in(0) is CONST and b.in(0).payload == word(0) then by-count(0x73, 3, at, a)
+  else if at == 8 then words-of(0x4E, a, b) else or(by-count(0x73, 3, at, a), by-count(0x73, 7, 16 - at, b))
+
+# Lane-local operations keep the middle two doublewords exchanged.
+# Do the arithmetic first and restore their order only once.
+fn adjacent(c: Int, subtract: Bool, a: Node, b: Node) -> Node {
+  let op = if subtract then vop.SUBS() else vop.ADDS()
+  if a.type == ir.T-V256 {
+    if c == 1 {
+      # PMADDWD forms the low half of a sum or difference regardless
+      # of signedness. Clear the high bits before unsigned packing.
+      let scale = if subtract then word(0xFFFF0001) else word(0x00010001)
+      let coeff = ir.wsplat!(mut graph, fill(each(2, scale)))
+      let lo = ir.wsplat!(mut graph, fill(each(2, word(65535))))
+      let x = ir.wsimd2!(mut graph, sse(1, 0xF5), coeff, a)
+      let y = ir.wsimd2!(mut graph, sse(1, 0xF5), coeff, b)
+      let u = packed(2, vop.ANDS(), 2, x, lo)
+      let v = packed(2, vop.ANDS(), 2, y, lo)
+      return four-fields(0xD8, ir.wsimd2!(mut graph, sse(5, 0x2B), u, v))
+    }
+    let sum = packed(2, op, c, of-pairs(c, false, a, b), of-pairs(c, true, a, b))
+    return four-fields(0xD8, sum)
+  }
+  if sse41 and (c == 1 or c == 2) { return op2(5, if subtract then 4 + c else c, a, b) }
+  two(op, c, of-pairs(c, false, a, b), of-pairs(c, true, a, b))
+}
+
+# Of two vectors one after the other, which lanes are: the first of each two, or the second. And
+# put back so: the lower half of what that makes, or the upper. What either takes for both, or -1.
+fn pairs-price(c: Int) -> Int = if c >= 2 then 2 else if sse41 then 4 else -1
+fn of-pairs(c: Int, second: Bool, a: Node, b: Node) -> Node {
+  if c >= 2 {
+    let order = if c == 2 then (if second then 0xDD else 0x88) else if second then 0xEE else 0x44
+    if a.type == ir.T-V512 { return ir.zsimd2!(mut graph, with-byte(sse(0, 0xC6), order), a, b) }
+    if a.type == ir.T-V256 { return ir.wsimd2!(mut graph, with-byte(sse(0, 0xC6), order), a, b) }
+    return words-of(order, a, b)
+  }
+  # Group the even lanes below the odd lanes. Both outputs can share
+  # the two shuffles, then take the corresponding 64 bits from each.
+  let order = if c == 0 then masks.constant-lanes(word(0x0E0C0A0806040200), word(0x0F0D0B0907050301))
+              else masks.constant-lanes(word(0x0D0C090805040100), word(0x0F0E0B0A07060302))
+  if a.type == ir.T-V256 {
+    let both = ir.wjoin!(mut graph, order, order)
+    return in-pairs(3, second, ir.wsimd2!(mut graph, word(0x500), a, both), ir.wsimd2!(mut graph, word(0x500), b, both))
+  }
+  in-pairs(3, second, op2(5, 0, a, order), op2(5, 0, b, order))
+}
+
+# One lane after the other from, or to, where each is by itself.
+# Count the scalar sequence for the same operation when deciding
+# whether a group is cheaper than the corresponding scalar rounds.
+fn extra-float(n: Node) -> Int {
+  # Without AVX-512 a full unsigned conversion chooses between
+  # two signed ones. Direct conversions still clear the upper lanes.
+  if n is UITOF and n.in(0).bits == 64 and not avx512 { return 11 }
+  if n is SITOF or (n is UITOF and avx512 and n.in(0).bits >= 32) { return 1 }
+  if n is FMIN or n is FMAX { return 9 }
+  if n is FMIN-NUMBER or n is FMAX-NUMBER { return if avx512 then 0 else 15 }
+  if n is ROUND-AWAY { return 3 }
+  0
+}
+fn lanes-price(c: Int, writing: Bool) -> Int =
+  if writing and sse41 then (if not avx512 and c <= 1 then 32 >> c else 16 >> c) else if c == 3 then 2 else if c == 2 then 7 else (48 >> c) - 1
+
+fn in-pairs(c: Int, high: Bool, a: Node, b: Node) -> Node {
+  let op = if c == 3 then (if high then 0x6D else 0x6C) else (if high then 0x68 else 0x60) + c
+  if a.type == ir.T-V256 { return ir.wsimd2!(mut graph, sse(1, op), a, b) }
+  if c != 2 { return op2(1, op, a, b) }
+  if high then ir.vziphi32!(mut graph, a, b) else ir.vziplo32!(mut graph, a, b)
+}
+
+# Floats to doubles, half of them, and two vectors of doubles to one of floats.
+fn lengthen(high: Bool, a: Node) -> Node = op1(0, 0x5A, if high then words-as(0xEE, a) else a)
+fn shorten(a: Node, b: Node) -> Node = words-of(0x44, op1(1, 0x5A, a), op1(1, 0x5A, b))
+# Words, signed, to doubles, half of them.
+fn words-to-doubles(high: Bool, a: Node) -> Node = op1(2, 0xE6, if high then words-as(0xEE, a) else a)
+# And two vectors of doubles, without their fractions, to one of words.
+fn doubles-to-words(a: Node, b: Node) -> Node = words-of(0x44, op1(1, 0xE6, a), op1(1, 0xE6, b))
+# Whether a division of words that may stop the program (XDIV) is ever met.
+fn WHOLE-QUOTIENTS() -> Bool = true
+
+# The second half of `a` and then the first half of `b`: what lies between two vectors that
+# are read one after the other.
+fn straddle-price() -> Int = if avx then 2 else 1
+# Whether what works on a vector reads it from memory itself, wherever it lies: such a read costs next to nothing.
+fn reads-in-place?() -> Bool = avx
+fn straddling(a: Node, b: Node) -> Node = words-of(0x4E, a, b)
+
+# The lanes the other way round.
+fn turned-price(c: Int) -> Int = if c >= 2 or sse41 then 1 else if c == 1 then 3 else 6
+fn turned(c: Int, a: Node) -> Node {
+  if c == 3 { return words-as(0x4E, a) }
+  if c == 2 { return words-as(0x1B, a) }
+  if sse41 { return reverse-fields(16 >> c, c, a) }
+  # The halves of each half of it, and then those.
+  let low = ir.simd1!(mut graph, with-byte(sse(3, 0x70), 0x1B), a)
+  let halves = words-as(0x4E, ir.simd1!(mut graph, with-byte(sse(2, 0x70), 0x1B), low))
+  if c == 1 then halves else or(shift(vop.SHLS(), 1, 8, halves), shift(vop.SHRS(), 1, 8, halves))
+}
+
+# ---------------------------------------------------------------- lanes added up
+
+# The two words of the low half alone; nothing is said of the rest.
+fn turned-pair(a: Node) -> Node = words-as(0xE1, a)
+
+# The lanes of `a`, of class `w`, added to those of `sum`, of the wider class `c`: which to which
+# does not matter. What that takes, or -1.
+fn gather-price(c: Int, w: Int, signed: Bool) -> Int {
+  # Whole-register extensions feed the two accumulators directly.
+  if avx2 and c == 3 and w >= 1 { return -1 }
+  if w == 0 and c >= 2 { return if signed then 4 else 2 }
+  if w == 1 and c == 2 { return if signed then 2 else 4 }
+  if w == 0 and c == 1 { return if signed then 5 else 4 }
+  if w == 2 and c == 3 { return if signed then 6 else 4 }
+  if w == 1 and c == 3 { return 7 }
+  -1
+}
+fn gather(c: Int, w: Int, signed: Bool, sum: Node, a: Node) -> Node {
+  if w == 0 and c >= 2 {
+    # Bytes that are not signed, eight to a sum of 64 bits; signed ones are 128 more as such.
+    if signed { return two(vop.SUBS(), c, two(vop.ADDS(), c, sum, eights(turned-over(0, a))), fill(word(1024))) }
+    return two(vop.ADDS(), c, sum, eights(a))
+  }
+  if w == 1 and c == 3 { return gather(3, 2, signed, sum, neighbours(2, signed, a)) }
+  two(vop.ADDS(), c, sum, neighbours(c, signed, a))
+}
+
+fn eights(a: Node) -> Node {
+  # How far apart the bytes of two are, if that is what `a` is, is found while adding.
+  if a is VOR and a.in(0) is VQSUB8 and a.in(1) is VQSUB8 and a.in(0).in(0) == a.in(1).in(1) and a.in(0).in(1) == a.in(1).in(0) {
+    return ir.vsad8!(mut graph, a.in(0).in(0), a.in(0).in(1))
+  }
+  ir.vsad8!(mut graph, a, zeros())
+}
+
+# Each lane added to its neighbour, the sums in lanes of class `c`, twice as wide.
+fn neighbours(c: Int, signed: Bool, a: Node) -> Node {
+  if c == 3 { return if signed then ir.vpairsumi32!(mut graph, a) else ir.vpairsum32!(mut graph, a) }
+  if c == 2 and signed { return ir.vdot16!(mut graph, a, fill(each(1, word(1)))) }
+  let size = 4 << c
+  let low = if signed then shift(vop.SARS(), c, size, shift(vop.SHLS(), c, size, a)) else and(a, fill(each(c, (word(1) << word(size)) - word(1))))
+  two(vop.ADDS(), c, low, shift(if signed then vop.SARS() else vop.SHRS(), c, size, a))
+}
+
+# Products of numbers that fit lanes of class `w`, signed, two to a lane of `sum`.
+fn products-price(c: Int, w: Int) -> Int = if c == 2 and w <= 1 then 2 else -1
+fn products(c: Int, sum: Node, a: Node, b: Node) -> Node = ir.vadd32!(mut graph, sum, ir.vdot16!(mut graph, a, b))
+
+# The products of the lower or the upper half of the lanes of `a` and `b`, whole: in lanes of class
+# `c`, twice as wide as those. And the same added to `sum`. What each takes, or -1.
+# PMULUDQ and PMULDQ take the low 32 bits of each 64-bit lane.
+# AVX2 extensions put them there directly, including from memory.
+fn whole-input(c: Int) -> Int = if c == 3 and avx2 then c else c - 1
+fn whole-price(c: Int, signed: Bool) -> Int {
+  if c == 3 and (not signed or sse41) { return if avx2 then 1 else 3 }
+  if c == 2 then 3 else -1
+}
+fn whole(c: Int, signed: Bool, high: Bool, a: Node, b: Node) -> Node {
+  if c == 3 {
+    let order = if high then 0xFA else 0x50
+    let l = if avx2 then a else words-as(order, a)
+    let r = if avx2 then b else words-as(order, b)
+    return if signed then op2(5, 0x28, l, r) else op2(1, 0xF4, l, r)
+  }
+  op2(1, if high then 0x69 else 0x61, two(vop.MULS(), 1, a, b), op2(1, if signed then 0xE5 else 0xE4, a, b))
+}
+
+# Products of eight numbers of 16 bits, signed, two of them to each word of `sum`: which to which
+# does not matter. What that takes, or -1.
+fn halves-price() -> Int = 2
+fn halves(sum: Node, a: Node, b: Node) -> Node = products(2, sum, a, b)
+
+# VPDPBUSD adds four unsigned times signed products to each word.
+# Recenter one operand for same-sign products and undo the bias.
+fn dots-price(kind: Int) -> Int = if not avx512vnni then -1 else if kind == 2 then 1 else 4
+fn dots(kind: Int, sum: Node, a: Node, b: Node) -> Node {
+  if kind == 2 { return ir.simd-on2!(mut graph, extended(0x550), sum, a, b) }
+  let top = fill(top-bits(0))
+  if kind == 0 {
+    # As a signed operand top is -128, exactly the error in b.
+    return ir.vsub32!(mut graph, dots(2, sum, a, xor(b, top)), dots(2, zeros(), a, top))
+  }
+  ir.vsub32!(mut graph, dots(2, sum, xor(a, top), b), dots(2, zeros(), top, b))
+}
+
+# Lane `i` alone, the low one of what is made: nothing is said of the rest.
+fn lane(c: Int, i: Int, a: Node) -> Node =
+  if i == 0 then a else if c < 2 then by-count(0x73, 3, i << c, a) else words-as(if c == 3 then 0x4E else i, a)
+
+# The low lane of `b` added to that of `a`, or taken from it: the rest is lost.
+fn in-order(op: Int, c: Int, a: Node, b: Node) -> Node =
+  op2(if c == 3 then 3 else 2, if op == vop.FADDS() then 0x58 else 0x5C, a, b)
+
+# All the lanes as one, its bits the low ones of the number (and nothing is said of the rest).
+fn across(op: Int, c: Int, a: Node) -> Node {
+  if op == vop.ADDS() and c == 0 {
+    let sums = ir.vsad8!(mut graph, a, zeros())
+    return ir.vlow64!(mut graph, ir.vadd32!(mut graph, sums, ir.vswap64!(mut graph, sums)))
+  }
+  # Half of them with the other half, until there is one.
+  var x = two(op, c, a, ir.vswap64!(mut graph, a))
+  if c < 3 { x = two(op, c, x, words-as(0xB1, x)) }
+  if c < 2 { x = two(op, c, x, shift(vop.SHRS(), 2, 16, x)) }
+  if c < 1 { x = two(op, c, x, shift(vop.SHRS(), 1, 8, x)) }
+  ir.vlow64!(mut graph, x)
+}
+
+# For `a`, each lane all ones or all zeros, a number with as many bits for each lane, the first's
+# the lowest: all there are where every lane is ones.
+fn bits-a-lane(c: Int) -> Int = 1 << c
+fn all-lanes() -> Int = 65535
+fn lane-bits(c: Int, a: Node) -> Node = ir.bitcast!(mut graph, ir.T-PTR, ir.vsigns8!(mut graph, a))
+
+# Whether any lane of `a`, each all ones or all zeros, is ones: a number that is 0 if none is.
+fn any(a: Node) -> Node = ir.bitcast!(mut graph, ir.T-PTR, ir.vsigns8!(mut graph, a))
+
+# Whether `u` reads memory itself for what it takes, `x`, if it is the only one that does: an
+# operation on one number does, where a vector's is of a place known to be aligned.
+fn reads-itself?(u: Node, x: Node) -> Bool =
+  u is ADD or u is MUL or u is AND or u is OR or u is XOR or u is FADD or u is FMUL or
+    ((u is SUB or u is FSUB or u is FDIV) and u.in(1) == x and u.in(0) != x)
+
+# What two divisions at once save, in halves of an instruction: the machine begins one only as
+# the one before it is nearly done, and does two in the time of one.
+fn divisions-saved() -> Int = 8
+
+# For how many instructions more than any other one is in the way of those after it.
+fn division-takes() -> Int = 12
+
+# How many lines a set of the nearest cache holds.
+fn WAYS() -> Int = 8
+
+# How many vectors there is room for.
+fn REGISTERS() -> Int = 16
+
