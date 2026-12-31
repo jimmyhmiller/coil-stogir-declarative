@@ -549,6 +549,8 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("a64/a64.machine", "feature lse crc dotprod i8mm sha3\n", "feature lse lse\n", "feature declared already: lse"),
         ("a64/a64.machine", "feature lse crc dotprod i8mm sha3\n", "feature\n", "say which features the machine accepts"),
         ("a64/a64.machine", "feature lse crc dotprod i8mm sha3\n", "default bogus\n", "default backend is native or llvm"),
+        ("a64/a64.machine", "setting aapcs64 no-updates arm-crc arm-dot arm-i8mm arm-sha3\n", "setting aapcs64 aapcs64\n", "setting declared already: aapcs64"),
+        ("a64/a64.machine", "setting aapcs64 no-updates arm-crc arm-dot arm-i8mm arm-sha3\n", "setting\n", "say which settings the machine declares"),
         ("arm/arm.machine", "", "", None),
         ("a64/a64.isa", "", "", None),
         ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
