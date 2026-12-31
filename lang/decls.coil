@@ -47,6 +47,7 @@
    (cfg-cols (ArrayList String))
    (cfg-cells (ArrayList String))
    (persist-cells (ArrayList String))
+   (hot-cells (ArrayList String))
    (funcs (ArrayList Func))
    (last-named (HashMap String i64))
    (named-before (ArrayList i64))
@@ -270,6 +271,7 @@
 (defn lazy-entity? [(d Decls) (key String)] (-> bool)
   (and (not (ops-mode? d))
        (or (= key "Node")
+           (= key "Inst")
            (and (= key "Block") (> (if (< (.over-blocks d) 0) (entity-column-count d key) (.over-blocks d)) 16)))))
 
 ;;; A column kept in its entity's row: over the IR's values or blocks, or over
@@ -278,16 +280,20 @@
 ;;; place, one more of the entity is one list's growth, and starting over empties
 ;;; one list per entity. Lazy entities (Node, Block, Vreg, Inst) stay apart so each
 ;;; pass only allocates and zeroes the columns it actually touches, while hot columns
-;;; stay packed together in a compact Row.
+;;; stay packed together in a compact 64-byte Row (`lsl #6`).
 (defn cfg-block-row? [(d Decls) (key String) (name String) (type String)] (-> bool)
-  (and (not (list-type? type)) (= key "Block") (has-cfg-keep? d) (>= (t/index-of (.cfg-cols d) name) 0)))
+  (and (not (list-type? type)) (= key "Block") (has-cfg-keep? d) (>= (t/index-of (.cfg-cols d) name) 0)
+       (or (= name "head") (= name "last") (= name "idom") (= name "dom-depth")
+           (= name "above") (= name "shallower") (= name "loop-depth") (= name "rpo")
+           (= name "loop-head") (= name "loop-parent") (= name "way-at")
+           (= name "dom-first") (= name "dom-count") (= name "loop-first") (= name "loop-count")
+           (= name "cold") (= name "seen") (= name "one-way") (= name "told-cold"))))
 
 (defn hot-inst-row? [(key String) (name String) (type String)] (-> bool)
   (and (not (list-type? type)) (= key "Inst")
-       (or (= name "inst-op") (= name "a0") (= name "a1") (= name "a2") (= name "a3") (= name "a4")
-           (= name "also-reads") (= name "also-writes") (= name "home") (= name "kind")
-           (= name "copy-to") (= name "copy-from") (= name "requested") (= name "gone")
-           (= name "calling") (= name "showing") (= name "over-at") (= name "offset") (= name "came-from"))))
+       (or (= name "a0") (= name "a1") (= name "a2") (= name "a3") (= name "a4")
+           (= name "inst-op") (= name "home") (= name "kind") (= name "copy-to") (= name "came-from")
+           (= name "gone") (= name "calling") (= name "exact") (= name "moving"))))
 
 (defn hot-vreg-row? [(key String) (name String) (type String)] (-> bool)
   (and (not (list-type? type)) (= key "Vreg")
@@ -673,11 +679,21 @@
                       (when (< i n) (t/emit! (mut out) "\n")))))))
         (t/text-of (mut out)))))
 
+(defn hot-cell-module? [(module String)] (-> bool)
+  (or (project/called? module "alloc") (project/called? module "schedule")
+      (project/called? module "forward") (project/called? module "emit")
+      (project/called? module "ranges") (project/called? module "bits")
+      (project/called? module "cfg") (project/called? module "mach")
+      (project/called? module "select") (project/called? module "pressure")
+      (project/called? module "layout") (project/called? module "own")
+      (project/called? module "peephole")))
+
 (defn scan! [(d (mut Decls)) (src String) (path String) (module String)] (-> void)
   (let [expanded (expand-pass-includes src path (mut (.files d)))
         (mut c) (place/declarations expanded path)
         (mut uses) (ArrayList::new [Field] (expansion-allocator))
-        is-cfg (cfg-module? module)]
+        is-cfg (cfg-module? module)
+        is-hot (hot-cell-module? module)]
     (while (not (t/eof? (mut c)))
       (let [tok (t/advance! (mut c))]
         (cond
@@ -706,6 +722,7 @@
               (when (or (t/tok-is? tok "setting") (t/tok-is? tok "tally")) (push! (mut (.given d)) name))
               (when (and is-cfg (t/tok-is? tok "state")) (push! (mut (.cfg-cells d)) name))
               (when (t/tok-is? tok "persist") (push! (mut (.persist-cells d)) name))
+              (when is-hot (push! (mut (.hot-cells d)) name))
               (push! (mut (.cells d)) (Field :name name :type (parse-type (mut c) d))))
           (t/tok-is? tok "record")
             (let [name (t/name! (mut c) "a record name")
@@ -722,6 +739,11 @@
               (add-func! (mut d) (asking c d f uses))
               (skip-body! (mut c)))
           (t/tok-is? tok "inline")
+            (do (t/expect! (mut c) "fn")
+                (let [f (parse-signature (mut c) d module)]
+                  (add-func! (mut d) (asking c d f uses))
+                  (skip-body! (mut c))))
+          (t/tok-is? tok "noinline")
             (do (t/expect! (mut c) "fn")
                 (let [f (parse-signature (mut c) d module)]
                   (add-func! (mut d) (asking c d f uses))
@@ -844,6 +866,7 @@
                   :cfg-cols (ArrayList::new [String] (expansion-allocator))
                   :cfg-cells (ArrayList::new [String] (expansion-allocator))
                   :persist-cells (ArrayList::new [String] (expansion-allocator))
+                  :hot-cells (ArrayList::new [String] (expansion-allocator))
                   :funcs (ArrayList::new [Func] (expansion-allocator))
                   :last-named (HashMap::new [String i64] (expansion-allocator))
                   :named-before (ArrayList::new [i64] (expansion-allocator))
@@ -1159,10 +1182,15 @@
     (for [f (.funcs d)] (when (< (t/index-of names (.module f)) 0) (push! (mut names) (.module f))))
     names))
 
+;;; Effect bits for interprocedural pointer hoisting:
+;;; bit 60 = mutates/grows graph arrays, bit 61 = grows Node columns, bit i = grows entity i.
+(const EFF-GRAPH (<< 1 60))
+(const EFF-NODES (<< 1 61))
+
 ;;; What the text of one function of a pass names: columns, cells, and functions
 ;;; of the unit, each by its module and name. For a file of another kind it is the
 ;;; whole file's, whose function is ""; so is a call of everything in a module.
-(defstruct Named [(name String) (columns Columns) (cells Columns) (wcolumns Columns) (wcells Columns) (calls (ArrayList Field)) (restarts bool)])
+(defstruct Named [(name String) (columns Columns) (cells Columns) (wcolumns Columns) (wcells Columns) (calls (ArrayList Field)) (restarts bool) (effects i64)])
 
 ;;; What has been read of a unit's files: each module, and where its functions are in `named`.
 (defstruct Known [(modules (ArrayList String)) (first (ArrayList i64)) (named (ArrayList Named))])
@@ -1177,7 +1205,8 @@
          :wcolumns (column-set (len (.columns d)) false)
          :wcells (column-set (len (.cells d)) false)
          :calls (ArrayList::new [Field] (expansion-allocator))
-         :restarts false))
+         :restarts false
+         :effects 0))
 
 (defn name-entity-columns! [(used (mut Columns)) (d Decls) (entity String)] (-> void)
   (let [cols (nodes-first d)]
@@ -1245,14 +1274,21 @@
                 ; Its functions that the unit does not ask for are called by its others.
                 (while (not (t/eof? (mut c)))
                   (let [tok (t/advance! (mut c))]
-                    (when (or (and (t/tok-is? tok "fn") (or (= (.col tok) 1) (= (.col tok) 8)))
+                    (when (or (and (t/tok-is? tok "fn") (or (= (.col tok) 1) (= (.col tok) 8) (= (.col tok) 10)))
                               (and (or (t/tok-is? tok "peephole") (t/tok-is? tok "table")) (= (.col tok) 1)))
                       (push! (mut own) (.text (t/peek (mut c)))))))
                 (read-names! (mut known) d module source own))))))
       (let [file (project/file-of p module 1 1)
             (mut inc-files) (ArrayList::new [String] (expansion-allocator))
-            source (expand-pass-includes (project/read-file file "the unit") file (mut inc-files))]
-        (read-names! (mut known) d module source (ArrayList::new [String] (expansion-allocator))))))
+            source (expand-pass-includes (project/read-file file "the unit") file (mut inc-files))
+            (mut own) (ArrayList::new [String] (expansion-allocator))
+            (mut c) (t/cursor source module)]
+        (while (not (t/eof? (mut c)))
+          (let [tok (t/advance! (mut c))]
+            (when (or (and (t/tok-is? tok "fn") (or (= (.col tok) 1) (= (.col tok) 8) (= (.col tok) 10)))
+                      (and (or (t/tok-is? tok "peephole") (t/tok-is? tok "table")) (= (.col tok) 1)))
+              (push! (mut own) (.text (t/peek (mut c)))))))
+        (read-names! (mut known) d module source own))))
 
 (defn read-names! [(known (mut Known)) (d Decls) (module String) (source String) (own (ArrayList String))] (-> void)
   (let [(mut c) (place/cursor source module)
@@ -1274,7 +1310,7 @@
                     (t/expect! (mut c) "as")
                     (let [alias (t/name! (mut c) "a name")]
                       (when (!= other "") (push! (mut aliases) (Field :name alias :type other)))))
-                (and (= word "fn") (or (= (.col tok) 1) (= (.col tok) 8)))
+                (and (= word "fn") (or (= (.col tok) 1) (= (.col tok) 8) (= (.col tok) 10)))
                   (do (when (!= (.name now) "") (push! (mut (.named known)) now))
                       (set! now (named-none d (t/name! (mut c) "a function name"))))
                 (and (= word "peephole") (= (.col tok) 1))
@@ -1296,8 +1332,22 @@
                       (when is-write (name-word! (mut (.wcolumns now)) columns word)))
                     (when (and (= next-txt ".") (entity? d word)
                                (or (= (.text (t/peek-at (mut c) 1)) "new") (= (.text (t/peek-at (mut c) 1)) "make")))
-                      (name-entity-columns! (mut (.wcolumns now)) d word))
-                    (when (= word "start-over") (set! (.restarts now) true))
+                      (name-entity-columns! (mut (.wcolumns now)) d word)
+                      (let [ei (t/index-of (.entities d) word)]
+                        (when (>= ei 0) (set! (.effects now) (| (.effects now) (<< 1 ei))))))
+                    (when (= word "start-over")
+                      (set! (.restarts now) true)
+                      (set! (.effects now) -1))
+                    (when (= word "grow-nodes")
+                      (set! (.effects now) (| (.effects now) EFF-NODES)))
+                    (when (or (and (= word "mut") (= next-txt "graph"))
+                              (and (= word "ir") (= next-txt ".")
+                                   (let [nm (.text (t/peek-at (mut c) 1))]
+                                     (and (> (len nm) 0) (= (get nm (- (len nm) 1)) #\!))))
+                              (= word "copy") (= word "copy-param") (= word "set-input")
+                              (= word "pass-arg") (= word "set-dependency") (= word "remove-way")
+                              (= word "replace-uses") (= word "drop"))
+                      (set! (.effects now) (| (.effects now) EFF-GRAPH)))
                     (name-word! (mut (.cells now)) cells word)
                     (when (or is-write (= next-txt "[")) (name-word! (mut (.wcells now)) cells word))
                     (when (or (>= (func-index d module word) 0) (>= (t/index-of own word) 0)) (push! (mut (.calls now)) (Field :name word :type module)))
@@ -1310,6 +1360,7 @@
           (when (!= (.name now) "") (push! (mut (.named known)) now)))
       (or (t/tok-is? kind "flow") (t/tok-is? kind "rewrite"))
         (do
+          (set! (.effects now) -1)
           (set! (.cells now) (column-set (len (.cells d)) true))
           (set! (.wcells now) (column-set (len (.cells d)) true))
           (while (not (t/eof? (mut c)))
@@ -1335,7 +1386,8 @@
                   (push! (mut (.calls now)) (Field :name "" :type other))))))
           (push! (mut (.named known)) now))
       :else
-        (do (set! (.columns now) (every-column d))
+        (do (set! (.effects now) -1)
+            (set! (.columns now) (every-column d))
             (set! (.wcolumns now) (every-column d))
             (set! (.cells now) (column-set (len (.cells d)) true))
             (set! (.wcells now) (column-set (len (.cells d)) true))
@@ -1459,6 +1511,30 @@
                 (when (.restarts named) (set! yes true))
                 (for [other (.calls named)] (push! (mut todo) other))))))))
     yes))
+
+;;; Transitive graph/node/entity growth effects for `module`.`function`.
+(defn fn-effects [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> i64)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut eff) 0]
+    (push! (mut todo) (Field :name function :type module))
+    (while (and (!= eff -1) (> (len todo) 0))
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (set! eff (| eff (.effects named)))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    eff))
 
 ;;; What a plan of steps is made from besides: each machine's own parts, for the columns they use.
 (defn homes-text [(p project/Project) (d Decls)] (-> String)

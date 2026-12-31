@@ -12,6 +12,7 @@
 # came round is within it; if not, a wider one is tried, the widest of all being
 # no guess. Nothing is changed until every guess stands.
 pass in unit
+import native-backend.rt.graph as rt-graph
 import native-backend.rt.lists as rt-lists
 use cfg as cfg
 use bits as bits
@@ -24,13 +25,14 @@ column high-bits: Span -> Word
 column low-signed: Span -> Int         # and of its bits as a signed number
 column high-signed: Span -> Int
 column span: Node -> Span              # what is known of a value in the block in hand besides what its operands say
-column came-in: Node -> Span           # of a block parameter: everything that came in so far,
-column arrivals: Node -> Int32         # from how many ways;
-column returned: Node -> Span          # of a loop's: everything that came round,
-column returns: Node -> Int32
-column guess: Node -> Span             # what it is held to be,
-column guessed: Node -> Int32          # and how many guesses failed
-column throughout: Node -> Span           # what a block parameter can be, wherever it is read
+column param-id: Node -> Int32         # 1-based index into compact per-param arrays (replaces 7 full-graph columns)
+state p-came-in: [Span]                # of a block parameter: everything that came in so far,
+state p-arrivals: [Int32]              # from how many ways;
+state p-returned: [Span]               # of a loop's: everything that came round,
+state p-returns: [Int32]
+state p-guess: [Span]                  # what it is held to be,
+state p-guessed: [Int32]               # and how many guesses failed
+state p-throughout: [Span]             # what a block parameter can be, wherever it is read
 column under: Block -> [Block]         # the blocks it is the nearest dominator of
 column guess-walk: Block -> Bool       # block or a dom-tree descendant can reach a ranged loop param
 state guess-stack: [Block]
@@ -47,18 +49,16 @@ state said-mask: Word                  # 64-bit bloom mask of operand node IDs i
 state said-masks: [Word]               # stack of previous `said-mask` values for O(1) pop
 state deciding: Bool
 state all-params: [Node]
-# 1024-entry L1 direct-mapped cache for find(n, depth) (persists across functions without memset).
+persist snap-edits: Int
+state need-recheck: Bool
+# 1024-entry L1 direct-mapped cache for find(n, depth) packed into 1 cache line per slot.
+record FindEntry { tag: Int, lo: Word, hi: Word, slo: Int, shi: Int, node: Node }
 persist find-epoch: Int
-persist fc-node: [Node]
-persist fc-tag: [Int]
-persist fc-lo: [Word]
-persist fc-hi: [Word]
-persist fc-slo: [Int]
-persist fc-shi: [Int]
+persist fc: [FindEntry]
 tally foreseen: Int
 tally brief: [Node]                     # the loops that go round three times at most
 
-fn deep() -> Int = 6
+fn deep() -> Int = 3
 
 inline fn ranged?(n: Node) -> Bool = not n.float and n.bits > 0 and n.bits <= 64
 
@@ -141,7 +141,7 @@ fn agree(w: Int) {
   }
 }
 
-fn within(s: Span) {
+inline fn within(s: Span) {
   within-bits(s.low-bits, s.high-bits)
   within-signed(s.low-signed, s.high-signed)
 }
@@ -154,7 +154,7 @@ fn also-span(s: Span) {
   to-signed = max(to-signed, s.high-signed)
 }
 
-fn just-bits(a: Word, b: Word) {
+inline fn just-bits(a: Word, b: Word) {
   from-bits = a
   to-bits = b
 }
@@ -162,21 +162,25 @@ fn just-bits(a: Word, b: Word) {
 # ---------------------------------------------------------------- what operations give
 
 # Sums of two signed numbers, and whether they are numbers of `w` bits.
-fn sum-fits?(a: Int, b: Int, w: Int) -> Bool {
+inline fn sum-fits?(a: Int, b: Int, w: Int) -> Bool {
   if b >= 0 { return a <= signed-top(w) - b }
   a >= 0 - signed-top(w) - 1 - b
 }
 
-fn difference-fits?(a: Int, b: Int, w: Int) -> Bool {
+inline fn difference-fits?(a: Int, b: Int, w: Int) -> Bool {
   if b >= 0 { return a >= 0 - signed-top(w) - 1 + b }
   a <= signed-top(w) + b
 }
 
 # Every bit up to the highest one of `x`.
-fn filled(x: Word) -> Word {
+inline fn filled(x: Word) -> Word {
   var y = x
-  for k in 0..6 { y = y | (y >> word(1 << k)) }
-  y
+  y = y | (y >> word(1))
+  y = y | (y >> word(2))
+  y = y | (y >> word(4))
+  y = y | (y >> word(8))
+  y = y | (y >> word(16))
+  y | (y >> word(32))
 }
 
 # Two values' intervals, for what is computed of them.
@@ -199,7 +203,7 @@ fn both(x: Node, y: Node, depth: Int) {
   a-to-signed = v
 }
 
-fn truth(yes: Bool, no: Bool) {
+inline fn truth(yes: Bool, no: Bool) {
   if yes { just-bits(word(1), word(1)) } else if no { just-bits(word(0), word(0)) } else { just-bits(word(0), word(1)) }
 }
 
@@ -240,7 +244,9 @@ fn compared(n: Node, depth: Int) {
         }
       }
     }
-    if not relating { related(n) }
+    if not relating {
+      if not ((n is LT or n is LE) and depth >= 2 and (a-from-signed < 0 or from-signed < 0)) { related(n) }
+    }
   }
 }
 
@@ -261,10 +267,14 @@ fn at-most?(a: Node, k: Int, b: Node, depth: Int) -> Bool {
   if a == b { return k <= 0 }
   if steps-left <= 0 or k > 1 << 40 or k < 0 - (1 << 40) { return false }
   steps-left = steps-left - 1
-  both(a, b, 2)
-  # Past half the numbers there are, sums of this kind are not attempted.
-  if a-to <= word(signed-top(64)) {
-    if int(a-to) <= signed-top(63) and int(a-to) + k <= (if from-bits <= word(signed-top(64)) then int(from-bits) else signed-top(64)) { return true }
+  if not (open-leaf?(a) and a.bits == 64) {
+    find(a, 2)
+    # Past half the numbers there are, sums of this kind are not attempted; skip find(b, 2) when a-to already fails.
+    if to-bits <= word(signed-top(64)) and int(to-bits) <= signed-top(63) {
+      let ato = int(to-bits)
+      find(b, 2)
+      if ato + k <= (if from-bits <= word(signed-top(64)) then int(from-bits) else signed-top(64)) { return true }
+    }
   }
   if depth == 0 { return false }
   if a is ZEXT or b is ZEXT {
@@ -294,10 +304,11 @@ fn at-most?(a: Node, k: Int, b: Node, depth: Int) -> Bool {
   }
   # A difference that does not go round is no more than what it was taken from.
   if a is SUB {
-    if a.in(1) is CONST and a.in(1).payload <= word(1 << 30) and
-       at-most?(a.in(1), 0, a.in(0), depth - 1) and
-       at-most?(a.in(0), k - int(a.in(1).payload), b, depth - 1) { return true }
-    if at-most?(a.in(1), 0, a.in(0), depth - 1) and at-most?(a.in(0), k, b, depth - 1) { return true }
+    if at-most?(a.in(1), 0, a.in(0), depth - 1) {
+      if a.in(1) is CONST and a.in(1).payload <= word(1 << 30) and
+         at-most?(a.in(0), k - int(a.in(1).payload), b, depth - 1) { return true }
+      if at-most?(a.in(0), k, b, depth - 1) { return true }
+    }
   }
   # A rotated loop parameter bounded on all incoming edges satisfies
   # that bound throughout the loop body.
@@ -326,12 +337,15 @@ fn at-most?(a: Node, k: Int, b: Node, depth: Int) -> Bool {
         # What it says is that `low` + `less` <= `high`.
         let low = if yes then c.in(0) else c.in(1)
         let high = if yes then c.in(1) else c.in(0)
-        let strict = (c is ULT or c is LT) == yes
-        let less = if strict then aligned-less(low, high) else 0
-        if low == a and (c is ULT or c is ULE or not-negative?(low)) and at-most?(high, k - less, b, depth - 1) { return true }
+        if low == a and (c is ULT or c is ULE or not-negative?(low)) {
+          let less = if (c is ULT or c is LT) == yes then aligned-less(low, high) else 0
+          if at-most?(high, k - less, b, depth - 1) { return true }
+        }
         # Of `a` and a number more, that is as much more of `a`.
-        if low is ADD and low.in(0) == a and low.in(1) is CONST and (c is ULT or c is ULE or not-negative?(low)) and no-wrap?(low) and
-           at-most?(high, k - less - signed-of(low.in(1).payload, low.bits), b, depth - 1) { return true }
+        if low is ADD and low.in(0) == a and low.in(1) is CONST and (c is ULT or c is ULE or not-negative?(low)) and no-wrap?(low) {
+          let less = if (c is ULT or c is LT) == yes then aligned-less(low, high) else 0
+          if at-most?(high, k - less - signed-of(low.in(1).payload, low.bits), b, depth - 1) { return true }
+        }
       }
     }
   }
@@ -356,7 +370,9 @@ fn low-zero-mask(n: Node) -> Word {
 # When `low < high` and both are multiples of 2^z, `low + 2^z <= high`.
 fn aligned-less(low: Node, high: Node) -> Int {
   if low.bits <= 1 or low.bits != high.bits { return 1 }
-  let shared = low-zero-mask(low) & low-zero-mask(high)
+  let lz = low-zero-mask(low)
+  if (lz & word(1)) == word(0) { return 1 }
+  let shared = lz & low-zero-mask(high)
   if (shared & word(1)) == word(0) or shared == word(-1) { return 1 }
   1 << min(lowest-bit(shared ^ word(-1)), min(low.bits - 1, 16))
 }
@@ -433,12 +449,15 @@ fn no-wrap?(n: Node) -> Bool {
 }
 
 fn prove?(a: Node, k: Int, b: Node) -> Bool {
-  steps-left = 48
-  at-most?(a, k, b, 7)
+  steps-left = 24
+  at-most?(a, k, b, 5)
 }
 
-fn leaf?(n: Node) -> Bool =
-  n is CONST or n is LOAD or n is PARAM or n is RESULT or n is BLOCK-PARAM or n is CALL or n is SLOT or n is SYMBOL or n is EXTERN
+persist leaf-tbl: [Bool]
+persist plainly-tbl: [Bool]
+tally ranges-edits: Int
+
+inline fn leaf?(n: Node) -> Bool = n is CONST or leaf-tbl[int(n.op)]
 
 # Comparison `n`, whose operands' intervals do not decide it.
 fn related(n: Node) {
@@ -463,6 +482,16 @@ fn related(n: Node) {
 fn compare?(n: Node) -> Bool = n is ULT or n is ULE or n is LT or n is LE or n is EQ or n is NE
 
 # The intervals in hand become those `n` has in the block in hand.
+# Fast path (CONST, depth==0/leaf, FindCache hit) stays tiny and shrink-wrapped
+# (zero callee-saved spills) while `find-miss` is `noinline` so `intervals.computed`
+# stays compact in L1 I-cache.
+noinline fn find-miss(n: Node, w: Int, depth: Int, slot: Int, tag: Int) {
+  intervals.computed(n, w, depth - 1)
+  if n.span != none { within(n.span) }
+  if w > 1 { agree(w) }
+  fc[slot] = FindEntry(tag: tag, lo: from-bits, hi: to-bits, slo: from-signed, shi: to-signed, node: n)
+}
+
 fn find(n: Node, depth: Int) {
   let w = n.bits
   if not ranged?(n) { panic("a range was asked of what has none") }
@@ -474,7 +503,7 @@ fn find(n: Node, depth: Int) {
     to-signed = from-signed
     return
   }
-  if depth == 0 or n is LOAD or n is PARAM or n is RESULT or n is BLOCK-PARAM or n is CALL or n is SLOT or n is SYMBOL or n is EXTERN {
+  if depth == 0 or leaf-tbl[int(n.op)] {
     if n.span != none {
       take-span(n.span)
     } else {
@@ -486,23 +515,16 @@ fn find(n: Node, depth: Int) {
     return
   }
   let slot = int(n) & 1023
-  let tag = (find-epoch << 5) | (depth << 1) | (if relating then 1 else 0)
-  if fc-tag[slot] == tag and fc-node[slot] == n {
-    from-bits = fc-lo[slot]
-    to-bits = fc-hi[slot]
-    from-signed = fc-slo[slot]
-    to-signed = fc-shi[slot]
+  let tag = (find-epoch << 5) | (depth << 1) | (if w == 1 and relating then 1 else 0)
+  let ent = fc[slot]
+  if ent.tag == tag and ent.node == n {
+    from-bits = ent.lo
+    to-bits = ent.hi
+    from-signed = ent.slo
+    to-signed = ent.shi
     return
   }
-  intervals.computed(n, w, depth - 1)
-  if n.span != none { within(n.span) }
-  if w > 1 { agree(w) }
-  fc-node[slot] = n
-  fc-tag[slot] = tag
-  fc-lo[slot] = from-bits
-  fc-hi[slot] = to-bits
-  fc-slo[slot] = from-signed
-  fc-shi[slot] = to-signed
+  find-miss(n, w, depth, slot, tag)
 }
 
 # Of a choice, what is chosen if that is known, and else as far as both go.
@@ -533,12 +555,13 @@ fn chosen(n: Node, depth: Int) {
 # what that leaves them.
 fn note(n: Node, depth: Int) {
   if n is CONST or not ranged?(n) { return }
+  let w = n.bits
   let glb = from-bits
   let ghb = to-bits
   let gls = from-signed
   let ghs = to-signed
+  if glb == word(0) and ghb == bits.low(w) and gls == 0 - signed-top(w) - 1 and ghs == signed-top(w) { return }
   find(n, 2)
-  let w = n.bits
   if glb <= from-bits and ghb >= to-bits and gls <= from-signed and ghs >= to-signed { return }
   let ob = from-bits
   let oh = to-bits
@@ -729,7 +752,7 @@ fn stride(p: Node, v: Node, depth: Int) -> Int {
 # A guess at block parameter `p` of a loop, what comes in from outside being in hand: for
 # a counter, from there on, as far as it can go without changing sign; then as
 # far as it can go at all.
-fn first-guess(p: Node) {
+fn first-guess(p: Node, pi: Int) {
   let w = p.bits
   stride-bits = w
   var goes = 0
@@ -737,44 +760,50 @@ fn first-guess(p: Node) {
     let s = stride(p, p.arg(k), 6)
     goes = if k == 1 or goes == s then s else 0
   }
+  let gcnt = p-guessed[pi]
   if goes == 1 and from-signed < 0 {
     from-bits = word(0)
     to-bits = bits.low(w)
     to-signed = signed-top(w)
   } else if goes == 1 {
-    let top = if p.guessed == 0 then word(signed-top(stride-bits)) else bits.low(stride-bits)
+    let top = if gcnt == 0 then word(signed-top(stride-bits)) else bits.low(stride-bits)
     if stride-bits > 1 and from-bits <= top { to-bits = max(to-bits, top) } else { to-bits = bits.low(w) }
     to-signed = signed-top(w)
   } else if goes == 2 {
     from-bits = word(0)
-    from-signed = if p.guessed == 0 and from-signed >= 0 then -1 else 0 - signed-top(w) - 1
-    if p.guessed > 0 { to-bits = max(to-bits, bits.low(stride-bits)) }
-  } else if p.guessed > 0 {
-    also-span(p.returned)
+    from-signed = if gcnt == 0 and from-signed >= 0 then -1 else 0 - signed-top(w) - 1
+    if gcnt > 0 { to-bits = max(to-bits, bits.low(stride-bits)) }
+  } else if gcnt > 0 {
+    also-span(p-returned[pi])
+    let pg = p-guess[pi]
     # Not by one more each time.
-    if from-bits < p.guess.low-bits { from-bits = word(0) }
-    if to-bits > p.guess.high-bits { to-bits = filled(to-bits) }
-    if from-signed < p.guess.low-signed { from-signed = if from-signed >= 0 then 0 else 0 - signed-top(w) - 1 }
-    if to-signed > p.guess.high-signed { to-signed = max(to-signed, int(filled(word(max(to-signed, 0))))) }
+    if from-bits < pg.low-bits { from-bits = word(0) }
+    if to-bits > pg.high-bits { to-bits = filled(to-bits) }
+    if from-signed < pg.low-signed { from-signed = if from-signed >= 0 then 0 else 0 - signed-top(w) - 1 }
+    if to-signed > pg.high-signed { to-signed = max(to-signed, int(filled(word(max(to-signed, 0))))) }
   }
 }
 
 # What block parameter `p` of the block in hand can be.
 fn gather(p: Node, loop: Bool) {
-  if p.came-in == none { return }
+  let pid = p.param-id
+  if pid == 0 { return }
+  let pi = pid - 1
+  let ci = p-came-in[pi]
+  if ci == none { return }
   # A way in from a block not walked yet, which is so where a loop is entered
   # past its head, could bring anything.
-  if p.arrivals != (count x in p.in(0).block-of.preds: not loop or not cfg.dominates(p.in(0).block-of, x)) { return }
+  if p-arrivals[pi] != (count x in p.in(0).block-of.preds: not loop or not cfg.dominates(p.in(0).block-of, x)) { return }
   if loop {
-    if p.guess == none {
-      take-span(p.came-in)
-      if p.guessed > 2 { anything(p.bits) } else { first-guess(p) }
-      p.guess = keep-span()
+    if p-guess[pi] == none {
+      take-span(ci)
+      if p-guessed[pi] > 2 { anything(p.bits) } else { first-guess(p, pi) }
+      p-guess[pi] = keep-span()
     }
-    take-span(p.guess)
-  } else { take-span(p.came-in) }
+    take-span(p-guess[pi])
+  } else { take-span(ci) }
   note(p, 0)
-  p.throughout = p.span
+  p-throughout[pi] = p.span
 }
 
 # ---------------------------------------------------------------- counters of half a word
@@ -903,7 +932,9 @@ fn give(b: Block, s: Block) {
   let k = b.way-at
   let round = s.head is LOOP and cfg.dominates(s, b)
   for p in block-params(s.head) {
-    if not p.dead and p.uses > 0 and ranged?(p) and p.bits > 1 {
+    let pid = p.param-id
+    if pid != 0 and not p.dead and p.uses > 0 and ranged?(p) and p.bits > 1 {
+      let pi = pid - 1
       find(p.arg(k), deep())
       if round {
         if deciding and k == 1 and p.ways == 2 {
@@ -917,17 +948,19 @@ fn give(b: Block, s: Block) {
           from-signed = fs
           to-signed = ts
         }
-        if p.returned != none {
-          also-span(p.returned)
-          store-span(p.returned)
-        } else { p.returned = keep-span() }
-        p.returns = p.returns + 1
+        let ret = p-returned[pi]
+        if ret != none {
+          also-span(ret)
+          store-span(ret)
+        } else { p-returned[pi] = keep-span() }
+        p-returns[pi] = p-returns[pi] + 1
       } else {
-        if p.came-in != none {
-          also-span(p.came-in)
-          store-span(p.came-in)
-        } else { p.came-in = keep-span() }
-        p.arrivals = p.arrivals + 1
+        let ci = p-came-in[pi]
+        if ci != none {
+          also-span(ci)
+          store-span(ci)
+        } else { p-came-in[pi] = keep-span() }
+        p-arrivals[pi] = p-arrivals[pi] + 1
       }
     }
   }
@@ -1013,9 +1046,11 @@ fn walk(b: Block) {
   let h = b.head
   # A branch arm that dominates no further test can only pass its
   # assumptions on through a block argument. No such argument, no work.
-  if b.under.len == 0 and not (b.last is IF) and (h is TRUE or h is FALSE or h is CASE) and
+  if (h is TRUE or h is FALSE or h is CASE) and
+     not (deciding and b.last is IF) and
+     not (any s in b.under: deciding or s.guess-walk) and
      not (any s in b.succs: (s.head is REGION or s.head is LOOP) and s.head.param-count > 0) { return }
-  if h is TRUE or h is FALSE { suppose(h.in(0).in(1), h is TRUE, 5) }
+  if h is TRUE or h is FALSE { suppose(h.in(0).in(1), h is TRUE, 3) }
   else if h is CASE {
     let x = h.in(0).in(1)
     if ranged?(x) {
@@ -1045,44 +1080,46 @@ fn walk(b: Block) {
 }
 
 fn forget-arrivals() {
-  for n in all-params {
-    n.came-in = none
-    n.arrivals = 0
-    n.returned = none
-    n.returns = 0
+  for pi in 0..all-params.len {
+    p-came-in[pi] = none
+    p-arrivals[pi] = 0
+    p-returned[pi] = none
+    p-returns[pi] = 0
   }
 }
 
 # Whether what block parameter `p` was seen to get, now in hand, is within its guess.
-fn as-guessed?(p: Node) -> Bool =
-  from-bits >= p.guess.low-bits and to-bits <= p.guess.high-bits and from-signed >= p.guess.low-signed and to-signed <= p.guess.high-signed
+fn as-guessed?(pg: Span) -> Bool =
+  from-bits >= pg.low-bits and to-bits <= pg.high-bits and from-signed >= pg.low-signed and to-signed <= pg.high-signed
 
-fn all-got(p: Node) {
-  take-span(p.came-in)
-  if p.returned != none { also-span(p.returned) }
+fn all-got(pi: Int) {
+  take-span(p-came-in[pi])
+  if p-returned[pi] != none { also-span(p-returned[pi]) }
 }
 
 # Whether every guess held. Each is then made what the block parameter was seen to get,
 # which is no more; and if not, those that did not hold are guessed again.
 fn guesses-held?() -> Bool {
   var held = true
-  for p in all-params {
-    if p.guess != none {
-      all-got(p)
-      if not as-guessed?(p) {
+  for pi in 0..all-params.len {
+    let pg = p-guess[pi]
+    if pg != none {
+      let p = all-params[pi]
+      all-got(pi)
+      if not as-guessed?(pg) {
         held = false
-        p.guessed = p.guessed + 1
-        take-span(p.came-in)
-        if p.guessed > 2 or p.returned == none { anything(p.bits) } else { first-guess(p) }
-        p.guess = keep-span()
+        p-guessed[pi] = p-guessed[pi] + 1
+        take-span(p-came-in[pi])
+        if p-guessed[pi] > 2 or p-returned[pi] == none { anything(p.bits) } else { first-guess(p, pi) }
+        p-guess[pi] = keep-span()
       }
     }
   }
   if held {
-    for p in all-params {
-      if p.guess != none {
-        all-got(p)
-        p.guess = keep-span()
+    for pi in 0..all-params.len {
+      if p-guess[pi] != none {
+        all-got(pi)
+        p-guess[pi] = keep-span()
       }
     }
   }
@@ -1107,38 +1144,43 @@ fn goes-wide?(n: Node, x: Node) -> Bool {
   else if k >= 0 { to-bits <= bits.low(32) - word(k) } else { from-bits >= word(0 - k) }
 }
 
+inline fn open-leaf?(n: Node) -> Bool = leaf-tbl[int(n.op)] and n.span == none
+
 # What `n` comes to whichever way led to it, going by what block parameters can be alone.
 fn plainly(n: Node) {
   if n is SEXT or n is ZEXT {
     let x = n.in(0)
-    if x is TRUNC and x.in(0).type == n.type and cut-whole?(x.in(0), n, 3) { swap(n, x.in(0)) }
+    if x is TRUNC and x.in(0).type == n.type and cut-whole?(x.in(0), n, 2) { swap(n, x.in(0)) }
     else if goes-wide?(n, x) {
       let wide = if n is SEXT then ir.sext!(mut graph, n.type, x.in(0)) else ir.zext!(mut graph, n.type, x.in(0))
       swap(n, ir.add!(mut graph, n.type, wide, ir.make-const!(mut graph, n.type, word(signed-of(x.in(1).payload, x.bits)))))
-    } else if n is SEXT and ranged?(x) and x.bits > 1 {
-      find(x, 3)
+    } else if n is SEXT and ranged?(x) and x.bits > 1 and not open-leaf?(x) {
+      find(x, 2)
       if from-signed >= 0 { swap(n, ir.zext!(mut graph, n.type, x)) }
     }
   } else if n is AND {
-    if n.in(1) is CONST and cut-whole?(n.in(0), n, 3) { swap(n, n.in(0)) }
+    if n.in(1) is CONST and not open-leaf?(n.in(0)) and cut-whole?(n.in(0), n, 2) { swap(n, n.in(0)) }
   } else if n.bits == 1 and (compare?(n) or n is SADDO or n is UADDO or n is SSUBO or n is USUBO or n is UMULO) {
     if compare?(n) {
       let a = n.in(0)
       let b = n.in(1)
       if a != b and not (a is CONST and b is CONST) and a.span == none and b.span == none and leaf?(a) and leaf?(b) { return }
     }
-    find(n, 4)
+    find(n, 3)
     if from-bits == to-bits { swap(n, ir.make-const!(mut graph, n.type, from-bits)) }
   } else if n is UMIN or n is UMAX {
-    both(n.in(0), n.in(1), 3)
+    if open-leaf?(n.in(0)) and open-leaf?(n.in(1)) { return }
+    both(n.in(0), n.in(1), 2)
     if a-to <= from-bits { swap(n, if n is UMIN then n.in(0) else n.in(1)) }
     else if to-bits <= a-from { swap(n, if n is UMIN then n.in(1) else n.in(0)) }
   # (One that leaves nothing over is a shift or a product as it is.)
   } else if (n is SDIV or n is SREM) and n.payload == word(0) and n.in(1) is CONST and signed-of(n.in(1).payload, n.bits) > 0 {
-    find(n.in(0), 3)
+    if open-leaf?(n.in(0)) { return }
+    find(n.in(0), 2)
     if from-signed >= 0 { swap(n, unsigned-of(n)) }
   } else if (n is UDIV or n is UREM) and n.in(1) is CONST {
-    find(n.in(0), 3)
+    if open-leaf?(n.in(0)) { return }
+    find(n.in(0), 2)
     if to-bits < n.in(1).payload & bits.low(n.bits) { swap(n, if n is UDIV then ir.make-const!(mut graph, n.type, word(0)) else n.in(0)) }
   }
 }
@@ -1159,15 +1201,20 @@ fn unsigned-of(n: Node) -> Node {
 }
 
 fn decided?() -> Bool = foreseen > 0
+fn note-edits() { snap-edits = rt-graph.graph-edits(graph) }
+fn edited-since?() -> Bool = rt-graph.graph-edits(graph) != snap-edits
+fn clear-recheck() { need-recheck = false }
+fn mark-recheck() { need-recheck = true }
+fn recheck?() -> Bool = need-recheck
 
 # Whether a loop goes round three times at most, as what it counts with can be so little: as much
 # as it has values, or one time fewer where the test is still to come when it has the last of them.
-fn few-rounds?(p: Node) -> Bool {
+fn few-rounds?(p: Node, pg: Span) -> Bool {
   let next = p.arg(1)
   if p.ways != 2 or not (next is ADD or next is SUB) or next.in(0) != p or not (next.in(1) is CONST) or p.bits < 2 { return false }
   let by = signed-of(next.in(1).payload, p.bits)
   let step = word(if by < 0 then 0 - by else by)
-  let across = p.guess.high-bits - p.guess.low-bits
+  let across = pg.high-bits - pg.low-bits
   if step == word(0) or across > word(65535) { return false }
   let values = across / step + word(1)
   values <= word(3) or (values == word(4) and not (p.arg(0) is CONST))
@@ -1175,21 +1222,73 @@ fn few-rounds?(p: Node) -> Bool {
 fn brief?(h: Node) -> Bool = any n in brief: n == h
 
 fn run() {
-  if not cfg.on?(31) or debugging or not (any n in Node: n is IF) { return }
-  if fc-tag.len < 1024 {
-    rt-lists.zeros-i64!(mut fc-tag, 1024)
-    rt-lists.set-len-i32!(mut fc-node, 1024)
-    rt-lists.set-len-u64!(mut fc-lo, 1024)
-    rt-lists.set-len-u64!(mut fc-hi, 1024)
-    rt-lists.set-len-i64!(mut fc-slo, 1024)
-    rt-lists.set-len-i64!(mut fc-shi, 1024)
+  if not cfg.on?(31) or debugging or not rt-graph.op-seen?(graph, ir.IF) or not (any n in Node: n is IF) { return }
+  let start-edits = rt-graph.graph-edits(graph)
+  if ranges-edits == start-edits + 1 { return }
+  if leaf-tbl.len == 0 {
+    rt-lists.zeros-bool!(mut leaf-tbl, 512)
+    leaf-tbl[ir.LOAD] = true
+    leaf-tbl[ir.PARAM] = true
+    leaf-tbl[ir.RESULT] = true
+    leaf-tbl[ir.BLOCK-PARAM] = true
+    leaf-tbl[ir.CALL] = true
+    leaf-tbl[ir.SLOT] = true
+    leaf-tbl[ir.SYMBOL] = true
+    leaf-tbl[ir.EXTERN] = true
+    rt-lists.zeros-bool!(mut plainly-tbl, 512)
+    plainly-tbl[ir.SEXT] = true
+    plainly-tbl[ir.ZEXT] = true
+    plainly-tbl[ir.AND] = true
+    plainly-tbl[ir.UMIN] = true
+    plainly-tbl[ir.UMAX] = true
+    plainly-tbl[ir.SDIV] = true
+    plainly-tbl[ir.SREM] = true
+    plainly-tbl[ir.UDIV] = true
+    plainly-tbl[ir.UREM] = true
+    plainly-tbl[ir.ULT] = true
+    plainly-tbl[ir.ULE] = true
+    plainly-tbl[ir.LT] = true
+    plainly-tbl[ir.LE] = true
+    plainly-tbl[ir.EQ] = true
+    plainly-tbl[ir.NE] = true
+    plainly-tbl[ir.SADDO] = true
+    plainly-tbl[ir.UADDO] = true
+    plainly-tbl[ir.SSUBO] = true
+    plainly-tbl[ir.USUBO] = true
+    plainly-tbl[ir.UMULO] = true
+  }
+  if fc.len < 1024 {
+    fc.zeros(1024 - fc.len)
   }
   find-epoch = find-epoch + 1
   said-mask = word(0)
   said-masks.clear()
+  for b in post { b.under.clear() }
   for i in reverse 0..post.len { if post[i] != cfg.entry() { post[i].idom.under.push(post[i]) } }
   all-params.clear()
-  for n in Node { if n is BLOCK-PARAM { all-params.push(n) } }
+  for n in Node {
+    if n is BLOCK-PARAM {
+      all-params.push(n)
+      n.param-id = all-params.len
+    }
+  }
+  let np = all-params.len
+  p-came-in.clear()
+  p-arrivals.clear()
+  p-returned.clear()
+  p-returns.clear()
+  p-guess.clear()
+  p-guessed.clear()
+  p-throughout.clear()
+  if np > 0 {
+    rt-lists.zeros-i32!(mut p-came-in, np)
+    rt-lists.zeros-i32!(mut p-arrivals, np)
+    rt-lists.zeros-i32!(mut p-returned, np)
+    rt-lists.zeros-i32!(mut p-returns, np)
+    rt-lists.zeros-i32!(mut p-guess, np)
+    rt-lists.zeros-i32!(mut p-guessed, np)
+    rt-lists.zeros-i32!(mut p-throughout, np)
+  }
   var has-loop-param = false
   for n in all-params {
     if not n.dead and n.uses > 0 and n.in(0) is LOOP and ranged?(n) and n.bits > 1 {
@@ -1220,7 +1319,7 @@ fn run() {
     }
   }
   while not held {
-    if rounds == 8 { return }
+    if rounds == 5 { return }
     rounds = rounds + 1
     forget-arrivals()
     walk(cfg.entry())
@@ -1230,14 +1329,16 @@ fn run() {
   deciding = true
   walk(cfg.entry())
   deciding = false
-  for n in all-params { if not n.dead and n.in(0) is LOOP and n.guess != none and few-rounds?(n) and not brief?(n.in(0)) { brief.push(n.in(0)) } }
-  for n in all-params { n.span = n.throughout }
+  for pi in 0..all-params.len {
+    let n = all-params[pi]
+    let pg = p-guess[pi]
+    if not n.dead and n.in(0) is LOOP and pg != none and few-rounds?(n, pg) and not brief?(n.in(0)) { brief.push(n.in(0)) }
+  }
+  for pi in 0..all-params.len { all-params[pi].span = p-throughout[pi] }
   find-epoch = find-epoch + 1
   for n in Node {
-    if n is SEXT or n is ZEXT or n is AND or n is UMIN or n is UMAX or n is SDIV or n is SREM or n is UDIV or n is UREM or
-       n is ULT or n is ULE or n is LT or n is LE or n is EQ or n is NE or n is SADDO or n is UADDO or n is SSUBO or n is USUBO or n is UMULO {
-      if n.uses > 0 and ranged?(n) { plainly(n) }
-    }
+    if plainly-tbl[int(n.op)] and n.uses > 0 and ranged?(n) { plainly(n) }
   }
   for p in to-widen { if not p.dead and p.uses > 0 { widen(p) } }
+  if rt-graph.graph-edits(graph) == start-edits { ranges-edits = start-edits + 1 }
 }
