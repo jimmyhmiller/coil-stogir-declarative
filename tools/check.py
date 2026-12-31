@@ -546,6 +546,9 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("a64/a64.machine", "triple aarch64\n", "", "say what a target triple calls the machine"),
         ("a64/a64.machine", "object macho on darwin", "object macho on plan9", "a system is linux or darwin"),
         ("a64/a64.machine", "object elf on linux\n", "object elf on linux\nonly slow\n", "expected `quick`"),
+        ("a64/a64.machine", "feature lse crc dotprod i8mm sha3\n", "feature lse lse\n", "feature declared already: lse"),
+        ("a64/a64.machine", "feature lse crc dotprod i8mm sha3\n", "feature\n", "say which features the machine accepts"),
+        ("a64/a64.machine", "feature lse crc dotprod i8mm sha3\n", "default bogus\n", "default backend is native or llvm"),
         ("arm/arm.machine", "", "", None),
         ("a64/a64.isa", "", "", None),
         ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
@@ -582,6 +585,39 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         elif result.returncode == 0 or diagnostic not in result.stdout:
             fail(f"a machine's description was not refused with {diagnostic!r}:\n{result.stdout[-3000:]}")
     print("ok   machine boundary: a convention, object file or instruction set that leaves out a fact is refused")
+    # Static `.pipeline` analysis contracts: missing required analysis must be refused at compile time.
+    pc = work / "pipeline-contracts"
+    pc.mkdir()
+    (pc / "Coil.toml").write_text(
+        '[package]\nname = "pc"\nsource-roots = ["."]\n'
+        f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, pc.resolve()))} }}\n'
+        '[modules]\n"toy.calc" = "calc.ir"\n"toy.unit" = "calc.unit"\n'
+        '"toy.known" = "known.flow"\n"toy.sharpen" = "sharpen.rewrite"\n"toy.tidy" = "tidy.rewrite"\n"toy.steps" = "steps.pipeline"\n')
+    for fname in ("calc.ir", "known.flow", "sharpen.rewrite", "tidy.rewrite"):
+        shutil.copy(SOURCES / "tests/toy" / fname, pc / fname)
+    (pc / "calc.unit").write_text(
+        "unit\nnodes toy.calc\nrewrite toy.tidy\nflow toy.known\nrewrite toy.sharpen\n")
+    (pc / "check.coil").write_text('(module pc.check)\n(import "toy.steps" :as steps)\n')
+    pipe_cases = [
+        ("pipeline in unit\nanalysis known by known.solve\ncontract sharpen.run requires known\n"
+         "inline plan clean { until-stable { tidy.run } }\n"
+         "plan ok { clean  ensure known  sharpen.run }\n", None),
+        ("pipeline in unit\nanalysis known by known.solve\ncontract sharpen.run requires known\n"
+         "plan bad { tidy.run  sharpen.run }\n", "sharpen.run requires analysis known"),
+        ("pipeline in unit\nanalysis known by known.solve\ncontract sharpen.run requires known\n"
+         "plan stale { ensure known  start-over  sharpen.run }\n", "sharpen.run requires analysis known"),
+        ("pipeline in unit\nanalysis known by known.solve\nplan unknown { ensure missing }\n", "no analysis named missing"),
+    ]
+    for src, diag in pipe_cases:
+        (pc / "steps.pipeline").write_text(src)
+        res = subprocess.run([coil, "check", str(pc / "check.coil")], cwd=pc,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if diag is None:
+            if res.returncode != 0:
+                fail(f"valid pipeline contract was refused:\n{res.stdout[-3000:]}")
+        elif res.returncode == 0 or diag not in res.stdout:
+            fail(f"invalid pipeline contract was not refused with {diag!r}:\n{res.stdout[-3000:]}")
+    print("ok   pipeline contracts: static analysis requirements, ensure and inline plans verified")
 
 
 def refusals(coil: str, work: Path, name: str, source: str, cases: list, beside: tuple = ()) -> int:

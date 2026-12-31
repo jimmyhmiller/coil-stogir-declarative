@@ -70,13 +70,13 @@ smallest to start from. What is written for each:
 
 | File | What it says |
 | --- | --- |
-| `M.machine` | The triples it is for, its object format, and the host it runs on, if Coil runs there. |
+| `M.machine` | The triples it is for, its object format, its CPU `feature`s, its default backend (`default llvm` if optional), and the host it runs on, if Coil runs there. |
 | `M.isa`, `M.abi` | Its registers and instructions, and its C calling convention. |
 | `M.lower` | The instructions for each graph node, and the templates the passes ask for by name. |
 | `direct/M.select` | The instructions for each CIR operation, at `-O0` and `-O1`. |
 | `elf.layout` or another | Its object file. |
 | `M.asm` | Its assembly, for programs that have some: names, constraints, and each instruction as it is written and the bits it is ([`lang/asm.coil`](lang/asm.coil)). `refuse "why"` alone is a start. |
-| `room.pass`, `peephole.pass`, `simd.pass` | The passes that are the machine's own. |
+| `room.pass`, `peephole.pass`, `simd.pass` | The passes that are the machine's own (optional when `.needs` gives defaults: e.g. a target without vectors needs no `simd.pass`, and local instruction rewrites can be written with declarative `peephole` rules). |
 
 A machine can begin with the compile straight from CIR alone: `only quick` in its `.machine`
 says so, as [`targets/arm/arm.machine`](targets/arm/arm.machine) does. It then needs of
@@ -87,10 +87,8 @@ share is [`adapter/quick.coil`](adapter/quick.coil).
 Everything else is written once for any machine, and compiled for each. What it asks of one
 is listed in [`direct/machine.needs`](direct/machine.needs) for the compiler of `-O0` and `-O1`,
 in [`direct/`](direct/), and in [`backend/machine.needs`](backend/machine.needs) for the optimizer, in
-[`backend/`](backend/); `direct/M.select` and `M.lower` are the machine that gives it. The state of the
-passes is one for all machines, so what a machine's own pass keeps is declared in
-[`backend/own.pass`](backend/own.pass). The last pieces are `adapter/machine-M.instance` and `adapter/quick-M.instance`, and `Coil.toml` names those
-and `M.isa` (`native-backend.machine-M`, `native-backend.quick-M` and `native-backend.M.target`). Whatever is missing is an error that names it.
+[`backend/`](backend/), with `= default` for optional capabilities, templates, and hooks; `direct/M.select` and `M.lower` are the machine that gives it. Machine-owned passes declare their own private `state`, `column`, and `tally` storage directly inside `targets/M/` (allocated lazily only for that machine). The last pieces are `adapter/machine-M.instance` and `adapter/quick-M.instance`, and `Coil.toml` names those
+and `M.isa` (`native-backend.machine-M`, `native-backend.quick-M` and `native-backend.M.target`). Whatever is missing without a default is an error that names it.
 
 The optimizing adapter can turn a call in return position into a jump,
 including when a void wrapper discards a scalar result. It keeps the
@@ -228,7 +226,7 @@ are generated from the same [operation declarations](cir/cir.ops).
 | [`.syntax`](cir/cir.syntax) | LangKit grammars for the flat and [S-expression](cir/scir.syntax) spellings of CIR. |
 | [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions. |
 | [`.flow`](backend/facts.flow) | Facts about values and how to derive them from inputs. Rewrite guards can use facts such as a value’s upper bound on bit width. Facts can also be [of blocks and nodes](backend/block-facts.flow), found for all blocks and kept, or [solved for what is asked](backend/known-divisors.flow). |
-| [`.pass`](backend/alloc.pass) | Compiler algorithms that work over entities such as nodes and blocks. A pass declares typed columns for its data, while the language implementation handles the columns’ storage. |
+| [`.pass`](backend/alloc.pass) | Compiler algorithms that work over entities such as nodes and blocks, plus declarative `peephole` instruction-window rewrite blocks. A pass declares typed columns for its data (including private target-owned state in `targets/M/*.pass`), while the language implementation handles storage. |
 | [`.isa`](targets/a64/a64.isa) | Registers, register classes, instruction operands, and the bits or bytes that encode each instruction. For a machine with no registers, [WebAssembly](targets/wasm/wasm.isa), what each instruction takes from its stack and leaves there. |
 | [`.abi`](targets/a64/a64.abi) | Calling convention details such as argument and result registers, stack placement, and frame conventions. Or, for a machine without registers, what C's types are on its stack: [WebAssembly](targets/wasm/wasm.abi). |
 | [`.lower`](targets/a64/a64.lower) | Rules that match graph nodes and emit target instructions, plus reusable instruction templates. For a machine with no registers, [WebAssembly](targets/wasm/wasm.lower), the rules are of CIR operations, and write for a stack. |
@@ -237,7 +235,7 @@ are generated from the same [operation declarations](cir/cir.ops).
 | [`.machine`](targets/a64/a64.machine), [`.machines`](targets/all.machines) | What a machine is chosen by, and the list of them. |
 | [`.needs`](direct/machine.needs) | What passes that are written once for any machine ask of one: registers, conventions, instruction templates and selection. |
 | [`.unit`](backend/optimizer.unit) | The set of schemas, target descriptions, rules, and passes that make up a compiler. |
-| [`.pipeline`](backend/plans.pipeline) | Named plans that order the passes. A plan can repeat a group of steps until it stops changing the graph. |
+| [`.pipeline`](backend/plans.pipeline) | Named plans and composable `inline plan`s that order passes, repeat steps until stable, and statically enforce `analysis` / `contract` / `ensure` freshness invariants. |
 
 The [calculator in `tests/toy/`](tests/toy/) is a small example you can read end to end. Its rewrite file contains this rule:
 
