@@ -926,9 +926,126 @@ fn turn-sum(p: Node) {
   from(none)
 }
 
+state add-terms: [Node]
+
+fn strip-cast(n: Node) -> Node {
+  var x = n
+  while x is BITCAST and not x.float and not x.in(0).float and x.bits == x.in(0).bits { x = x.in(0) }
+  x
+}
+
+fn unwrap-word(n: Node) -> Node {
+  var x = strip-cast(n)
+  if (x is ZEXT or x is SEXT) and x.in(0).bits == 32 { x = strip-cast(x.in(0)) }
+  if x is TRUNC and x.bits == 32 and x.in(0).bits == 64 { x = strip-cast(x.in(0)) }
+  x
+}
+
+fn word-lane-vec(n: Node) -> Node {
+  let x = unwrap-word(n)
+  if x is VLOW64 or x is VHIGH64 { return x.in(0) }
+  if (x is SHR or x is SAR) and x.in(1) is CONST and x.in(1).payload == word(32) {
+    let y = strip-cast(x.in(0))
+    if y is VLOW64 or y is VHIGH64 { return y.in(0) }
+  }
+  none
+}
+
+fn word-lane-idx(n: Node) -> Int {
+  let x = unwrap-word(n)
+  if x is VLOW64 { return 0 }
+  if x is VHIGH64 { return 2 }
+  if (x is SHR or x is SAR) and x.in(1) is CONST and x.in(1).payload == word(32) {
+    let y = strip-cast(x.in(0))
+    if y is VLOW64 { return 1 }
+    if y is VHIGH64 { return 3 }
+  }
+  -1
+}
+
+fn lane-private?(n: Node) -> Bool =
+  if n is VLOW64 or n is VHIGH64 then n.uses <= 2 else n.uses == 1
+
+fn trim-extract(n: Node) {
+  if n.dead or n.uses > 0 { return }
+  if n is ADD or n is TRUNC or n is ZEXT or n is SEXT or n is BITCAST or n is SHR or n is SAR or n is VLOW64 or n is VHIGH64 {
+    let a = n.in(0)
+    let b = if n.arity > 1 then n.in(1) else none
+    drop(n)
+    trim-extract(a)
+    if b != none and b != a and not b.dead { trim-extract(b) }
+  }
+}
+
+fn collect-adds(n: Node, root: Node) {
+  if add-terms.len < 16 and n is ADD and n.type == root.type and (n == root or n.uses == 1) {
+    collect-adds(n.in(0), root)
+    collect-adds(n.in(1), root)
+    return
+  }
+  add-terms.push(n)
+}
+
+# Four 32-bit lanes extracted from one 128-bit vector and summed in GPRs
+# reduce in-vector with one scalar extract (vpshufd+vpaddd on x86-64, addv on arm64).
+fn sum-four-words(r: Node) {
+  if r.dead or r.bits != 32 { return }
+  let start = if r is ADD then r else if r is TRUNC and r.in(0) is ADD and r.in(0).bits == 64 and r.in(0).uses == 1 then r.in(0) else none
+  if start == none { return }
+  if r is ADD and r.uses == 1 and (any u in users(r): u is ADD and u.type == r.type) { return }
+  add-terms.clear()
+  collect-adds(start, start)
+  if add-terms.len < 4 { return }
+  for i in 0..add-terms.len {
+    let v = word-lane-vec(add-terms[i])
+    if v != none and v.type == ir.T-V128 {
+      var l0 = -1
+      var l1 = -1
+      var l2 = -1
+      var l3 = -1
+      for k in 0..add-terms.len {
+        if word-lane-vec(add-terms[k]) == v {
+          let lane = word-lane-idx(add-terms[k])
+          if lane == 0 and l0 < 0 { l0 = k }
+          else if lane == 1 and l1 < 0 { l1 = k }
+          else if lane == 2 and l2 < 0 { l2 = k }
+          else if lane == 3 and l3 < 0 { l3 = k }
+        }
+      }
+      if l0 >= 0 and l1 >= 0 and l2 >= 0 and l3 >= 0 {
+        let priv = (if lane-private?(add-terms[l0]) then 1 else 0) + (if lane-private?(add-terms[l1]) then 1 else 0) +
+                   (if lane-private?(add-terms[l2]) then 1 else 0) + (if lane-private?(add-terms[l3]) then 1 else 0)
+        if priv >= 3 {
+          from(r)
+          var acc = ir.trunc!(mut graph, r.type, simd.across(vop.ADDS(), 2, v))
+          for k in 0..add-terms.len {
+            if k != l0 and k != l1 and k != l2 and k != l3 {
+              let term = if start.bits == 64 then ir.trunc!(mut graph, r.type, add-terms[k]) else add-terms[k]
+              acc = ir.add!(mut graph, r.type, acc, term)
+            }
+          }
+          grow-nodes()
+          replace-uses(r, acc)
+          trim-extract(r)
+          from(none)
+          return
+        }
+      }
+    }
+  }
+}
+
 fn turn-sums() {
-  if debugging or no-slp or not cfg.on?(37) or not cfg.has-loops?() { return }
+  if debugging or no-slp or not cfg.on?(37) or isa.VECTORS == 0 { return }
   if not rt-graph.has-type?(graph, ir.T-V128) and not rt-graph.has-type?(graph, ir.T-V256) { return }
+  if rt-graph.op-seen?(graph, ir.VLOW64) and rt-graph.op-seen?(graph, ir.VHIGH64) and rt-graph.op-seen?(graph, ir.ADD) {
+    let end = Node.count
+    for i in 1..end + 1 {
+      let n: Node = id(i)
+      if not n.dead and n.bits == 32 and (n is ADD or n is TRUNC) { sum-four-words(n) }
+    }
+  }
+  if not cfg.has-loops?() { return }
   for h in Node {
     if not h.dead and h is LOOP {
       for p in block-params(h) { if p.type == ir.T-V128 or p.type == ir.T-V256 { turn-sum(p) } }
