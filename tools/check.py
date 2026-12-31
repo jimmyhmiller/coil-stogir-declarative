@@ -760,7 +760,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     if bad_lat:
         fail(f"targets/a64/*.isa `sched >0` ops with non-positive latency in m2.uarch: {bad_lat}")
     print(f"ok   isa/uarch audit: all {len(isa_ops)} a64 instructions and sched entries consistent with m2.uarch")
-    # Target isolation audit: shared direct/ and vector backend/ passes must stay free of target names
+    # Target isolation audit: ALL shared backend/ and direct/ passes must stay free of target names
     # and target-specific CPU feature flags (use semantic capability hooks in backend/machine.needs).
     arch_pat = re.compile(r"\b(a64|x64|riscv64|aarch64|x86_64|arm64|amd64)\b")
     feat_pat = re.compile(
@@ -768,30 +768,17 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         r"sse41|gfni|bmi2|has-fma|no-lzcnt|no-tzcnt|no-popcnt|no-rounding|arm-crc|arm-dot|arm-i8mm|arm-sha3|no-updates)\b"
     )
     leaks: list[str] = []
-    for folder in (SOURCES / "backend", SOURCES / "direct"):
-        for f in sorted(folder.glob("*.pass")):
-            for idx, line in enumerate(f.read_text().splitlines(), 1):
-                code = line.split("#", 1)[0]
-                if arch_pat.search(code):
-                    leaks.append(f"{f.relative_to(SOURCES)}:{idx}: target name leak: {code.strip()}")
-    clean_passes = [
-        *(SOURCES / "direct").glob("*.pass"),
-        *(SOURCES / "backend").glob("vectors*.pass"),
-        SOURCES / "backend" / "vec-scans.pass",
-        SOURCES / "backend" / "rounds.pass",
-        SOURCES / "backend" / "vec-plan.pass",
-        *(SOURCES / "backend").glob("pairs*.pass"),
-        SOURCES / "backend" / "searches.pass",
-        SOURCES / "backend" / "masks.pass",
-    ]
-    for f in sorted(set(clean_passes)):
+    all_shared_passes = sorted(list((SOURCES / "backend").glob("*.pass")) + list((SOURCES / "direct").glob("*.pass")))
+    for f in all_shared_passes:
         for idx, line in enumerate(f.read_text().splitlines(), 1):
             code = line.split("#", 1)[0]
+            if arch_pat.search(code):
+                leaks.append(f"{f.relative_to(SOURCES)}:{idx}: target name leak: {code.strip()}")
             if feat_pat.search(code):
                 leaks.append(f"{f.relative_to(SOURCES)}:{idx}: target feature leak: {code.strip()}")
     if leaks:
         fail("target isolation audit failed:\n" + "\n".join(leaks[:20]))
-    print(f"ok   target isolation audit: {len(set(clean_passes))} shared passes free of target names and CPU feature leaks")
+    print(f"ok   target isolation audit: all {len(all_shared_passes)} shared passes free of target names and CPU feature leaks")
 
 
 def refusals(coil: str, work: Path, name: str, source: str, cases: list, beside: tuple = ()) -> int:
