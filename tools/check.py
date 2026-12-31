@@ -562,6 +562,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("a64/a64.isa", "", "", None),
         ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
         ("a64/a64.isa", "fill 0\n", "fill 256\n", "what is between functions is one byte"),
+        ("a64/a64.isa", "sched 3 madd vmul16 vmul32\n", "sched 3 bogus-op\n", "no instruction named bogus-op"),
         ("arm/arm.isa", "", "", None),
         ("arm/arm.isa", "inst b(to: label)                    = 1110 1010 (to - 8)[25:2]", "inst b(to: label) = 1110 1010 (to - away)[25:2]",
          "what is taken from one a number"),
