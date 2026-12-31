@@ -618,42 +618,138 @@
         (= mask (: 0x80000000 u32)) (= ty first)
         :else (and (>= ty 0) (< ty 16) (!= (& mask (<< (: 1 u32) (cast u32 ty))) (: 0 u32)))))
 
+(defstruct OpMeta
+  [(flags u8) (arity i8) (role u8) (imm-kind u8)
+   (res-mask u32) (op0-mask u32) (op1-mask u32) (op2-mask u32)])
+
 (defstruct Refused
   [(ops (ArrayList String)) (types (ArrayList String)) (has-imm (ArrayList bool))
    (op-bad (ArrayList bool)) (ty-bad (ArrayList bool))
    (arity (ArrayList i8)) (role (ArrayList u8))
+   (meta (ArrayList OpMeta))
    (shapes (ArrayList String))
    (res-mask (ArrayList u32)) (op0-mask (ArrayList u32)) (op1-mask (ArrayList u32)) (op2-mask (ArrayList u32))
-   (wide-allowed bool)])
+   (wide-allowed bool) (short-regs bool)])
+
+(defn fast-imm-kind [(op i64) (short bool)] (-> u8)
+  (cond (not (has-immediate-check? op)) (: 0 u8)
+        short (: 6 u8)
+        (= op op/CONST) (: 1 u8)
+        (= op op/ICMP) (: 2 u8)
+        (= op op/LOAD) (: 3 u8)
+        (= op op/STORE) (: 4 u8)
+        (or (= op op/SEXT) (= op op/ZEXT) (= op op/CTZ) (= op op/POPCNT)
+            (= op op/BITREV) (= op op/ROTL) (= op op/ROTR)
+            (= op op/ADDO) (= op op/SUBO) (= op op/MULO)) (: 5 u8)
+        :else (: 6 u8)))
 
 (defn refused [(a (dyn Allocator)) (t Target)] (-> Refused)
-  (let [(mut r) (Refused :ops (ArrayList::new [String] a) :types (ArrayList::new [String] a) :has-imm (ArrayList::new [bool] a)
+  (let [short (short-registers? t)
+        (mut r) (Refused :ops (ArrayList::new [String] a) :types (ArrayList::new [String] a) :has-imm (ArrayList::new [bool] a)
                          :op-bad (ArrayList::new [bool] a) :ty-bad (ArrayList::new [bool] a)
                          :arity (ArrayList::new [i8] a) :role (ArrayList::new [u8] a)
+                         :meta (ArrayList::new [OpMeta] a)
                          :shapes (ArrayList::new [String] a)
                          :res-mask (ArrayList::new [u32] a) :op0-mask (ArrayList::new [u32] a)
                          :op1-mask (ArrayList::new [u32] a) :op2-mask (ArrayList::new [u32] a)
-                         :wide-allowed (and (= (.backend t) "native") (= (.arch t) "x86_64")))]
+                         :wide-allowed (and (= (.backend t) "native") (= (.arch t) "x86_64"))
+                         :short-regs short)]
     ; Both are a byte of a CIR value.
     (for [x (range 0 256)]
       (let [cap (capability t x)
             terr (type-error t x)
             op-is-bad (> (len cap) 0)
             pat (if op-is-bad "" (policy/shape x))
-            plen (len pat)]
+            plen (len pat)
+            ar (cast i8 (if op-is-bad -2 (op/arity x)))
+            rl (cast u8 (if (= (op/name x) "") 0 (op/role x)))
+            rm (if (> plen 0) (code-mask (byte-at pat 0)) (: 0 u32))
+            m0 (if (> plen 1) (code-mask (byte-at pat 1)) (: 0 u32))
+            m1 (if (> plen 2) (code-mask (byte-at pat 2)) (: 0 u32))
+            m2 (if (> plen 3) (code-mask (byte-at pat 3)) (: 0 u32))
+            ik (fast-imm-kind x short)
+            fl (cast u8 (| (if op-is-bad 1 0)
+                           (| (if (= x op/BR) 2 0)
+                              (| (if (= x op/CONDBR) 4 0)
+                                 (if (= x op/SWITCH) 8 0)))))]
         (push! (mut (.ops r)) cap)
         (push! (mut (.types r)) terr)
         (push! (mut (.has-imm r)) (has-immediate-check? x))
         (push! (mut (.op-bad r)) op-is-bad)
         (push! (mut (.ty-bad r)) (> (len terr) 0))
-        (push! (mut (.arity r)) (cast i8 (if op-is-bad -2 (op/arity x))))
-        (push! (mut (.role r)) (cast u8 (if (= (op/name x) "") 0 (op/role x))))
+        (push! (mut (.arity r)) ar)
+        (push! (mut (.role r)) rl)
+        (push! (mut (.meta r)) (OpMeta :flags fl :arity ar :role rl :imm-kind ik
+                                       :res-mask rm :op0-mask m0 :op1-mask m1 :op2-mask m2))
         (push! (mut (.shapes r)) pat)
-        (push! (mut (.res-mask r)) (if (> plen 0) (code-mask (byte-at pat 0)) (: 0 u32)))
-        (push! (mut (.op0-mask r)) (if (> plen 1) (code-mask (byte-at pat 1)) (: 0 u32)))
-        (push! (mut (.op1-mask r)) (if (> plen 2) (code-mask (byte-at pat 2)) (: 0 u32)))
-        (push! (mut (.op2-mask r)) (if (> plen 3) (code-mask (byte-at pat 3)) (: 0 u32)))))
+        (push! (mut (.res-mask r)) rm)
+        (push! (mut (.op0-mask r)) m0)
+        (push! (mut (.op1-mask r)) m1)
+        (push! (mut (.op2-mask r)) m2)))
     r))
+
+(defn fast-mem-ok? :inline (Always) [(ty i64) (bytes i64) (signed bool)] (-> bool)
+  (if (= ty op/T-I64)
+      (and (>= bytes 1) (<= bytes 8))
+      (and (not signed) (>= bytes 1) (<= bytes 16) (= (* bytes 8) (op/type-bits ty)))))
+
+;;; Fast-path boolean check for a single instruction (zero String return; caller runs
+;;; `instruction-error` only on false to produce the exact diagnostic).
+(defn instruction-ok? :inline (Always)
+  [(a (dyn Allocator)) (m (ptr Module)) (refused (ptr Refused)) (s (ptr Symbol))
+   (f (ptr cir/Func)) (vals-p (ptr cir/Value)) (ops-p (ptr u32)) (meta-p (ptr OpMeta))
+   (ty-bad-p (ptr bool)) (vcount i64) (op-len i64) (edge-len i64) (bcount i64)
+   (has-narrow bool) (wide-ok bool) (v i64)] (-> bool)
+  (block :ok
+    (let [val (load (primitive/index vals-p v))
+          code (cast i64 (.op val)) ty (cast i64 (.ty val))
+          n (cast i64 (.nops val)) targets (cast i64 (.edge-count val))
+          start (cast i64 (.opb val))
+          om (load (primitive/index meta-p code))
+          fl (cast i64 (.flags om))
+          required (cast i64 (.arity om))]
+      (when (or (!= (& fl 1) 0) (load (primitive/index ty-bad-p ty))) (return-from :ok false))
+      (when (or (> (+ start n) op-len) (> (+ (cast i64 (.edge-begin val)) targets) edge-len))
+        (return-from :ok false))
+      (when (and wide-ok (register-vector? ty)) (return-from :ok (= (instruction-error a m refused s v) "")))
+      (unless (matches-mask? (.res-mask om) ty ty op/T-VOID) (return-from :ok false))
+      (when (and (>= required 0) (!= n required)) (return-from :ok false))
+      (let [want-t (cond (= (& fl 14) 0) (= targets 0)
+                         (!= (& fl 2) 0) (= targets 1)
+                         (!= (& fl 4) 0) (= targets 2)
+                         :else (> targets 0))]
+        (unless want-t (return-from :ok false)))
+      (let [(mut first) op/T-VOID (mut second) op/T-VOID (mut has-nar) (cir/narrow? ty)]
+        (when (and has-nar (not has-narrow)) (return-from :ok false))
+        (for [i (range 0 n)]
+          (let [x (cast i64 (load (primitive/index ops-p (+ start i))))]
+            (unless (contains-id? vcount x) (return-from :ok false))
+            (let [xt (cast i64 (.ty (load (primitive/index vals-p x))))]
+              (when (= i 0) (set! first xt))
+              (when (= i 1) (set! second xt))
+              (when (cir/narrow? xt) (set! has-nar true))
+              (unless (and (or (value? xt) (and wide-ok (register-vector? xt)
+                                           (or (>= required 0) (= code op/CALL) (= code op/RET)
+                                               (= code op/TAILCALL) (= code op/SHIMCALL))))
+                           (or (< required 0)
+                               (cond (= i 0) (matches-mask? (.op0-mask om) xt ty first)
+                                     (= i 1) (matches-mask? (.op1-mask om) xt ty first)
+                                     (= i 2) (matches-mask? (.op2-mask om) xt ty first)
+                                     :else (matches? (byte-at (get (.shapes refused) code) (+ i 1)) xt ty first))))
+                (return-from :ok false)))))
+        (when (or (= code op/TRUNC) has-nar)
+          (unless (cir/valid-widths? f (cast u32 v)) (return-from :ok false)))
+        (when (> targets 0)
+          (for [i (range 0 targets)]
+            (unless (contains-id? bcount (view/target f v i)) (return-from :ok false))))
+        (let [ik (cast i64 (.imm-kind om))]
+          (cond (= ik 0) true
+                (= ik 1) (or (!= ty op/T-REF) (and (= (.imm val) 0) (= (.imm2 val) 0)))
+                (= ik 2) (contains-id? 10 (.imm val))
+                (= ik 3) (let [y (.imm2 val)] (and (>= y 0) (<= y 511) (fast-mem-ok? ty (& y 255) (> y 255))))
+                (= ik 4) (fast-mem-ok? second (.imm2 val) false)
+                (= ik 5) (let [x (.imm val)] (and (>= x 1) (<= x 64)))
+                :else (= (immediate-error a m s v) "")))))))
 
 (defn instruction-error [(a (dyn Allocator)) (m (ptr Module)) (refused (ptr Refused)) (s (ptr Symbol)) (v i64)] (-> String)
   (block :check
@@ -886,10 +982,17 @@
                         (primitive/store! (primitive/index owner-p r) b1)
                         (primitive/store! (primitive/index pos-p r) k1)))))))))
         (when (!= total-used (len (.insts f))) (return-from :check "instruction outside every block"))
-        (for [v (range 0 n)]
-          (when (!= (primitive/load (primitive/index owner-p v)) (: 0 i32))
-            (let [bad (instruction-error a m refused s v)]
-              (when (> (len bad) 0) (return-from :check (format a "value {} ({}): {}" v (op/name (view/op f v)) bad))))))
+        (let [meta-p (.data (.meta refused))
+              ty-bad-p (.data (.ty-bad refused))
+              op-len (len (.operands f))
+              edge-len (len (.edges f))
+              has-narrow (.has-narrow f)
+              wide-ok (.wide-allowed refused)]
+          (for [v (range 0 n)]
+            (when (!= (primitive/load (primitive/index owner-p v)) (: 0 i32))
+              (unless (instruction-ok? a m refused s f vals-p ops-p meta-p ty-bad-p n op-len edge-len blocks has-narrow wide-ok v)
+                (let [bad (instruction-error a m refused s v)]
+                  (when (> (len bad) 0) (return-from :check (format a "value {} ({}): {}" v (op/name (view/op f v)) bad))))))))
         (let [bad (edge-error a f)] (when (!= bad "") (return-from :check bad)))
         (if (and (= blocks 1) (not (target/wasm? (.arch (.target m)))))
             (do
@@ -925,14 +1028,16 @@
                           nop (cast i64 (.nops val))
                           opb (cast i64 (.opb val))
                           ntgt (cast i64 (.edge-count val))
-                          reach-b (flow/reachable? g b)]
+                          reach-b (flow/reachable? g b)
+                          pb (if (and reach-b (> b 0)) (flow/parent g b) -1)]
                       (for [j (range 0 nop)]
                         (let [x (cast i64 (load (primitive/index ops-p (+ opb j))))
                               def (cast i64 (primitive/load (primitive/index owner-p x)))]
                           (when (or (= def 0)
                                     (and (> def 0)
                                          (if (= (- def 1) b) (>= (primitive/load (primitive/index pos-p x)) pv)
-                                             (and reach-b (not (flow/dominates? g (- def 1) b))))))
+                                             (and reach-b (!= def 1) (!= (- def 1) pb)
+                                                  (not (flow/dominates? g (- def 1) b))))))
                             (return-from :check
                               (format a "value {} does not dominate operand {} of {}" x j v)))))
                       (when (> ntgt 0)
@@ -944,7 +1049,8 @@
                                 (when (or (= def 0)
                                           (and (> def 0)
                                                (if (= (- def 1) b) (>= (primitive/load (primitive/index pos-p x)) pv)
-                                                   (and reach-b (not (flow/dominates? g (- def 1) b))))))
+                                                   (and reach-b (!= def 1) (!= (- def 1) pb)
+                                                        (not (flow/dominates? g (- def 1) b))))))
                                   (return-from :check
                                     (format a "value {} does not dominate edge argument {} of {}" x j v))))))))))))
               (if (target/wasm? (.arch (.target m))) (tail/required-error m s g) ""))))))))
