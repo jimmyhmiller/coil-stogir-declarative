@@ -617,6 +617,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("pipeline in unit\nanalysis known by known.solve\ncontract sharpen.run requires known\n"
          "plan stale { ensure known  start-over  sharpen.run }\n", "sharpen.run requires analysis known"),
         ("pipeline in unit\nanalysis known by known.solve\nplan unknown { ensure missing }\n", "no analysis named missing"),
+        ("pipeline in unit\nanalysis known by known.solve\nplan bad-target { when target.MISSING { tidy.run } }\n", "no target constant named MISSING"),
     ]
     for src, diag in pipe_cases:
         (pc / "steps.pipeline").write_text(src)
