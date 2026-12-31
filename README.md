@@ -70,7 +70,7 @@ smallest to start from. What is written for each:
 
 | File | What it says |
 | --- | --- |
-| `M.machine` | The triples it is for, its object format, its CPU `feature`s, its default backend (`default llvm` if optional), and the host it runs on, if Coil runs there. |
+| `M.machine` | The triples it is for, its object format, its CPU `feature`s, its target `setting`s, its default backend (`default llvm` if optional), and the host it runs on, if Coil runs there. |
 | `M.isa`, `M.abi` | Its registers and instructions, and its C calling convention. |
 | `M.lower` | The instructions for each graph node, and the templates the passes ask for by name. |
 | `direct/M.select` | The instructions for each CIR operation, at `-O0` and `-O1`. |
@@ -221,7 +221,7 @@ are generated from the same [operation declarations](cir/cir.ops).
 
 | File | What you describe |
 | --- | --- |
-| [`.ir`](backend/nodes.ir) | Graph node types, operands, results, and semantics. The node definitions give the optimizer and rule tests a shared definition of what an operation means. |
+| [`.ir`](backend/nodes.ir) | Graph node types, operands, results, and semantics, composable across dialect files via `include` / `dialect` (e.g. [`simd.ir`](backend/simd.ir), [`wide-simd.ir`](backend/wide-simd.ir), [`x86.ir`](backend/x86.ir)). The node definitions give the optimizer and rule tests a shared definition of what an operation means. |
 | [`.ops`](cir/cir.ops) | CIR types, operations, operand and result constraints, named immediates and semantics. These declarations also drive the clients, text reader, printer and reference interpreter. |
 | [`.syntax`](cir/cir.syntax) | LangKit grammars for the flat and [S-expression](cir/scir.syntax) spellings of CIR. |
 | [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions. |

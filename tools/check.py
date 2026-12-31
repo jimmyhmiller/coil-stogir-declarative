@@ -624,6 +624,51 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         elif res.returncode == 0 or diag not in res.stdout:
             fail(f"invalid pipeline contract was not refused with {diag!r}:\n{res.stdout[-3000:]}")
     print("ok   pipeline contracts: static analysis requirements, ensure and inline plans verified")
+    # `.needs` defaults: optional parts, constants and templates may be omitted when defaulted; required ones are refused.
+    nd = work / "needs-defaults"
+    nd.mkdir()
+    (nd / "direct").mkdir()
+    (nd / "backend").mkdir()
+    (nd / "m").mkdir()
+    (nd / "m/direct").mkdir()
+    shutil.copy(SOURCES / "backend/frames.pass", nd / "backend/frames.pass")
+    (nd / "Coil.toml").write_text(
+        '[package]\nname = "nd"\nsource-roots = ["."]\n'
+        f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, nd.resolve()))} }}\n'
+        '[modules]\n"nd.direct.unit" = "direct/direct.unit"\n"nd.direct.machine" = "direct/machine.needs"\n'
+        '"nd.direct.mach" = "direct/mach.pass"\n"nd.direct.frames" = "direct/frames.pass"\n'
+        '"nd.direct.regs" = "direct/regs.pass"\n"nd.direct.walk" = "direct/walk.pass"\n'
+        '"nd.m.isa" = "m/m.isa"\n"nd.m.abi" = "m/m.abi"\n"nd.m.lower" = "m/m.lower"\n'
+        '"nd.m.direct.select" = "m/direct/m.select"\n')
+    for fname in ("direct.unit", "mach.pass", "frames.pass", "regs.pass", "walk.pass"):
+        shutil.copy(SOURCES / "direct" / fname, nd / "direct" / fname)
+    shutil.copy(SOURCES / "targets/riscv64/riscv64.isa", nd / "m/m.isa")
+    shutil.copy(SOURCES / "targets/riscv64/riscv64.abi", nd / "m/m.abi")
+    shutil.copy(SOURCES / "targets/riscv64/riscv64.lower", nd / "m/m.lower")
+    (nd / "m/direct/m.select").write_text(
+        (SOURCES / "targets/riscv64/direct/riscv64.select").read_text()
+        .replace("native-backend.direct.direct.unit", "nd.direct.unit")
+        .replace("native-backend.direct.regs.pass", "nd.direct.regs")
+        .replace("native-backend.direct.mach.pass", "nd.direct.mach"))
+    (nd / "check.coil").write_text('(module nd.check)\n(import "nd.m.direct.select" :as sel)\n')
+    base_needs = (SOURCES / "direct/machine.needs").read_text()
+    needs_cases = [
+        (base_needs + "\npart opt\n  hook(x: Int) -> Int = 0\n", None),
+        (base_needs + "\npart opt\n  hook(x: Int) -> Int\n",
+         "this machine's opt has no hook, which every machine gives"),
+        (base_needs.replace("sign-link(key) = nothing", "sign-link(key)"),
+         "this machine has no template sign-link, which every machine gives"),
+    ]
+    for src, diag in needs_cases:
+        (nd / "direct/machine.needs").write_text(src)
+        res = subprocess.run([coil, "check", str(nd / "check.coil")], cwd=nd,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if diag is None:
+            if res.returncode != 0:
+                fail(f"valid .needs default was refused:\n{res.stdout[-3000:]}")
+        elif res.returncode == 0 or diag not in res.stdout:
+            fail(f"missing required .needs item was not refused with {diag!r}:\n{res.stdout[-3000:]}")
+    print("ok   needs defaults: optional machine parts, constants and templates default cleanly; missing required items refused")
 
 
 def refusals(coil: str, work: Path, name: str, source: str, cases: list, beside: tuple = ()) -> int:
