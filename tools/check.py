@@ -700,6 +700,8 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     shutil.copy(SOURCES / "targets/a64/room.pass", pb / "m/room.pass")
     for sp in (SOURCES / "targets/a64").glob("simd*.pass"):
         shutil.copy(sp, pb / "m" / sp.name)
+    for pp in (SOURCES / "targets/a64").glob("peephole-*.pass"):
+        shutil.copy(pp, pb / "m" / pp.name)
     (pb / "check.coil").write_text('(module pb.check)\n(import "pb.m.peephole" :as p)\n')
     peep_base = (SOURCES / "targets/a64/peephole.pass").read_text() + "\n"
     peep_cases = [
