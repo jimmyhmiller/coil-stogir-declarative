@@ -1,0 +1,510 @@
+part in unit
+
+# ---------------------------------------------------------------- what only goes round
+
+# An operation of an instruction or so that can be done whether or not its
+# result is wanted: it reads no memory and stops for nothing.
+fn plain?(n: Node) -> Bool =
+  n is ADD or n is SUB or n is MUL or n is AND or n is OR or n is XOR or n is NEG or n is NOT or n is SHL or n is SHR or n is SAR or
+  n is ZEXT or n is SEXT or n is TRUNC or n is FADD or n is FSUB or n is FMUL or n is FMA
+
+# Every block on a way on from `b` that does not come back to block `h`.
+fn reach(b: Block, h: Block) {
+  if b == h or b.out-seen == out-walk { return }
+  b.out-seen = out-walk
+  for s in b.succs { reach(s, h) }
+}
+
+# Whether the end of block `b`, whose condition is `n`, reads block parameter `p` itself:
+# an operation nothing else reads may be done as part of the branch, its
+# operands read there, and any other has its result by then.
+fn ends-on?(n: Node, p: Node, b: Block, deep: Int) -> Bool {
+  if n == p { return true }
+  if deep == 0 or pinned?(n) or n.block-of != b or n.uses != 1 { return false }
+  any i in inputs(n): i != none and ends-on?(i, p, b, deep - 1)
+}
+
+# Block `e` is the way round a loop from its last test, and does nothing but
+# compute what the loop's block parameters are next: done before the test instead, the test
+# itself branches back, and going round is no jump besides. The way out then
+# does it once for nothing. Not when the way out, or the test, still reads a
+# block parameter that is written: both values would need a register, and a move.
+noinline fn step(e: Block) {
+  if e.preds.len != 1 or e.succs.len != 1 or e.members.len == 0 or e.members.len > 4 or cfg.follower(e.head) != none { return }
+  let h = e.succs[0]
+  let b = e.preds[0]
+  if not (h.head is LOOP) or not cfg.dominates(h, e) or not (b.last is IF) or handled?(b) or b.loop-head != h or e.loop-head != h { return }
+  var out: Block = none
+  for s in b.succs { if s != e { out = s } }
+  if out == none or out.loop-depth >= b.loop-depth { return }
+  for n in e.members {
+    # Updating a lane index cannot trap. Schedule it alongside the
+    # scalar pointer updates so they can fold into the memory accesses.
+    if not plain?(n) and not (n is VADD32 or n is VADD64 or n is VSUB32) { return }
+  }
+  out-walk = out-walk + 1
+  reach(out, h)
+  let k = e.way-at
+  for p in block-params(h.head) {
+    if p.arg(k) != none and p.arg(k).block-of == e and not pinned?(p.arg(k)) {
+      if ends-on?(b.last.in(1), p, b, 6) { return }
+      for x in edges(p) {
+        let u = edge-user(x)
+        let at = u.use-site(edge-slot(x)).block-of
+        if at == none or at.out-seen == out-walk { return }
+      }
+    }
+  }
+  for n in e.members {
+    n.block-of = b
+    b.steps.push(n)
+  }
+  e.members.clear()
+  stepped = stepped + 1
+}
+
+# Whether `n` is its input's register under another name: the low bits of a wider number. What
+# reads it reads that register, and is what has to be done before the register is written.
+fn renames?(n: Node) -> Bool = n is TRUNC and n.bits >= 8 and (n.bits != 32 or isa.WORDS-SIGNED != 1)
+
+# Whether `w` is done in `b`, and neither is `n` nor what another block parameter of a loop is
+# next: that one has readers of its own to wait for.
+fn reads-only?(w: Node, n: Node, b: Block) -> Bool =
+  w != n and not (w is BLOCK-PARAM) and not pinned?(w) and w.block-of == b and
+    not (any q in users(w): q is BLOCK-PARAM and q.in(0) is LOOP)
+
+# `n`, which `b` computes, after whatever there reads the value a loop's block parameter
+# has, if `n` is what the block parameter is next: the block parameter's register may then be written.
+fn place-next(n: Node, b: Block) {
+  if placed?(n) { return }
+  var next = false
+  for p in users(n) {
+    if p is BLOCK-PARAM and p.in(0) is LOOP {
+      next = true
+      # A block parameter passed to a sibling still needs its old register on the
+      # back edge. Scheduling all its uses first only lengthens temporaries.
+      if not (any u in users(p): u is BLOCK-PARAM and u.in(0) == p.in(0) and u != p) {
+        for u in users(p) {
+          if u != n and not pinned?(u) and u.block-of == b {
+            place(u, b)
+            if renames?(u) { for w in users(u) { if reads-only?(w, n, b) { place(w, b) } } }
+          }
+        }
+      }
+    }
+  }
+  if next { place(n, b) }
+}
+
+# A search loop can need both the index that found an element and its
+# successor on exit. Keeping both through the back edge prevents the
+# increment from overwriting its source. When the only other use is a
+# load, reconstruct the old index in the shallower block after the scan.
+# Follow at most one chain of address arithmetic folded into that load.
+noinline fn scan-exit(b: Block, p: Node) {
+  if p.bits != 32 and p.bits != 64 { return }
+  let next = p.arg(1)
+  if not (next is ADD) or next.block-of != b or next.in(0) != p or
+     not (next.in(1) is CONST) or next.uses < 2 { return }
+  let by = int(next.in(1).payload)
+  if by != 1 and by != 0 - 1 and not (p.bits == 32 and by == 4294967295) { return }
+  var uses: [Node] = []
+  var slots: [Int] = []
+  var level: [Int] = []
+  var path: [Node] = []
+  var input: [Int] = []
+  var at: Block = none
+  var load = false
+  var n = p
+  while n != none {
+    if path.len == 4 or n.uses > 8 { return }
+    var follow: Node = none
+    for e in edges(n) {
+      let u = edge-user(e)
+      let k = edge-slot(e)
+      let d = u.use-site(k).block-of
+      if d == none { return }
+      if d != b {
+        at = cfg.join(at, d)
+        uses.push(u)
+        slots.push(k)
+        level.push(path.len)
+      } else if u != next {
+        if u is LOAD and k == 1 { load = true }
+        else if follow == none and (u is SEXT or u is ZEXT or u is ADD or
+                (u is SHL and k == 0 and u.in(1) is CONST)) {
+          follow = u
+          input.push(k)
+        } else { return }
+      }
+    }
+    path.push(n)
+    n = follow
+  }
+  if not load or at == none or at.loop-depth >= b.loop-depth or not cfg.dominates(b, at) { return }
+  # The inverse is exact modulo the counter width, even at a wrap.
+  # The graph interns constants. A constant already in a different
+  # block must keep that placement, so give this schedule a fresh copy.
+  let minus = if p.bits == 32 then word(4294967295) else word(0) - word(1)
+  let c = ir.make-const!(mut graph, p.type, if by == 1 then minus else word(1))
+  grow-nodes()
+  let delta = if c.block-of == none then c else copy(c)
+  let old = copy(next)
+  grow-nodes()
+  set-input(old, 0, next)
+  set-input(old, 1, delta)
+  delta.block-of = at
+  old.block-of = at
+  at.members.push(delta)
+  at.members.push(old)
+  var value = old
+  for i in 0..level[uses.len - 1] + 1 {
+    if i > 0 {
+      let c = copy(path[i])
+      grow-nodes()
+      set-input(c, input[i - 1], value)
+      c.block-of = at
+      at.members.push(c)
+      value = c
+    }
+    for j in 0..uses.len {
+      if level[j] == i { set-dependency(uses[j], slots[j], value) }
+    }
+  }
+}
+
+fn scans() {
+  for b in order {
+    let h = b.head
+    if h is LOOP and h.arity == 2 and b.last is IF and
+       (h.in(1) is TRUE or h.in(1) is FALSE) and h.in(1).in(0) == b.last {
+      for p in block-params(h) { scan-exit(b, p) }
+    }
+  }
+}
+
+state sched-has-cond: Bool
+
+noinline fn place-wide-pre(n: Node, b: Block) {
+  if (n is WLOW or n is ZLOW) and n.in(0) != none {
+    let wide = n.in(0)
+    for other in users(wide) {
+      if ((n is WLOW and other is WHIGH) or (n is ZLOW and other is ZHIGH)) and
+         not placed?(other) and other.block-of == b {
+        place(other, b)
+      }
+    }
+  }
+}
+
+noinline fn place-wide-post(n: Node, b: Block) {
+  for u in users(n) {
+    if (u is WSIGNS8 or u is VSIGNS8 or u is ZSIGNS8) and not placed?(u) and u.block-of == b { place(u, b) }
+  }
+  if (n is WSIMD2 or n is ZSIMD2) and n.in(0) != n.in(1) and n.in(0).uses == 2 and n.in(1).uses == 2 {
+    for other in users(n.in(0)) {
+      if other.op == n.op and not placed?(other) and other.block-of == b and
+         other.in(0) == n.in(0) and other.in(1) == n.in(1) { place(other, b) }
+    }
+  }
+}
+
+noinline fn place-cond-users(n: Node, b: Block) {
+  if n.type == ir.T-BOOL {
+    if (n is EQ or n is NE or n is LT or n is LE or n is ULT or n is ULE) and n.uses >= 2 and n.uses <= 8 {
+      for other in users(n) {
+        if other is COND and other.in(0) == n and not placed?(other) and other.block-of == b and
+           (all i in inputs(other): i == none or i == n or placed?(i) or i.block-of != b or (i is CONST and i.payload != word(0))) {
+          place(other, b)
+        }
+      }
+    }
+  } else if (n is UMIN or n is UMAX or n is SMIN or n is SMAX) and n.in(0).uses <= 8 {
+    let a = n.in(0)
+    let c = n.in(1)
+    for cmp in users(a) {
+      if (cmp is LT or cmp is LE or cmp is ULT or cmp is ULE) and cmp.block-of == b and
+         ((cmp.in(0) == a and cmp.in(1) == c) or (cmp.in(0) == c and cmp.in(1) == a)) {
+        for other in users(cmp) {
+          if other is COND and other.in(0) == cmp and not placed?(other) and other.block-of == b and
+             (all i in inputs(other): i == none or i == cmp or placed?(i) or i.block-of != b or (i is CONST and i.payload != word(0))) {
+            place(other, b)
+          }
+        }
+      }
+    }
+  }
+}
+
+# `n` after whatever it needs from its own block. A block parameter needs nothing there:
+# its values are those the blocks before its own end with, and when the block
+# comes round to itself, what it reads is computed after it.
+fn place(n: Node, b: Block) {
+  # Until what it needs is placed it is on its way and not there: what is placed early below must not take
+  # it for computed.
+  if placed?(n) or placing?(n) { return }
+  placed-gen[int(n)] = 0 - sched-epoch
+  if not (n is BLOCK-PARAM) {
+    let ar = n.arity
+    if ar == 1 {
+      let i0 = n.in(0)
+      if i0 != none and not placed?(i0) and i0.block-of == b and not pinned?(i0) {
+        if placing?(i0) { panic("schedule: a value is placed before what it is made of") }
+        place(i0, b)
+      }
+    } else if ar == 2 {
+      let i0 = n.in(0)
+      if i0 != none and not placed?(i0) and i0.block-of == b and not pinned?(i0) {
+        if placing?(i0) { panic("schedule: a value is placed before what it is made of") }
+        place(i0, b)
+      }
+      let i1 = n.in(1)
+      if i1 != none and not placed?(i1) and i1.block-of == b and not pinned?(i1) {
+        if placing?(i1) { panic("schedule: a value is placed before what it is made of") }
+        place(i1, b)
+      }
+    } else if ar > 2 {
+      for i in inputs(n) {
+        if i != none and not placed?(i) and i.block-of == b and not pinned?(i) {
+          if placing?(i) { panic("schedule: a value is placed before what it is made of") }
+          place(i, b)
+        }
+      }
+    }
+  }
+  let wide-vec = sched-has-wide and n.bits >= 128
+  if wide-vec { place-wide-pre(n, b) }
+  seq-flat.push(n)
+  placed-gen[int(n)] = sched-epoch
+  if wide-vec { place-wide-post(n, b) }
+  if sched-has-cond and not block-has-call and (n.type == ir.T-BOOL or n is UMIN or n is UMAX or n is SMIN or n is SMAX) {
+    place-cond-users(n, b)
+  }
+}
+
+# Several accumulators often consume different products of the same
+# value. Computing one whole recurrence at a time then keeps those shared
+# producers live through the other chains. Visit the updates in graph
+# order, which interleaves the accumulators of an expanded inner loop.
+# place() still follows all dependencies, including each lane's original
+# rounding order. No arithmetic is reassociated.
+fn accumulator(x: Node, p: Node, b: Block, updates: [Int], depth: Int) -> Bool {
+  if x == p { return true }
+  if depth == 0 or x.block-of != b or not (x is FMA or x is FADD or x is FSUB or x is VFADD64 or x is VFSUB64) { return false }
+  var a = x.in(0)
+  var product = x.in(1)
+  if x is FMA { a = x.in(2)  product = x }
+  else if not (product is FMUL or product is VFMUL64) {
+    if not ((x is FADD and a is FMUL) or (x is VFADD64 and a is VFMUL64)) { return false }
+    product = a
+    a = x.in(1)
+  }
+  if not accumulator(a, p, b, updates, depth - 1) { return false }
+  var key = int(x)
+  for f in inputs(product) {
+    let factor = if f is VSPLAT64 then f.in(0) else f
+    if factor is FDIV or factor is FSQRT { key = int(factor) }
+  }
+  updates.push(key * (Node.count + 1) + int(x))
+  true
+}
+
+noinline fn accumulators(b: Block) {
+  if not (b.head is LOOP) or b.head.arity != 2 or b.members.len < 24 { return }
+  var updates: [Int] = []
+  var chains = 0
+  for p in block-params(b.head) {
+    if (p.float or p.type == ir.T-V128) and p.arg(1) != p and
+       accumulator(p.arg(1), p, b, updates, 16) { chains = chains + 1 }
+  }
+  if chains < 3 or updates.len <= chains { return }
+  updates.sort-from(0)
+  for i in updates { place(id(i % (Node.count + 1)), b) }
+}
+
+# When several rows are fused, waiting for the stores to demand the
+# arithmetic keeps every input vector live together. Issue each update
+# as soon as its last operand arrives. Never schedule across a pinned
+# input whose position in the control chain is still ahead of us.
+fn vector-product?(n: Node) -> Bool =
+  n is VFMUL32 or n is VFMUL64 or n is VMUL32 or n is XPMULUDQ
+
+fn ready-product?(n: Node, b: Block) -> Bool {
+  if placed?(n) or n.block-of != b { return true }
+  if not vector-product?(n) { return false }
+  all x in inputs(n): placed?(x) or x.block-of != b
+}
+
+fn vector-update(n: Node, b: Block) {
+  if placed?(n) or n.block-of != b or not (n is VFADD32 or n is VFADD64 or n is VFSUB32 or n is VFSUB64 or
+                                        n is VADD32 or n is VSUB32) { return }
+  if ready-product?(n.in(0), b) and ready-product?(n.in(1), b) { place(n, b) }
+}
+
+fn consume-vector(n: Node, b: Block) {
+  for u in users(n) {
+    if u.uses == 1 and u.block-of == b and vector-product?(u) {
+      for v in users(u) { vector-update(v, b) }
+    } else { vector-update(u, b) }
+  }
+}
+
+# An unpack of a low pair of words has no dependencies on the
+# following pairs. Finish its update as the load arrives, so the
+# unpack and the load can share a register even on a two-address ISA.
+fn consume-pair(n: Node, b: Block) {
+  for u in users(n) {
+    if u is VSPLAT64 and u.uses == 1 and u.block-of == b {
+      for zip in users(u) {
+        if zip is VZIPLO32 and zip.in(0) == u and zip.in(1) is CONST and zip.block-of == b {
+          for a in users(zip) {
+            if a is VADD64 and a.block-of == b {
+              let other = if a.in(0) == zip then a.in(1) else a.in(0)
+              if placed?(other) or other.block-of != b { place(a, b) }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+# With several independent indexed streams a block can load all its
+# terms before using any of them. Add ready pairs as the loads arrive.
+# The running total itself stays late, off the path of the other pairs.
+fn read-sum(n: Node, b: Block) {
+  for u in users(n) {
+    var term = u
+    if u is ZEXT and u.uses == 1 and u.block-of == b { term = first a in users(u): true }
+    if term is ADD and not placed?(term) and term.block-of == b {
+      let other = if term.in(0) == n or term.in(0) == u then term.in(1) else term.in(0)
+      if (other is ADD and placed?(other)) or (read-term?(other) and
+          (placed?(other) or (other is ZEXT and placed?(other.in(0))))) { place(term, b) }
+    }
+  }
+}
+
+inline fn masked-store?(n: Node) -> Bool = n is WRITE-MASK or n is WWRITE-MASK or n is ZWRITE-MASK
+
+# Reads followed by several stores are common after vectorization.
+# Finish a short group of results before its first write, so that
+# arithmetic can use memory operands without delaying any read past
+# a write. These stores produce no values, so all pinned inputs of
+# those expressions are already available. The addresses and the
+# stores themselves stay in control order. Count a mask as a second
+# result so the same bound also limits live registers for masked writes.
+fn vector-results(b: Block, start: Int) {
+  var i = start
+  var left = 8
+  while i >= 0 and left > 0 {
+    let s = blk-chain[i]
+    let masked = masked-store?(s)
+    if not masked and (not (s is STORE) or s.payload != 0 or not vector-value?(s.in(2))) { return }
+    let count = if masked then 2 else 1
+    if count > left { return }
+    for j in 0..count {
+      let x = s.in(2 + j)
+      if x.block-of == b and not placed?(x) and not pinned?(x) { place(x, b) }
+    }
+    left = left - count
+    i = i - 1
+  }
+}
+
+state block-has-call: Bool
+
+fn order-block(b: Block) {
+  let h = b.head
+  place(h, b)
+  let params-start = seq-flat.len
+  for p in block-params(h) { place(p, b) }
+  if b.preds.len == 1 and handled?(b.preds[0]) {
+    for u in users(h.in(0).in(0)) { if u is RESULT and u.block-of == b { place(u, b) } }
+  }
+  if h is START { for n in param-nodes { place(n, b) } }
+  blk-chain.clear()
+  var tail: Node = none
+  var cur = b.last
+  if cur != h and not cfg.chain?(cur) {
+    tail = cur
+    cur = cur.in(0)
+  }
+  while cur != none and cur != h and cfg.chain?(cur) {
+    blk-chain.push(cur)
+    cur = cur.in(0)
+  }
+  block-has-call = any c in blk-chain: c is CALL or c is FRESH or c is AGAIN
+  if eager and blk-chain.len == 0 and seq-flat.len > params-start { make-ready-dfs(params-start, b) }
+  let on43 = cfg.on?(43) and not debugging
+  let on46 = cfg.on?(46) and not debugging
+  for ci in reverse 0..blk-chain.len {
+    let c = blk-chain[ci]
+    if c is CALL and throws-to-of(c) != none {
+      if loop-heads.len > 0 { for n in b.members { place-next(n, b) } }
+      for n in b.members { place(n, b) }
+    }
+    let since = seq-flat.len
+    if isa.MEMORY-OPERANDS != 0 and on46 and b.loop-depth > 0 and ci > 0 and
+       (c is STORE or masked-store?(c)) and c.in(0) is LOAD and vector-value?(c.in(0)) and
+       (blk-chain[ci - 1] is STORE or masked-store?(blk-chain[ci - 1])) {
+      vector-results(b, ci)
+    }
+    place(c, b)
+    if c is CALL or c is READ-FIELDS { for u in users(c) { if u is RESULT and u.block-of == b { place(u, b) } } }
+    if eager { if tight-dfs then make-ready-tight(since, b) else make-ready(since, b) }
+    if on46 and b.loop-depth > 0 and c is LOAD and c.type == ir.T-V128 and
+       ((isa.SIMD-PAIRS != 0 and c.uses == 2) or
+         (isa.NARROW-PRODUCTS != 0 and (any u in users(c): u is XPMULUDQ))) { consume-vector(c, b) }
+    if isa.MEMORY-OPERANDS != 0 and on46 and b.loop-depth > 0 and
+       c is LOAD and c.type == ir.T-F64 and c.uses == 2 { consume-pair(c, b) }
+    # On machines with memory operands leave full words foldable.
+    # Narrow, extending inputs still need registers of their own.
+    if on43 and b.loop-depth > 0 and b.members.len >= 20 and
+       c is LOAD and c.payload == 0 and c.bits <= 64 and c.uses == 2 and
+       (isa.MEMORY-OPERANDS == 0 or c.bits < 32) { read-sum(c, b) }
+    # Bring a load's sole conversion to the load. Moving the load
+    # to the conversion could cross a call, a write or a branch.
+    if on43 and c is LOAD and c.payload == 0 and c.uses == 2 {
+      for u in users(c) {
+        if u is SEXT and u.bits == 64 and not placed?(u) {
+          u.block-of = b
+          place(u, b)
+        }
+      }
+    }
+  }
+  if on46 and b.head is LOOP and b.members.len >= 24 and (rt-graph.has-type?(graph, ir.T-F32) or rt-graph.has-type?(graph, ir.T-F64) or rt-graph.has-type?(graph, ir.T-V128)) { accumulators(b) }
+  # Keep induction steps near the branch. A use of the old pointer
+  # can be folded into later arithmetic, extending its live range beyond
+  # the load on the control chain. Updating it early then costs a spill.
+  if b.loop-depth > 0 {
+    var lh = b.loop-head
+    while lh != none {
+      for p in block-params(lh.head) {
+        for k in 1..p.ways {
+          let arg = p.arg(k)
+          if arg != none and arg.block-of == b and not placed?(arg) and not pinned?(arg) and not (arg is ADD and arg.in(1) is CONST) {
+            place-next(arg, b)
+          }
+        }
+      }
+      lh = lh.loop-parent
+    }
+    for n in b.steps { if not placed?(n) { place-next(n, b) } }
+    lh = b.loop-head
+    while lh != none {
+      for p in block-params(lh.head) {
+        for k in 1..p.ways {
+          let arg = p.arg(k)
+          if arg != none and arg.block-of == b and not placed?(arg) and not pinned?(arg) {
+            place-next(arg, b)
+          }
+        }
+      }
+      lh = lh.loop-parent
+    }
+  }
+  for n in b.members { if not placed?(n) { place(n, b) } }
+  if tail != none { place(tail, b) }
+}
+
