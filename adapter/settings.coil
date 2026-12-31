@@ -1,0 +1,238 @@
+;;; Environment settings, inline/size limits, timing counters and module mention rows.
+;;; Shared once across all optimizing targets (re-exported by adapter/machine.coil).
+(module native-backend.settings)
+(import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.string" :as str)
+(import "native-backend.rt.graph" :as graph)
+(import "native-backend.backend.plans.pipeline" :as plans)
+(import "native-backend.policy-apply" :as app)
+
+(const TOTAL-BUILT 1)
+(const TOTAL-INLINED 2)
+(const TOTAL-KEPT 3)
+(const TOTAL-STEPS 4)
+
+
+;;; `size`, unless DECLARATIVE_SIZE says another; an error if either is none there is.
+(defn size-asked [(size i64)] (-> i64)
+  (let [asked (tuned c"DECLARATIVE_SIZE" size)]
+    (unless (and (>= size 0) (<= size 2)) (panic "native backend: size {} is not 0, 1 or 2" size))
+    (unless (and (>= asked 0) (<= asked 2)) (panic "native backend: DECLARATIVE_SIZE={} is not 0, 1 or 2" asked))
+    asked))
+
+
+;;; What the environment asks for, read once for a module.
+;;;   DECLARATIVE_CHECK        each graph is checked against the node set, and from
+;;;                            -O2 that the allocator left each value one home
+;;;   DECLARATIVE_NEAR=N       from -O2, a branch that has a jump that goes further
+;;;                            is taken to reach no more than N bytes, to try what
+;;;                            is done in a function too long for it
+;;;   DECLARATIVE_DOUBT=N      from -O2, what is said to fit so many bits is tried
+;;;                            as the program runs, at place N of 1 to 5 in the plan:
+;;;                            one that does not gives a wrong number (bits.pass)
+;;;   DECLARATIVE_SHOW=NAME    that function's graph, before and after, and its
+;;;                            code are printed; `?` names each with its number.
+;;;                            With DECLARATIVE_TIMES, also after each step
+;;;   DECLARATIVE_SHOW=cir:NAME or scir:NAME prints that function as CIR
+;;;                            in the requested syntax before compilation.
+;;;   DECLARATIVE_ONLY=N       only the first N functions are optimized, to find
+;;;                            which function a wrong optimization is in
+;;;   DECLARATIVE_TRIAL=N      only the first N functions get what a pass that
+;;;                            asks `trial` is trying; unset, all do
+;;;   DECLARATIVE_OFF=BITS     the numbered things done to a function whose bits are
+;;;                            set are not done (the numbers are in cfg.pass); with
+;;;                            DECLARATIVE_OFF_AT=N, to function N only
+;;;   DECLARATIVE_OFF_FOR=f,g  restrict OFF to these exact CIR names. Also works
+;;;                            for individual functions with no module index.
+;;;   DECLARATIVE_SMALL=N, DECLARATIVE_GROWTH=N    other limits on what is put
+;;;                            in place of its calls, whatever the front end says
+;;;   DECLARATIVE_SMALL_IN=f, DECLARATIVE_SMALL_OF=g    DECLARATIVE_SMALL is only
+;;;                            for what is compiled as f, and for calls of g, and
+;;;                            there it is the one limit: 0 puts none in place
+;;;   DECLARATIVE_HINTED=N, DECLARATIVE_FEW=N, DECLARATIVE_SPREAD=N    the same of what
+;;;                            was said to be worth it, of what is called from few
+;;;                            places, and of all the copies of that together
+;;;   DECLARATIVE_ROUND=N      as DECLARATIVE_FEW, of calls in a loop only
+;;;   DECLARATIVE_CALLS        each call looked at is printed, with its price and
+;;;                            the limit
+;;;   DECLARATIVE_ONCE=N       the most instructions a private function called from
+;;;                            one place may have and be put there for that alone
+;;;   DECLARATIVE_SIZE=N       0 for fast code, 1 for small code that is little slower,
+;;;                            2 for the smallest
+;;;   DECLARATIVE_THREADS=N    how many threads compile a module's functions
+;;;   DECLARATIVE_TIMES        time each step of the plan, reported at the end
+;;;   DECLARATIVE_TRACE=FILE   all of that and more, as data (rt/trace.coil)
+;;; Beside these, what the compilation asks for: `align-loops`, the bytes each
+;;; loop's first instruction in optimized code starts at a multiple of (0 for
+;;; none), from the start of its function (settings-aligning-loops); and
+;;; `nothing-at-zero`, that no object is at address 0, and what would read or
+;;; write one there never comes to run (module-nothing-at-zero!); and `light`, the
+;;; light plan in place of the default one (module-light!, work-light!).
+(defstruct Settings
+  [(policy (ptr app/Plan)) (check bool) (show (ptr i8)) (only i64) (trial i64) (off i64) (off-at i64) (off-for String)
+   (small i64) (small-in String) (small-of String) (growth i64) (threads i64) (once i64) (hinted i64) (few i64) (spread i64) (round i64)
+   (calls bool) (doubt i64) (light bool) (times bool) (totals (slice i64)) (near i64) (literals (ptr graph/Literals)) (align-loops i64) (nothing-at-zero bool) (size i64)])
+
+(extern getenv :cc (cc/NativeCc::C) [(ptr i8)] (-> (ptr i8)))
+
+;;; A number from the environment; `otherwise` if unset.
+(defn tuned [(name (ptr i8)) (otherwise i64)] (-> i64)
+  (let [text (getenv name)]
+    (if (= (primitive/cast u64 text) 0)
+        otherwise
+        (match (parse-int (str/from-cstr text))
+          (Some [n] n)
+          (None [] (panic "native backend: {} is not a number" (str/from-cstr name)))))))
+
+;;; The most instructions the simplified copy of a function may come to and be
+;;; put in place of a call without having asked: of any call, and of one that
+;;; is seldom reached.
+(const SMALL 45)
+(const SELDOM 6)
+;;; In a function that is to be small, where nothing below goes for more.
+(const BRIEF 12)
+;;; What a function may come to that was said to be worth it; and what one called
+;;; from few places may, as long as all the copies of it together come to no more
+;;; than SPREAD.
+(const HINTED 90)
+(const FEW 150)
+;;; One that was said to be worth it, and is called from few places, may come to half as much again.
+(defn few-of [(hinted bool) (few i64)] (-> i64) (if hinted (+ few (/ few 2)) few))
+(const SPREAD 1000)
+;;; A function that has grown to this many nodes is given no more, but for
+;;; what is about as small as the call and what asks for it. (The nodes are all
+;;; there ever were, dead ones too. An interpreter's loop of nine thousand
+;;; instructions comes past 20000, and then called for the smallest things.)
+(const GROWTH 60000)
+;;; And for a private function called from one place only: the most
+;;; instructions it may have.
+(const ONCE-SIZE 3000)
+;;; How often a function is looked over again for calls whose targets
+;;; simplifying has made known.
+(const AGAIN 3)
+
+;;; What the environment says for `name`; empty if unset.
+(defn named [(name (ptr i8))] (-> String)
+  (let [text (getenv name)]
+    (if (= (primitive/cast u64 text) 0) "" (str/from-cstr text))))
+
+;;; An index filter and a name filter, when both given, must both match.
+;;; The empty default does not scan any names on the normal compile path.
+(defn disabled-bits [(bits i64) (at i64) (names String) (index i64) (name String)] (-> i64)
+  (if (and (>= at 0) (!= index at)) 0
+      (if (= (len names) 0) bits
+          (let [(mut result) 0]
+            (for [token (split names ",")]
+              (when (and (!= (len name) 0) (= (trim token) name))
+                (set! result bits)))
+            (load result)))))
+
+(defn settings-read [] (-> Settings)
+  (Settings :policy (primitive/cast (ptr app/Plan) 0) :check (!= (primitive/cast u64 (getenv c"DECLARATIVE_CHECK")) 0)
+            :show (getenv c"DECLARATIVE_SHOW")
+            :only (tuned c"DECLARATIVE_ONLY" -1)
+            :trial (tuned c"DECLARATIVE_TRIAL" -1)
+            :off (tuned c"DECLARATIVE_OFF" 0)
+            :off-at (tuned c"DECLARATIVE_OFF_AT" -1)
+            :off-for (named c"DECLARATIVE_OFF_FOR")
+            :small (tuned c"DECLARATIVE_SMALL" SMALL)
+            :small-in (named c"DECLARATIVE_SMALL_IN")
+            :small-of (named c"DECLARATIVE_SMALL_OF")
+            :growth (tuned c"DECLARATIVE_GROWTH" GROWTH)
+            :hinted (tuned c"DECLARATIVE_HINTED" HINTED)
+            :few (tuned c"DECLARATIVE_FEW" FEW) :spread (tuned c"DECLARATIVE_SPREAD" SPREAD) :round (tuned c"DECLARATIVE_ROUND" 0)
+            :threads (tuned c"DECLARATIVE_THREADS" 0)
+            :once (tuned c"DECLARATIVE_ONCE" ONCE-SIZE)
+            :calls (!= (primitive/cast u64 (getenv c"DECLARATIVE_CALLS")) 0)
+            :doubt (tuned c"DECLARATIVE_DOUBT" 0)
+            :light false
+            :times (!= (primitive/cast u64 (getenv c"DECLARATIVE_TIMES")) 0)
+            :totals (zeroed (slice i64))
+            :near (tuned c"DECLARATIVE_NEAR" 0)
+            :literals (primitive/cast (ptr graph/Literals) 0)
+            :align-loops -1 :nothing-at-zero false :size (size-asked 0)))
+
+;;; SETTINGS, with each loop of optimized code starting at a multiple of `bytes` bytes.
+(defn settings-aligning-loops [(settings Settings) (bytes i64)] (-> Settings)
+  (let [(mut s) settings]
+    (set! (.align-loops s) bytes)
+    s))
+
+;;; Only a Work or Module owns totals. Plain settings (for a cache key,
+;;; for example) never allocate them. Each worker times into its own arena
+;;; and publishes the counts after the plan, outside the measured intervals.
+(defn work-settings [] (-> Settings)
+  (let [(mut s) (settings-read)]
+    (when (.times s)
+      (match (alloc/alloc [i64] (malloc-allocator) (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) (+ (len plans/LATE-STEPS) (len plans/JIT-STEPS)))))
+        (Some [totals]
+          (for [i (range 0 (len totals))] (set! totals i 0))
+          (set! (.totals s) totals))
+        (None [] (panic "cannot allocate backend timing counters"))))
+    s))
+
+(defn finish-times! [(totals (slice i64))] (-> void)
+  (when (> (len totals) 0)
+    (when (> (get totals 0) 0)
+      (eprintln "native backend optimized: {} functions, summed wall nanoseconds" (get totals 0))
+      (eprintln "  optimized graph {}" (get totals TOTAL-BUILT))
+      (eprintln "  optimized inline {}" (get totals TOTAL-INLINED))
+      (eprintln "  optimized keep {}" (get totals TOTAL-KEPT))
+      (for [i (range 0 (len plans/EARLY-STEPS))]
+        (eprintln "  optimized early{}.{} {}" i (get plans/EARLY-STEPS i) (get totals (+ TOTAL-STEPS i))))
+      (for [i (range 0 (len plans/LATE-STEPS))]
+        (eprintln "  optimized late{}.{} {}" i (get plans/LATE-STEPS i)
+                  (get totals (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) i)))))
+      (for [i (range 0 (len plans/JIT-STEPS))]
+        (eprintln "  optimized jit{}.{} {}" i (get plans/JIT-STEPS i)
+                  (get totals (+ TOTAL-STEPS (+ (len plans/EARLY-STEPS) (+ (len plans/LATE-STEPS) i)))))))
+    (alloc/free [i64] (malloc-allocator) totals)
+    (do)))
+
+;;; Whether the environment's limit is for some calls only.
+(defn tries-some? [(s Settings)] (-> bool)
+  (or (!= (len (.small-in s)) 0) (!= (len (.small-of s)) 0)))
+
+;;; What the environment says of the number `name`, as ` field=N` for a key, or
+;;; ` field=` if unset. Unset is not the same as the default being asked for:
+;;; what a module's front end says (module-limits!) stands only where the
+;;; environment says nothing.
+(defn given [(sb (ptr str/StringBuilder)) (field String) (name (ptr i8))] (-> void)
+  (if (= (primitive/cast u64 (getenv name)) 0)
+      (str/format! sb " {}=" field)
+      (str/format! sb " {}={}" field (tuned name 0))))
+
+;;; The settings that change the code, as text: for whoever keeps code under a
+;;; key (Coil's units). How much is put in place, and what is left out or only
+;;; tried, each as the environment says it and whether or not it matters beside
+;;; the others. What is shown, checked, printed or timed, and on how many
+;;; threads, change nothing. `align-loops` is not from the environment: who asks
+;;; for it has it in the key. A client that sets a module policy must
+;;; also key on its rules, imported files and observations. The plan
+;;; pointer is local to one compilation and has no stable identity.
+(defn settings-key [(a (dyn Allocator))] (-> String)
+  (let [(mut sb) (str/StringBuilder::new a)]
+    (str/format! (mut sb) "off-for={} small-in={} small-of={}"
+                 (named c"DECLARATIVE_OFF_FOR") (named c"DECLARATIVE_SMALL_IN") (named c"DECLARATIVE_SMALL_OF"))
+    (given (mut sb) "only" c"DECLARATIVE_ONLY")
+    (given (mut sb) "trial" c"DECLARATIVE_TRIAL")
+    (given (mut sb) "off" c"DECLARATIVE_OFF")
+    (given (mut sb) "off-at" c"DECLARATIVE_OFF_AT")
+    (given (mut sb) "small" c"DECLARATIVE_SMALL")
+    (given (mut sb) "growth" c"DECLARATIVE_GROWTH")
+    (given (mut sb) "once" c"DECLARATIVE_ONCE")
+    (given (mut sb) "hinted" c"DECLARATIVE_HINTED")
+    (given (mut sb) "few" c"DECLARATIVE_FEW")
+    (given (mut sb) "spread" c"DECLARATIVE_SPREAD")
+    (given (mut sb) "round" c"DECLARATIVE_ROUND")
+    (given (mut sb) "near" c"DECLARATIVE_NEAR")
+    (given (mut sb) "doubt" c"DECLARATIVE_DOUBT")
+    (given (mut sb) "size" c"DECLARATIVE_SIZE")
+    (finish! (mut sb))))
+
+;;; An instruction of a function that calls, or has the address of a symbol, or reads at one: value
+;;; `at`, of operation `op`. `to` is its immediate, and what is read is `of`, `past` bytes from there on.
+(defstruct Mention [(at i64) (op i64) (to i64) (of i64) (past i64)])
+
