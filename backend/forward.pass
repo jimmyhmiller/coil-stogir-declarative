@@ -10,6 +10,7 @@ import native-backend.rt.lists as rt-lists
 
 record Fact { at: Node, base: Node, as: Node, bytes: Byte, flags: Byte, is-read: Bool, priv: Bool, off: Int, fkind: Int }
 record Open { store: Node, base: Node, bytes: Byte, flags: Byte, off: Int }
+record OverEntry { store: Node, addr: Node, base: Node, bytes: Byte, priv: Bool, off: Int }
 
 column privacy: Node -> Int32        # 0 unknown, 1 frame-only, -1 escaped
 column freshness: Node -> Int32       # 0 unknown, 1 it is (fresh?), -1 it is not
@@ -31,7 +32,8 @@ state byte-in: Node                   # the byte asked about last (trace-byte): 
 state byte-at: Int
 state open-facts: [Open]              # the stores of the block being walked that nothing has read since
 state open-mask: Word                 # 64-bit bloom mask of open-facts base IDs
-state over-buf: [Node]                # scratch list for overtake()
+state saved-over: [OverEntry]         # flat buffer of per-block overtake stores
+state over-buf: [OverEntry]           # scratch list for overtake()
 state any-ends: Bool                  # whether anything says that what is in a frame object is wanted no more,
 state ending: [Node]                  # and the objects of which the control node in hand does
 tally forwarded: Int
@@ -2335,6 +2337,7 @@ fn run() {
   if fwd-edits == start-edits + 1 and not rt-graph.op-seen?(graph, ir.XDIV) { return }
   root-epoch = root-epoch + 1
   saved-facts.clear()
+  saved-over.clear()
   lifetimes()
   # Layout may place a join before a cold predecessor. Use reverse
   # postorder so all forward paths have contributed their facts.
@@ -2370,7 +2373,8 @@ fn run() {
 # nothing has read it by then. The blocks are looked at each after those it goes on to: round
 # a loop nothing is known.
 
-column over: Block -> [Node]          # where it is entered: stores still to come, whatever way it goes, before any read of what they write
+column over-first: Block -> Int32     # where it is entered: slice in saved-over of stores still to come
+column over-len: Block -> Int32
 column looked-over: Block -> Bool
 column stores-here: Block -> Bool
 state any-stores: Bool
@@ -2380,19 +2384,46 @@ state chain-now: [Node]               # what the block in hand does, in order
 
 fn MOST-OVER() -> Int = 16
 
+inline fn over-covers?(sa: Node, sbase: Node, soff: Int, m: Int, c: OverEntry) -> Bool {
+  let n = int(c.bytes)
+  if m > n { return false }
+  if sa == c.addr { return true }
+  sbase == c.base and m < n and word(soff) - word(c.off) <= word(n - m)
+}
+
+inline fn over-entry-covers?(s: OverEntry, c: OverEntry) -> Bool {
+  let m = int(s.bytes)
+  let n = int(c.bytes)
+  if m > n { return false }
+  if s.addr == c.addr { return true }
+  s.base == c.base and m < n and word(s.off) - word(c.off) <= word(n - m)
+}
+
 noinline fn overtake(b: Block) {
   over-buf.clear()
   let nsucc = b.succs.len
   if nsucc == 1 {
     let s0 = b.succs[0]
-    if s0.looked-over and s0.over.len > 0 {
-      for t in s0.over { over-buf.push(t) }
+    let slen = s0.over-len
+    if s0.looked-over and slen > 0 {
+      rt-lists.copy-slice-into!(mut over-buf, saved-over, s0.over-first, slen)
     }
-  } else if nsucc > 1 and (all s in b.succs: s.looked-over and s.over.len > 0) {
-    for t in b.succs[0].over {
+  } else if nsucc > 1 and (all s in b.succs: s.looked-over and s.over-len > 0) {
+    let s0 = b.succs[0]
+    let f0 = s0.over-first
+    let l0 = s0.over-len
+    for idx in f0..f0 + l0 {
+      let t = saved-over[idx]
       var ok = true
       for si in 1..nsucc {
-        if not (any u in b.succs[si].over: covered?(t, u)) { ok = false  break }
+        let sx = b.succs[si]
+        let fx = sx.over-first
+        let lx = sx.over-len
+        var hit = false
+        for j in fx..fx + lx {
+          if over-entry-covers?(t, saved-over[j]) { hit = true  break }
+        }
+        if not hit { ok = false  break }
       }
       if ok { over-buf.push(t) }
     }
@@ -2407,20 +2438,41 @@ noinline fn overtake(b: Block) {
     while c != h {
       let prev = c.in(0)
       if c is STORE and c.payload == 0 {
-        if any t in over-buf: covered?(c, t) {
+        let sa = c.in(1)
+        let sbase = base(sa)
+        let soff = offset(sa)
+        let sbytes = type-bytes(c.in(2).type)
+        var cov = false
+        for i in 0..over-buf.len {
+          if over-covers?(sa, sbase, soff, sbytes, over-buf[i]) { cov = true  break }
+        }
+        if cov {
           if b.last == c { b.last = prev }
           unwrite(c)
           overtaken = overtaken + 1
-        } else if over-buf.len < MOST-OVER() { over-buf.push(c) }
-      } else if c is LOAD and c.payload == 0 {
-        var kept = 0
-        for i in 0..over-buf.len {
-          if apart?(over-buf[i].in(1), type-bytes(over-buf[i].in(2).type), c.in(1), c) {
-            over-buf[kept] = over-buf[i]
-            kept = kept + 1
-          }
+        } else if over-buf.len < MOST-OVER() {
+          over-buf.push(OverEntry(store: c, addr: sa, base: sbase, bytes: byte(sbytes), priv: private?(sbase), off: soff))
         }
-        while over-buf.len > kept { over-buf.pop() }
+      } else if c is LOAD and c.payload == 0 {
+        if over-buf.len > 0 {
+          let laddr = c.in(1)
+          let lbase = base(laddr)
+          let loff = offset(laddr)
+          let lbytes = type-bytes(c.type)
+          let lpriv = private?(lbase)
+          var kept = 0
+          for i in 0..over-buf.len {
+            let oe = over-buf[i]
+            let keep = if oe.base == lbase then disjoint?(oe.off, int(oe.bytes), loff, lbytes)
+                       else if lpriv or oe.priv then true
+                       else apart?(oe.addr, int(oe.bytes), laddr, c)
+            if keep {
+              if kept != i { over-buf[kept] = oe }
+              kept = kept + 1
+            }
+          }
+          if kept < over-buf.len { rt-lists.set-len!(mut over-buf, kept) }
+        }
       } else { over-buf.clear() }
       c = prev
     }
@@ -2434,23 +2486,46 @@ noinline fn overtake(b: Block) {
     for i in reverse 0..chain-now.len {
       let c = chain-now[i]
       if c is STORE and c.payload == 0 {
-        if any t in over-buf: covered?(c, t) {
+        let sa = c.in(1)
+        let sbase = base(sa)
+        let soff = offset(sa)
+        let sbytes = type-bytes(c.in(2).type)
+        var cov = false
+        for j in 0..over-buf.len {
+          if over-covers?(sa, sbase, soff, sbytes, over-buf[j]) { cov = true  break }
+        }
+        if cov {
           unwrite(c)
           overtaken = overtaken + 1
-        } else if over-buf.len < MOST-OVER() { over-buf.push(c) }
-      } else if c is LOAD and c.payload == 0 {
-        var kept = 0
-        for i in 0..over-buf.len {
-          if apart?(over-buf[i].in(1), type-bytes(over-buf[i].in(2).type), c.in(1), c) {
-            over-buf[kept] = over-buf[i]
-            kept = kept + 1
-          }
+        } else if over-buf.len < MOST-OVER() {
+          over-buf.push(OverEntry(store: c, addr: sa, base: sbase, bytes: byte(sbytes), priv: private?(sbase), off: soff))
         }
-        while over-buf.len > kept { over-buf.pop() }
+      } else if c is LOAD and c.payload == 0 {
+        if over-buf.len > 0 {
+          let laddr = c.in(1)
+          let lbase = base(laddr)
+          let loff = offset(laddr)
+          let lbytes = type-bytes(c.type)
+          let lpriv = private?(lbase)
+          var kept = 0
+          for j in 0..over-buf.len {
+            let oe = over-buf[j]
+            let keep = if oe.base == lbase then disjoint?(oe.off, int(oe.bytes), loff, lbytes)
+                       else if lpriv or oe.priv then true
+                       else apart?(oe.addr, int(oe.bytes), laddr, c)
+            if keep {
+              if kept != j { over-buf[kept] = oe }
+              kept = kept + 1
+            }
+          }
+          if kept < over-buf.len { rt-lists.set-len!(mut over-buf, kept) }
+        }
       } else { over-buf.clear() }
     }
   }
-  for t in over-buf { b.over.push(t) }
+  b.over-first = saved-over.len
+  b.over-len = over-buf.len
+  if over-buf.len > 0 { rt-lists.append-all!(mut saved-over, over-buf) }
 }
 
 # All lifetime-sensitive decisions are done. Only the address remains.
@@ -2707,26 +2782,30 @@ fn prune() -> Int {
   if not cfg.on?(6) or (not rt-graph.op-seen?(graph, ir.LOAD) and not rt-graph.op-seen?(graph, ir.STORE)) { return 0 }
   let ed = rt-graph.graph-edits(graph) + 1
   if prune-edits == ed and prune-keep == keep-indexed { return 0 }
+  let has-load = rt-graph.op-seen?(graph, ir.LOAD)
+  let has-store = rt-graph.op-seen?(graph, ir.STORE)
   let on50 = not debugging and cfg.on?(50)
   let on55 = cfg.on?(55)
   let on55-nodeb = on55 and not debugging
   let on48 = not debugging and cfg.on?(48)
   var gone = 0
-  for n in Node {
-    if n is LOAD and n.payload == 0 {
-      if unread?(n) {
-        replace(n, none)
-        gone = gone + 1
-      } else if on50 and n.in(0) is STORE and n.in(0).payload == 0 and
-                n.in(0).in(1) == n.in(1) and n.in(0).in(2).type == n.type {
-        # Straight-line packing can form a single full-width store after
-        # forwarding ran. Its immediate reload sees exactly that value.
-        replace(n, n.in(0).in(2))
-        gone = gone + 1
+  if has-load {
+    for n in Node {
+      if n is LOAD and n.payload == 0 {
+        if unread?(n) {
+          replace(n, none)
+          gone = gone + 1
+        } else if on50 and n.in(0) is STORE and n.in(0).payload == 0 and
+                  n.in(0).in(1) == n.in(1) and n.in(0).in(2).type == n.type {
+          # Straight-line packing can form a single full-width store after
+          # forwarding ran. Its immediate reload sees exactly that value.
+          replace(n, n.in(0).in(2))
+          gone = gone + 1
+        }
       }
     }
   }
-  if on50 {
+  if on50 and has-store and has-load {
     for n in Node {
       if n is STORE and n.payload == 0 and n.in(2) is LOAD and puts-back?(n) {
         unwrite(n)
@@ -2734,21 +2813,21 @@ fn prune() -> Int {
       }
     }
   }
-  if on55-nodeb {
+  if on55-nodeb and has-load and (rt-graph.has-type?(graph, ir.T-F32) or rt-graph.has-type?(graph, ir.T-F64)) {
     for n in Node {
       if n is BITCAST and n.float and float-read?(n) {
         gone = gone + 1
       }
     }
   }
-  if on55 {
+  if on55 and has-load {
     for n in Node {
       if n is TRUNC and (n.in(0) is LOAD or n.in(0) is SHR or n.in(0) is SAR or n.in(0) is SEXT or n.in(0) is ZEXT) and field-read?(n) {
         gone = gone + 1
       }
     }
   }
-  if on55-nodeb {
+  if on55-nodeb and has-load {
     for n in Node {
       if n is AND and n.in(1) is CONST {
         let mask = n.in(1).payload
@@ -2759,7 +2838,7 @@ fn prune() -> Int {
       }
     }
   }
-  if on48 {
+  if on48 and has-store {
     for n in Node {
       if n is SLOT and n.uses > 0 and write-only?(n) {
         for s in pending-stores { unwrite(s) }
