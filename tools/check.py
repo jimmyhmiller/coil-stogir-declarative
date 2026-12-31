@@ -563,6 +563,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
         ("a64/a64.isa", "fill 0\n", "fill 256\n", "what is between functions is one byte"),
         ("a64/a64.isa", "sched 3 madd vmul16 vmul32\n", "sched 3 bogus-op\n", "no instruction named bogus-op"),
+        ("a64/a64.isa", "sched 3 madd vmul16 vmul32\n", "include \"missing.isa\"\nsched 3 madd vmul16 vmul32\n", "cannot read included ISA part"),
         ("arm/arm.isa", "", "", None),
         ("arm/arm.isa", "inst b(to: label)                    = 1110 1010 (to - 8)[25:2]", "inst b(to: label) = 1110 1010 (to - away)[25:2]",
          "what is taken from one a number"),
@@ -580,7 +581,10 @@ def check_machine_boundary(coil: str, work: Path) -> None:
             fail(f"targets/{description} does not say {said!r} once")
         machine, file = description.split("/")
         kind = file.rsplit(".", 1)[1]
-        # What the description is of is the `.isa` beside it.
+        # What the description is of is the `.isa` beside it (and any included `.isa` parts).
+        for isa_part in (SOURCES / "targets" / machine).glob("*.isa"):
+            if isa_part.name != f"{machine}.isa":
+                shutil.copy(isa_part, boundary / isa_part.name)
         shutil.copy(SOURCES / "targets" / machine / f"{machine}.isa", boundary / "rules.isa")
         # A machine is said in a directory of its name.
         rules = boundary / (description if kind == "machine" else f"rules.{kind}")
@@ -809,7 +813,7 @@ def check_parts(coil: str, work: Path) -> None:
         (any_too + "rule two t => move(out, t)", "", "cannot start at a part that matches anything"),
         ("part two ADD(x, y) => nothing is $a, y", "", "a temporary first named after `is`"),
     ]
-    refused = refusals(coil, work, "parts", source, cases, (machine / "x64.isa",))
+    refused = refusals(coil, work, "parts", source, cases, tuple((machine).glob("*.isa")))
     print(f"ok   parts: {refused} parts of rules that are wrong are refused where they are written")
 
 
