@@ -1,0 +1,1347 @@
+;;; `.pass` expression, loop, statement, and function compiler.
+(module lang.pass-expr)
+(import "lang.kept" :use [expansion-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "lang.text" :as t)
+(import "lang.ir" :as ir)
+(import "lang.ops" :as ops)
+(import "lang.decls" :use [Field Func Decls part? need-name need-call own-cell? own-column? ops-mode? row-column? rows-field narrow-int? entity? pass-module? record? column-index cell-index func-index int-list? list-type? element-type coil-type parse-type ops-one ops-other ops-join asked-all? could-be body-could-be SET-WORD entity-columns node-columns nodes-first column-words col-field col-field-by-name soiled-name-for soiled-name tells-writes? soil-text soil-lazy-code soil-list-text local-name cat5 cat6])
+
+
+;; ---------------------------------------------------------------- compiling a pass
+
+;;; An expression as Coil text, and what it is as a place to assign or to call a
+;;; list's operations on.
+(const E-VALUE 0)
+(const E-LOCAL 1)
+(const E-COLUMN 2)
+(const E-INDEX 3)
+(const E-FIELD 4)
+(const E-LISTS 5)
+(const E-CELL 6)
+(const E-ENTITY 7)
+(const E-MODULE 8)
+(const E-RAW 9)
+(const E-OPS 10)      ; whether the node `x`, a local, is of one of the operations `y`
+
+(defstruct E [(code String) (kind i64) (x String) (y String)])
+
+(defn value [(code String)] (-> E)
+  (E :code code :kind E-VALUE :x "" :y ""))
+
+(defstruct K
+  [(c t/Cur)
+   (d Decls)
+   (module String)
+   (locals (ArrayList String))
+   (aliases (ArrayList Field))
+   (raws (ArrayList String))
+   (given (ArrayList Field))            ; and those that are parts of whichever machine it is
+   (returns bool)
+   (breaks bool)
+   (inline bool)                        ; the function being written was declared `inline fn`
+   (sets (ArrayList String))            ; the sets of operations asked for, each a bit in the module's tables
+   (restart String)                     ; what `start-over()` expands to in this pass
+   (can-hoist-soil bool)                ; whether this pass has no internal start-over()
+   (loop-depth i64)                     ; nesting depth of for/while loops
+   (loop-soil (ArrayList i64))          ; Node column indices written inside the current outermost loop
+   (tmp i64)])
+
+;;; Whether local `x` is of one of the operations `set`. One or two are compared
+;;; with; of more, or all but some, a table has a bit for each set that is asked for.
+(defn ops-test [(k (mut K)) (x String) (set String)] (-> E)
+  (let [(mut count) 0
+        (mut code) ""
+        op (t/cat3 "(graph/op (.g cx) " x ")")]
+    (for [i (range 0 (len set))]
+      (when (= (get set i) #\1)
+        (set! count (+ count 1))
+        (when (and (> i 0) (< count 3))
+          (let [one (t/cat4 "(= " op " ir/" (t/cat2 (.name (get (.nodes (.spec (.d k))) (- i 1))) ")"))]
+            (set! code (if (= count 1) one (t/cat4 "(or " code " " (t/cat2 one ")"))))))))
+    (when (= count (- (len set) 1))
+      (for [i (range 1 (len set))]
+        (when (= (get set i) #\0)
+          (set! code (t/cat4 "(!= " op " ir/" (t/cat2 (.name (get (.nodes (.spec (.d k))) (- i 1))) ")"))))))
+    (when (or (= count 0) (and (> count 2) (< count (- (len set) 1))) (= (get set 0) (if (= count (- (len set) 1)) #\0 #\1)))
+      (when (< (t/index-of (.sets k) set) 0) (push! (mut (.sets k)) set))
+      (let [bit (t/index-of (.sets k) set)]
+        (set! code (t/cat4 (t/cat4 "(!= (& (get OPS-" (t/int-text (/ bit SET-WORD)) " (cast i64 " op) ")) "
+                           (t/int-text (<< 1 (% bit SET-WORD))) ") 0)"))))
+    (E :code code :kind E-OPS :x x :y set)))
+
+(defn fresh [(k (mut K)) (base String)] (-> String)
+  (set! (.tmp k) (+ (.tmp k) 1))
+  (t/cat3 base "*" (t/int-text (.tmp k))))
+
+(defn local? [(k (mut K)) (name String)] (-> bool)
+  (>= (t/index-of (.locals k) name) 0))
+
+(defn alias-module [(k (mut K)) (alias String)] (-> String)
+  (let [(mut module) ""]
+    (for [a (.aliases k)] (when (= (.name a) alias) (set! module (.type a))))
+    module))
+
+(defn g-text [] (-> String) "(.g cx)")
+
+;;; Which of what is `given` by the machine a file calls `alias`, or -1.
+(defn given-part [(k (mut K)) (alias String)] (-> i64)
+  (let [(mut found) -1]
+    (for [i (range 0 (len (.given k)))] (when (= (.name (get (.given k) i)) alias) (set! found i)))
+    found))
+
+;;; The texts with spaces between; the one at `numbered` is a number from 1 that
+;;; what is called counts from 0.
+(defn spaced [(args (ArrayList String)) (numbered i64)] (-> String)
+  (let [(mut o) (t/out-new)]
+    (for [i (range 0 (len args))]
+      (when (> i 0) (t/emit! (mut o) " "))
+      (t/emit! (mut o) (if (= i numbered) (t/cat3 "(- " (get args i) " 1)") (get args i))))
+    (t/text-of (mut o))))
+
+;;; A call's arguments as text. A parameter that is a list takes the caller's
+;;; list itself, so its argument is passed as a place.
+(defn call-args [(k (mut K)) (f Func) (at t/Tok)] (-> String)
+  (let [(mut o) (t/out-new)
+        (mut i) 0]
+    (unless (t/at? (mut (.c k)) ")")
+      (let [(mut more) true]
+        (while more
+          (let [arg (expr (mut k) 0)]
+            (when (>= i (len (.params f)))
+              (t/die (mut (.c k)) at (t/cat2 "too many arguments to " (.name f))))
+            (t/emit! (mut o)
+                     (if (list-type? (.type (get (.params f) i)))
+                         (t/cat3 " (mut " (.code arg) ")")
+                         (t/cat2 " " (.code arg))))
+            (set! i (+ i 1)))
+          (set! more (t/accept! (mut (.c k)) ",")))))
+    (t/expect! (mut (.c k)) ")")
+    (when (!= i (len (.params f)))
+      (t/die (mut (.c k)) at (t/cat2 "too few arguments to " (.name f))))
+    (t/text-of (mut o))))
+
+;;; A call of `f`, there called `name`; of one that only asks which operation a
+;;; local is, the question.
+(defn call-of [(k (mut K)) (f Func) (name String) (args String)] (-> E)
+  (let [(mut local) ""]
+    (when (!= (.ops f) "")
+      (for [l (.locals k)] (when (= args (t/cat2 " " (local-name l))) (set! local (local-name l)))))
+    (if (!= local "")
+        (ops-test (mut k) local (.ops f))
+        (value (cat5 "(" name " (mut cx)" args ")")))))
+
+;;; One argument to a function outside the passes: `mut xs` lends the list itself.
+(defn plain-arg [(k (mut K))] (-> String)
+  (if (t/accept! (mut (.c k)) "mut")
+      (t/cat3 "(mut " (.code (expr (mut k) 0)) ")")
+      (.code (expr (mut k) 0))))
+
+(defn plain-args [(k (mut K))] (-> (ArrayList String))
+  (let [(mut args) (ArrayList::new [String] (expansion-allocator))]
+    (unless (t/at? (mut (.c k)) ")")
+      (push! (mut args) (plain-arg (mut k)))
+      (while (t/accept! (mut (.c k)) ",") (push! (mut args) (plain-arg (mut k)))))
+    (t/expect! (mut (.c k)) ")")
+    args))
+
+;;; What can be iterated: a range, an entity, a node's inputs or users, a list
+;;; column or a list.
+(const I-RANGE 0)
+(const I-ENTITY 1)
+(const I-INPUTS 2)
+(const I-USERS 3)
+(const I-LISTS 4)
+(const I-LIST 5)
+(const I-REVERSE 6)
+(const I-EDGES 7)
+(const I-INSTS 8)
+(const I-BLOCK-PARAMS 9)
+(const I-DEPENDENCIES 10)
+(const I-ARGUMENTS 11)
+
+(defstruct Iter [(kind i64) (a String) (b String)])
+
+(defn parse-iter [(k (mut K))] (-> Iter)
+  (let [tok (t/peek (mut (.c k)))
+        next (t/peek-at (mut (.c k)) 1)]
+    (cond
+      (and (or (t/tok-is? tok "inputs") (t/tok-is? tok "dependencies") (t/tok-is? tok "arguments")) (t/tok-is? next "("))
+        (do (t/advance! (mut (.c k))) (t/advance! (mut (.c k)))
+            (let [n (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (Iter :kind (cond (t/tok-is? tok "dependencies") I-DEPENDENCIES (t/tok-is? tok "arguments") I-ARGUMENTS :else I-INPUTS)
+                    :a n :b "")))
+      (and (t/tok-is? tok "edges") (t/tok-is? next "("))
+        (do (t/advance! (mut (.c k))) (t/advance! (mut (.c k)))
+            (let [n (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (Iter :kind I-EDGES :a n :b "")))
+      ; A block's instructions and its parameters, in an IR said in `.ops`.
+      (and (t/tok-is? tok "insts") (t/tok-is? next "(") (ops-mode? (.d k)))
+        (do (t/advance! (mut (.c k))) (t/advance! (mut (.c k)))
+            (let [b (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (Iter :kind I-INSTS :a b :b "")))
+      (and (t/tok-is? tok "block-params") (t/tok-is? next "("))
+        (do (t/advance! (mut (.c k))) (t/advance! (mut (.c k)))
+            (let [b (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (Iter :kind I-BLOCK-PARAMS :a b :b "")))
+      (and (t/tok-is? tok "users") (t/tok-is? next "("))
+        (do (t/advance! (mut (.c k))) (t/advance! (mut (.c k)))
+            (let [n (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (Iter :kind I-USERS :a n :b "")))
+      (t/tok-is? tok "reverse")
+        (do (t/advance! (mut (.c k)))
+            (let [a (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) "..")
+              (Iter :kind I-REVERSE :a a :b (.code (expr (mut k) 0)))))
+      (and (= (.kind tok) t/T-IDENT) (not (local? (mut k) (.text tok)))
+           (entity? (.d k) (.text tok)) (not (t/tok-is? next ".")))
+        (do (t/advance! (mut (.c k)))
+            (Iter :kind I-ENTITY :a (.text tok) :b ""))
+      :else
+        (let [e (expr (mut k) 0)]
+          (cond (t/accept! (mut (.c k)) "..")
+                  (Iter :kind I-RANGE :a (.code e) :b (.code (expr (mut k) 0)))
+                (= (.kind e) E-LISTS) (Iter :kind I-LISTS :a (.x e) :b (.y e))
+                :else (Iter :kind I-LIST :a (.code e) :b ""))))))
+
+(defn all-nodes? [(it Iter) (d Decls)] (-> bool) (and (= (.kind it) I-ENTITY) (= (.a it) "Node") (not (ops-mode? d))))
+
+;;; The operations of nodes `x` that the test at `c` can be yes of; "" if it may be any.
+(defn asked-of [(at t/Cur) (d Decls) (module String) (uses (ArrayList Field)) (x String)] (-> String)
+  (let [(mut c) at (mut plain) true
+        found (could-be (mut c) d module uses x 1 (mut plain))]
+    (if (asked-all? (mut c)) found "")))
+
+(defn ops-seen-guard [(set String)] (-> String)
+  (let [(mut words) (ArrayList::new [u64] (expansion-allocator))]
+    (for [i (range 1 (len set))]
+      (when (= (get set i) #\1) (ir/include-op! (mut words) i)))
+    (ir/ops-seen-guard words "(.g cx)")))
+
+;;; What `it`, a walk of all nodes, is of if only those of operations `set` matter.
+(defn of-operations [(it Iter) (set String)] (-> Iter)
+  (let [(mut many) 0]
+    (for [i (range 0 (len set))] (when (= (get set i) #\1) (set! many (+ many 1))))
+    (if (and (= (.kind it) I-ENTITY) (= (.a it) "Node") (> many 0)) (Iter :kind I-ENTITY :a "Node" :b set) it)))
+
+;;; The nodes of operations `set` in order: guarded by an O(1) `ops-seen` bitmask check.
+;;; Up to 8 ops walk their op-lists via `sort-nodes!`; more ops do a guarded linear scan.
+(defn gen-walk [(k (mut K)) (v String) (set String) (body String)] (-> String)
+  (let [(mut many) 0
+        guard (ops-seen-guard set)]
+    (for [i (range 1 (len set))] (when (= (get set i) #\1) (set! many (+ many 1))))
+    (if (> many 8)
+        (let [x (fresh (mut k) "i")]
+          (cat6 "(when " guard " (for [" x " (range 1 (graph/size (.g cx)))] (let [" (cat5 v " (cast i32 " x ")] " (t/cat2 body ")))"))))
+        (let [end (fresh (mut k) "end")
+              (mut heads) (ArrayList::new [String] (expansion-allocator))
+              (mut starts) (t/out-new)]
+          (for [i (range 1 (len set))]
+            (when (= (get set i) #\1)
+              (let [h (fresh (mut k) "h")]
+                (push! (mut heads) h)
+                (t/emit! (mut starts) (cat5 " (mut " h ") (graph/or-end (graph/first-of (.g cx) ir/" (.name (get (.nodes (.spec (.d k))) (- i 1))) (t/cat3 ") " end ")"))))))
+          (let [(mut least) (get heads 0)
+                (mut on) (t/out-new)]
+            (for [i (range 1 (len heads))] (set! least (t/cat4 "(graph/least-of " least " " (t/cat2 (get heads i) ")"))))
+            (if (= (len heads) 1)
+                (t/emit! (mut on) (cat5 "(set! " (get heads 0) " (graph/or-end (graph/next-of (.g cx) " v (t/cat3 ") " end "))")))
+                (do (t/emit! (mut on) "(cond")
+                    (for [i (range 0 (len heads))]
+                      (t/emit! (mut on) (cat6 (if (= i (- (len heads) 1)) " :else " (cat5 " (= " v " " (get heads i) ") ")) "(set! " (get heads i)
+                                              " (graph/or-end (graph/next-of (.g cx) " v (t/cat3 ") " end "))"))))
+                    (t/emit! (mut on) ")")))
+            (cat6 "(when " guard (t/cat3 " (graph/sort-nodes! (mut (.g cx))) (let [" end (t/cat2 " (cast i32 (graph/size (.g cx)))" (t/text-of (mut starts))))
+                  (t/cat4 "] (while (< " least " " end) (t/cat4 ") (let [" v " " least)
+                  (cat5 "] " (t/text-of (mut on)) " " body "))))")))))))
+
+(defn str-has? [(s String) (needle String)] (-> bool)
+  (let [sn (len s) nn (len needle)]
+    (if (or (= nn 0) (> nn sn))
+        false
+        (let [first (get needle 0)
+              lim (+ (- sn nn) 1)
+              (mut i) 0
+              (mut found) false]
+          (while (and (< i lim) (not found))
+            (when (= (get s i) first)
+              (let [(mut ok) true (mut j) 1]
+                (while (and ok (< j nn))
+                  (if (!= (get s (+ i j)) (get needle j))
+                      (set! ok false)
+                      (set! j (+ j 1))))
+                (when ok (set! found true))))
+            (set! i (+ i 1)))
+          found))))
+
+;;; A loop binding `var` to each thing `it` gives, around `body`.
+(defn gen-for [(k (mut K)) (var String) (it Iter) (body String)] (-> String)
+  (let [v (local-name var)
+        x (fresh (mut k) "i")]
+    (cond
+      (= (.kind it) I-RANGE)
+        (cat6 "(for [" v " (range " (.a it) (t/cat3 " " (.b it) ")] ") (t/cat2 body ")"))
+      (= (.kind it) I-REVERSE)
+        (cat6 "(let [(mut " x (t/cat3 ") (- " (.b it) " 1)] (while (>= ") x
+              (t/cat4 " " (.a it) ") (let [" (t/cat4 v " " x "] "))
+              (t/cat4 body ") (set! " x (t/cat3 " (- " x " 1))))")))
+      (and (= (.kind it) I-ENTITY) (ops-mode? (.d k)) (or (= (.a it) "Value") (= (.a it) "Block")))
+        (cat6 "(for [" x (if (= (.a it) "Value") " (range 1 (+ (view/value-count (.f cx)) 1))] (let [" " (range 1 (+ (view/block-count (.f cx)) 1))] (let [")
+              v (t/cat3 " (cast i32 " x ")] ") (t/cat2 body "))"))
+      (= (.kind it) I-INSTS)
+        (let [b (fresh (mut k) "b")]
+          (cat6 (t/cat4 "(let [" b " (- (cast i64 " (t/cat2 (.a it) ") 1)] (for ["))
+                (t/cat4 x " (range (view/block-first (.f cx) " b ") ")
+                (t/cat3 "(view/block-end (.f cx) " b "))] (let [")
+                (t/cat4 v " (cast i32 (+ (view/inst (.f cx) " x ") 1))] ")
+                body ")))"))
+      (and (= (.kind it) I-BLOCK-PARAMS) (ops-mode? (.d k)))
+        (let [b (fresh (mut k) "b")]
+          (cat6 (t/cat4 "(let [" b " (- (cast i64 " (t/cat2 (.a it) ") 1)] (for ["))
+                (t/cat4 x " (range 0 (view/param-count (.f cx) " b "))] (let [")
+                (t/cat3 v " (cast i32 (+ (view/block-param (.f cx) " (t/cat4 b " " x ") 1))] "))
+                body ")))" ""))
+      (and (= (.kind it) I-ENTITY) (= (.a it) "Node") (!= (.b it) "")) (gen-walk (mut k) v (.b it) body)
+      (and (= (.kind it) I-ENTITY) (= (.a it) "Node"))
+        (cat6 "(for [" x " (range 1 (graph/size (.g cx)))] (let [" v
+              (t/cat3 " (cast i32 " x ")] ") (t/cat2 body "))"))
+      (= (.kind it) I-ENTITY)
+        (cat6 "(for [" x " (range 1 (+ (cast i64 (." (t/lower (.a it))
+              (t/cat4 "-count cx)) 1))] (let [" v " (cast i32 " (t/cat2 x ")] "))
+              (t/cat2 body "))"))
+      (= (.kind it) I-INPUTS)
+        (let [n (fresh (mut k) "n")
+              lr (fresh (mut k) "lr")
+              first (fresh (mut k) "fi")
+              end (fresh (mut k) "en")
+              hoist (and (not (str-has? body "(mut cx)")) (not (str-has? body "(mut (.g cx))")))]
+          (if hoist
+              (let [ep (fresh (mut k) "ep")]
+                (cat6 (t/cat4 "(let [" n " " (.a it))
+                      (t/cat4 " " lr " (load (primitive/index (.data (.links (.g cx))) (cast i64 " (t/cat2 n ")))"))
+                      (t/cat4 " " first " (cast i64 (.first-in " (t/cat2 lr "))"))
+                      (cat5 " " end " (+ " first (t/cat4 " (cast i64 (.n-in " lr "))) " (t/cat2 ep " (.data (.edges (.g cx)))] (for [")))
+                      (cat6 x " (range " first " " end (t/cat3 ")] (let [" v (t/cat4 " (load (field (primitive/index " ep " " (t/cat2 x ") target))] "))))
+                      (t/cat2 body ")))")))
+              (cat6 (t/cat4 "(let [" n " " (.a it))
+                    (t/cat4 " " lr " (load (primitive/index (.data (.links (.g cx))) (cast i64 " (t/cat2 n ")))"))
+                    (t/cat4 " " first " (cast i64 (.first-in " (t/cat2 lr "))"))
+                    (cat5 " " end " (+ " first (t/cat3 " (cast i64 (.n-in " lr ")))] (for ["))
+                    (cat6 x " (range " first " " end (t/cat4 ")] (let [" v " (load (field (primitive/index (.data (.edges (.g cx))) " (t/cat2 x ") target))] ")))
+                    (t/cat2 body ")))"))))
+      (or (= (.kind it) I-DEPENDENCIES) (= (.kind it) I-ARGUMENTS) (= (.kind it) I-BLOCK-PARAMS))
+        (let [n (fresh (mut k) "n")
+              what (cond (= (.kind it) I-DEPENDENCIES) "dependency" (= (.kind it) I-ARGUMENTS) "argument-raw"
+                         :else "block-param")
+              count (cond (= (.kind it) I-DEPENDENCIES) "dependency-count" (= (.kind it) I-ARGUMENTS) "argument-count"
+                          :else "block-param-count")]
+          (cat6 (t/cat4 "(let [" n " " (.a it)) "] (for [" x
+                (cat5 " (range 0 (graph/" count " (.g cx) " n "))] (let [")
+                (cat6 v " (graph/" what " (.g cx) " n (t/cat3 " " x ")] "))
+                (t/cat2 body ")))")))
+      ; Each use of a node, as an edge; the body may move the edge elsewhere.
+      (= (.kind it) I-EDGES)
+        (let [next (fresh (mut k) "e")]
+          (cat6 (t/cat4 "(let [(mut " x ") (graph/first-use (.g cx) " (.a it))
+                (t/cat3 ")] (while (>= " x " 0) (let [")
+                (t/cat4 v " " x " ")
+                (t/cat4 next " (graph/next-use (.g cx) " x ")] ")
+                body
+                (t/cat4 " (set! " x " " (t/cat2 next "))))"))))
+      (= (.kind it) I-USERS)
+        (let [next (fresh (mut k) "e")
+              er (fresh (mut k) "er")
+              hoist (and (not (str-has? body "(mut cx)")) (not (str-has? body "(mut (.g cx))")))]
+          (if hoist
+              (let [ep (fresh (mut k) "ep")]
+                (cat6 (t/cat4 "(let [(mut " x ") (graph/first-use (.g cx) " (.a it))
+                      (t/cat4 ") " ep " (.data (.edges (.g cx)))] (while (>= " (t/cat2 x " 0) (let ["))
+                      (t/cat4 er " (load (primitive/index " ep (t/cat3 " (cast i64 " x "))) "))
+                      (t/cat4 v " (.user " er (t/cat2 ") " next))
+                      (t/cat4 " (.use-next " er ")] " body)
+                      (t/cat4 " (set! " x " " (t/cat2 next "))))"))))
+              (cat6 (t/cat4 "(let [(mut " x ") (graph/first-use (.g cx) " (.a it))
+                    (t/cat4 ")] (while (>= " x " 0) (let [" er)
+                    (t/cat4 " (load (primitive/index (.data (.edges (.g cx))) (cast i64 " x "))) " v)
+                    (t/cat4 " (.user " er ") " next)
+                    (t/cat4 " (.use-next " er ")] " body)
+                    (t/cat4 " (set! " x " " (t/cat2 next "))))")))))
+      (= (.kind it) I-LISTS)
+        (let [cf (col-field-by-name (.d k) (.a it))
+              col (t/cat3 "(." cf " cx)")
+              cell (fresh (mut k) "c")
+              val (if (int-list? (.d k) (.a it)) (t/cat3 "(cast i64 (.value " cell "))") (t/cat3 "(.value " cell ")"))
+              next (fresh (mut k) "e")
+              hoist (and (not (str-has? body "(mut cx)")) (not (str-has? body (t/cat3 "(mut (." cf " cx))"))))]
+          (if hoist
+              (let [cp (fresh (mut k) "cp")]
+                (cat6 (t/cat4 "(let [(mut " x ") (lists/first " col)
+                      (t/cat4 " " (.b it) ") " (t/cat3 cp " (.data (.cells " col))
+                      (t/cat4 "))] (while (>= " x " 0) (let [" cell)
+                      (t/cat3 " (load (primitive/index " cp (t/cat4 " (cast i64 " x "))) " (t/cat3 v " " val)))
+                      (t/cat4 " " next " (- (.next " (t/cat3 cell ") 1)] " body))
+                      (t/cat4 " (set! " x " " (t/cat2 next "))))"))))
+              (cat6 (t/cat4 "(let [(mut " x ") (lists/first " col)
+                    (t/cat4 " " (.b it) ")] (while (>= " x)
+                    (t/cat4 " 0) (let [" cell " (load (primitive/index (.data (.cells " col)
+                    (t/cat4 ")) (cast i64 " x "))) " (t/cat3 v " " val))
+                    (t/cat4 " " next " (- (.next " (t/cat3 cell ") 1)] " body))
+                    (t/cat4 " (set! " x " " (t/cat2 next "))))")))))
+      ; A list, by index: what it holds when the loop starts.
+      :else
+        (let [l (fresh (mut k) "l")]
+          (if (not (str-has? body "(mut "))
+              (let [lp (fresh (mut k) "lp")]
+                (cat6 (t/cat4 "(let [" l " " (.a it))
+                      (t/cat4 " " lp " (.data " (t/cat2 l ")] (for ["))
+                      (t/cat4 x " (range 0 (len " l "))] (let [")
+                      (t/cat4 v " (load (primitive/index " lp (t/cat3 " " x "))] "))
+                      body ")))"))
+              (cat6 (t/cat4 "(let [" l " " (.a it)) (t/cat4 "] (for [" x " (range 0 (len " l)
+                    (t/cat4 "))] (let [" v " (get " l) (t/cat4 " " x ")] " body)
+                    ")))" ""))))))
+
+;;; `any x in xs: test` and its kin: a loop with one running value. `any`, `all`
+;;; and `first` stop at the one that settles it; where the test has to be made of
+;;; every one, for what it marks or remembers, that is `count` compared with 0.
+(defn quantifier [(k (mut K)) (word String)] (-> E)
+  (let [var (t/name! (mut (.c k)) "a name")
+        mark (len (.locals k))]
+    (t/expect! (mut (.c k)) "in")
+    (let [every (parse-iter (mut k))
+          it (do (t/expect! (mut (.c k)) ":")
+                 (if (and (all-nodes? every (.d k)) (or (= word "any") (= word "count") (= word "first")))
+                     (of-operations every (asked-of (.c k) (.d k) (.module k) (.aliases k) var))
+                     every))]
+      (push! (mut (.locals k)) var)
+      (let [body (.code (expr (mut k) 0))
+            acc (fresh (mut k) "acc")
+            best (fresh (mut k) "best")
+            v (local-name var)]
+        (while (> (len (.locals k)) mark) (pop! (mut (.locals k))))
+        (value
+          (cond
+            (= word "any")
+              (cat6 "(let [(mut " acc ") false] (block :found "
+                    (gen-for (mut k) var it (t/cat4 "(when " body " (set! " (t/cat2 acc " true) (return-from :found 0))")))
+                    " 0) " (t/cat2 acc ")"))
+            (= word "all")
+              (cat6 "(let [(mut " acc ") true] (block :found "
+                    (gen-for (mut k) var it (t/cat4 "(unless " body " (set! " (t/cat2 acc " false) (return-from :found 0))")))
+                    " 0) " (t/cat2 acc ")"))
+            (= word "count")
+              (cat6 "(let [(mut " acc ") 0] "
+                    (gen-for (mut k) var it
+                             (t/cat4 "(when " body " (set! " (t/cat4 acc " (+ " acc " 1)))")))
+                    " " (t/cat2 acc ")"))
+            (= word "sum")
+              (cat6 "(let [(mut " acc ") 0] "
+                    (gen-for (mut k) var it (t/cat4 "(set! " acc " (+ " (t/cat4 acc " " body "))")))
+                    " " (t/cat2 acc ")"))
+            (= word "first")
+              (cat6 "(let [(mut " acc ") (: 0 i32)] (block :found "
+                    (gen-for (mut k) var it
+                             (t/cat3 "(when " body
+                                     (cat5 " (set! " acc " " v ") (return-from :found 0))")))
+                    " 0) " (t/cat2 acc ")"))
+            ; greatest: the largest value, or 0.
+            (= word "greatest")
+              (cat6 "(let [(mut " acc ") 0] "
+                    (gen-for (mut k) var it
+                             (cat6 "(let [w* " body "] (when (> w* " acc ") (set! "
+                                   (t/cat2 acc " w*)))")))
+                    " " (t/cat2 acc ")"))
+            ; least: the one whose value is smallest, or none.
+            :else
+              (cat6 "(let [(mut " acc (t/cat3 ") (: 0 i32) (mut " best ") 0] ")
+                    (gen-for (mut k) var it
+                             (cat6 (t/cat4 "(let [w* " body "] (when (or (= " acc)
+                                   (t/cat3 " 0) (< w* " best ")) (set! ")
+                                   (t/cat4 acc " " v ") (set! ")
+                                   best " w*)" "))"))
+                    " " (t/cat2 acc ")"))))))))
+
+(defn primary [(k (mut K))] (-> E)
+  (let [tok (t/advance! (mut (.c k)))
+        name (.text tok)]
+    (cond
+      (= (.kind tok) t/T-NUM)
+        (value (if (> (.value tok) (: 0x7FFFFFFFFFFFFFFF u64))
+                   (t/u64-text (.value tok))
+                   (t/int-text (cast i64 (.value tok)))))
+      (= (.kind tok) t/T-STR) (value (t/cat3 "\"" name "\""))
+      (t/tok-is? tok "(")
+        (let [e (expr (mut k) 0)]
+          (t/expect! (mut (.c k)) ")")
+          (if (= (.kind e) E-OPS) e (value (.code e))))
+      (t/tok-is? tok "-") (value (t/cat3 "(- 0 " (.code (unary (mut k))) ")"))
+      (!= (.kind tok) t/T-IDENT)
+        (t/die (mut (.c k)) tok (t/cat2 "expected a value, found " name))
+      (local? (mut k) name) (E :code (local-name name) :kind E-LOCAL :x (local-name name) :y "")
+      ; The graph itself, for the node set's builders: `ir.block-param!(mut graph, …)`.
+      (= name "graph") (value "(.g cx)")
+      (= name "true") (value "true")
+      (= name "false") (value "false")
+      (= name "none") (value "0")
+      (= name "if")
+        (let [test (.code (expr (mut k) 0))]
+          (t/expect! (mut (.c k)) "then")
+          (let [yes (.code (expr (mut k) 0))]
+            (t/expect! (mut (.c k)) "else")
+            (value (cat6 "(if " test " " yes " " (t/cat2 (.code (expr (mut k) 0)) ")")))))
+      (or (= name "any") (= name "all") (= name "count") (= name "sum") (= name "first")
+          (= name "least") (= name "greatest"))
+        (quantifier (mut k) name)
+      (t/at? (mut (.c k)) "(")
+        (do (t/advance! (mut (.c k)))
+            (cond
+              (>= (func-index (.d k) (.module k) name) 0)
+                (let [f (get (.funcs (.d k)) (func-index (.d k) (.module k) name))]
+                  (call-of (mut k) f (local-name name) (call-args (mut k) f tok)))
+              (record? (.d k) name) (record-literal (mut k) name)
+              :else (builtin-call (mut k) name tok)))
+      (>= (cell-index (.d k) name) 0)
+        (E :code (if (own-cell? (.d k) name) (t/cat3 "(." name " (one/own-of! (mut cx)))") (t/cat3 "(." name " cx)")) :kind E-CELL :x name :y "")
+      (entity? (.d k) name) (E :code "" :kind E-ENTITY :x name :y "")
+      (!= (alias-module (mut k) name) "") (E :code "" :kind E-MODULE :x name :y "")
+      (>= (t/index-of (.raws k) name) 0) (E :code "" :kind E-RAW :x name :y "")
+      (and (ops-mode? (.d k)) (>= (ops/op-number (.ops (.d k)) name) 0)) (value (t/cat2 "ops/" name))
+      (and (ops-mode? (.d k)) (>= (ops/type-number (.ops (.d k)) name) 0)) (value (t/cat2 "ops/T-" name))
+      (!= (ir/node-number (.spec (.d k)) name) 0) (value (t/cat2 "ir/" name))
+      (!= (ir/type-number (.spec (.d k)) name) 0) (value (t/cat2 "ir/T-" (t/upper name)))
+      :else (t/die (mut (.c k)) tok (t/cat2 "no such name: " name)))))
+
+;;; `Range(from: a, to: b)`.
+(defn record-literal [(k (mut K)) (name String)] (-> E)
+  (let [(mut o) (t/out-new)]
+    (t/emit! (mut o) (t/cat2 "(st/" name))
+    (unless (t/at? (mut (.c k)) ")")
+      (let [(mut more) true]
+        (while more
+          (let [field (t/name! (mut (.c k)) "a field name")]
+            (t/expect! (mut (.c k)) ":")
+            (t/emit! (mut o) (t/cat4 " :" field " " (.code (expr (mut k) 0)))))
+          (set! more (t/accept! (mut (.c k)) ",")))))
+    (t/expect! (mut (.c k)) ")")
+    (t/emit! (mut o) ")")
+    (value (t/text-of (mut o)))))
+
+;;; Functions the language itself gives.
+(defn builtin-call [(k (mut K)) (name String) (at t/Tok)] (-> E)
+  (let [args (plain-args (mut k))
+        n (len args)
+        a (if (> n 0) (get args 0) "")
+        b (if (> n 1) (get args 1) "")]
+    (value
+      (cond
+        (and (= name "int") (= n 1)) (t/cat3 "(cast i64 " a ")")
+        (and (= name "id") (= n 1)) (t/cat3 "(cast i32 " a ")")
+        (and (= name "word") (= n 1)) (t/cat3 "(cast u64 " a ")")
+        (and (= name "min") (= n 2)) (cat5 "(let [x* " a " y* " b "] (if (< x* y*) x* y*))")
+        (and (= name "max") (= n 2)) (cat5 "(let [x* " a " y* " b "] (if (> x* y*) x* y*))")
+        ; The function's parameters: how many, and each one's type.
+        (and (= name "param-count") (= n 0)) "(graph/param-count (.g cx))"
+        (and (= name "param-type") (= n 1)) (t/cat3 "(graph/param-type (.g cx) " a ")")
+        (and (= name "float-type?") (= n 1)) (t/cat3 "(ir/type-float? " a ")")
+        (and (= name "type-bytes") (= n 1)) (t/cat3 "(/ (+ (ir/type-bits " a ") 7) 8)")
+        ; How a parameter, and an argument of a call of some shape, is passed.
+        (and (= name "param-passing") (= n 1)) (t/cat3 "(graph/param-passing (.g cx) " a ")")
+        (and (= name "shape-passing") (= n 2)) (cat5 "(graph/shape-passing (.g cx) " a " " b ")")
+        (and (= name "shape-marks") (= n 1)) (t/cat3 "(graph/shape-marks (.g cx) " a ")")
+        (and (= name "shape-variadic") (= n 1)) (t/cat3 "(graph/shape-variadic? (.g cx) " a ")")
+        ; A call that follows no convention: what it may write, where its
+        ; result is, and the machine code it is, if it is code and not a call.
+        (and (= name "shape-invoke") (= n 1)) (t/cat3 "(graph/shape-invoke (.g cx) " a ")")
+        (and (= name "shape-pinned") (= n 1)) (t/cat3 "(graph/shape-pinned? (.g cx) " a ")")
+        (and (= name "shape-clobbers") (= n 1)) (t/cat3 "(graph/shape-clobbers (.g cx) " a ")")
+        (and (= name "shape-results") (= n 1)) (t/cat3 "(graph/shape-results (.g cx) " a ")")
+        (and (= name "shape-result") (= n 2)) (cat5 "(graph/shape-result (.g cx) " a " " b ")")
+        (and (= name "shape-fix") (= n 2)) (cat5 "(graph/shape-fix (.g cx) " a " " b ")")
+        (and (= name "shape-fix-kind") (= n 1)) (t/cat3 "(graph/shape-fix-kind (.g cx) " a ")")
+        (and (= name "shape-fix-symbol") (= n 1)) (t/cat3 "(graph/shape-fix-symbol (.g cx) " a ")")
+        (and (= name "shape-code-bytes") (= n 1)) (t/cat3 "(graph/shape-code-bytes (.g cx) " a ")")
+        (and (= name "shape-code-byte") (= n 2)) (cat5 "(graph/shape-code-byte (.g cx) " a " " b ")")
+        (and (= name "panic") (= n 1)) (t/cat3 "(panic " a ")")
+        ; Sets of small numbers, as the bits of a Word.
+        (and (= name "bit") (= n 1)) (t/cat3 "(<< (: 1 u64) (cast u64 " a "))")
+        (and (= name "has-bit") (= n 2)) (cat5 "(!= (& " a " (<< (: 1 u64) (cast u64 " b "))) 0)")
+        (and (= name "set-bit") (= n 2)) (cat5 "(| " a " (<< (: 1 u64) (cast u64 " b ")))")
+        (and (= name "clear-bit") (= n 2))
+          (cat5 "(& " a " (^ (<< (: 1 u64) (cast u64 " b ")) (: 0xFFFFFFFFFFFFFFFF u64)))")
+        (and (= name "lowest-bit") (= n 1)) (t/cat3 "(bv/lowest " a ")")
+        (and (= name "highest-bit") (= n 1)) (t/cat3 "(bv/highest " a ")")
+        ; Division of K bits by a constant as a product: rt/bits says how.
+        (and (= name "magic") (= n 2)) (t/cat4 "(bv/magic " a " " (t/cat2 b ")"))
+        (and (= name "magic-shift") (= n 2)) (t/cat4 "(bv/magic-shift " a " " (t/cat2 b ")"))
+        (and (= name "unsigned-magic") (= n 2)) (t/cat4 "(.multiplier (bv/unsigned-magic " a " " (t/cat2 b "))"))
+        (and (= name "unsigned-magic-adds") (= n 2)) (t/cat4 "(.add (bv/unsigned-magic " a " " (t/cat2 b "))"))
+        (and (= name "bit-count") (= n 1)) (t/cat3 "(bv/count " a ")")
+        (and (= name "print") (>= n 1))
+          (let [(mut o) (t/out-new)]
+            ; Beside the trace, if there is one, and else to whoever watches.
+            (for [head ["(if (trace/on?) (trace/note! (str/format (.tmp cx)" ")) (println"]]
+              (t/emit! (mut o) head)
+              (for [arg args] (t/emit! (mut o) (t/cat2 " " arg))))
+            (t/emit! (mut o) "))")
+            (t/text-of (mut o)))
+        (and (= name "grow-nodes") (= n 0)) "(st/grow-nodes! (mut cx))"
+        ; Forget everything the passes have worked out, keeping the graph, and re-need only this module's columns.
+        (and (= name "start-over") (= n 0)) (.restart k)
+        ; Whether a loop of the graph has lost its first way in and is still reached
+        ; (rewrite.coil, reached?): a ring of control need then have no loop in it.
+        (and (= name "irregular?") (= n 0)) "(.irregular (.g cx))"
+        ; Editing the graph.
+        (and (= name "replace-uses") (= n 2)) (cat5 "(graph/replace-uses! (mut (.g cx)) " a " " b ")")
+        (and (= name "drop") (= n 1)) (t/cat3 "(graph/drop! (mut (.g cx)) " a ")")
+        ; A node over again, for whoever is about to change an input of it.
+        (and (= name "copy") (= n 1)) (t/cat3 "(graph/copy! (mut (.g cx)) " a ")")
+        (and (= name "copy-param") (= n 2)) (cat5 "(graph/copy-param! (mut (.g cx)) " a " " b ")")
+        ; What is said of the program's variables, for a debugger, which is no use of
+        ; any node (rt/said.coil). What is said after a control node: the first
+        ; of it, and after each the next, as numbers from 1; 0 is no more.
+        (and (= name "said-any") (= n 0)) "(said-of/any? (.said (.g cx)))"
+        (and (= name "said-count") (= n 0)) "(len (.rows (.said (.g cx))))"
+        (and (= name "said-first") (= n 1)) (t/cat3 "(cast i64 (said-of/at (.first (.said (.g cx))) " a "))")
+        (and (= name "said-next") (= n 1)) (t/cat3 "(cast i64 (.next (get (.rows (.said (.g cx))) (- " a " 1))))")
+        (and (= name "said-how") (= n 1)) (t/cat3 "(said-of/how (.said (.g cx)) (- " a " 1))")
+        (and (= name "said-node") (= n 1)) (t/cat3 "(said-of/node (.said (.g cx)) (- " a " 1))")
+        (and (= name "said-plus") (= n 1)) (t/cat3 "(said-of/plus (.said (.g cx)) (- " a " 1))")
+        ; What saying `k` can be told by, `way` operations away from what it names: a node, or 0; and
+        ; above 32 bits which steps then make it what is said (rt/retold.coil), + 1. These, one by one.
+        (and (= name "said-way") (= n 2)) (cat5 "(graph/way-to! (mut (.g cx)) (- " a " 1) " b ")")
+        (and (= name "said-stepped") (= n 1)) (t/cat3 "(said-of/stepped? (.said (.g cx)) (- " a " 1))")
+        ; What the first `said-others` of those that something took the place of were made of; that this is not so now.
+        (and (= name "said-others") (= n 0)) "(len (.told-twice (.said (.g cx))))"
+        (and (= name "said-other") (= n 1)) (t/cat3 "(said-of/other-told (.said (.g cx)) " a ")")
+        (and (= name "lose-other") (= n 1)) (t/cat3 "(said-of/other-lost! (mut (.said (.g cx))) " a ")")
+        ; said-number(k, run, n): what it says is there, if run `run` of steps, or none, makes that of the number `n`.
+        (and (= name "said-number") (= n 3)) (t/cat3 "(said-of/bytes-made (.said (.g cx)) " (spaced args 0) ")")
+        (and (= name "steps-in") (= n 1)) (t/cat3 "(.count (get (.runs (.said (.g cx))) (- " a " 1)))")
+        (and (= name "step-does") (= n 2)) (cat5 "(.does (said-of/step (.said (.g cx)) " a " " b "))")
+        (and (= name "step-by") (= n 2)) (cat5 "(said-of/step-by (.said (.g cx)) " a " " b ")")
+        (and (= name "said-from") (= n 1)) (t/cat3 "(.from (get (.rows (.said (.g cx))) (- " a " 1)))")
+        (and (= name "said-bytes") (= n 1)) (t/cat3 "(.bytes (get (.rows (.said (.g cx))) (- " a " 1)))")
+        (and (= name "said-place") (= n 1)) (t/cat3 "(cast i64 (.place (get (.rows (.said (.g cx))) (- " a " 1))))")
+        (and (= name "dead-param") (= n 1)) (t/cat3 "(said-of/dead-param (.said (.g cx)) " a ")")
+        ; Of the place a node came from, or one that says something: the place of the call
+        ; that it was put in place of, or 0.
+        (and (= name "place-parent") (= n 1)) (t/cat3 "(cast i64 (said-of/parent-of (.said (.g cx)) " a "))")
+        ; say(c, k, how, node, plus, from, bytes): of what `k` is of, after `c`;
+        ; say-besides(k, …): that too, just after `k`; say-instead(k, …): and not what `k` said.
+        (and (= name "say") (= n 7)) (t/cat3 "(said-of/also! (mut (.said (.g cx))) " (spaced args 1) ")")
+        ; say-again(c, k, node): what `k` says, after `c` too, last, of `node` in place of its own.
+        (and (= name "say-again") (= n 3)) (t/cat3 "(said-of/again! (mut (.said (.g cx))) " (spaced args 1) ")")
+        (and (= name "say-besides") (= n 6)) (t/cat3 "(said-of/besides! (mut (.said (.g cx))) " (spaced args 0) ")")
+        (and (= name "say-instead") (= n 6)) (t/cat3 "(said-of/instead! (mut (.said (.g cx))) " (spaced args 0) ")")
+        ; Value `a` is now `b`, where the uses of one were not given to the other;
+        ; or is no more, what reads it wanting less than all of it.
+        (and (= name "becomes") (= n 2)) (cat5 "(when (said-of/any? (.said (.g cx))) (said-of/became! (mut (.said (.g cx))) " a " " b "))")
+        (and (= name "is-lost") (= n 1)) (t/cat3 "(when (said-of/any? (.said (.g cx))) (said-of/lost! (mut (.said (.g cx))) " a "))")
+        ; `a` itself is changed, to be another value than was said of it.
+        (and (= name "is-changed") (= n 1)) (t/cat3 "(when (said-of/any? (.said (.g cx))) (said-of/changed! (mut (.said (.g cx))) " a "))")
+        ; is-counted-by(a, b, less, step, by, plus): so too, and what it was is told by `b`, which may be `a` as
+        ; it is now: ((b - less) / step) * by + plus, in 64 bits, where the division has a sign and leaves nothing over.
+        (and (= name "is-counted-by") (= n 6)) (t/cat3 "(when (said-of/any? (.said (.g cx))) (said-of/counted! (mut (.said (.g cx))) " (spaced args -1) "))")
+        ; What is said after control `a` is said after `b`; or, `a` being one way on from
+        ; a test that others now share, is not known after `b`.
+        (and (= name "carry-said") (= n 2)) (cat5 "(when (said-of/any? (.said (.g cx))) (said-of/carry! (mut (.said (.g cx))) " a " " b " false))")
+        (and (= name "blur-said") (= n 2)) (cat5 "(when (said-of/any? (.said (.g cx))) (said-of/blur! (mut (.said (.g cx))) " a " " b "))")
+        ; Whether a call of this symbol is known to write no memory.
+        ; Where a node came from, as whoever built the graph numbered it; 0 if it said nothing.
+        ; The kind of what a load or store touches; 0 if it may be anything.
+        (and (= name "say-kind") (= n 2)) (cat5 "(graph/keeps! (mut (.g cx)) " a " " b ")")
+        (and (= name "branch-probability") (= n 1)) (t/cat3 "(graph/branch-probability (.g cx) " a ")")
+        (and (= name "branches-counted?") (= n 0)) "(> (len (.profiles (.g cx))) 0)"
+        (and (= name "branch-misses") (= n 1)) (t/cat3 "(graph/branch-misses (.g cx) " a ")")
+        ; Branch `a` asks what `b` does, elsewhere; turn-branch(a, b, on): at the end of each round
+        ; of a loop, which it goes on by if the answer is `on`; and `a` is come to by fewer.
+        ; fewer-come(a, on, b, by): by those no longer whom `b` answered `by`, and `a` then `on`.
+        (and (= name "copy-branch") (= n 2)) (cat5 "(graph/copy-branch! (mut (.g cx)) " a " " b ")")
+        (and (= name "turn-branch") (= n 3)) (t/cat3 "(graph/turn-branch! (mut (.g cx)) " (spaced args 0) ")")
+        (and (= name "fewer-come") (= n 4)) (t/cat3 "(graph/fewer-come! (mut (.g cx)) " (spaced args 0) ")")
+        ; some-gone(a, on): by some who `a` then answered `on`, no telling how many.
+        (and (= name "some-gone") (= n 2)) (cat5 "(graph/some-gone! (mut (.g cx)) " a " " b ")")
+        (and (= name "forget-branch") (= n 1)) (t/cat3 "(graph/forget-branch! (mut (.g cx)) " a ")")
+        (and (= name "access-id") (= n 1)) (t/cat3 "(graph/access-id (.g cx) " a ")")
+        (and (= name "forget-access") (= n 1)) (t/cat3 "(graph/set-access! (mut (.g cx)) " a " 0)")
+        (and (= name "cannot-supply?") (= n 2)) (cat5 "(graph/cannot-supply? (.g cx) " a " " b ")")
+        (and (= name "lasting?") (= n 1)) (t/cat3 "(graph/lasting? (.g cx) " a ")")
+        (and (= name "read-present?") (= n 1)) (t/cat3 "(graph/read-present? (.g cx) " a ")")
+        (and (= name "kind-of") (= n 1)) (t/cat3 "(graph/kind-of (.g cx) " a ")")
+        (and (= name "slot-align") (= n 1)) (t/cat3 "(graph/kept (.g cx) " a ")")
+        ; How many bytes of the same object surely lie before that.
+        (and (= name "lies-before") (= n 1)) (t/cat3 "(graph/lies-before (.g cx) " a ")")
+        (and (= name "origin") (= n 1)) (t/cat3 "(graph/origin (.g cx) " a ")")
+        ; Whether the builder made this control node for something seldom reached,
+        ; and whether it made any.
+        (and (= name "said-cold") (= n 1)) (t/cat3 "(graph/cold? (.g cx) " a ")")
+        (and (= name "mark-cold") (= n 1)) (t/cat3 "(graph/cold! (mut (.g cx)) " a ")")
+        (and (= name "any-cold") (= n 0)) "(graph/any-cold? (.g cx))"
+        ; Nodes made from here on come from where this one came from (none: from nowhere).
+        (and (= name "from") (= n 1)) (t/cat3 "(graph/from! (mut (.g cx)) " a ")")
+        (and (= name "unique-size") (= n 1)) (t/cat3 "(graph/unique-size (.g cx) " a ")")
+        (and (= name "aligned") (= n 1)) (t/cat3 "(graph/aligned (.g cx) " a ")")
+        (and (= name "object-size") (= n 1)) (t/cat3 "(graph/object-size (.g cx) " a ")")
+        (and (= name "by-name") (= n 1)) (t/cat3 "(graph/by-name? (.g cx) " a ")")
+        (and (= name "literal-size") (= n 1)) (t/cat3 "(graph/literal-size (.g cx) " a ")")
+        (and (= name "literal-at") (= n 3)) (cat5 "(graph/literal-at (.g cx) " a " " b (t/cat3 " " (get args 2) ")"))
+        (and (= name "literal-bits") (= n 2)) (cat5 "(graph/literal-bits (.g cx) " a " " b ")")
+        (and (= name "literal-address") (= n 2)) (cat5 "(graph/literal-address (.g cx) " a " " b ")")
+        (and (= name "literal-target") (= n 1)) (t/cat3 "(graph/literal-target (.g cx) " a ")")
+        (and (= name "literal-plus") (= n 1)) (t/cat3 "(graph/literal-plus (.g cx) " a ")")
+        (and (= name "literal-outside") (= n 1)) (t/cat3 "(graph/literal-outside? (.g cx) " a ")")
+        (and (= name "alone") (= n 1)) (t/cat3 "(graph/alone? (.g cx) " a ")")
+        (and (= name "sole") (= n 1)) (t/cat3 "(graph/sole? (.g cx) " a ")")
+        (and (= name "promised-present") (= n 1)) (t/cat3 "(graph/present? (.g cx) " a ")")
+        (and (= name "unwritten") (= n 1)) (t/cat3 "(graph/unwritten? (.g cx) " a ")")
+        (and (= name "forget-promises") (= n 0)) "(graph/forget-promises! (mut (.g cx)))"
+        (and (= name "written-by") (= n 1)) (t/cat3 "(graph/written-by (.g cx) " a ")")
+        ; Where the graph's builder was as it built: how many blocks it marked,
+        ; and for each the first node made in it and the control node it starts at.
+        ; In a unit over an IR said in `.ops`: its parameters, a block's k-th
+        ; instruction, an argument on a particular successor, a switch's case values.
+        (and (= name "arg-count") (= n 0) (ops-mode? (.d k))) "(view/arg-count (.f cx))"
+        (and (= name "arg-value") (= n 1) (ops-mode? (.d k))) (t/cat3 "(cast i32 (+ (view/arg (.f cx) " a ") 1))")
+        (and (= name "arg-flags") (= n 1) (ops-mode? (.d k))) (t/cat3 "(view/arg-flags (.f cx) " a ")")
+        ; Whether an address of something in the function's frame escapes it.
+        (and (= name "frame-escapes") (= n 0) (ops-mode? (.d k))) "(view/frame-escapes? (.f cx))"
+        ; Whether call v is lent an address in the function's frame.
+        (and (= name "lends-frame") (= n 1) (ops-mode? (.d k))) (t/cat3 "(view/lends-frame? (.f cx) (- (cast i64 " a ") 1))")
+        ; Whether it calls a function that can return more than once.
+        (and (= name "returns-twice") (= n 0) (ops-mode? (.d k))) "(view/returns-twice? (.f cx))"
+        ; How parameter k, and operand i of a call, is passed, as rt.graph's PASS-… bits.
+        (and (= name "arg-passing") (= n 1) (ops-mode? (.d k))) (t/cat3 "(view/arg-passing (.f cx) " a ")")
+        (and (= name "operand-passing") (= n 2) (ops-mode? (.d k)))
+          (cat5 "(view/operand-passing (.f cx) (- (cast i64 " a ") 1) " b ")")
+        (and (= name "inst-at") (= n 1) (ops-mode? (.d k))) (t/cat3 "(cast i32 (+ (view/inst (.f cx) " a ") 1))")
+        (and (= name "target-arg") (= n 3) (ops-mode? (.d k)))
+          (cat5 "(cast i32 (+ (view/target-arg (.f cx) (- (cast i64 " a ") 1) " b (t/cat3 " " (get args 2) ") 1))"))
+        (and (= name "case-value") (= n 2) (ops-mode? (.d k)))
+          (cat5 "(view/case-value (.f cx) (- (cast i64 " a ") 1) " b ")")
+        ; A call that follows no convention: the register operand i is put in,
+        ; how many bytes of machine code it is, and its k-th.
+        (and (= name "pinned-register") (= n 2) (ops-mode? (.d k)))
+          (cat5 "(view/pinned-register (.f cx) (- (cast i64 " a ") 1) " b ")")
+        (and (= name "inline-count") (= n 1) (ops-mode? (.d k)))
+          (t/cat3 "(view/inline-count (.f cx) (- (cast i64 " a ") 1))")
+        ; How many results it has, the register each is in, and the word of its
+        ; code that names a symbol: which one it is of them all, or -1.
+        (and (= name "volatile?") (= n 1) (ops-mode? (.d k)))
+          (t/cat3 "(view/volatile? (.f cx) (- (cast i64 " a ") 1))")
+        (and (= name "aligned?") (= n 1) (ops-mode? (.d k)))
+          (t/cat3 "(view/aligned? (.f cx) (- (cast i64 " a ") 1))")
+        (and (= name "pinned-results") (= n 1) (ops-mode? (.d k)))
+          (t/cat3 "(view/pinned-results (.f cx) (- (cast i64 " a ") 1))")
+        (and (= name "pinned-result") (= n 2) (ops-mode? (.d k)))
+          (cat5 "(view/pinned-result (.f cx) (- (cast i64 " a ") 1) " b ")")
+        (and (= name "inline-fix") (= n 2) (ops-mode? (.d k)))
+          (cat5 "(view/inline-fix (.f cx) (- (cast i64 " a ") 1) " b ")")
+        (and (= name "inline-fix-kind") (= n 1) (ops-mode? (.d k))) (t/cat3 "(view/inline-fix-kind (.f cx) " a ")")
+        (and (= name "inline-fix-symbol") (= n 1) (ops-mode? (.d k))) (t/cat3 "(view/inline-fix-symbol (.f cx) " a ")")
+        (and (= name "inline-byte") (= n 2) (ops-mode? (.d k)))
+          (cat5 "(view/inline-byte (.f cx) (- (cast i64 " a ") 1) " b ")")
+        (and (= name "mark-count") (= n 0)) "(graph/mark-count (.g cx))"
+        ; The node control starts at.
+        (and (= name "start") (= n 0)) "(.start (.g cx))"
+        (and (= name "mark-first") (= n 1)) (t/cat3 "(graph/mark-first (.g cx) " a ")")
+        (and (= name "mark-head") (= n 1)) (t/cat3 "(graph/mark-head (.g cx) " a ")")
+        ; What else is known of the routine a symbol is: 0 nothing, 1 it only
+        ; reads, 2 memcpy, 3 memmove, 4 memset, 5 memcmp.
+        (and (= name "routine-forgets") (= n 1)) (t/cat3 "(graph/routine-forgets (.g cx) " a ")")
+        ; Which arguments it leaves nothing behind that leads to.
+        (and (= name "routine-drops") (= n 1)) (t/cat3 "(graph/routine-drops (.g cx) " a ")")
+        (and (= name "routine-kind") (= n 1)) (t/cat3 "(graph/routine-kind (.g cx) " a ")")
+        ; Whether it gives an answer for what it is given, and does nothing else.
+        (and (= name "routine-gives?") (= n 1)) (t/cat3 "(graph/routine-gives? (.g cx) " a ")")
+        ; Whether it does that, but for setting errno.
+        (and (= name "routine-repeats?") (= n 1)) (t/cat3 "(graph/routine-repeats? (.g cx) " a ")")
+        ; Whether what it gives is the address of memory that is nobody else's yet.
+        (and (= name "routine-allocates?") (= n 1)) (t/cat3 "(graph/routine-allocates? (.g cx) " a ")")
+        (and (= name "routine-both") (= n 1)) (t/cat3 "(graph/routine-both (.g cx) " a ")")
+        (and (= name "shape-plain?") (= n 1)) (t/cat3 "(graph/shape-plain? (.g cx) " a ")")
+        (and (= name "set-input") (= n 3))
+          (cat6 "(graph/set-input! (mut (.g cx)) " a " " b " " (t/cat2 (get args 2) ")"))
+        (and (= name "remove-way") (= n 2))
+          (cat5 "(graph/remove-input! (mut (.g cx)) " a " " b ")")
+        (and (= name "pass-arg") (= n 3))
+          (cat6 "(graph/set-argument! (mut (.g cx)) " a " " b " " (t/cat2 (get args 2) ")"))
+        (and (= name "set-dependency") (= n 3))
+          (cat6 "(graph/set-dependency! (mut (.g cx)) " a " " b " " (t/cat2 (get args 2) ")"))
+        ; One use of a node, identified by its user and dependency slot.
+        (and (= name "edge-user") (= n 1)) (t/cat3 "(graph/user (.g cx) " a ")")
+        (and (= name "edge-slot") (= n 1)) (t/cat3 "(graph/slot (.g cx) " a ")")
+        :else (t/die (mut (.c k)) at (t/cat2 "no function named " name))))))
+
+;;; What follows a value: `.name`, `.name(args)`, `[index]`.
+(defn postfix [(k (mut K))] (-> E)
+  (let [(mut e) (primary (mut k))
+        (mut going) true]
+    (while going
+      (let [tok (t/peek (mut (.c k)))]
+        (cond
+          (and (t/tok-is? tok ".") (.glued tok))
+            (do (t/advance! (mut (.c k)))
+                (set! e (member (mut k) e)))
+          (and (t/tok-is? tok "[") (.glued tok))
+            (do (t/advance! (mut (.c k)))
+                (let [index (.code (expr (mut k) 0))]
+                  (t/expect! (mut (.c k)) "]")
+                  (set! e
+                        (if (= (.kind e) E-LISTS)
+                            (let [cf (col-field-by-name (.d k) (.x e))]
+                              (E :code (if (int-list? (.d k) (.x e))
+                                           (cat6 "(cast i64 (lists/nth (mut (." cf " cx)) " (.y e) " "
+                                                 (t/cat2 index "))"))
+                                           (cat6 "(lists/nth (mut (." cf " cx)) " (.y e) " "
+                                                 (t/cat2 index ")")))
+                                 :kind E-INDEX :x (t/cat2 "!" (.x e)) :y (t/cat3 (.y e) " " index)))
+                            (if (and (= (.kind e) E-CELL) (= (.type (get (.cells (.d k)) (cell-index (.d k) (.x e)))) "[Int32]"))
+                                (E :code (t/cat4 "(cast i64 (get " (.code e) " " (t/cat2 index "))"))
+                                   :kind E-INDEX :x (t/cat2 "#" (.code e)) :y index)
+                                (E :code (cat5 "(get " (.code e) " " index ")")
+                                   :kind E-INDEX :x (.code e) :y index))))))
+          :else (set! going false))))
+    e))
+
+(defn member [(k (mut K)) (e E)] (-> E)
+  (let [tok (t/peek (mut (.c k)))
+        name (t/name! (mut (.c k)) "a name after `.`")
+        call (and (t/at? (mut (.c k)) "(") (.glued (t/peek (mut (.c k)))))
+        code (.code e)
+        g "(.g cx)"]
+    (cond
+      (= (.kind e) E-MODULE)
+        (let [module (alias-module (mut k) (.x e))
+              index (func-index (.d k) module name)]
+          (when (< index 0) (t/die (mut (.c k)) tok (t/cat4 module " has no function " name "")))
+          (t/expect! (mut (.c k)) "(")
+          (let [f (get (.funcs (.d k)) index)]
+            (call-of (mut k) f (if (part? (.d k) module)
+                                   (need-call module name)
+                                   (t/cat3 (.x e) "/" (if (pass-module? (.d k) module) (local-name name) name)))
+                     (call-args (mut k) f tok))))
+      ; A module that is not a pass: its names as they are, its functions without the state.
+      (and (= (.kind e) E-RAW) (>= (given-part (mut k) (.x e)) 0))
+        (let [part (.type (get (.given k) (given-part (mut k) (.x e))))
+              (mut found) false]
+          (for [n (.needs (.d k))] (when (and (= (.part n) part) (= (.name n) name) (= (.value n) (not call))) (set! found true)))
+          (unless found (t/die (mut (.c k)) tok (t/cat4 "no machine is asked for " name " by " (.needs-module (.d k)))))
+          (let [(mut o) (t/out-new)]
+            (t/emit! (mut o) (t/cat3 "(of/Machine::" (need-name part name) " (.m* cx)"))
+            (when call
+              (t/advance! (mut (.c k)))
+              (for [arg (plain-args (mut k))] (t/emit! (mut o) (t/cat2 " " arg))))
+            (t/emit! (mut o) ")")
+            (value (t/text-of (mut o)))))
+      (= (.kind e) E-RAW)
+        (if call
+            (do (t/advance! (mut (.c k)))
+                (let [args (plain-args (mut k))
+                      (mut o) (t/out-new)]
+                  (t/emit! (mut o) (cat5 "(" (.x e) "/" name ""))
+                  (for [arg args] (t/emit! (mut o) (t/cat2 " " arg)))
+                  (t/emit! (mut o) ")")
+                  (value (t/text-of (mut o)))))
+            (value (t/cat3 (.x e) "/" name)))
+      (= (.kind e) E-ENTITY)
+        (cond (= name "new")
+                (do (t/expect! (mut (.c k)) "(") (t/expect! (mut (.c k)) ")")
+                    (value (t/cat3 "(st/" (t/lower (.x e)) "-new! (mut cx))")))
+              (= name "make")
+                (do (t/expect! (mut (.c k)) "(")
+                    (let [n (.code (expr (mut k) 0))]
+                      (t/expect! (mut (.c k)) ")")
+                      (value (cat5 "(st/" (t/lower (.x e)) "-make! (mut cx) " n ")"))))
+              (and (= name "count") (= (.x e) "Node")) (value "(- (graph/size (.g cx)) 1)")
+              (and (= name "count") (ops-mode? (.d k)) (= (.x e) "Value")) (value "(view/value-count (.f cx))")
+              (and (= name "count") (ops-mode? (.d k)) (= (.x e) "Block")) (value "(view/block-count (.f cx))")
+              (= name "count") (value (t/cat3 "(cast i64 (." (t/lower (.x e)) "-count cx))"))
+              :else (t/die (mut (.c k)) tok "an entity has `new()`, `make(n)` and `count`"))
+      ; A list column's own operations.
+      (= (.kind e) E-LISTS)
+        (let [col (t/cat3 "(." (col-field-by-name (.d k) (.x e)) " cx)")]
+          (cond
+            (= name "len") (value (cat5 "(lists/count " col " " (.y e) ")"))
+            (= name "push")
+              (do (t/expect! (mut (.c k)) "(")
+                  (let [v (.code (expr (mut k) 0))
+                        ni (if (and (.can-hoist-soil k) (> (.loop-depth k) 0)) (soil-lazy-code (.d k) (.x e) "1") -1)
+                        soil (if (>= ni 0) (do (push! (mut (.loop-soil k)) ni) "") (soil-list-text (.d k) (.x e)))]
+                    (t/expect! (mut (.c k)) ")")
+                    (let [push-call (if (int-list? (.d k) (.x e))
+                                        (cat6 "(lists/push! (mut " col ") " (.y e) " (cast i32 " (t/cat2 v "))"))
+                                        (cat6 "(lists/push! (mut " col ") " (.y e) " " (t/cat2 v ")")))
+                          code (if (= soil "") push-call (t/cat4 "(do " soil push-call ")"))]
+                      (value code))))
+            (= name "clear")
+              (do (t/expect! (mut (.c k)) "(") (t/expect! (mut (.c k)) ")")
+                  (value (cat5 "(lists/clear-key! (mut " col ") " (.y e) ")")))
+            :else (t/die (mut (.c k)) tok "a list column has len, push, clear, [i] and for")))
+      ; A column, read at this id.
+      (and (not call) (>= (column-index (.d k) name) 0))
+        (let [column (get (.columns (.d k)) (column-index (.d k) name))]
+          (if (list-type? (.type column))
+              (E :code "" :kind E-LISTS :x name :y code)
+              (let [raw (cond
+                            (own-column? (.d k) name)
+                              (cat5 "(one/own-get-" name " (mut cx) (cast i64 " code "))")
+                            (row-column? (.d k) column)
+                              (cat6 "(load (field (elem (mut (." (rows-field (.key column)) " cx)) (cast i64 " code (t/cat3 ")) " name "))") "")
+                            :else
+                              (cat5 "(get (." (col-field (.d k) column) " cx) (cast i64 " code "))"))]
+                (E :code (if (narrow-int? (.type column)) (t/cat3 "(cast i64 " raw ")") raw)
+                   :kind E-COLUMN :x name :y code))))
+      ; What the IR knows of a value or a block, in a unit over an IR said in
+      ; `.ops`: values and blocks are its numbers plus one.
+      (and (ops-mode? (.d k)) (not call)
+           (or (= name "op") (= name "type") (= name "arity") (= name "imm") (= name "imm2") (= name "aux")
+               (= name "name") (= name "role") (= name "targets") (= name "float")
+               (= name "first") (= name "end") (= name "term") (= name "seldom") (= name "param-count")))
+        (let [x (t/cat3 "(- (cast i64 " code ") 1)")
+              f "(.f cx)"]
+          (value (cond (= name "op") (cat5 "(view/op " f " " x ")")
+                       (= name "type") (cat5 "(view/ty " f " " x ")")
+                       (= name "arity") (cat5 "(view/nops " f " " x ")")
+                       (= name "imm") (cat5 "(view/imm " f " " x ")")
+                       (= name "imm2") (cat5 "(view/imm2 " f " " x ")")
+                       (= name "aux") (cat5 "(view/aux " f " " x ")")
+                       (= name "name") (cat5 "(ops/name (view/op " f " " x "))")
+                       (= name "role") (cat5 "(ops/role (view/op " f " " x "))")
+                       (= name "targets") (cat5 "(view/targets " f " " x ")")
+                       (= name "float") (cat5 "(ops/type-float? (view/ty " f " " x "))")
+                       (= name "first") (cat5 "(view/block-first " f " " x ")")
+                       (= name "end") (cat5 "(view/block-end " f " " x ")")
+                       (= name "term") (cat5 "(cast i32 (+ (view/term " f " " x ") 1))")
+                       (= name "seldom") (cat5 "(view/block-cold? " f " " x ")")
+                       :else (cat5 "(view/param-count " f " " x ")"))))
+      (and (ops-mode? (.d k)) call (or (= name "in") (= name "target") (= name "flags")))
+        (do (t/advance! (mut (.c k)))
+            (let [i (.code (expr (mut k) 0))
+                  x (t/cat3 "(- (cast i64 " code ") 1)")]
+              (t/expect! (mut (.c k)) ")")
+              (value (cond (= name "in") (cat5 "(cast i32 (+ (view/operand (.f cx) " x " " i ") 1))")
+                           (= name "target") (cat5 "(cast i32 (+ (view/target (.f cx) " x " " i ") 1))")
+                           :else (cat5 "(view/operand-flags (.f cx) " x " " i ")")))))
+      ; What the graph knows of a node.
+      (and (not call) (= name "op")) (value (cat5 "(graph/op " g " " code ")"))
+      (and (not call) (= name "type")) (value (cat5 "(graph/ty " g " " code ")"))
+      (and (not call) (= name "ways")) (value (cat5 "(graph/argument-count " g " " code ")"))
+      (and (not call) (= name "dependency-count")) (value (cat5 "(graph/dependency-count " g " " code ")"))
+      (and (not call) (= name "param-count")) (value (cat5 "(graph/block-param-count " g " " code ")"))
+      (and (not call) (= name "arity")) (value (cat5 "(graph/arity " g " " code ")"))
+      (and (not call) (= name "payload")) (value (cat5 "(graph/payload " g " " code ")"))
+      (and (not call) (= name "uses")) (value (cat5 "(graph/use-count " g " " code ")"))
+      (and (not call) (= name "dead")) (value (cat5 "(graph/dead? " g " " code ")"))
+      (and (not call) (= name "name")) (value (cat5 "(ir/name (graph/op " g " " code "))"))
+      (and (not call) (= name "role")) (value (cat5 "(ir/role (graph/op " g " " code "))"))
+      (and (not call) (= name "pure")) (value (cat5 "(ir/pure? (graph/op " g " " code "))"))
+      (and (not call) (= name "commutative")) (value (cat5 "(ir/commutative? (graph/op " g " " code "))"))
+      (and (not call) (= name "bits")) (value (cat5 "(ir/type-bits (graph/ty " g " " code "))"))
+      (and (not call) (= name "float")) (value (cat5 "(ir/type-float? (graph/ty " g " " code "))"))
+      (and call (or (= name "in") (= name "arg") (= name "dependency") (= name "use-site") (= name "param")))
+        (do (t/advance! (mut (.c k)))
+            (let [i (.code (expr (mut k) 0))
+                  op (cond (= name "arg") "argument-raw" (= name "dependency") "dependency"
+                           (= name "use-site") "use-site"
+                           (= name "param") "block-param" :else "input-raw")]
+              (t/expect! (mut (.c k)) ")")
+              (value (cat6 (t/cat3 "(graph/" op " ") g " " code " " (t/cat2 i ")")))))
+      ; A list's operations.
+      (and (not call) (= name "len")) (value (t/cat3 "(len " code ")"))
+      (and (not call) (= name "last")) (value (cat5 "(get " code " (- (len " code ") 1))"))
+      (and call (= name "push"))
+        (do (t/advance! (mut (.c k)))
+            (let [v (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (value (cat5 "(lists/add! (mut " code ") " v ")"))))
+      (and call (= name "zeros"))
+        (do (t/advance! (mut (.c k)))
+            (let [v (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (value (cat5 "(extend-zeroed! (mut " code ") " v ")"))))
+      (and call (= name "extend"))
+        (do (t/advance! (mut (.c k)))
+            (let [v (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (value (cat5 "(extend! (mut " code ") (.data " v
+                           (t/cat3 ") (len " v "))")))))
+      ; The numbers from a place on, in order, smallest first.
+      (and call (= name "sort-from"))
+        (do (t/advance! (mut (.c k)))
+            (let [v (.code (expr (mut k) 0))]
+              (t/expect! (mut (.c k)) ")")
+              (value (cat5 "(lists/order! (mut " code ") " v ")"))))
+      (and call (= name "pop"))
+        (do (t/advance! (mut (.c k))) (t/expect! (mut (.c k)) ")")
+            (value (t/cat3 "(lists/take-last! (mut " code "))")))
+      (and call (= name "clear"))
+        (do (t/advance! (mut (.c k))) (t/expect! (mut (.c k)) ")")
+            (value (t/cat3 "(lists/empty! (mut " code "))")))
+      call (t/die (mut (.c k)) tok (t/cat2 "no operation named " name))
+      ; Otherwise a record's field.
+      :else (E :code (cat5 "(." name " " code ")") :kind E-FIELD :x code :y name))))
+
+(defn unary [(k (mut K))] (-> E)
+  (if (t/accept! (mut (.c k)) "not")
+      (let [e (unary (mut k))]
+        (if (= (.kind e) E-OPS)
+            (ops-test (mut k) (.x e) (ops-other (.y e)))
+            (value (t/cat3 "(not " (.code e) ")"))))
+      (postfix (mut k))))
+
+(defn level [(tok t/Tok)] (-> i64)
+  (let [op (.text tok)]
+    (cond (.first tok) 0
+          (and (!= (.kind tok) t/T-PUNCT) (!= (.kind tok) t/T-IDENT)) 0
+          (= op "or") 1
+          (= op "and") 2
+          (or (= op "==") (= op "!=") (= op "<") (= op "<=") (= op ">") (= op ">=") (= op "is")) 4
+          (= op "|") 5
+          (= op "^") 6
+          (= op "&") 7
+          (or (= op "<<") (= op ">>")) 8
+          (or (= op "+") (= op "-")) 9
+          (or (= op "*") (= op "/") (= op "%")) 10
+          :else 0)))
+
+(defn expr [(k (mut K)) (min i64)] (-> E)
+  (let [(mut left) (unary (mut k))
+        (mut going) true]
+    (while going
+      (let [tok (t/peek (mut (.c k)))
+            l (level tok)]
+        (if (and (> l 0) (> l min))
+            (do (t/advance! (mut (.c k)))
+                (if (= (.text tok) "is")
+                    ; `n is ADD`, `n is not ADD`: the node's operation.
+                    (let [negated (t/accept! (mut (.c k)) "not")
+                          at (t/peek (mut (.c k)))
+                          node (t/name! (mut (.c k)) "a node name")
+                          test (if (ops-mode? (.d k))
+                                   (cat5 "(= (view/op (.f cx) (- (cast i64 " (.code left) ") 1)) ops/" node ")")
+                                   (cat5 "(= (graph/op (.g cx) " (.code left) ") ir/" node ")"))]
+                      (when (if (ops-mode? (.d k))
+                                (< (ops/op-number (.ops (.d k)) node) 0)
+                                (= (ir/node-number (.spec (.d k)) node) 0))
+                        (t/die (mut (.c k)) at (t/cat2 "no operation named " node)))
+                      (set! left
+                            (if (and (= (.kind left) E-LOCAL) (not (ops-mode? (.d k))))
+                                (let [one (ops-one (.spec (.d k)) (ir/node-number (.spec (.d k)) node))]
+                                  (ops-test (mut k) (.x left) (if negated (ops-other one) one)))
+                                (value (if negated (t/cat3 "(not " test ")") test)))))
+                    (let [right (expr (mut k) l)
+                          op (if (= (.text tok) "==") "=" (.text tok))]
+                      (set! left
+                            (if (and (<= l 2) (= (.kind left) E-OPS) (= (.kind right) E-OPS) (= (.x left) (.x right)))
+                                (ops-test (mut k) (.x left) (ops-join (.y left) (.y right) (= l 2)))
+                                (value (cat6 "(" op " " (.code left) " " (t/cat2 (.code right) ")"))))))))
+            (set! going false))))
+    left))
+
+;; ---------------------------------------------------------------- statements
+
+(defn assign [(k (mut K)) (place E) (v String) (at t/Tok)] (-> String)
+  (cond
+    (= (.kind place) E-LOCAL) (cat5 "(set! " (.x place) " " v ")")
+    (= (.kind place) E-CELL)
+      (if (own-cell? (.d k) (.x place))
+          (cat5 "(set! (." (.x place) " (one/own-of! (mut cx))) " v ")")
+          (cat5 "(set! (." (.x place) " cx) " v ")"))
+    (= (.kind place) E-COLUMN)
+      (let [column (get (.columns (.d k)) (column-index (.d k) (.x place)))
+            value (cond (= (.type column) "Int32") (t/cat3 "(bv/int32 " v ")")
+                        (= (.type column) "Int8") (t/cat3 "(bv/int8 " v ")")
+                        :else v)]
+        (cond
+          (own-column? (.d k) (.x place))
+            (cat6 "(one/own-set-" (.x place) "! (mut cx) (cast i64 " (.y place) ") " (t/cat2 value ")"))
+          (row-column? (.d k) column)
+            (cat6 "(store! (field (elem (mut (." (rows-field (.key column)) " cx)) (cast i64 " (.y place)
+                  (t/cat3 ")) " (.x place) ") ") (t/cat2 value ")"))
+          :else
+            (let [ni (if (and (.can-hoist-soil k) (> (.loop-depth k) 0)) (soil-lazy-code (.d k) (.x place) value) -1)
+                  soil (if (>= ni 0) (do (push! (mut (.loop-soil k)) ni) "") (soil-text (.d k) (.x place) value))
+                  store (cat6 "(set! (mut (." (col-field (.d k) column) " cx)) (cast i64 " (.y place) ") " (t/cat2 value ")"))]
+              (if (= soil "") store (t/cat4 "(do " soil store ")")))))
+    (and (= (.kind place) E-INDEX) (> (len (.x place)) 0) (= (get (.x place) 0) #\!))
+      (let [cname (t/slice-of (.x place) 1 (len (.x place)))
+            cf (col-field-by-name (.d k) cname)]
+        (if (int-list? (.d k) cname)
+            (cat6 "(lists/set-nth! (mut (." cf " cx)) "
+                  (.y place) " (cast i32 " (t/cat2 v "))"))
+            (cat6 "(lists/set-nth! (mut (." cf " cx)) "
+                  (.y place) " " (t/cat2 v ")"))) )
+    (and (= (.kind place) E-INDEX) (> (len (.x place)) 0) (= (get (.x place) 0) #\#))
+      (cat6 "(set! (mut " (t/slice-of (.x place) 1 (len (.x place))) ") " (.y place) " (cast i32 " (t/cat2 v "))"))
+    (= (.kind place) E-INDEX)
+      (cat6 "(set! (mut " (.x place) ") " (.y place) " " (t/cat2 v ")"))
+    (= (.kind place) E-FIELD) (cat6 "(set! (." (.y place) " " (.x place) ") " (t/cat2 v ")"))
+    :else (t/die (mut (.c k)) at "this cannot be assigned to")))
+
+;;; `{ statements }` as one Coil form, whose value is the last statement's.
+(defn block [(k (mut K))] (-> String)
+  (t/expect! (mut (.c k)) "{")
+  (let [(mut o) (t/out-new)
+        (mut open) 0
+        (mut needs-value) true
+        mark (len (.locals k))]
+    (t/emit! (mut o) "(do")
+    (while (not (t/accept! (mut (.c k)) "}"))
+      (let [tok (t/peek (mut (.c k)))]
+        (t/emit! (mut o) (t/mark tok))
+        (if (or (t/tok-is? tok "let") (t/tok-is? tok "var"))
+            (do (t/advance! (mut (.c k)))
+                (let [name (t/name! (mut (.c k)) "a name")
+                      type (if (t/accept! (mut (.c k)) ":") (parse-type (mut (.c k)) (.d k)) "")
+                      eq (t/expect! (mut (.c k)) "=")
+                      init (cond
+                             (and (t/at? (mut (.c k)) "[") (t/tok-is? (t/peek-at (mut (.c k)) 1) "]"))
+                               (do (t/advance! (mut (.c k))) (t/advance! (mut (.c k)))
+                                   (when (not (list-type? type))
+                                     (t/die (mut (.c k)) eq "an empty list needs its type: `var xs: [T] = []`"))
+                                   (t/cat3 "(ArrayList::new ["
+                                           (coil-type (.d k) (element-type type) "st/")
+                                           "] (.tmp cx))"))
+                             :else
+                               (let [first (t/peek (mut (.c k)))
+                                     e (.code (expr (mut k) 0))
+                                     literal (or (= (.kind first) t/T-NUM) (t/tok-is? first "none"))]
+                                 (if (and literal (!= type ""))
+                                     (cat5 "(: " e " " (coil-type (.d k) type "st/") ")")
+                                     e)))
+                      bind (if (or (t/tok-is? tok "var") (list-type? type))
+                               (t/cat3 "(mut " (local-name name) ")")
+                               (local-name name))]
+                  (push! (mut (.locals k)) name)
+                  (t/emit! (mut o) (cat5 " (let [" bind " " init "]"))
+                  (set! open (+ open 1))
+                  (set! needs-value true)))
+            (do (t/emit! (mut o) (t/cat2 " " (statement (mut k))))
+                (set! needs-value false)))))
+    (when needs-value (t/emit! (mut o) " 0"))
+    (for [_ (range 0 open)] (t/emit! (mut o) ")"))
+    (t/emit! (mut o) ")")
+    (while (> (len (.locals k)) mark) (pop! (mut (.locals k))))
+    (t/text-of (mut o))))
+
+;;; A block, or one statement on the rest of the line.
+(defn body [(k (mut K))] (-> String)
+  (if (t/at? (mut (.c k)) "{") (block (mut k)) (placed (mut k))))
+
+(defn placed [(k (mut K))] (-> String)
+  (let [at (t/mark (t/peek (mut (.c k))))] (t/cat2 at (statement (mut k)))))
+
+(defn if-statement [(k (mut K))] (-> String)
+  (let [test (.code (expr (mut k) 0))]
+    ; `if a then b else c` where a statement may stand: the expression.
+    (if (t/accept! (mut (.c k)) "then")
+        (let [yes (.code (expr (mut k) 0))]
+          (t/expect! (mut (.c k)) "else")
+          (cat6 "(if " test " " yes " " (t/cat2 (.code (expr (mut k) 0)) ")")))
+        (if-blocks (mut k) test))))
+
+(defn if-blocks [(k (mut K)) (test String)] (-> String)
+  (let [yes (block (mut k))]
+    (if (t/accept! (mut (.c k)) "else")
+        (let [at (t/mark (t/peek (mut (.c k))))
+              no (if (t/accept! (mut (.c k)) "if") (t/cat2 at (if-statement (mut k))) (block (mut k)))]
+          (cat6 "(if " test " " yes " " (t/cat2 no ")")))
+        (cat5 "(when " test " " yes ")"))))
+
+;;; `match n { ADD(a, b) => …  CONST => …  _ => … }` on a node's operation.
+(defn match-statement [(k (mut K))] (-> String)
+  (let [subject (.code (expr (mut k) 0))
+        n (fresh (mut k) "m")
+        (mut o) (t/out-new)
+        (mut total) false]
+    (t/expect! (mut (.c k)) "{")
+    (t/emit! (mut o) (cat5 "(let [" n " " subject "] (cond"))
+    (while (not (t/accept! (mut (.c k)) "}"))
+      (let [tok (t/peek (mut (.c k)))
+            mark (len (.locals k))]
+        (t/emit! (mut o) (t/mark tok))
+        (if (t/accept! (mut (.c k)) "_")
+            (do (t/expect! (mut (.c k)) "=>")
+                (t/emit! (mut o) (t/cat2 " :else " (body (mut k))))
+                (set! total true))
+            (let [(mut test) (t/out-new)
+                  (mut binds) (t/out-new)
+                  (mut more) true
+                  (mut first) true]
+              (t/emit! (mut test) " (or")
+              (while more
+                (let [at (t/peek (mut (.c k)))
+                      node (t/name! (mut (.c k)) "a node name")]
+                  (when (= (ir/node-number (.spec (.d k)) node) 0)
+                    (t/die (mut (.c k)) at (t/cat2 "no node named " node)))
+                  (t/emit! (mut test) (cat5 " (= (graph/op (.g cx) " n ") ir/" node ")"))
+                  (when (and (t/at? (mut (.c k)) "(") (.glued (t/peek (mut (.c k)))))
+                    (t/advance! (mut (.c k)))
+                    (let [(mut i) 0]
+                      (while (not (t/accept! (mut (.c k)) ")"))
+                        (let [operand (t/name! (mut (.c k)) "a name or _")]
+                          (when (!= operand "_")
+                            (when first
+                              (t/emit! (mut binds)
+                                       (cat6 (local-name operand) " (graph/input-raw (.g cx) " n " "
+                                             (t/int-text i) ") "))
+                              (push! (mut (.locals k)) operand)))
+                          (set! i (+ i 1))
+                          (t/accept! (mut (.c k)) ",")))))
+                  (set! first false))
+                (set! more (t/accept! (mut (.c k)) "|")))
+              (t/emit! (mut test) ")")
+              (t/expect! (mut (.c k)) "=>")
+              (t/emit! (mut o)
+                       (cat6 (t/text-of (mut test)) " (let [" (t/text-of (mut binds)) "] "
+                             (body (mut k)) ")"))))
+        (while (> (len (.locals k)) mark) (pop! (mut (.locals k))))))
+    (unless total (t/emit! (mut o) " :else 0"))
+    (t/emit! (mut o) "))")
+    (t/text-of (mut o))))
+
+;;; A loop over all nodes `x` whose body, at the cursor, only gives columns the value they start with: each is all zeros again, and
+;;; one that was not written since it was is so already. "" if it is any other loop.
+(defn only-clears [(k (mut K)) (x String)] (-> String)
+  (let [(mut c) (.c k) (mut o) (t/out-new) (mut good) (t/accept! (mut c) "{") nodes (node-columns (.d k))]
+    (t/emit! (mut o) "(do")
+    (while (and good (not (t/accept! (mut c) "}")))
+      (if (and (t/accept! (mut c) x) (t/accept! (mut c) "."))
+          (let [name (.text (t/advance! (mut c))) i (t/index-of nodes name)]
+            (if (and (>= i 0) (tells-writes? (get (nodes-first (.d k)) i)) (t/accept! (mut c) "=")
+                     (or (t/accept! (mut c) "none") (t/accept! (mut c) "false") (t/accept! (mut c) "0")
+                         (and (t/accept! (mut c) "word") (t/accept! (mut c) "(") (t/accept! (mut c) "0") (t/accept! (mut c) ")")))
+                     (or (t/at? (mut c) "}") (t/at? (mut c) x)))
+                (t/emit! (mut o) (cat6 " (when (!= (& (." (soiled-name (/ i SET-WORD)) " cx) " (t/int-text (<< 1 (% i SET-WORD)))
+                                       ") 0) (lists/zero-again! (mut (." (t/cat2 name " cx)) (graph/size (.g cx))))")))
+                (set! good false)))
+          (set! good false)))
+    (if good (t/cat2 (t/text-of (mut o)) " 0)") "")))
+
+(defn emit-hoisted-soil [(k (mut K)) (loop-code String)] (-> String)
+  (if (= (len (.loop-soil k)) 0)
+      loop-code
+      (let [(mut o) (t/out-new)]
+        (t/emit! (mut o) "(do ")
+        (for [tag (range 0 4)]
+          (let [key (cond (= tag 0) "Node" (= tag 1) "Block" (= tag 2) "Vreg" :else "Inst")
+                masks (column-words (len (entity-columns (.d k) key)))
+                (mut words) (ArrayList::new [i64] (expansion-allocator))]
+            (for [_ (range 0 masks)] (push! (mut words) 0))
+            (for [code (.loop-soil k)]
+              (when (= (/ code 4096) tag)
+                (let [i (% code 4096)
+                      w (/ i SET-WORD)]
+                  (set! (mut words) w (| (get words w) (<< 1 (% i SET-WORD)))))))
+            (for [w (range 0 masks)]
+              (let [m (get words w)]
+                (when (!= m 0)
+                  (let [field (t/cat3 "(." (soiled-name-for key w) " cx)")]
+                    (t/emit! (mut o) (cat5 "(set! " field " (| " field (t/cat3 " " (t/int-text m) ")) ")))))))))
+        (clear! (mut (.loop-soil k)))
+        (t/emit! (mut o) loop-code)
+        (t/emit! (mut o) ")")
+        (t/text-of (mut o)))))
+
+(defn statement [(k (mut K))] (-> String)
+  (let [tok (t/peek (mut (.c k)))]
+    (cond
+      (t/accept! (mut (.c k)) "if") (if-statement (mut k))
+      (t/accept! (mut (.c k)) "match") (match-statement (mut k))
+      (t/accept! (mut (.c k)) "while")
+        (let [test (.code (expr (mut k) 0))
+              outer (.breaks k)
+              outer-depth (.loop-depth k)]
+          (set! (.breaks k) false)
+          (when (= outer-depth 0) (clear! (mut (.loop-soil k))))
+          (set! (.loop-depth k) (+ outer-depth 1))
+          (let [inside (block (mut k))
+                broke (.breaks k)
+                code (if broke
+                         (cat5 "(block :brk (while " test " " inside ") 0)")
+                         (cat5 "(while " test " " inside ")"))]
+            (set! (.breaks k) outer)
+            (set! (.loop-depth k) outer-depth)
+            (if (= outer-depth 0) (emit-hoisted-soil (mut k) code) code)))
+      (t/accept! (mut (.c k)) "for")
+        (let [var (t/name! (mut (.c k)) "a name")
+              mark (len (.locals k))
+              outer (.breaks k)
+              outer-depth (.loop-depth k)]
+          (t/expect! (mut (.c k)) "in")
+          (let [every (parse-iter (mut k))
+                (mut ahead) (.c k)
+                cleared (if (all-nodes? every (.d k)) (only-clears (mut k) var) "")
+                it (if (all-nodes? every (.d k)) (of-operations every (body-could-be (mut ahead) (.d k) (.module k) (.aliases k) var)) every)]
+            (push! (mut (.locals k)) var)
+            (set! (.breaks k) false)
+            (when (and (= outer-depth 0) (= cleared "")) (clear! (mut (.loop-soil k))))
+            (when (= cleared "") (set! (.loop-depth k) (+ outer-depth 1)))
+            (let [inside (block (mut k))
+                  broke (.breaks k)
+                  loop (if (= cleared "") (gen-for (mut k) var it inside) cleared)
+                  code (if broke (t/cat3 "(block :brk " loop " 0)") loop)]
+              (set! (.breaks k) outer)
+              (set! (.loop-depth k) outer-depth)
+              (while (> (len (.locals k)) mark) (pop! (mut (.locals k))))
+              (if (and (= outer-depth 0) (= cleared "")) (emit-hoisted-soil (mut k) code) code))))
+      (t/accept! (mut (.c k)) "break")
+        (do (set! (.breaks k) true) "(return-from :brk 0)")
+      (t/accept! (mut (.c k)) "return")
+        (do (set! (.returns k) true)
+            (if (or (t/at-line-start? (mut (.c k))) (t/at? (mut (.c k)) "}"))
+                "(return-from :ret 0)"
+                (t/cat3 "(return-from :ret " (.code (expr (mut k) 0)) ")")))
+      :else
+        (let [e (expr (mut k) 0)]
+          (if (and (t/at? (mut (.c k)) "=") (not (t/at-line-start? (mut (.c k)))))
+              (do (t/advance! (mut (.c k)))
+                  (assign (mut k) e (.code (expr (mut k) 0)) tok))
+              (.code e))))))
+
+;; ---------------------------------------------------------------- a pass's module
+
+(defn function-text [(k (mut K)) (f Func)] (-> String)
+  (let [(mut o) (t/out-new)
+        (mut params) (t/out-new)]
+    (clear! (mut (.locals k)))
+    (set! (.returns k) false)
+    (for [param (.params f)]
+      (push! (mut (.locals k)) (.name param))
+      (t/emit! (mut params)
+               (if (list-type? (.type param))
+                   (cat5 " (" (local-name (.name param)) " (mut " (coil-type (.d k) (.type param) "st/") "))")
+                   (cat5 " (" (local-name (.name param)) " " (coil-type (.d k) (.type param) "st/") ")"))))
+    ; A function that is one expression is inlined wherever it is called,
+    ; across modules too, unless it calls itself; so is one declared `inline`.
+    ; (Coil reads `:inline` between a function's name and its parameters.)
+    (let [one (t/accept! (mut (.c k)) "=")
+          at (t/mark (t/peek (mut (.c k))))
+          inside (if one (t/cat2 at (.code (expr (mut k) 0))) (block (mut k)))
+          void (= (.result f) "Void")
+          inline (or (.inline k) (and one (< (t/index-of-text inside (t/cat3 "(" (local-name (.name f)) " ")) 0)))]
+      (t/emit! (mut o) (cat5 "(defn " (local-name (.name f)) (if inline " :inline (Always)" "") " [(cx (mut st/State))" (t/text-of (mut params))))
+      (t/line! (mut o) (t/cat3 "] (-> " (coil-type (.d k) (.result f) "st/") ")"))
+      (t/line! (mut o)
+               (cond (and (.returns k) void) (t/cat3 "  (do (block :ret " inside " 0) (do)))")
+                     (.returns k) (t/cat3 "  (block :ret " inside "))")
+                     void (t/cat3 "  (do " inside " (do)))")
+                     :else (t/cat3 "  " inside ")"))))
+    (t/text-of (mut o))))
+
+;;; By an operation's number, a bit for each set it is in.
+(defn op-tables! [(o (mut t/Out)) (sets (ArrayList String))] (-> void)
+  (for [word (range 0 (/ (+ (len sets) (- SET-WORD 1)) SET-WORD))]
+    (t/emit! (mut o) (t/cat3 "(def OPS-" (t/int-text word) " ["))
+    (for [op (range 0 (len (get sets 0)))]
+      (let [(mut bits) 0]
+        (for [i (range 0 SET-WORD)]
+          (let [at (+ (* word SET-WORD) i)]
+            (when (and (< at (len sets)) (= (get (get sets at) op) #\1)) (set! bits (| bits (<< 1 i))))))
+        (t/emit! (mut o) (t/cat2 " " (t/int-text bits)))))
+    (t/line! (mut o) "])")))

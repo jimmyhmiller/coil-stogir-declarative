@@ -1,0 +1,1474 @@
+;;; Shared `.unit`, `.needs`, and `.pass` declarations, unit loading, column bitsets,
+;;; and static read/write/restart analysis.
+(module lang.decls)
+(import "lang.kept" :as kept :use [expansion-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.hashmap" :use [HashMap])
+(import "lang.text" :as t)
+(import "lang.ir" :as ir)
+(import "lang.project" :as project)
+(import "lang.lower" :as lower)
+(import "lang.machine" :as machine)
+(import "lang.flow" :as flow)
+(import "lang.place" :as place)
+(import "lang.ops" :as ops)
+
+;; ---------------------------------------------------------------- declarations
+
+(defstruct Field [(name String) (type String)])
+
+(defstruct Column [(name String) (key String) (type String)])
+
+(defstruct Record [(name String) (fields (ArrayList Field))])
+
+;;; `ops`: the operations a function answers yes to, if that is all it asks of
+;;; the one node it is given (see `op-set`), or "". `may`: those it can answer yes to at all (see `could-be`), or "".
+(defstruct Func
+  [(module String) (name String) (ops String) (may String) (params (ArrayList Field)) (result String)])
+
+;;; What every machine gives the passes of a unit that is written for any: `name` of its
+;;; `part`: `target` (its instruction set), `abi`, `lower` (its templates, and what computes
+;;; a node), `select`, or a pass of its own. All but the first two take the compile's state.
+;;; `value`: it is no function. `default`: Coil body when omitted by a machine, or "" if required.
+(defstruct Need [(part String) (name String) (params (ArrayList Field)) (result String) (value bool) (default String)])
+
+(defstruct Decls
+  [(entities (ArrayList String))
+   (columns (ArrayList Column))
+   ; Of the columns, once all are read (`lay-columns!`): how many are over blocks, or -1 before that;
+   ; those kept in a row, by name; and all in the order of `nodes-first`.
+   (over-blocks i64)
+   (in-row (HashMap String bool))
+   (laid (ArrayList Column))
+   (records (ArrayList Record))
+   (cells (ArrayList Field))
+   (given (ArrayList String))   ; the cells `begin!` keeps: settings, given from outside, and tallies
+   (cfg-cols (ArrayList String))
+   (cfg-cells (ArrayList String))
+   (persist-cells (ArrayList String))
+   (funcs (ArrayList Func))
+   (last-named (HashMap String i64))
+   (named-before (ArrayList i64))
+   (files (ArrayList String))
+   (passes (ArrayList String))
+   (nodes-module String)
+   (target-module String)
+   (abi-module String)
+   (lower-module String)
+   (unit-module String)
+   ; A unit for any machine: the module of its `.needs`, and what that lists.
+   (needs-module String)
+   (needs (ArrayList Need))
+   ; The `.machine` file of each machine there is, if the `.needs` says where they are listed.
+   (homes (ArrayList String))
+   ; The module that is the machine, as a pass of that machine's own sees the unit; else "".
+   (here String)
+   ; Indices in `cells` and `columns` where machine-owned declarations begin, or -1.
+   (own-cells-from i64)
+   (own-cols-from i64)
+   (spec ir/Spec)
+   ; A unit over a linear IR said in `.ops` instead of a node set: its
+   ; entities `Value` and `Block` are the IR's, numbered from 1.
+   (ops-module String)
+   (ops ops/Ops)])
+
+;;; Whether what reads the unit is written for any machine, and not for one of them.
+(defn any-machine? [(d Decls)] (-> bool) (and (!= (.needs-module d) "") (= (.here d) "")))
+
+(defn takes-state? [(part String)] (-> bool) (and (!= part "target") (!= part "abi")))
+
+;;; Whether PART is one of the machine's that take the state: `lower`, or a pass of its own.
+(defn part? [(d Decls) (part String)] (-> bool)
+  (let [(mut found) false]
+    (when (any-machine? d)
+      (for [n (.needs d)] (when (and (= (.part n) part) (takes-state? part)) (set! found true))))
+    found))
+
+;;; A need's name among the trait's methods.
+(defn need-name [(part String) (name String)] (-> String) (t/cat3 part "*" name))
+
+;;; What is called for one in a function of any machine, before the state.
+(defn need-call [(part String) (name String)] (-> String) (t/cat3 "of/Machine::" (need-name part name) " (.m* cx)"))
+
+;;; A signed integer literal formatted for a `.needs` return type.
+(defn need-int [(result String) (n i64)] (-> String)
+  (cond (= result "Int32") (t/cat3 "(: " (t/int-text n) " i32)")
+        (= result "Int8") (t/cat3 "(: " (t/int-text n) " i8)")
+        (= result "Word") (t/u64-text (cast u64 n))
+        (= result "Byte") (t/cat3 "(: " (t/int-text n) " u8)")
+        :else (t/int-text n)))
+
+;;; A default expression after `=` in a `.needs` file, compiled to a Coil body.
+(defn parse-need-default! [(c (mut t/Cur)) (d Decls) (params (ArrayList Field)) (result String)] (-> String)
+  (let [at (t/peek (mut c))]
+    (cond
+      (t/accept! (mut c) "nothing") "(do)"
+      (t/accept! (mut c) "{") (do (t/expect! (mut c) "}") "(do)")
+      (t/accept! (mut c) "none") "(: 0 i32)"
+      (t/accept! (mut c) "true") "true"
+      (t/accept! (mut c) "false") "false"
+      (t/accept! (mut c) "panic")
+        (let [msg (t/advance! (mut c))]
+          (unless (= (.kind msg) t/T-STR) (t/die (mut c) msg "expected a message string after panic"))
+          (if (= result "Void")
+              (t/cat3 "(panic \"" (.text msg) "\")")
+              (t/cat4 "(do (panic \"" (.text msg) "\") " (t/cat2 (default-text d result) ")"))))
+      (t/accept! (mut c) "-")
+        (need-int result (- 0 (cast i64 (t/num! (mut c) "a number"))))
+      (t/at-num? (mut c))
+        (need-int result (cast i64 (t/num! (mut c) "a number")))
+      (t/at-ident? (mut c))
+        (let [tok (t/advance! (mut c))
+              (mut found) false]
+          (for [p params] (when (= (.name p) (.text tok)) (set! found true)))
+          (unless found (t/die (mut c) tok (t/cat2 "default names no parameter: " (.text tok))))
+          (let [name (local-name (.text tok))]
+            (cond
+              (and (not (t/at-line-start? (mut c))) (t/accept! (mut c) "-"))
+                (t/cat4 "(- " name " " (t/cat2 (t/int-text (cast i64 (t/num! (mut c) "a number"))) ")"))
+              (and (not (t/at-line-start? (mut c))) (t/accept! (mut c) "+"))
+                (t/cat4 "(+ " name " " (t/cat2 (t/int-text (cast i64 (t/num! (mut c) "a number"))) ")"))
+              :else name)))
+      :else (t/die (mut c) at (t/cat2 "unexpected default in .needs: " (.text at))))))
+
+;;; `machine in UNIT`, then parts and what each gives:
+;;;
+;;;   part target
+;;;     SCRATCH0: Int
+;;;     class-registers(class: Int) -> Word
+;;;   part lower
+;;;     jump(to)
+;;;   part simd
+;;;     lanes(n: Node) -> Int
+;;;
+;;; A parameter that says no type is an Int. Into `d`, whose types they name. A part that is
+;;; none of `target`, `abi`, `lower` and `select` is a pass of the machine's own, which is in
+;;; its directory by that name. `machines NAME` after the first line says where all machines
+;;; are listed: what a plan's step may use is then what it may on any of them. A plan's machines
+;;; are those with an optimizer: one that says `only quick` in its .machine has none of the parts.
+(defn read-needs! [(d (mut Decls)) (p project/Project) (src String) (path String)] (-> void)
+  (let [(mut c) (t/cursor src path)
+        (mut part) ""]
+    (t/expect! (mut c) "machine")
+    (t/expect! (mut c) "in")
+    (module-name! (mut c))
+    (when (t/accept! (mut c) "machines")
+      (let [at (t/peek (mut c))
+            list (project/file-of p (module-name! (mut c)) (.line at) (.col at))
+            (mut names) (t/cursor (project/read-file list path) list)]
+        (push! (mut (.files d)) list)
+        (while (not (t/eof? (mut names)))
+          (t/expect! (mut names) "machine")
+          (let [name (t/name! (mut names) "a machine's name")
+                home (t/cat4 (t/directory list) "/" name (t/cat3 "/" name ".machine"))
+                m (machine/parse (project/read-file home list) home)]
+            (push! (mut (.files d)) home)
+            (for [s (.settings m)]
+              (when (< (cell-index d s) 0)
+                (push! (mut (.cells d)) (Field :name s :type "Bool"))
+                (push! (mut (.given d)) s)))
+            (unless (.quick m) (push! (mut (.homes d)) home))))))
+    (while (not (t/eof? (mut c)))
+      (let [tok (t/advance! (mut c))]
+        (if (and (t/tok-is? tok "part") (= (.col tok) 1))
+            (set! part (t/name! (mut c) "a part"))
+            (let [name (.text tok)
+                  (mut params) (ArrayList::new [Field] (expansion-allocator))
+                  (mut result) "Void"
+                  (mut value) false]
+              (when (= part "") (t/die (mut c) tok "say first which part of the machine gives this: part NAME"))
+              (if (t/accept! (mut c) ":")
+                  (do (set! value true) (set! result (parse-type (mut c) d)))
+                  (do
+                    (t/expect! (mut c) "(")
+                    (while (not (t/accept! (mut c) ")"))
+                      (let [param (t/name! (mut c) "a parameter")]
+                        (push! (mut params) (Field :name param :type (if (t/accept! (mut c) ":") (parse-type (mut c) d) "Int")))
+                        (t/accept! (mut c) ",")))
+                    (when (t/accept! (mut c) "->") (set! result (parse-type (mut c) d)))))
+              (let [default (if (t/accept! (mut c) "=") (parse-need-default! (mut c) d params result) "")]
+                (push! (mut (.needs d)) (Need :part part :name name :params params :result result :value value :default default)))
+              (when (takes-state? part)
+                (add-func! (mut d) (Func :module part :name name :ops "" :may "" :params params :result result)))))))))
+
+;;; What a `.lower` file gives besides its templates.
+(defn computes? [(name String)] (-> bool)
+  (let [(mut found) false]
+    (for [one ["select" "select-and-mark" "emit" "operand" "alias-of" "local?" "extended"]] (when (= one name) (set! found true)))
+    found))
+
+;;; Whether a cell or column belongs to a machine's own pass rather than the shared unit.
+(defn own-cell? [(d Decls) (name String)] (-> bool)
+  (and (>= (.own-cells-from d) 0) (>= (cell-index d name) (.own-cells-from d))))
+
+(defn own-column? [(d Decls) (name String)] (-> bool)
+  (and (>= (.own-cols-from d) 0) (>= (column-index d name) (.own-cols-from d))))
+
+(defn has-own-state? [(d Decls)] (-> bool)
+  (or (and (>= (.own-cells-from d) 0) (> (len (.cells d)) (.own-cells-from d)))
+      (and (>= (.own-cols-from d) 0) (> (len (.columns d)) (.own-cols-from d)))))
+
+;;; TEXT with NEW for every OLD.
+(defn replaced [(text String) (old String) (new String)] (-> String)
+  (let [(mut o) (t/out-new)
+        (mut from) 0]
+    (for [i (range 0 (len text))]
+      (when (and (>= i from) (= (get text i) (get old 0)) (starts-with-at? text i old))
+        (t/emit! (mut o) (sub text from i))
+        (t/emit! (mut o) new)
+        (set! from (+ i (len old)))))
+    (t/emit! (mut o) (sub text from (len text)))
+    (t/text-of (mut o))))
+
+;;; TEXT, whose functions take the state of one machine first, by the name CX, taking any
+;;; machine's: each `[(cx (mut st/State))` after a parameter for which. `bound` is what is
+;;; asked of it.
+(defn for-any [(text String) (cx String) (state String) (bound String)] (-> String)
+  (replaced text (t/cat4 "[(" cx " (mut " (t/cat2 state "))")) (t/cat4 "[" bound "] [(" (t/cat4 cx " (mut (" state " M*)))"))))
+
+;;; The same of a module that imports the unit as `st` and its needs as `of`; where such a
+;;; function names the state's type, it is of that machine. In a pass of one machine's own
+;;; it is of that one.
+(defn for-any-machine [(d Decls) (text String)] (-> String)
+  (cond (any-machine? d) (replaced (replaced (for-any (for-any text "cx" "st/State" "(M* of/Machine)") "source" "st/State" "(M* of/Machine)") "[st/State]" "[(st/State M*)]") "(ptr st/State)" "(ptr (st/State M*))")
+        (!= (.here d) "") (t/cat4 (replaced text "st/State" "(st/State one/Here)") "\n(import \"" (.here d) "\" :as one)\n")
+        :else text))
+
+;;; TEXT, the module of a `.rewrite` or `.flow` file of a unit, for any machine if that is.
+(defn for-unit [(context Code) (text String)] (-> String)
+  (let [p (project/open context)
+        path (t/path-of context)
+        (mut c) (t/cursor (t/source-of context) path)]
+    (t/name! (mut c) "a language")
+    (t/expect! (mut c) "in")
+    (let [d (load-unit p (project/file-of p (project/resolve p (module-name! (mut c)) 1 1) 1 1) path)
+          (mut o) (t/out-new)]
+      (if (any-machine? d)
+          (do (needs-import! (mut o) d)
+              (t/emit! (mut o) (for-any-machine d text))
+              (t/text-of (mut o)))
+          text))))
+
+(defn needs-import! [(o (mut t/Out)) (d Decls)] (-> void)
+  (when (any-machine? d) (t/line! (mut o) (t/cat3 "(import \"" (.needs-module d) "\" :as of)"))))
+
+(defn ops-mode? [(d Decls)] (-> bool) (!= (.ops-module d) ""))
+
+;;; An entity whose ids are given by what is compiled (the graph's nodes, the
+;;; IR's values and blocks), not made by `new()`; columns over it are sized to it.
+(defn sized? [(d Decls) (key String)] (-> bool)
+  (or (= key "Node") (and (ops-mode? d) (or (= key "Value") (= key "Block")))))
+
+;;; Entities whose columns are stored densely apart and grown/cleaned lazily by `need!`.
+(defn entity-column-count [(d Decls) (key String)] (-> i64)
+  (let [(mut count) 0]
+    (for [column (.columns d)]
+      (when (= (.key column) key) (set! count (+ count 1))))
+    count))
+
+(defn lazy-entity? [(d Decls) (key String)] (-> bool)
+  (and (not (ops-mode? d))
+       (or (= key "Node")
+           (and (= key "Block") (> (if (< (.over-blocks d) 0) (entity-column-count d key) (.over-blocks d)) 16)))))
+
+;;; A column kept in its entity's row: over the IR's values or blocks, or over
+;;; an entity that has many, of one plain value each. An entity's row holds all
+;;; such columns of it together, so that what is known of one value is in one
+;;; place, one more of the entity is one list's growth, and starting over empties
+;;; one list per entity. Lazy entities (Node, Block, Vreg, Inst) stay apart so each
+;;; pass only allocates and zeroes the columns it actually touches, while hot columns
+;;; stay packed together in a compact Row.
+(defn cfg-block-row? [(d Decls) (key String) (name String) (type String)] (-> bool)
+  (and (not (list-type? type)) (= key "Block") (has-cfg-keep? d) (>= (t/index-of (.cfg-cols d) name) 0)))
+
+(defn hot-inst-row? [(key String) (name String) (type String)] (-> bool)
+  (and (not (list-type? type)) (= key "Inst")
+       (or (= name "inst-op") (= name "a0") (= name "a1") (= name "a2") (= name "a3") (= name "a4")
+           (= name "also-reads") (= name "also-writes") (= name "home") (= name "kind")
+           (= name "copy-to") (= name "copy-from") (= name "requested") (= name "gone")
+           (= name "calling") (= name "showing") (= name "over-at") (= name "offset") (= name "came-from"))))
+
+(defn hot-vreg-row? [(key String) (name String) (type String)] (-> bool)
+  (and (not (list-type? type)) (= key "Vreg")
+       (or (= name "source-node") (= name "first-piece") (= name "at-piece") (= name "slot")
+           (= name "hint") (= name "hint-rank") (= name "class") (= name "late")
+           (= name "induction") (= name "delayed") (= name "wide") (= name "across")
+           (= name "last-reg") (= name "open-from") (= name "last-touch") (= name "weight")
+           (= name "shown-hot") (= name "life") (= name "joined-to") (= name "grown"))))
+
+(defn row-column? [(d Decls) (col Column)] (-> bool)
+  (if (own-column? d (.name col)) false
+      (if (< (.over-blocks d) 0) (keeps-in-row? d col)
+          (match (get (.in-row d) (.name col)) (Some [so] so) (None [] (keeps-in-row? d col))))))
+(defn keeps-in-row? [(d Decls) (col Column)] (-> bool)
+  (let [key (.key col) type (.type col)]
+    (and (not (list-type? type))
+         (if (ops-mode? d)
+             (or (= key "Value") (= key "Block"))
+             (or (cfg-block-row? d key (.name col) type)
+                 (and (lazy-entity? d key) (or (hot-inst-row? key (.name col) type) (hot-vreg-row? key (.name col) type)))
+                 (and (not (lazy-entity? d key)) (>= (plain-columns d key) 2)))))))
+
+(defn plain-columns [(d Decls) (key String)] (-> i64)
+  (let [(mut count) 0]
+    (for [column (.columns d)]
+      (when (and (= (.key column) key) (not (list-type? (.type column)))) (set! count (+ count 1))))
+    count))
+
+;;; What may have rows: what is compiled, and what the passes make.
+(defn row-keys [(d Decls)] (-> (ArrayList String))
+  (let [(mut keys) (ArrayList::new [String] (expansion-allocator))]
+    (when (ops-mode? d) (push! (mut keys) "Value") (push! (mut keys) "Block"))
+    (for [e (.entities d)] (when (< (t/index-of keys e) 0) (push! (mut keys) e)))
+    keys))
+
+;;; The rows of an entity, as the state's field and as their record's name.
+(defn rows-field [(key String)] (-> String) (t/cat2 (t/lower key) "-rows"))
+(defn row-type [(key String)] (-> String) (t/cat2 key "Row"))
+
+;;; One of `key`'s columns is kept in its row.
+(defn has-rows? [(d Decls) (key String)] (-> bool)
+  (let [(mut any) false]
+    (for [column (.columns d)]
+      (when (and (= (.key column) key) (row-column? d column)) (set! any true)))
+    any))
+
+;;; How many bytes a row's field takes, for laying the widest out first.
+(defn field-bytes [(d Decls) (type String)] (-> i64)
+  (cond (or (= type "Int") (= type "Word")) 8
+        (or (entity? d type) (= type "Int32")) 4
+        :else 1))
+
+;;; A column whose numbers are kept narrower than an Int: read, each is an Int;
+;;; written, one that does not fit is an error where it is written.
+(defn narrow-int? [(type String)] (-> bool)
+  (or (= type "Int32") (= type "Int8")))
+
+(defn entity? [(d Decls) (name String)] (-> bool)
+  (or (sized? d name) (>= (t/index-of (.entities d) name) 0)))
+
+;;; A module written in `.pass`, whose function names are made safe for Coil.
+(defn pass-module? [(d Decls) (name String)] (-> bool)
+  (>= (t/index-of (.passes d) name) 0))
+
+(defn record? [(d Decls) (name String)] (-> bool)
+  (let [(mut found) false]
+    (for [r (.records d)] (when (= (.name r) name) (set! found true)))
+    found))
+
+(defn column-index [(d Decls) (name String)] (-> i64)
+  (let [(mut found) -1]
+    (for [i (range 0 (len (.columns d)))]
+      (when (= (.name (get (.columns d) i)) name) (set! found i)))
+    found))
+
+(defn cell-index [(d Decls) (name String)] (-> i64)
+  (let [(mut found) -1]
+    (for [i (range 0 (len (.cells d)))]
+      (when (= (.name (get (.cells d) i)) name) (set! found i)))
+    found))
+
+;;; The last function called `name` that `module` declares, or -1.
+(defn func-index [(d Decls) (module String) (name String)] (-> i64)
+  (let [(mut i) (match (get (.last-named d) name) (Some [at] at) (None [] -1))]
+    (while (and (>= i 0) (!= (.module (get (.funcs d) i)) module)) (set! i (get (.named-before d) i)))
+    i))
+
+;;; Functions are found by name for each word of every file of a unit, so they
+;;; are kept by name: the last of each, and for each the one before it.
+(defn add-func! [(d (mut Decls)) (f Func)] (-> void)
+  (push! (mut (.named-before d)) (match (get (.last-named d) (.name f)) (Some [at] at) (None [] -1)))
+  (set! (mut (.last-named d)) (.name f) (len (.funcs d)))
+  (push! (mut (.funcs d)) f))
+
+;;; A list column of `Int`s holds them as the 32-bit cells every list column has.
+(defn int-list? [(d Decls) (column String)] (-> bool)
+  (let [i (column-index d column)]
+    (and (>= i 0) (= (.type (get (.columns d) i)) "[Int]"))))
+
+(defn list-type? [(type String)] (-> bool)
+  (and (> (len type) 0) (= (get type 0) #\[)))
+
+(defn element-type [(type String)] (-> String)
+  (t/slice-of type 1 (- (len type) 1)))
+
+;;; The Coil type a source type is stored as. `prefix` is how the unit's module
+;;; is named from where the text goes: "" inside it, "st/" in a pass.
+(defn coil-type [(d Decls) (type String) (prefix String)] (-> String)
+  (cond (= type "Int") "i64"
+        (= type "Int32") "i32"
+        (= type "Int8") "i8"
+        (= type "Bool") "bool"
+        (= type "Word") "u64"
+        (= type "Byte") "u8"
+        (= type "Void") "void"
+        (entity? d type) "i32"
+        (list-type? type) (t/cat3 "(ArrayList " (coil-type d (element-type type) prefix) ")")
+        :else (t/cat2 prefix type)))
+
+(defn parse-type [(c (mut t/Cur)) (d Decls)] (-> String)
+  (let [at (t/peek (mut c))
+        text (if (t/accept! (mut c) "[")
+                 (let [inner (parse-type (mut c) d)]
+                   (t/expect! (mut c) "]")
+                   (t/cat3 "[" inner "]"))
+                 (t/name! (mut c) "a type"))]
+    (t/accept! (mut c) "?")
+    text))
+
+;;; A type names something declared: checked once every declaration is read.
+(defn check-type! [(d Decls) (type String) (path String) (what String)] (-> void)
+  (let [base (if (list-type? type) (element-type type) type)]
+    (unless (or (= base "Int") (= base "Bool") (= base "Word") (= base "Byte") (= base "Void")
+                (entity? d base) (record? d base))
+      (t/fail-at path 1 1 (t/cat4 what ": no type named " base "")))))
+
+(defn skip-body! [(c (mut t/Cur))] (-> void)
+  (while (and (not (t/eof? (mut c)))
+              (or (!= (.col (t/peek (mut c))) 1) (!= (.kind (t/peek (mut c))) t/T-IDENT)))
+    (t/advance! (mut c))))
+
+(defn parse-signature [(c (mut t/Cur)) (d Decls) (module String)] (-> Func)
+  (let [name (t/name! (mut c) "a function name")
+        (mut params) (ArrayList::new [Field] (expansion-allocator))]
+    (t/expect! (mut c) "(")
+    (unless (t/at? (mut c) ")")
+      (let [(mut more) true]
+        (while more
+          (let [param (t/name! (mut c) "a parameter name")]
+            (t/expect! (mut c) ":")
+            (push! (mut params) (Field :name param :type (parse-type (mut c) d))))
+          (set! more (t/accept! (mut c) ",")))))
+    (t/expect! (mut c) ")")
+    (Func
+      :module module
+      :name name
+      :ops ""
+      :may ""
+      :params params
+      :result (if (t/accept! (mut c) "->") (parse-type (mut c) d) "Void"))))
+
+;; A set of operations, as text: a `1` or `0` for each number an operation can
+;; have, from 0, which is no node's. "" is not known to be one.
+
+(defn ops-one [(spec ir/Spec) (number i64)] (-> String)
+  (let [(mut o) (t/out-new)]
+    (for [i (range 0 (+ (len (.nodes spec)) 1))] (t/emit! (mut o) (if (= i number) "1" "0")))
+    (t/text-of (mut o))))
+
+(defn ops-other [(a String)] (-> String)
+  (let [(mut o) (t/out-new)]
+    (for [i (range 0 (len a))] (t/emit! (mut o) (if (= (get a i) #\1) "0" "1")))
+    (t/text-of (mut o))))
+
+;;; What is in both, or in either.
+(defn ops-join [(a String) (b String) (both bool)] (-> String)
+  (if (or (= a "") (= b "")) ""
+      (let [(mut o) (t/out-new)]
+        (for [i (range 0 (len a))]
+          (let [x (= (get a i) #\1) y (= (get b i) #\1)]
+            (t/emit! (mut o) (if (if both (and x y) (or x y)) "1" "0"))))
+        (t/text-of (mut o)))))
+
+;;; The operations `x` can be of for what is written at `c` to hold, if it asks
+;;; nothing else: `x is OP`, functions of `x` that do as much, `or`, `and`, `not`
+;;; and parentheses. `level` is as in `level`: 1 reads an `or`, 2 an `and`.
+(defn op-set [(c (mut t/Cur)) (d Decls) (module String) (uses (ArrayList Field)) (x String) (level i64)] (-> String)
+  (if (< level 3)
+      (let [(mut left) (op-set (mut c) d module uses x (+ level 1))]
+        (while (and (!= left "") (t/accept! (mut c) (if (= level 1) "or" "and")))
+          (set! left (ops-join left (op-set (mut c) d module uses x (+ level 1)) (= level 2))))
+        left)
+      (let [tok (t/advance! (mut c))
+            name (.text tok)]
+        (cond
+          (t/tok-is? tok "(")
+            (let [inside (op-set (mut c) d module uses x 1)]
+              (if (t/accept! (mut c) ")") inside ""))
+          (!= (.kind tok) t/T-IDENT) ""
+          (= name "not")
+            ; What follows `not` is taken before any `is`.
+            (if (t/at? (mut c) x) ""
+                (let [inside (op-set (mut c) d module uses x 3)]
+                  (if (= inside "") "" (ops-other inside))))
+          (= name x)
+            (cond
+              (t/accept! (mut c) "is")
+                (let [other (t/accept! (mut c) "not")
+                      number (ir/node-number (.spec d) (.text (t/advance! (mut c))))
+                      one (ops-one (.spec d) number)]
+                  (cond (= number 0) "" other (ops-other one) :else one))
+              (and (t/accept! (mut c) ".") (t/accept! (mut c) "role") (t/accept! (mut c) "=="))
+                (let [ntok (t/advance! (mut c))]
+                  (if (= (.kind ntok) t/T-NUM)
+                      (let [want (cast i64 (.value ntok))
+                            (mut o) (t/out-new)]
+                        (t/emit! (mut o) "0")
+                        (for [nd (.nodes (.spec d))]
+                          (t/emit! (mut o) (if (= (ir/role-number (.role nd)) want) "1" "0")))
+                        (t/text-of (mut o)))
+                      ""))
+              :else "")
+          :else
+            (let [far (t/accept! (mut c) ".")
+                  called (if far (.text (t/advance! (mut c))) name)
+                  from (if far (used-module d uses name) module)]
+              (if (and (t/accept! (mut c) "(") (t/accept! (mut c) x) (t/accept! (mut c) ")"))
+                  (let [index (func-index d from called)]
+                    (if (< index 0) "" (.ops (get (.funcs d) index))))
+                  ""))))))
+
+;;; Whether what is asked at `c` ends there: nothing more can belong to it.
+(defn asked-all? [(c (mut t/Cur))] (-> bool)
+  (let [tok (t/peek (mut c))]
+    (or (= (.kind tok) t/T-EOF) (t/tok-is? tok "and") (t/tok-is? tok "or") (t/tok-is? tok ")") (t/tok-is? tok "{") (t/tok-is? tok "}")
+        (t/tok-is? tok ",") (t/tok-is? tok "then") (t/tok-is? tok "else") (.first tok))))
+
+;;; The operations outside of which what is asked at `c` of `x` is no, whatever else it asks: "" if it may be yes of any. Nothing that
+;;; is done on the way to that no may be missed, so once a function was called that is not known to only look, what comes after
+;;; `and` leaves out no operation (`plain`). `level` is as in `op-set`.
+(defn could-be [(c (mut t/Cur)) (d Decls) (module String) (uses (ArrayList Field)) (x String) (level i64) (plain (mut bool))] (-> String)
+  (if (< level 3)
+      (let [(mut left) (could-be (mut c) d module uses x (+ level 1) (mut plain))]
+        (while (t/accept! (mut c) (if (= level 1) "or" "and"))
+          (let [was plain
+                right (could-be (mut c) d module uses x (+ level 1) (mut plain))]
+            (set! left (cond (= level 1) (ops-join left right false)
+                             (or (not was) (= right "")) left
+                             (= left "") right
+                             :else (ops-join left right true)))))
+        left)
+      (let [start (.pos c)
+            exact (op-set (mut c) d module uses x 3)]
+        (if (and (!= exact "") (asked-all? (mut c)))
+            exact
+            (let [(mut inside) ""
+                  (mut whole) false
+                  was plain]
+              (set! (.pos c) start)
+              (let [tok (t/advance! (mut c))]
+                (cond
+                  (t/tok-is? tok "(")
+                    (do (set! inside (could-be (mut c) d module uses x 1 (mut plain)))
+                        (set! whole (and (t/accept! (mut c) ")") (asked-all? (mut c)))))
+                  (and (= (.kind tok) t/T-IDENT) (not (t/tok-is? tok "not")))
+                    (let [far (t/accept! (mut c) ".")
+                          called (if far (.text (t/advance! (mut c))) (.text tok))
+                          from (if far (used-module d uses (.text tok)) module)]
+                      (when (and (t/accept! (mut c) "(") (t/accept! (mut c) x) (t/accept! (mut c) ")") (asked-all? (mut c)))
+                        (let [index (func-index d from called)]
+                          (when (>= index 0)
+                            (set! inside (.may (get (.funcs d) index)))
+                            (set! whole (!= inside ""))
+                            (set! plain false)))))
+                  :else (do)))
+              (if whole inside
+                  (let [(mut deep) 0 (mut going) true (mut any-yet) false]
+                    ; Something else: passed over. Whatever is called may do more than look.
+                    (set! plain was)
+                    (set! (.pos c) start)
+                    (while going
+                      (if (or (= (.kind (t/peek (mut c))) t/T-EOF) (and any-yet (= deep 0) (asked-all? (mut c))))
+                          (set! going false)
+                          (let [tok (t/advance! (mut c))]
+                            (set! any-yet true)
+                            (cond (t/tok-is? tok "(") (do (set! deep (+ deep 1)) (when (.glued tok) (set! plain false)))
+                                  (or (t/tok-is? tok "[") (t/tok-is? tok "{")) (set! deep (+ deep 1))
+                                  (or (t/tok-is? tok ")") (t/tok-is? tok "]") (t/tok-is? tok "}")) (set! deep (- deep 1))
+                                  :else (do)))))
+                    "")))))))
+
+;;; The operations of nodes `x` that the body of a loop at `c`, `{ if … { … } … }`, does anything about; "" if it may be any.
+(defn body-could-be [(c (mut t/Cur)) (d Decls) (module String) (uses (ArrayList Field)) (x String)] (-> String)
+  (let [(mut all) (ops-one (.spec d) -1)]
+    (t/expect! (mut c) "{")
+    (while (and (!= all "") (not (t/accept! (mut c) "}")))
+      (if (not (t/accept! (mut c) "if"))
+          (set! all "")
+          (let [(mut plain) true]
+            (set! all (ops-join all (could-be (mut c) d module uses x 1 (mut plain)) false))
+            (when (and (!= all "") (not (t/at? (mut c) "{"))) (set! all ""))
+            (when (!= all "")
+              (let [(mut deep) 0 (mut going) true]
+                (while going
+                  (let [tok (t/advance! (mut c))]
+                    (cond (t/tok-is? tok "{") (set! deep (+ deep 1)) (t/tok-is? tok "}") (set! deep (- deep 1)) :else (do))
+                    (when (or (= deep 0) (= (.kind tok) t/T-EOF)) (set! going false)))))
+              ; `else if` is one more of the same; what `else` alone does is for all the others.
+              (when (and (t/accept! (mut c) "else") (not (t/at? (mut c) "if"))) (set! all ""))))))
+    all))
+
+;;; The pass of the unit that a file calls `alias`, by the name it was given with.
+(defn used-module [(d Decls) (uses (ArrayList Field)) (alias String)] (-> String)
+  (let [(mut module) ""]
+    (for [use uses]
+      (when (= (.name use) alias)
+        (for [pass (.passes d)]
+          (when (project/called? pass (.type use)) (set! module pass)))))
+    module))
+
+;;; `f` with the operations it answers yes to, if that is all it is about. `c` is
+;;; before its body and stays there.
+(defn asking [(c t/Cur) (d Decls) (f Func) (uses (ArrayList Field))] (-> Func)
+  (let [(mut at) c
+        (mut out) f]
+    (when (and (= (len (.params f)) 1) (= (.result f) "Bool") (= (.type (get (.params f) 0)) "Node")
+               (not (ops-mode? d)) (t/accept! (mut at) "="))
+      (let [found (op-set (mut at) d (.module f) uses (.name (get (.params f) 0)) 1)]
+        (when (or (t/eof? (mut at)) (and (= (.col (t/peek (mut at))) 1) (= (.kind (t/peek (mut at))) t/T-IDENT)))
+          (set! (.ops out) found))))
+    (when (and (= (len (.params f)) 1) (= (.result f) "Bool") (= (.type (get (.params f) 0)) "Node") (not (ops-mode? d)))
+      (set! at c)
+      (when (t/accept! (mut at) "=")
+        (let [(mut plain) true
+              found (could-be (mut at) d (.module f) uses (.name (get (.params f) 0)) 1 (mut plain))]
+          (when (or (t/eof? (mut at)) (.first (t/peek (mut at)))) (set! (.may out) found)))))
+    out))
+
+;;; What a pass file declares, added to `d`. Function bodies are passed over: a
+;;; declaration starts in column 1 and a body is whatever is indented under it.
+(defn cfg-module? [(module String)] (-> bool)
+  (or (project/called? module "cfg") (project/called? module "block-facts")))
+
+(defn has-cfg-keep? [(d Decls)] (-> bool)
+  (and (not (ops-mode? d)) (lazy-entity? d "Block") (>= (t/index-of (.cfg-cells d) "built-at") 0)))
+
+(defn cfg-mask-for [(d Decls) (key String)] (-> Columns)
+  (let [cols (entity-columns d key)
+        (mut out) (column-set (len cols) false)]
+    (for [i (range 0 (len cols))]
+      (when (>= (t/index-of (.cfg-cols d) (get cols i)) 0) (add-column! (mut out) i)))
+    out))
+
+(defn scan! [(d (mut Decls)) (src String) (path String) (module String)] (-> void)
+  (let [(mut c) (place/declarations src path)
+        (mut uses) (ArrayList::new [Field] (expansion-allocator))
+        is-cfg (cfg-module? module)]
+    (while (not (t/eof? (mut c)))
+      (let [tok (t/advance! (mut c))]
+        (cond
+          (t/tok-is? tok "pass") (skip-body! (mut c))
+          (t/tok-is? tok "use")
+            (let [used (module-name! (mut c))]
+              (t/expect! (mut c) "as")
+              (push! (mut uses) (Field :name (t/name! (mut c) "a name") :type used)))
+          (t/tok-is? tok "import") (skip-body! (mut c))
+          (t/tok-is? tok "entity") (push! (mut (.entities d)) (t/name! (mut c) "an entity name"))
+          (t/tok-is? tok "column")
+            (let [name (t/name! (mut c) "a column name")]
+              (t/expect! (mut c) ":")
+              (let [key (t/name! (mut c) "the entity the column is over")]
+                (t/expect! (mut c) "->")
+                (when (>= (column-index d name) 0)
+                  (t/die (mut c) tok (t/cat2 "column declared twice: " name)))
+                (push! (mut (.columns d))
+                       (Column :name name :key key :type (parse-type (mut c) d)))
+                (when is-cfg (push! (mut (.cfg-cols d)) name))))
+          ; A `tally` counts what a pass did across starts in one function.
+          ; A new function starts with fresh settings and tallies.
+          (or (t/tok-is? tok "state") (t/tok-is? tok "persist") (t/tok-is? tok "setting") (t/tok-is? tok "tally"))
+            (let [name (t/name! (mut c) "a name")]
+              (t/expect! (mut c) ":")
+              (when (or (t/tok-is? tok "setting") (t/tok-is? tok "tally")) (push! (mut (.given d)) name))
+              (when (and is-cfg (t/tok-is? tok "state")) (push! (mut (.cfg-cells d)) name))
+              (when (t/tok-is? tok "persist") (push! (mut (.persist-cells d)) name))
+              (push! (mut (.cells d)) (Field :name name :type (parse-type (mut c) d))))
+          (t/tok-is? tok "record")
+            (let [name (t/name! (mut c) "a record name")
+                  (mut fields) (ArrayList::new [Field] (expansion-allocator))]
+              (t/expect! (mut c) "{")
+              (while (not (t/accept! (mut c) "}"))
+                (let [field (t/name! (mut c) "a field name")]
+                  (t/expect! (mut c) ":")
+                  (push! (mut fields) (Field :name field :type (parse-type (mut c) d)))
+                  (t/accept! (mut c) ",")))
+              (push! (mut (.records d)) (Record :name name :fields fields)))
+          (t/tok-is? tok "fn")
+            (let [f (parse-signature (mut c) d module)]
+              (add-func! (mut d) (asking c d f uses))
+              (skip-body! (mut c)))
+          (t/tok-is? tok "inline")
+            (do (t/expect! (mut c) "fn")
+                (let [f (parse-signature (mut c) d module)]
+                  (add-func! (mut d) (asking c d f uses))
+                  (skip-body! (mut c))))
+          (t/tok-is? tok "peephole")
+            (let [f (parse-signature (mut c) d module)]
+              (add-func! (mut d) (Func :module (.module f) :name (.name f) :ops "" :may "" :params (.params f) :result "Bool"))
+              (skip-body! (mut c)))
+          :else (t/die (mut c) tok (t/cat2 "expected a declaration, found " (.text tok))))))))
+
+;;; Everything the unit at `file` declares: its node set and all its passes. Its short names
+;;; are of files near it, wherever the file that asks is, so it is loaded once for all of them.
+(defn load-unit [(p project/Project) (file String) (from String)] (-> Decls)
+  (match (kept/find [Decls] "unit" file)
+    (Some [d] d)
+    (None []
+      (do (kept/begin!)
+          (let [there (kept/text file)
+                own (project/Project :entries (.entries p) :packages (.packages p) :path there)]
+            (kept/end! [Decls] "unit" file (read-unit own there (kept/text from))))))))
+
+;;; The unit at `file` for the pass `path`, whose module is `module`: if the unit is for any
+;;; machine and the pass is not one of its own, the machine is the one it is in the directory of.
+(defn load-unit-for [(p project/Project) (file String) (path String) (module String)] (-> Decls)
+  (let [d (load-unit p file path)]
+    (if (or (not (any-machine? d)) (pass-module? d module)) d
+        (let [key (t/cat3 file " on " (project/dir-of path))]
+          (match (kept/find [Decls] "unit" key)
+            (Some [own] own)
+            (None []
+              (do (kept/begin!)
+                  (let [there (kept/text file) here (kept/text path)
+                        unit (project/Project :entries (.entries p) :packages (.packages p) :path there)
+                        near (project/Project :entries (.entries p) :packages (.packages p) :path here)
+                        (mut own) (read-unit unit there here)]
+                    (take-machine! (mut own) near here)
+                    (kept/end! [Decls] "unit" (kept/text key) own)))))))))
+
+;;; The module a pass calls `name`. One of a machine's own calls the unit's by the short names
+;;; they have for each other, and else what is near it.
+(defn shared-module [(d Decls) (p project/Project) (name String) (tok t/Tok)] (-> String)
+  (let [(mut found) ""]
+    (when (!= (.here d) "")
+      (for [module (.passes d)] (when (and (= found "") (project/called? module name)) (set! found module))))
+    (if (= found "") (project/resolve p name (.line tok) (.col tok)) found)))
+
+;;; What the unit `needs` of a machine, from the one whose directory `path` is in.
+(defn take-machine! [(d (mut Decls)) (p project/Project) (path String)] (-> void)
+  (let [(mut taken) (ArrayList::new [String] (expansion-allocator))
+        records (len (.records d)) entities (len (.entities d))]
+    (set! (.own-cells-from d) (len (.cells d)))
+    (set! (.own-cols-from d) (len (.columns d)))
+    (for [n (.needs d)]
+      (let [part (.part n)]
+        (when (< (t/index-of taken part) 0)
+          (push! (mut taken) part)
+          (cond
+            (= part "target") (set! (.target-module d) (project/resolve p "isa" 1 1))
+            (= part "abi") (set! (.abi-module d) (project/resolve p "abi" 1 1))
+            (= part "lower")
+              (let [name (project/resolve p "lower" 1 1)]
+                (add-lower! (mut d) name (project/file-of p name 1 1) path)
+                (set! (.here d) name))
+            :else
+              (let [name (project/try-resolve p part 1 1)]
+                (when (!= name "")
+                  (let [file (project/file-of p name 1 1)]
+                    (scan! (mut d) (project/read-file file path) file name)
+                    (push! (mut (.passes d)) name)
+                    (push! (mut (.files d)) file)
+                    ; Machine-owned passes may declare their own state, tallies, and columns,
+                    ; stored in the machine's OwnState; entities and records belong to the shared unit.
+                    (when (or (!= records (len (.records d))) (!= entities (len (.entities d))))
+                      (t/fail-at file 1 1 (t/cat2 "a machine's own pass declares no entity or record: declare it in a pass of " (.unit-module d)))))))))))
+    (when (= (.here d) "") (t/fail-at path 1 1 (t/cat2 "this pass is none of the unit's, which asks a machine for no `lower`: " (.unit-module d))))))
+
+;;; What the passes of a unit may ask of its `.lower` file, the module `name`.
+(defn add-lower! [(d (mut Decls)) (name String) (lower-file String) (from String)] (-> void)
+  (let [(mut node-rule) (ArrayList::new [Field] (expansion-allocator))]
+    (set! (.lower-module d) name)
+    (push! (mut node-rule) (Field :name "n" :type "Node"))
+    (add-func! (mut d) (Func :module name :name "select" :ops "" :may "" :params node-rule :result "Int"))
+    (add-func! (mut d) (Func :module name :name "select-and-mark" :ops "" :may "" :params node-rule :result "Int"))
+    (let [(mut three) (ArrayList::new [Field] (expansion-allocator))]
+      (push! (mut three) (Field :name "n" :type "Node"))
+      (push! (mut three) (Field :name "rule" :type "Int"))
+      (push! (mut three) (Field :name "out" :type "Int"))
+      (add-func! (mut d) (Func :module name :name "emit" :ops "" :may "" :params three :result "Void")))
+    (add-func! (mut d) (Func :module name :name "operand" :ops "" :may "" :params node-rule :result "Int"))
+    (add-func! (mut d) (Func :module name :name "alias-of" :ops "" :may "" :params node-rule :result "Node"))
+    (add-func! (mut d) (Func :module name :name "local?" :ops "" :may "" :params node-rule :result "Bool"))
+    (let [(mut ext) (ArrayList::new [Field] (expansion-allocator))]
+      (push! (mut ext) (Field :name "n" :type "Node"))
+      (push! (mut ext) (Field :name "how" :type "Int"))
+      (add-func! (mut d) (Func :module name :name "extended" :ops "" :may "" :params ext :result "Int")))
+    (for [template (lower/templates (project/read-file lower-file from) lower-file)]
+      (let [(mut params) (ArrayList::new [Field] (expansion-allocator))]
+        (for [i (range 1 (len template))]
+          (push! (mut params) (Field :name (get template i) :type "Int")))
+        (add-func! (mut d)
+               (Func :module name :name (get template 0) :ops "" :may "" :params params :result "Void"))))
+    (push! (mut (.files d)) lower-file)))
+
+(defn read-unit [(p project/Project) (file String) (from String)] (-> Decls)
+  (let [src (project/read-file file from)
+        (mut c) (t/cursor src file)
+        (mut d) (Decls
+                  :entities (ArrayList::new [String] (expansion-allocator))
+                  :columns (ArrayList::new [Column] (expansion-allocator))
+                  :over-blocks -1
+                  :in-row (HashMap::new [String bool] (expansion-allocator))
+                  :laid (ArrayList::new [Column] (expansion-allocator))
+                  :records (ArrayList::new [Record] (expansion-allocator))
+                  :cells (ArrayList::new [Field] (expansion-allocator))
+                  :given (ArrayList::new [String] (expansion-allocator))
+                  :cfg-cols (ArrayList::new [String] (expansion-allocator))
+                  :cfg-cells (ArrayList::new [String] (expansion-allocator))
+                  :persist-cells (ArrayList::new [String] (expansion-allocator))
+                  :funcs (ArrayList::new [Func] (expansion-allocator))
+                  :last-named (HashMap::new [String i64] (expansion-allocator))
+                  :named-before (ArrayList::new [i64] (expansion-allocator))
+                  :files (ArrayList::new [String] (expansion-allocator))
+                  :passes (ArrayList::new [String] (expansion-allocator))
+                  :nodes-module ""
+                  :target-module ""
+                  :abi-module ""
+                  :lower-module ""
+                  :unit-module (project/module-of p file)
+                  :needs-module ""
+                  :needs (ArrayList::new [Need] (expansion-allocator))
+                  :homes (ArrayList::new [String] (expansion-allocator))
+                  :here ""
+                  :own-cells-from -1
+                  :own-cols-from -1
+                  :spec (ir/parse "" file)
+                  :ops-module ""
+                  :ops (ops/parse "ops read through none, functions are none of none" file))]
+    (push! (mut (.files d)) file)
+    (t/expect! (mut c) "unit")
+    (while (not (t/eof? (mut c)))
+      (let [tok (t/advance! (mut c))
+            at (t/peek (mut c))]
+        (cond
+          (t/tok-is? tok "nodes")
+            (let [name (project/resolve p (module-name! (mut c)) (.line at) (.col at))
+                  nodes-file (project/file-of p name (.line at) (.col at))]
+              (set! (.nodes-module d) name)
+              (set! (.spec d) (ir/parse (project/read-file nodes-file file) nodes-file))
+              (for [f (.files (.spec d))] (push! (mut (.files d)) f)))
+          (t/tok-is? tok "ops")
+            (let [name (project/resolve p (module-name! (mut c)) (.line at) (.col at))
+                  ops-file (project/file-of p name (.line at) (.col at))]
+              (set! (.ops-module d) name)
+              (set! (.ops d) (ops/parse (project/read-file ops-file file) ops-file))
+              (push! (mut (.files d)) ops-file))
+          ; The machine and its convention, which passes ask for as `target` and `abi`.
+          (t/tok-is? tok "target") (set! (.target-module d) (project/resolve p (module-name! (mut c)) (.line at) (.col at)))
+          (t/tok-is? tok "abi") (set! (.abi-module d) (project/resolve p (module-name! (mut c)) (.line at) (.col at)))
+          (t/tok-is? tok "pass")
+            (let [name (project/resolve p (module-name! (mut c)) (.line at) (.col at))
+                  pass-file (project/file-of p name (.line at) (.col at))]
+              (scan! (mut d) (project/read-file pass-file file) pass-file name)
+              (push! (mut (.passes d)) name)
+              (push! (mut (.files d)) pass-file))
+          ; What any machine gives, for a unit whose passes are written once for all.
+          (t/tok-is? tok "needs")
+            (let [name (project/resolve p (module-name! (mut c)) (.line at) (.col at))
+                  needs-file (project/file-of p name (.line at) (.col at))]
+              (set! (.needs-module d) name)
+              (read-needs! (mut d) p (project/read-file needs-file file) needs-file)
+              (push! (mut (.files d)) needs-file))
+          ; A .lower file gives the passes its three functions and its templates.
+          (t/tok-is? tok "lower")
+            (let [name (project/resolve p (module-name! (mut c)) (.line at) (.col at))]
+              (add-lower! (mut d) name (project/file-of p name (.line at) (.col at)) file))
+          ; A .rewrite file gives the passes `run`, which answers how much it changed.
+          (t/tok-is? tok "rewrite")
+            (let [name (project/resolve p (module-name! (mut c)) (.line at) (.col at))]
+              (add-func! (mut d)
+                     (Func :module name :name "run" :ops "" :may "" :params (ArrayList::new [Field] (expansion-allocator))
+                           :result "Int"))
+              (push! (mut (.files d)) (project/file-of p name (.line at) (.col at))))
+          ; A .flow file of facts that are asked for is a pass (lang.place).
+          (and (t/tok-is? tok "flow") (let [(mut ahead) c] (place/asked? (flow-source p (module-name! (mut ahead)) at file) file)))
+            (let [name (project/resolve p (module-name! (mut c)) (.line at) (.col at))
+                  flow-file (project/file-of p name (.line at) (.col at))]
+              (scan! (mut d) (project/read-file flow-file file) flow-file name)
+              (push! (mut (.passes d)) name)
+              (push! (mut (.files d)) flow-file))
+          ; Another gives a column and a function for each fact, and `solve`.
+          (t/tok-is? tok "flow")
+            (let [name (project/resolve p (module-name! (mut c)) (.line at) (.col at))
+                  flow-file (project/file-of p name (.line at) (.col at))]
+              (add-func! (mut d)
+                     (Func :module name :name "solve" :ops "" :may "" :params (ArrayList::new [Field] (expansion-allocator))
+                           :result "Void"))
+              (for [fact (flow/fact-names (project/read-file flow-file file) flow-file)]
+                (let [(mut one) (ArrayList::new [Field] (expansion-allocator))]
+                  (push! (mut one) (Field :name "n" :type "Node"))
+                  (add-func! (mut d) (Func :module name :name fact :ops "" :may "" :params one :result "Int"))
+                  (push! (mut (.columns d)) (Column :name (t/cat2 "fact-" fact) :key "Node" :type "Byte"))))
+              (push! (mut (.files d)) flow-file))
+          :else (t/die (mut c) tok (t/cat2 "expected nodes, ops, target, abi, needs, pass, lower, rewrite or flow, found " (.text tok))))))
+    (for [column (.columns d)]
+      (unless (entity? d (.key column))
+        (t/fail-at file 1 1 (t/cat4 "column " (.name column) " is over no entity: " (.key column))))
+      ; A column may keep its numbers in 32 or 8 bits, as `Int32` or `Int8`:
+      ; read, each is an Int; written, one that does not fit is an error where
+      ; it is written.
+      (unless (narrow-int? (.type column))
+        (check-type! d (.type column) file (t/cat2 "column " (.name column)))))
+    (lay-columns! (mut d))
+    d))
+
+;;; The text of the .flow file that a unit names at `at`.
+(defn flow-source [(p project/Project) (named String) (at t/Tok) (from String)] (-> String)
+  (project/read-file (project/file-of p (project/resolve p named (.line at) (.col at)) (.line at) (.col at)) from))
+
+;;; A dotted module name: `backend.cfg`.
+(defn module-name! [(c (mut t/Cur))] (-> String)
+  (let [(mut name) (t/name! (mut c) "a module name")]
+    (while (and (t/at? (mut c) ".") (.glued (t/peek (mut c))))
+      (t/advance! (mut c))
+      (set! name (t/cat3 name "." (t/name! (mut c) "a module name"))))
+    name))
+
+;; ---------------------------------------------------------------- which columns a step uses
+
+;;; Each set has one bit per column, those over nodes first (`nodes-first`). Use positive
+;;; integer literals for masks and generate exactly as many words as the unit needs.
+(defstruct Columns [(words (ArrayList i64))])
+(const SET-WORD 62)
+
+(defn entity-columns [(d Decls) (key String)] (-> (ArrayList String))
+  (let [(mut names) (ArrayList::new [String] (expansion-allocator))]
+    (when (lazy-entity? d key)
+      (for [column (.columns d)]
+        (when (and (= (.key column) key) (not (row-column? d column))) (push! (mut names) (.name column)))))
+    names))
+
+(defn node-columns [(d Decls)] (-> (ArrayList String)) (entity-columns d "Node"))
+
+;;; Every column: lazy entities grouped contiguously (Node, Block, Vreg), then the rest.
+(defn nodes-first [(d Decls)] (-> (ArrayList Column))
+  (if (< (.over-blocks d) 0) (find-nodes-first d) (.laid d)))
+
+;;; All columns of the unit are read. Where each is kept is asked for every step and every word
+;;; of the passes, and is answered from here on by what is found now.
+(defn lay-columns! [(d (mut Decls))] (-> void)
+  (for [column (.columns d)] (set! (mut (.in-row d)) (.name column) (keeps-in-row? d column)))
+  (set! (.laid d) (find-nodes-first d))
+  (set! (.over-blocks d) (entity-column-count d "Block")))
+
+(defn find-nodes-first [(d Decls)] (-> (ArrayList Column))
+  (let [(mut out) (ArrayList::new [Column] (expansion-allocator))]
+    (for [column (.columns d)] (when (= (.key column) "Node") (push! (mut out) column)))
+    (for [ek ["Block" "Vreg" "Inst"]]
+      (when (lazy-entity? d ek)
+        (for [column (.columns d)] (when (and (= (.key column) ek) (not (row-column? d column))) (push! (mut out) column)))))
+    (for [column (.columns d)]
+      (unless (and (lazy-entity? d (.key column)) (not (row-column? d column)))
+        (push! (mut out) column)))
+    out))
+
+(defn column-names [(d Decls)] (-> (ArrayList String))
+  (let [(mut names) (ArrayList::new [String] (expansion-allocator))]
+    (for [column (nodes-first d)] (push! (mut names) (.name column)))
+    names))
+
+;;; The bytes of one element of a lazy column.
+(defn node-column-bytes [(d Decls) (column Column)] (-> i64)
+  (let [type (.type column)]
+    (unless (or (list-type? type) (= type "Int") (= type "Word") (= type "Int32") (= type "Int8") (= type "Bool")
+                (= type "Byte") (entity? d type))
+      (println "a lazy column holds numbers, flags, entities or lists: {} is of {}" (.name column) type)
+      (panic "a lazy column of another type"))
+    (if (list-type? type) 12 (field-bytes d type))))
+
+(defn column-words [(count i64)] (-> i64) (/ (+ count (- SET-WORD 1)) SET-WORD))
+
+(defn column-set [(count i64) (full bool)] (-> Columns)
+  (let [(mut words) (ArrayList::new [i64] (expansion-allocator))]
+    (for [i (range 0 (column-words count))]
+      (let [bits (- count (* i SET-WORD))]
+        (push! (mut words) (if full (- (<< 1 (if (> bits SET-WORD) SET-WORD bits)) 1) 0))))
+    (Columns :words words)))
+
+(defn no-columns [] (-> Columns) (column-set 0 false))
+(defn every-column [(d Decls)] (-> Columns) (column-set (len (.columns d)) true))
+
+;;; Of a set `s` (indexed by `nodes-first`), extract a 0-based bitset for lazy entity `key`.
+(defn over-entity [(d Decls) (key String) (s Columns)] (-> Columns)
+  (let [cols (nodes-first d)
+        count (len (entity-columns d key))
+        (mut out) (column-set count false)
+        (mut k) 0]
+    (when (> count 0)
+      (for [i (range 0 (len cols))]
+        (let [col (get cols i)]
+          (when (and (= (.key col) key) (not (row-column? d col)))
+            (when (in-set? s i) (add-column! (mut out) k))
+            (set! k (+ k 1))))))
+    out))
+
+;;; Of a set, what is over nodes: as many words as those take.
+(defn over-nodes [(d Decls) (s Columns)] (-> Columns) (over-entity d "Node" s))
+(defn in-set? [(s Columns) (i i64)] (-> bool) (!= (& (get (.words s) (/ i SET-WORD)) (<< 1 (% i SET-WORD))) 0))
+(defn no-columns? [(s Columns)] (-> bool)
+  (let [(mut bits) 0]
+    (for [word (.words s)] (set! bits (| bits word)))
+    (= bits 0)))
+
+(defn add-column! [(s (mut Columns)) (i i64)] (-> void)
+  (let [w (/ i SET-WORD)]
+    (set! (mut (.words s)) w (| (get (.words s) w) (<< 1 (% i SET-WORD))))))
+
+(defn add-columns! [(s (mut Columns)) (other Columns)] (-> void)
+  (for [i (range 0 (len (.words other)))]
+    (set! (mut (.words s)) i (| (get (.words s) i) (get (.words other) i)))))
+
+(defn copy-columns [(s Columns)] (-> Columns)
+  (let [(mut words) (ArrayList::new [i64] (expansion-allocator))]
+    (for [w (.words s)] (push! (mut words) w))
+    (Columns :words words)))
+
+(defn diff-columns [(a Columns) (b Columns)] (-> Columns)
+  (let [(mut words) (ArrayList::new [i64] (expansion-allocator))]
+    (for [i (range 0 (len (.words a)))]
+      (let [bw (if (< i (len (.words b))) (get (.words b) i) 0)]
+        (push! (mut words) (& (get (.words a) i) (^ -1 bw)))))
+    (Columns :words words)))
+
+(defn and-columns! [(a (mut Columns)) (b Columns)] (-> void)
+  (for [i (range 0 (len (.words a)))]
+    (let [bw (if (< i (len (.words b))) (get (.words b) i) 0)]
+      (set! (mut (.words a)) i (& (get (.words a) i) bw)))))
+
+;;; Arguments to the generated need! function, one literal per word.
+(defn columns-text [(s Columns)] (-> String)
+  (let [(mut o) (t/out-new)]
+    (for [word (.words s)] (t/emit! (mut o) (t/cat2 " " (t/int-text word))))
+    (t/text-of (mut o))))
+
+(defn gone-words [(d Decls)] (-> i64) (if (ops-mode? d) 0 (column-words (len (.columns d)))))
+(defn lazy-prefix [(key String)] (-> String)
+  (cond (= key "Node") "" (= key "Block") "block-" (= key "Vreg") "vreg-" :else "inst-"))
+(defn col-field [(d Decls) (c Column)] (-> String)
+  (if (and (lazy-entity? d (.key c)) (!= (.key c) "Node"))
+      (t/cat3 (lazy-prefix (.key c)) "col-" (.name c))
+      (.name c)))
+(defn col-field-by-name [(d Decls) (name String)] (-> String)
+  (col-field d (get (.columns d) (column-index d name))))
+(defn ready-name-for [(key String) (i i64)] (-> String) (t/cat3 (lazy-prefix key) "ready-" (t/int-text i)))
+(defn soiled-name-for [(key String) (i i64)] (-> String) (t/cat3 (lazy-prefix key) "soiled-" (t/int-text i)))
+(defn table-name-for [(key String)] (-> String)
+  (cond (= key "Node") "COLUMNS" (= key "Block") "BLOCK-COLUMNS" (= key "Vreg") "VREG-COLUMNS" :else "INST-COLUMNS"))
+(defn first-name-for [(key String)] (-> String)
+  (cond (= key "Node") "first-column" (= key "Block") "first-block-column" (= key "Vreg") "first-vreg-column" :else "first-inst-column"))
+(defn need-name-for [(key String)] (-> String)
+  (cond (= key "Node") "need!" (= key "Block") "need-block!" (= key "Vreg") "need-vreg!" :else "need-inst!"))
+(defn need-more-name-for [(key String)] (-> String)
+  (cond (= key "Node") "need-more!" (= key "Block") "need-more-block!" (= key "Vreg") "need-more-vreg!" :else "need-more-inst!"))
+
+(defn ready-name [(i i64)] (-> String) (ready-name-for "Node" i))
+(defn soiled-name [(i i64)] (-> String) (soiled-name-for "Node" i))
+(defn tells-writes? [(column Column)] (-> bool) (not (starts-with? (.name column) "fact-")))
+(defn entity-never-told [(d Decls) (key String)] (-> Columns)
+  (let [columns (nodes-first d) count (len (entity-columns d key)) (mut out) (column-set count false) (mut k) 0]
+    (when (> count 0)
+      (for [i (range 0 (len columns))]
+        (let [col (get columns i)]
+          (when (and (= (.key col) key) (not (row-column? d col)))
+            (unless (tells-writes? col) (add-column! (mut out) k))
+            (set! k (+ k 1))))))
+    out))
+(defn fact-columns [(d Decls)] (-> Columns)
+  (let [columns (nodes-first d) count (len (entity-columns d "Node")) (mut out) (column-set count false) (mut k) 0]
+    (when (> count 0)
+      (for [i (range 0 (len columns))]
+        (let [col (get columns i)]
+          (when (= (.key col) "Node")
+            (when (starts-with? (.name col) "fact-") (add-column! (mut out) k))
+            (set! k (+ k 1))))))
+    out))
+(defn never-told [(d Decls)] (-> Columns) (entity-never-told d "Node"))
+
+;;; Before `v` is stored in column `name`: nothing if that is what the column is full of anyway.
+(defn soil-text [(d Decls) (name String) (v String)] (-> String)
+  (let [idx (column-index d name)]
+    (if (< idx 0) ""
+        (let [col (get (.columns d) idx)
+              key (.key col)]
+          (if (not (lazy-entity? d key)) ""
+              (let [i (t/index-of (entity-columns d key) name)]
+                (if (or (< i 0) (= v "0") (= v "false") (= v "(bv/int32 0)") (= v "(bv/int8 0)") (= v "(cast u64 0)") (= v (default-text d (.type col)))) ""
+                    (let [field (t/cat3 "(." (soiled-name-for key (/ i SET-WORD)) " cx)")]
+                      (cat5 "(set! " field " (| " field (t/cat3 " " (t/int-text (<< 1 (% i SET-WORD))) ")) "))))))))))
+
+(defn soil-lazy-code [(d Decls) (name String) (v String)] (-> i64)
+  (let [idx (column-index d name)]
+    (if (< idx 0) -1
+        (let [col (get (.columns d) idx)
+              key (.key col)]
+          (if (not (lazy-entity? d key)) -1
+              (let [i (t/index-of (entity-columns d key) name)
+                    tag (cond (= key "Node") 0 (= key "Block") 1 (= key "Vreg") 2 :else 3)]
+                (if (or (< i 0) (= v "0") (= v "false") (= v "(bv/int32 0)") (= v "(bv/int8 0)") (= v "(cast u64 0)") (= v (default-text d (.type col)))) -1 (+ (* tag 4096) i))))))))
+
+(defn soil-list-text [(d Decls) (name String)] (-> String)
+  (let [idx (column-index d name)]
+    (if (< idx 0) ""
+        (let [col (get (.columns d) idx)
+              key (.key col)]
+          (if (not (lazy-entity? d key)) ""
+              (let [i (t/index-of (entity-columns d key) name)]
+                (if (< i 0) ""
+                    (let [field (t/cat3 "(." (soiled-name-for key (/ i SET-WORD)) " cx)")]
+                      (cat5 "(set! " field " (| " field (t/cat3 " " (t/int-text (<< 1 (% i SET-WORD))) ")) "))))))))))
+
+(defn row-key-used? [(d Decls) (used Columns) (key String)] (-> bool)
+  (let [cols (nodes-first d) (mut found) false]
+    (for [i (range 0 (len cols))]
+      (let [col (get cols i)]
+        (when (and (= (.key col) key) (row-column? d col) (in-set? used i))
+          (set! found true))))
+    found))
+
+;;; The modules a unit's functions are in.
+(defn unit-modules [(d Decls)] (-> (ArrayList String))
+  (let [(mut names) (ArrayList::new [String] (expansion-allocator))]
+    (for [f (.funcs d)] (when (< (t/index-of names (.module f)) 0) (push! (mut names) (.module f))))
+    names))
+
+;;; What the text of one function of a pass names: columns, cells, and functions
+;;; of the unit, each by its module and name. For a file of another kind it is the
+;;; whole file's, whose function is ""; so is a call of everything in a module.
+(defstruct Named [(name String) (columns Columns) (cells Columns) (wcolumns Columns) (wcells Columns) (calls (ArrayList Field)) (restarts bool)])
+
+;;; What has been read of a unit's files: each module, and where its functions are in `named`.
+(defstruct Known [(modules (ArrayList String)) (first (ArrayList i64)) (named (ArrayList Named))])
+
+(defn known-none [] (-> Known)
+  (Known :modules (ArrayList::new [String] (expansion-allocator)) :first (ArrayList::new [i64] (expansion-allocator))
+         :named (ArrayList::new [Named] (expansion-allocator))))
+
+(defn named-none [(d Decls) (name String)] (-> Named)
+  (Named :name name :columns (column-set (len (.columns d)) false)
+         :cells (column-set (len (.cells d)) false)
+         :wcolumns (column-set (len (.columns d)) false)
+         :wcells (column-set (len (.cells d)) false)
+         :calls (ArrayList::new [Field] (expansion-allocator))
+         :restarts false))
+
+(defn name-entity-columns! [(used (mut Columns)) (d Decls) (entity String)] (-> void)
+  (let [cols (nodes-first d)]
+    (for [i (range 0 (len cols))]
+      (when (= (.key (get cols i)) entity) (add-column! (mut used) i)))))
+
+(defn cell-names [(d Decls)] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (expansion-allocator))]
+    (for [c (.cells d)] (push! (mut out) (.name c)))
+    out))
+
+;;; Names by what they are asked for as, for each word of every file: the last entry of each, and
+;;; for each entry which of the names it is and the entry before it of the same word.
+(defstruct Names [(last (HashMap String i64)) (which (ArrayList i64)) (before (ArrayList i64))])
+
+(defn add-name! [(names (mut Names)) (word String) (i i64)] (-> void)
+  (push! (mut (.before names)) (match (get (.last names) word) (Some [at] at) (None [] -1)))
+  (set! (mut (.last names)) word (len (.which names)))
+  (push! (mut (.which names)) i))
+
+;;; NAMES by themselves; and what a fact is kept in, fact-NAME, by the fact's too, if FACTS.
+(defn by-word [(names (ArrayList String)) (facts bool)] (-> Names)
+  (let [(mut out) (Names :last (HashMap::new [String i64] (expansion-allocator))
+                         :which (ArrayList::new [i64] (expansion-allocator)) :before (ArrayList::new [i64] (expansion-allocator)))]
+    (for [i (range 0 (len names))]
+      (let [name (get names i)]
+        (add-name! (mut out) name i)
+        (when (and facts (starts-with? name "fact-")) (add-name! (mut out) (t/slice-of name 5 (len name)) i))))
+    out))
+
+;;; All of `names` that `word` asks for are used.
+(defn name-word! [(used (mut Columns)) (names Names) (word String)] (-> void)
+  (let [(mut at) (match (get (.last names) word) (Some [at] at) (None [] -1))]
+    (while (>= at 0)
+      (add-column! (mut used) (get (.which names) at))
+      (set! at (get (.before names) at)))))
+
+;;; The module of the unit that `use`, `import` or `facts` names here, or "".
+(defn module-named! [(c (mut t/Cur)) (modules (ArrayList String))] (-> String)
+  (let [name (module-name! (mut c))
+        (mut module) ""]
+    (for [other modules] (when (project/called? other name) (set! module other)))
+    module))
+
+;;; Read `module`'s file into `known`. Of a pass each function is told apart: what
+;;; starts in column 1 is a declaration. A name that only happens to be a column's
+;;; or a function's makes it more and never less. What is made of a file of selection
+;;; rules calls the functions of one module besides, which its `emit` names.
+;;; A part of the machine is what it is on each there is.
+(defn read-named! [(known (mut Known)) (p project/Project) (d Decls) (module String)] (-> void)
+  (push! (mut (.modules known)) module)
+  (push! (mut (.first known)) (len (.named known)))
+  (if (part? d module)
+      (do
+        (when (= (len (.homes d)) 0) (t/fail-at (.needs-module d) 1 1 "a unit with a plan of steps says where all machines are listed: machines NAME"))
+        (for [home (.homes d)]
+          (let [there (project/Project :entries (.entries p) :packages (.packages p) :path home)
+                name (project/try-resolve there module 1 1)]
+            (when (!= name "")
+              (let [source (project/read-file (project/file-of there name 1 1) "the unit")
+                    (mut own) (ArrayList::new [String] (expansion-allocator))
+                    (mut c) (t/cursor source name)]
+                ; Its functions that the unit does not ask for are called by its others.
+                (while (not (t/eof? (mut c)))
+                  (let [tok (t/advance! (mut c))]
+                    (when (or (and (t/tok-is? tok "fn") (or (= (.col tok) 1) (= (.col tok) 8)))
+                              (and (t/tok-is? tok "peephole") (= (.col tok) 1)))
+                      (push! (mut own) (.text (t/peek (mut c)))))))
+                (read-names! (mut known) d module source own))))))
+      (read-names! (mut known) d module (project/read-file (project/file-of p module 1 1) "the unit")
+                   (ArrayList::new [String] (expansion-allocator)))))
+
+(defn read-names! [(known (mut Known)) (d Decls) (module String) (source String) (own (ArrayList String))] (-> void)
+  (let [(mut c) (place/cursor source module)
+        columns (by-word (column-names d) true)
+        cells (by-word (cell-names d) false)
+        modules (unit-modules d)
+        kind (t/peek (mut c))
+        (mut aliases) (ArrayList::new [Field] (expansion-allocator))
+        (mut now) (named-none d "")]
+    (cond
+      (t/tok-is? kind "pass")
+        (let [(mut after-dot) false]
+          (while (not (t/eof? (mut c)))
+            (let [tok (t/advance! (mut c))
+                  word (.text tok)]
+              (cond
+                (and (= (.col tok) 1) (or (= word "use") (= word "import")))
+                  (let [other (module-named! (mut c) modules)]
+                    (t/expect! (mut c) "as")
+                    (let [alias (t/name! (mut c) "a name")]
+                      (when (!= other "") (push! (mut aliases) (Field :name alias :type other)))))
+                (and (= word "fn") (or (= (.col tok) 1) (= (.col tok) 8)))
+                  (do (when (!= (.name now) "") (push! (mut (.named known)) now))
+                      (set! now (named-none d (t/name! (mut c) "a function name"))))
+                (and (= word "peephole") (= (.col tok) 1))
+                  (do (when (!= (.name now) "") (push! (mut (.named known)) now))
+                      (set! now (named-none d (t/name! (mut c) "a peephole name")))
+                      (for [cn ["inst-op" "a0" "a1" "a2" "a3" "a4"]]
+                        (name-word! (mut (.columns now)) columns cn)
+                        (name-word! (mut (.wcolumns now)) columns cn)))
+                (= (.kind tok) t/T-IDENT)
+                  (let [next-tok (t/peek (mut c))
+                        next-txt (.text next-tok)
+                        is-write (or (= next-txt "=")
+                                     (and (= next-txt ".") (!= (.text (t/peek-at (mut c) 1)) "len")))]
+                    (when after-dot
+                      (name-word! (mut (.columns now)) columns word)
+                      (when is-write (name-word! (mut (.wcolumns now)) columns word)))
+                    (when (and (= next-txt ".") (entity? d word)
+                               (or (= (.text (t/peek-at (mut c) 1)) "new") (= (.text (t/peek-at (mut c) 1)) "make")))
+                      (name-entity-columns! (mut (.wcolumns now)) d word))
+                    (when (= word "start-over") (set! (.restarts now) true))
+                    (name-word! (mut (.cells now)) cells word)
+                    (when (or is-write (= next-txt "[")) (name-word! (mut (.wcells now)) cells word))
+                    (when (or (>= (func-index d module word) 0) (>= (t/index-of own word) 0)) (push! (mut (.calls now)) (Field :name word :type module)))
+                    (when (= next-txt ".")
+                      (for [alias aliases]
+                        (when (= (.name alias) word)
+                          (push! (mut (.calls now)) (Field :name (.text (t/peek-at (mut c) 1)) :type (.type alias)))))))
+                :else (do))
+              (set! after-dot (t/tok-is? tok "."))))
+          (when (!= (.name now) "") (push! (mut (.named known)) now)))
+      (or (t/tok-is? kind "flow") (t/tok-is? kind "rewrite"))
+        (do
+          (set! (.cells now) (column-set (len (.cells d)) true))
+          (set! (.wcells now) (column-set (len (.cells d)) true))
+          (while (not (t/eof? (mut c)))
+            (let [word (.text (t/advance! (mut c)))]
+              (name-word! (mut (.columns now)) columns word)
+              (name-word! (mut (.wcolumns now)) columns word)
+              ; `use cfg as cfg`, and in a rewrite `facts facts`.
+              (when (and (or (= word "use") (= word "import") (= word "facts")) (t/at-ident? (mut c)))
+                (let [other (module-named! (mut c) modules)]
+                  (when (!= other "") (push! (mut (.calls now)) (Field :name "" :type other)))))))
+          (push! (mut (.named known)) now))
+      (t/tok-is? kind "lower")
+        (do
+          (while (not (t/eof? (mut c)))
+            (let [tok (t/advance! (mut c))]
+              (name-word! (mut (.columns now)) columns (.text tok))
+              (name-word! (mut (.wcolumns now)) columns (.text tok))
+              (name-word! (mut (.cells now)) cells (.text tok))
+              (name-word! (mut (.wcells now)) cells (.text tok))
+              (when (and (= (.col tok) 1) (= (.text tok) "emit"))
+                (let [other (module-named! (mut c) modules)]
+                  (when (= other "") (t/die (mut c) tok "what the rules emit with is no module of the unit"))
+                  (push! (mut (.calls now)) (Field :name "" :type other))))))
+          (push! (mut (.named known)) now))
+      :else
+        (do (set! (.columns now) (every-column d))
+            (set! (.wcolumns now) (every-column d))
+            (set! (.cells now) (column-set (len (.cells d)) true))
+            (set! (.wcells now) (column-set (len (.cells d)) true))
+            (push! (mut (.named known)) now)))))
+
+;;; Which columns `module`'s `function` may use, by itself or through
+;;; what it calls. `known` is what was read for other steps: each file is read
+;;; once, however many steps reach it.
+(defn columns-used [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> Columns)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut used) (column-set (len (.columns d)) false)]
+    (push! (mut todo) (Field :name function :type module))
+    (while (> (len todo) 0)
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          ; What is not one of its functions is anything in it.
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (add-columns! (mut used) (.columns named))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    used))
+
+(defn cells-used [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> Columns)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut used) (column-set (len (.cells d)) false)]
+    (push! (mut todo) (Field :name function :type module))
+    (while (> (len todo) 0)
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (add-columns! (mut used) (.cells named))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    used))
+
+(defn columns-written [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> Columns)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut used) (column-set (len (.columns d)) false)]
+    (push! (mut todo) (Field :name function :type module))
+    (while (> (len todo) 0)
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (add-columns! (mut used) (.wcolumns named))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    used))
+
+(defn cells-written [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> Columns)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut used) (column-set (len (.cells d)) false)]
+    (push! (mut todo) (Field :name function :type module))
+    (while (> (len todo) 0)
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (add-columns! (mut used) (.wcells named))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    used))
+
+(defn step-restarts? [(p project/Project) (d Decls) (module String) (function String) (known (mut Known))] (-> bool)
+  (let [(mut todo) (ArrayList::new [Field] (expansion-allocator))
+        (mut reached) (ArrayList::new [bool] (expansion-allocator))
+        (mut yes) false]
+    (push! (mut todo) (Field :name function :type module))
+    (while (and (not yes) (> (len todo) 0))
+      (let [call (get todo (- (len todo) 1))]
+        (pop! (mut todo))
+        (when (< (t/index-of (.modules known) (.type call)) 0) (read-named! (mut known) p d (.type call)))
+        (let [m (t/index-of (.modules known) (.type call))
+              first (get (.first known) m)
+              end (if (< (+ m 1) (len (.modules known))) (get (.first known) (+ m 1)) (len (.named known)))
+              (mut one) false]
+          (while (< (len reached) (len (.named known))) (push! (mut reached) false))
+          (for [i (range first end)] (when (= (.name (get (.named known) i)) (.name call)) (set! one true)))
+          (for [i (range first end)]
+            (unless (or (get reached i) (and one (!= (.name (get (.named known) i)) (.name call))))
+              (set! (mut reached) i true)
+              (let [named (get (.named known) i)]
+                (when (.restarts named) (set! yes true))
+                (for [other (.calls named)] (push! (mut todo) other))))))))
+    yes))
+
+;;; What a plan of steps is made from besides: each machine's own parts, for the columns they use.
+(defn homes-text [(p project/Project) (d Decls)] (-> String)
+  (let [(mut o) (t/out-new) (mut done) (ArrayList::new [String] (expansion-allocator))]
+    (when (> (len (.homes d)) 0)
+      (t/emit! (mut o) "(depends-on")
+      (for [home (.homes d)]
+        (for [n (.needs d)]
+          (when (takes-state? (.part n))
+            (let [there (project/Project :entries (.entries p) :packages (.packages p) :path home)
+                  mod (project/try-resolve there (.part n) 1 1)]
+              (when (!= mod "")
+                (let [file (project/file-of there mod 1 1)]
+                  (when (< (t/index-of done file) 0)
+                    (push! (mut done) file)
+                    (t/emit! (mut o) (t/cat3 " \"" file "\"")))))))))
+      (t/line! (mut o) ")"))
+    (t/text-of (mut o))))
+
+(defn depends-text [(d Decls)] (-> String)
+  (let [(mut o) (t/out-new)]
+    (t/emit! (mut o) "(depends-on")
+    (for [file (.files d)] (t/emit! (mut o) (t/cat3 " \"" file "\"")))
+    (t/line! (mut o) ")")
+    (t/text-of (mut o))))
+
+;; ---------------------------------------------------------------- the unit's module
+
+(defn default-text [(d Decls) (type String)] (-> String)
+  (cond (= type "Int") "0"
+        (= type "Int32") "(: 0 i32)"
+        (= type "Int8") "(: 0 i8)"
+        (= type "Bool") "false"
+        (= type "Word") "(: 0 u64)"
+        (= type "Byte") "(: 0 u8)"
+        (entity? d type) "(: 0 i32)"
+        (list-type? type)
+          (t/cat3 "(ArrayList::new [" (coil-type d (element-type type) "") "] a)")
+        :else (t/cat3 "(zeroed " type ")")))
+
+;;; A local's name in Coil: itself, unless Coil gives the word a meaning.
+(defn local-name [(name String)] (-> String)
+  (if (or (= name "block") (= name "call") (= name "type") (= name "do") (= name "let")
+          (= name "if") (= name "fn") (= name "match") (= name "loop") (= name "for")
+          (= name "while") (= name "when") (= name "mut") (= name "get") (= name "len")
+          (= name "range") (= name "and") (= name "or") (= name "not") (= name "cast")
+          (= name "first") (= name "count") (= name "cx") (= name "at") (= name "set")
+          (= name "def") (= name "const") (= name "cond") (= name "case") (= name "unless"))
+      (t/cat2 name "*")
+      name))
+
+(defn cat5 [(a String) (b String) (c String) (d String) (e String)]
+  (-> String)
+  (t/cat2 (t/cat4 a b c d) e))
+
+(defn cat6 [(a String) (b String) (c String) (d String) (e String)
+            (f String)] (-> String)
+  (t/cat3 (t/cat4 a b c d) e f))
