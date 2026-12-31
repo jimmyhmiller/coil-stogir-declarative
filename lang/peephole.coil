@@ -31,10 +31,20 @@
 (defn inst-arg-col [(index i64)] (-> String)
   (cond (= index 0) "a0" (= index 1) "a1" (= index 2) "a2" (= index 3) "a3" :else "a4"))
 
+;;; Check that opcode `op` exists in `spec` (if loaded) and validate operand count (`require-all` on RHS).
+(defn check-peephole-op! [(k (mut K)) (has-isa bool) (spec isa/Spec) (tok t/Tok) (op String) (arity i64) (require-all bool)] (-> void)
+  (when has-isa
+    (let [num (isa/inst-number spec (t/lower op))]
+      (when (= num 0) (t/die (mut (.c k)) tok (t/cat2 "no instruction named " op)))
+      (let [expected (len (.operands (get (.insts spec) (- num 1))))]
+        (when (and require-all (< arity expected))
+          (t/die (mut (.c k)) tok (cat5 "instruction " op " expects " (t/int-text expected) (t/cat2 " operands, got " (t/int-text arity)))))))))
+
 ;;; Parse one instruction pattern `OP(arg0, ...)` or `_(arg0, ...)` against `inst`.
-(defn peephole-pat! [(k (mut K)) (inst String) (checks (mut (ArrayList String)))
+(defn peephole-pat! [(k (mut K)) (has-isa bool) (spec isa/Spec) (inst String) (checks (mut (ArrayList String)))
                      (binds (mut (ArrayList String))) (bound (mut (ArrayList String)))] (-> void)
-  (let [op (t/advance! (mut (.c k)))]
+  (let [op (t/advance! (mut (.c k)))
+        (mut arity) 0]
     (unless (or (= (.kind op) t/T-IDENT) (t/tok-is? op "_"))
       (t/die (mut (.c k)) op "expected an instruction opcode or `_` in peephole pattern"))
     (unless (t/tok-is? op "_")
@@ -63,29 +73,37 @@
                             (push! (mut binds) (t/cat4 (local-name v) " " col ""))))))
               :else (t/die (mut (.c k)) tok (t/cat2 "unexpected operand in peephole pattern: " (.text tok)))))
           (set! idx (+ idx 1))
-          (t/accept! (mut (.c k)) ","))))))
+          (t/accept! (mut (.c k)) ","))
+        (set! arity idx)))
+    (unless (t/tok-is? op "_") (check-peephole-op! (mut k) has-isa spec op (.text op) arity false))))
 
-;;; Parse one replacement action (`keep`, `erase`, or `OP(e0, ...)`) for `inst`.
-(defn peephole-repl! [(k (mut K)) (inst String)] (-> String)
+;;; Parse one replacement action (`keep`, `erase`, `OP(e0, ...)`, or `(op-expr)(e0, ...)`) for `inst`.
+(defn peephole-repl! [(k (mut K)) (has-isa bool) (spec isa/Spec) (inst String)] (-> String)
   (cond
     (t/accept! (mut (.c k)) "keep") "(do)"
     (t/accept! (mut (.c k)) "erase") (t/cat3 "(erase (mut cx) " inst ")")
     :else
-      (let [op (t/name! (mut (.c k)) "an opcode, `keep` or `erase`")
+      (let [computed (t/accept! (mut (.c k)) "(")
+            op-tok (t/peek (mut (.c k)))
+            op-code (if computed
+                        (let [e (.code (expr (mut k) 0))] (t/expect! (mut (.c k)) ")") e)
+                        (t/cat2 "isa/" (t/name! (mut (.c k)) "an opcode, `keep` or `erase`")))
             (mut vals) (ArrayList::new [String] (expansion-allocator))]
         (when (t/accept! (mut (.c k)) "(")
           (while (not (t/accept! (mut (.c k)) ")"))
             (push! (mut vals) (.code (expr (mut k) 0)))
             (t/accept! (mut (.c k)) ",")))
         (when (> (len vals) 5) (t/die (mut (.c k)) (t/peek (mut (.c k))) "an instruction has at most 5 operands"))
+        (unless computed (check-peephole-op! (mut k) has-isa spec op-tok (.text op-tok) (len vals) true))
         (let [(mut o) (t/out-new)]
           (if (= (len vals) 0)
-              (inst-col-write (.d k) inst "inst-op" (t/cat2 "isa/" op))
+              (inst-col-write (.d k) inst "inst-op" op-code)
               (do (t/emit! (mut o) "(let [")
+                  (when computed (t/emit! (mut o) (t/cat3 "pop* " op-code " ")))
                   (for [j (range 0 (len vals))]
                     (t/emit! (mut o) (cat5 "pt" (t/int-text j) "* " (get vals j) " ")))
                   (t/emit! (mut o) "] (do ")
-                  (t/emit! (mut o) (inst-col-write (.d k) inst "inst-op" (t/cat2 "isa/" op)))
+                  (t/emit! (mut o) (inst-col-write (.d k) inst "inst-op" (if computed "pop*" op-code)))
                   (for [j (range 0 (len vals))]
                     (t/emit! (mut o) " ")
                     (t/emit! (mut o) (inst-col-write (.d k) inst (inst-arg-col j) (t/cat3 "pt" (t/int-text j) "*"))))
@@ -93,21 +111,22 @@
                   (t/text-of (mut o))))))))
 
 ;;; Compile one expanded peephole rule body (pattern(s) [when guard] => repl(s)).
-(defn peephole-one-rule [(k (mut K)) (inst0 String) (inst1 String) (pair bool)] (-> String)
+(defn peephole-one-rule [(k (mut K)) (has-isa bool) (spec isa/Spec) (insts (ArrayList String))] (-> String)
   (let [mark (len (.locals k))
         (mut checks) (ArrayList::new [String] (expansion-allocator))
         (mut binds) (ArrayList::new [String] (expansion-allocator))
-        (mut bound) (ArrayList::new [String] (expansion-allocator))]
-    (peephole-pat! (mut k) inst0 (mut checks) (mut binds) (mut bound))
-    (when pair
-      (t/expect! (mut (.c k)) ";")
-      (peephole-pat! (mut k) inst1 (mut checks) (mut binds) (mut bound)))
+        (mut bound) (ArrayList::new [String] (expansion-allocator))
+        (mut repls) (ArrayList::new [String] (expansion-allocator))]
+    (for [idx (range 0 (len insts))]
+      (when (> idx 0) (t/expect! (mut (.c k)) ";"))
+      (peephole-pat! (mut k) has-isa spec (get insts idx) (mut checks) (mut binds) (mut bound)))
     (when (t/accept! (mut (.c k)) "when")
       (push! (mut checks) (.code (expr (mut k) 0))))
     (t/expect! (mut (.c k)) "=>")
-    (let [r0 (peephole-repl! (mut k) inst0)
-          r1 (if pair (do (t/expect! (mut (.c k)) ";") (peephole-repl! (mut k) inst1)) "")
-          (mut o) (t/out-new)]
+    (for [idx (range 0 (len insts))]
+      (when (> idx 0) (t/expect! (mut (.c k)) ";"))
+      (push! (mut repls) (peephole-repl! (mut k) has-isa spec (get insts idx))))
+    (let [(mut o) (t/out-new)]
       (while (> (len (.locals k)) mark) (pop! (mut (.locals k))))
       (t/emit! (mut o) "    ")
       (when (> (len binds) 0)
@@ -119,86 +138,95 @@
           (do (t/emit! (mut o) "(when (and")
               (for [ch checks] (t/emit! (mut o) (t/cat2 " " ch)))
               (t/emit! (mut o) ") ")))
-      (t/emit! (mut o) r0)
-      (when pair (t/emit! (mut o) (t/cat2 " " r1)))
+      (for [idx (range 0 (len repls))]
+        (when (> idx 0) (t/emit! (mut o) " "))
+        (t/emit! (mut o) (get repls idx)))
       (t/emit! (mut o) " (return-from :peep true))")
       (when (> (len binds) 0) (t/emit! (mut o) ")"))
       (t/text-of (mut o)))))
 
 ;;; Compile a declarative `peephole NAME(i: Inst [, ...]) { rule ... }` block into a Coil fn -> bool.
-(defn peephole-text [(k (mut K)) (f Func)] (-> String)
+(defn peephole-text [(k (mut K)) (f Func) (p project/Project) (path String)] (-> String)
   (let [(mut o) (t/out-new)
-        (mut params) (t/out-new)]
+        (mut params) (t/out-new)
+        (mut insts) (ArrayList::new [String] (expansion-allocator))
+        isa-mod (project/try-resolve p "isa" 1 1)
+        has-isa (!= isa-mod "")
+        spec (if has-isa
+                 (let [isa-file (project/file-of p isa-mod 1 1)]
+                   (isa/parse (project/read-file isa-file path) isa-file))
+                 (isa/parse "" path))]
     (clear! (mut (.locals k)))
     (set! (.returns k) false)
     (when (or (= (len (.params f)) 0) (!= (.type (get (.params f) 0)) "Inst"))
       (t/die (mut (.c k)) (t/peek (mut (.c k))) "a peephole's first parameter must be an Inst"))
-    (for [param (.params f)]
-      (push! (mut (.locals k)) (.name param))
-      (t/emit! (mut params)
-               (if (list-type? (.type param))
-                   (cat5 " (" (local-name (.name param)) " (mut " (coil-type (.d k) (.type param) "st/") "))")
-                   (cat5 " (" (local-name (.name param)) " " (coil-type (.d k) (.type param) "st/") ")"))))
-    (let [inst0 (local-name (.name (get (.params f) 0)))
-          pair (and (>= (len (.params f)) 2) (= (.type (get (.params f) 1)) "Inst"))
-          inst1 (if pair (local-name (.name (get (.params f) 1))) "")]
-      (t/expect! (mut (.c k)) "{")
-      (t/emit! (mut o) (cat5 "(defn " (local-name (.name f)) " [(cx (mut st/State))" (t/text-of (mut params)) "] (-> bool)\n"))
-      (t/line! (mut o) "  (block :peep")
-      (while (not (t/accept! (mut (.c k)) "}"))
-        (let [rtok (t/expect! (mut (.c k)) "rule")
-              _ (t/name! (mut (.c k)) "a rule name")]
-          (t/emit! (mut o) (t/mark rtok))
-          (if (t/accept! (mut (.c k)) "[")
-              ; Parameterized family: `[V1 V2 in A1 A2, B1 B2] : body`
-              (let [(mut vnames) (ArrayList::new [String] (expansion-allocator))
-                    (mut rows) (ArrayList::new [(ArrayList t/Tok)] (expansion-allocator))]
-                (while (not (t/accept! (mut (.c k)) "in"))
-                  (push! (mut vnames) (t/name! (mut (.c k)) "a family variable")))
-                (when (= (len vnames) 0) (t/die (mut (.c k)) rtok "expected at least one variable before `in`"))
-                (while (not (t/accept! (mut (.c k)) "]"))
-                  (let [(mut row) (ArrayList::new [t/Tok] (expansion-allocator))]
-                    (for [_ (range 0 (len vnames))] (push! (mut row) (t/word! (mut (.c k)))))
-                    (push! (mut rows) row)
-                    (t/accept! (mut (.c k)) ",")))
-                (t/expect! (mut (.c k)) ":")
-                ; Collect rule body tokens up to the next line-start `rule` or closing `}`.
-                (let [(mut body-toks) (ArrayList::new [t/Tok] (expansion-allocator))
-                      (mut bdepth) 0
-                      (mut done) false]
-                  (while (and (not done) (not (t/eof? (mut (.c k)))))
-                    (let [nt (t/peek (mut (.c k)))]
-                      (cond
-                        (and (= bdepth 0) (t/tok-is? nt "}")) (set! done true)
-                        (and (= bdepth 0) (.first nt) (t/tok-is? nt "rule")) (set! done true)
-                        :else
-                          (let [t (t/advance! (mut (.c k)))]
-                            (when (t/tok-is? t "{") (set! bdepth (+ bdepth 1)))
-                            (when (t/tok-is? t "}") (set! bdepth (- bdepth 1)))
-                            (push! (mut body-toks) t)))))
-                  (let [saved-c (.c k)
-                        eof-tok (t/Tok :kind t/T-EOF :text "end of rule" :value 0 :line (.line rtok) :col 1 :first true :glued false)]
-                    (for [row rows]
-                      (let [(mut expanded) (ArrayList::new [t/Tok] (expansion-allocator))]
-                        (for [bt body-toks]
-                          (let [vi (if (= (.kind bt) t/T-IDENT) (t/index-of vnames (.text bt)) -1)]
-                            (if (>= vi 0)
-                                (let [sub (get row vi)]
-                                  (if (and (= (.kind sub) t/T-NUM) (starts-with? (.text sub) "-"))
-                                      (do (push! (mut expanded) (t/Tok :kind t/T-PUNCT :text "-" :value 0 :line (.line bt) :col (.col bt) :first (.first bt) :glued (.glued bt)))
-                                          (push! (mut expanded) (t/Tok :kind t/T-NUM :text (t/slice-of (.text sub) 1 (len (.text sub)))
-                                                                       :value (cast u64 (- 0 (cast i64 (.value sub)))) :line (.line bt) :col (.col bt) :first false :glued true)))
-                                      (push! (mut expanded) (t/Tok :kind (.kind sub) :text (.text sub) :value (.value sub)
-                                                                   :line (.line bt) :col (.col bt) :first (.first bt) :glued (.glued bt)))))
-                                (push! (mut expanded) bt))))
-                        (push! (mut expanded) eof-tok)
-                        (set! (.c k) (t/Cur :toks expanded :pos 0 :path (.path saved-c)))
-                        (t/line! (mut o) (peephole-one-rule (mut k) inst0 inst1 pair))))
-                    (set! (.c k) saved-c))))
-              (do (t/expect! (mut (.c k)) ":")
-                  (t/line! (mut o) (peephole-one-rule (mut k) inst0 inst1 pair))))))
-      (t/line! (mut o) "    false))")
-      (t/text-of (mut o)))))
+    (let [(mut leading) true]
+      (for [param (.params f)]
+        (push! (mut (.locals k)) (.name param))
+        (if (and leading (= (.type param) "Inst"))
+            (push! (mut insts) (local-name (.name param)))
+            (set! leading false))
+        (t/emit! (mut params)
+                 (if (list-type? (.type param))
+                     (cat5 " (" (local-name (.name param)) " (mut " (coil-type (.d k) (.type param) "st/") "))")
+                     (cat5 " (" (local-name (.name param)) " " (coil-type (.d k) (.type param) "st/") ")")))))
+    (t/expect! (mut (.c k)) "{")
+    (t/emit! (mut o) (cat5 "(defn " (local-name (.name f)) " [(cx (mut st/State))" (t/text-of (mut params)) "] (-> bool)\n"))
+    (t/line! (mut o) "  (block :peep")
+    (while (not (t/accept! (mut (.c k)) "}"))
+      (let [rtok (t/expect! (mut (.c k)) "rule")
+            _ (t/name! (mut (.c k)) "a rule name")]
+        (t/emit! (mut o) (t/mark rtok))
+        (if (t/accept! (mut (.c k)) "[")
+            ; Parameterized family: `[V1 V2 in A1 A2, B1 B2] : body`
+            (let [(mut vnames) (ArrayList::new [String] (expansion-allocator))
+                  (mut rows) (ArrayList::new [(ArrayList t/Tok)] (expansion-allocator))]
+              (while (not (t/accept! (mut (.c k)) "in"))
+                (push! (mut vnames) (t/name! (mut (.c k)) "a family variable")))
+              (when (= (len vnames) 0) (t/die (mut (.c k)) rtok "expected at least one variable before `in`"))
+              (while (not (t/accept! (mut (.c k)) "]"))
+                (let [(mut row) (ArrayList::new [t/Tok] (expansion-allocator))]
+                  (for [_ (range 0 (len vnames))] (push! (mut row) (t/word! (mut (.c k)))))
+                  (push! (mut rows) row)
+                  (t/accept! (mut (.c k)) ",")))
+              (t/expect! (mut (.c k)) ":")
+              ; Collect rule body tokens up to the next line-start `rule` or closing `}`.
+              (let [(mut body-toks) (ArrayList::new [t/Tok] (expansion-allocator))
+                    (mut bdepth) 0
+                    (mut done) false]
+                (while (and (not done) (not (t/eof? (mut (.c k)))))
+                  (let [nt (t/peek (mut (.c k)))]
+                    (cond
+                      (and (= bdepth 0) (t/tok-is? nt "}")) (set! done true)
+                      (and (= bdepth 0) (.first nt) (t/tok-is? nt "rule")) (set! done true)
+                      :else
+                        (let [t (t/advance! (mut (.c k)))]
+                          (when (t/tok-is? t "{") (set! bdepth (+ bdepth 1)))
+                          (when (t/tok-is? t "}") (set! bdepth (- bdepth 1)))
+                          (push! (mut body-toks) t)))))
+                (let [saved-c (.c k)
+                      eof-tok (t/Tok :kind t/T-EOF :text "end of rule" :value 0 :line (.line rtok) :col 1 :first true :glued false)]
+                  (for [row rows]
+                    (let [(mut expanded) (ArrayList::new [t/Tok] (expansion-allocator))]
+                      (for [bt body-toks]
+                        (let [vi (if (= (.kind bt) t/T-IDENT) (t/index-of vnames (.text bt)) -1)]
+                          (if (>= vi 0)
+                              (let [sub (get row vi)]
+                                (if (and (= (.kind sub) t/T-NUM) (starts-with? (.text sub) "-"))
+                                    (do (push! (mut expanded) (t/Tok :kind t/T-PUNCT :text "-" :value 0 :line (.line bt) :col (.col bt) :first (.first bt) :glued (.glued bt)))
+                                        (push! (mut expanded) (t/Tok :kind t/T-NUM :text (t/slice-of (.text sub) 1 (len (.text sub)))
+                                                                     :value (cast u64 (- 0 (cast i64 (.value sub)))) :line (.line bt) :col (.col bt) :first false :glued true)))
+                                    (push! (mut expanded) (t/Tok :kind (.kind sub) :text (.text sub) :value (.value sub)
+                                                                 :line (.line bt) :col (.col bt) :first (.first bt) :glued (.glued bt)))))
+                              (push! (mut expanded) bt))))
+                      (push! (mut expanded) eof-tok)
+                      (set! (.c k) (t/Cur :toks expanded :pos 0 :path (.path saved-c)))
+                      (t/line! (mut o) (peephole-one-rule (mut k) has-isa spec insts))))
+                  (set! (.c k) saved-c))))
+            (do (t/expect! (mut (.c k)) ":")
+                (t/line! (mut o) (peephole-one-rule (mut k) has-isa spec insts))))))
+    (t/line! (mut o) "    false))")
+    (t/text-of (mut o))))
 
 (defn table-signed-num! [(c (mut t/Cur))] (-> i64)
   (if (t/accept! (mut c) "-")
