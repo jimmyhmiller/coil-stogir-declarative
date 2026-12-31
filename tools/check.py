@@ -388,15 +388,15 @@ def check_column_sets(coil: str, work: Path) -> None:
     source = project / "check.coil"
     source.write_text(
         '(module test.check)\n(import "coil.alloc" :use [malloc-allocator])\n'
-        '(import "native-backend.rt.graph" :as graph)\n(import "test.calc" :as calc)\n'
+        '(import "native-backend.rt.graph" :as graph)\n(import "native-backend.rt.lists" :as lists)\n(import "test.calc" :as calc)\n'
         '(import "test.unit" :as st)\n(import "test.steps" :as steps)\n'
         '(defn main [] (-> i64)\n  (let [(mut g) (graph/create (malloc-allocator))\n'
         '        n (cast i64 (calc/begin! (mut g))) (mut cx) (st/create g (malloc-allocator))]\n'
         '    (st/begin-bare! (mut cx)) (steps/visit (mut cx))\n'
-        '    (unless (= (len (.unused cx)) 0) (panic "unused column was allocated"))\n'
-        + "".join(f'    (unless (= (get (.slot-{i} cx) n) {i+1}) (panic "lost column {i}"))\n' for i in touched)
+        '    (unless (= (lists/col-len (.unused cx)) 0) (panic "unused column was allocated"))\n'
+        + "".join(f'    (unless (= (lists/col-get (.slot-{i} cx) n) {i+1}) (panic "lost column {i}"))\n' for i in touched)
         + '    (st/begin! (mut cx))\n'
-        '    (unless (and (> (len (.unused cx)) n) (= (get (.slot-248 cx) n) 0)) (panic "reset"))\n    0))\n')
+        '    (unless (and (> (lists/col-len (.unused cx)) n) (= (lists/col-get (.slot-248 cx) n) 0)) (panic "reset"))\n    0))\n')
     exe = project / "check"
     subprocess.run([coil, "build", str(source), "--debug-checks", "-o", str(exe)], cwd=project, check=True)
     subprocess.run([str(exe)], cwd=project, check=True)
