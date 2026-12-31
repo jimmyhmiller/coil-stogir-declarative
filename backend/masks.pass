@@ -24,9 +24,17 @@ fn bits?(k: Word) -> Bool = (k | ones()) == ones()
 fn whole-bytes?(k: Word) -> Bool = k == (k & ones()) * word(255)
 
 # The size of the lanes, in bits, of which each is all ones or all zeros in `n`; or 0.
+fn whole-lanes-of(x: Node, self: Node, depth: Int) -> Int {
+  if x == self { return 64 }
+  if depth == 0 { return 0 }
+  if x is VAND or x is VOR or x is VXOR or x is VANDNOT {
+    return min(whole-lanes-of(x.in(0), self, depth - 1), whole-lanes-of(x.in(1), self, depth - 1))
+  }
+  whole-lanes(x, depth)
+}
 fn whole-lanes(n: Node, depth: Int) -> Int {
   if nothing?(n) { return 64 }
-  if n is VCEQ8 or n is VCGT8 { return 8 }
+  if n is VCEQ8 or n is VCGT8 or n is VLANES8 { return 8 }
   if n is VCEQ16 or n is VCGT16 { return 16 }
   if n is VCEQ32 or n is VCGT32 { return 32 }
   if simd.compares(n) > 0 { return simd.compares(n) }
@@ -35,9 +43,17 @@ fn whole-lanes(n: Node, depth: Int) -> Int {
   if depth == 0 { return 0 }
   if n is VAND or n is VOR or n is VXOR or n is VANDNOT { return min(whole-lanes(n.in(0), depth - 1), whole-lanes(n.in(1), depth - 1)) }
   if simd.low-twice?(n) { return whole-lanes(n.in(0), depth - 1) }
-  # Of what several ways bring, where none of them is a round of a loop.
+  # Of what several ways bring, including a loop-carried mask whose initial
+  # value and back-edge updates preserve whole lanes.
   if n is BLOCK-PARAM {
-    if n.in(0) is LOOP { return 0 }
+    if n.in(0) is LOOP {
+      if n.ways < 2 { return 0 }
+      let init = whole-lanes(n.arg(0), depth - 1)
+      if init == 0 { return 0 }
+      var least = init
+      for k in 1..n.ways { least = min(least, whole-lanes-of(n.arg(k), n, depth - 1)) }
+      return least
+    }
     var least = 64
     for x in arguments(n) { least = min(least, whole-lanes(x, depth - 1)) }
     return least
@@ -417,16 +433,87 @@ fn again(n: Node, make: Bool) -> Node {
 # `n`, where it is a bit from each byte of a vector and nothing more; or none.
 fn signs-of(n: Node) -> Node {
   var x = n
-  while (x is BITCAST and not x.in(0).float) or ((x is ZEXT or x is TRUNC) and min(x.bits, x.in(0).bits) >= 16) { x = x.in(0) }
+  while (x is BITCAST and not x.in(0).float) or
+        ((x is ZEXT or x is TRUNC) and min(x.bits, x.in(0).bits) >= 16) or
+        (x is AND and x.in(1) is CONST and (x.in(1).payload & word(65535)) == word(65535)) { x = x.in(0) }
   if x is VSIGNS8 then x else none
+}
+fn fits-u16?(n: Node) -> Bool {
+  if n.bits <= 16 or n is VSIGNS8 { return true }
+  if n is CONST { return n.payload <= word(65535) }
+  if n is ZEXT { return n.in(0).bits <= 16 }
+  if n is AND and n.in(1) is CONST { return n.in(1).payload <= word(65535) }
+  if n is BITCAST and not n.in(0).float { return fits-u16?(n.in(0)) }
+  false
+}
+fn wants-lanes?(n: Node, depth: Int) -> Bool {
+  for u in users(n) {
+    if not u.dead {
+      if u is VLANES8 { return true }
+      if depth > 0 and (u is AND or u is OR or u is XOR or u is NOT or u is BITCAST or u is ZEXT or u is TRUNC) and wants-lanes?(u, depth - 1) { return true }
+    }
+  }
+  false
+}
+fn has-signs-in?(x: Node, self: Node, depth: Int) -> Bool {
+  if x == self { return false }
+  if x is VSIGNS8 { return true }
+  if depth == 0 { return false }
+  if x is BITCAST or x is ZEXT or x is TRUNC or x is NOT { return has-signs-in?(x.in(0), self, depth - 1) }
+  if x is AND or x is OR or x is XOR { return has-signs-in?(x.in(0), self, depth - 1) or has-signs-in?(x.in(1), self, depth - 1) }
+  false
+}
+fn loop-mask-expr(x: Node, self: Node, brought: Node, depth: Int, make: Bool) -> Node {
+  if x == self { return brought }
+  if x is VSIGNS8 {
+    if not make or whole-lanes(x.in(0), 6) > 0 { return x.in(0) }
+    return ir.vcgt8!(mut graph, constant-lanes(word(0), word(0)), x.in(0))
+  }
+  if x is CONST {
+    if x.payload > word(65535) { return none }
+    return if make then constant-lanes(spread(x.payload), spread(x.payload >> word(8))) else x
+  }
+  if depth == 0 { return none }
+  if x is BITCAST and not x.in(0).float { return loop-mask-expr(x.in(0), self, brought, depth - 1, make) }
+  if (x is ZEXT or x is TRUNC) and min(x.bits, x.in(0).bits) >= 16 { return loop-mask-expr(x.in(0), self, brought, depth - 1, make) }
+  if x is AND and x.in(1) is CONST and (x.in(1).payload & word(65535)) == word(65535) {
+    return loop-mask-expr(x.in(0), self, brought, depth - 1, make)
+  }
+  if x is NOT and x.bits == 16 {
+    let of = loop-mask-expr(x.in(0), self, brought, depth - 1, make)
+    return if of == none or not make then of else ir.vxor!(mut graph, of, constant-lanes(word(-1), word(-1)))
+  }
+  if not (x is AND or x is OR or x is XOR) { return none }
+  let a = loop-mask-expr(x.in(0), self, brought, depth - 1, make)
+  if a == none { return none }
+  let b = loop-mask-expr(x.in(1), self, brought, depth - 1, make)
+  if b == none or not make { return b }
+  if x is AND then ir.vand!(mut graph, a, b) else if x is OR then ir.vor!(mut graph, a, b) else ir.vxor!(mut graph, a, b)
 }
 # A word that is a bit from each byte of two vectors put together, or of those that several ways
 # bring: a bit from each byte of one vector, which is put together, or brought, as the word was.
 # Where it would leave both words to be made as well, and be one more, it is let be. Or none.
 fn signs-together(n: Node) -> Node {
-  if n.bits != 64 or n.float { return none }
+  if n.bits < 16 or n.float { return none }
   if n is BLOCK-PARAM {
-    if n.in(0) is LOOP or (any x in arguments(n): signs-of(x) == none) { return none }
+    if n.in(0) is LOOP {
+      if n.ways < 2 or (n.bits > 16 and not fits-u16?(n.arg(0))) or not wants-lanes?(n, 4) { return none }
+      var saw-signs = false
+      for k in 1..n.ways {
+        if loop-mask-expr(n.arg(k), n, n, 6, false) == none { return none }
+        if has-signs-in?(n.arg(k), n, 6) { saw-signs = true }
+      }
+      if not saw-signs { return none }
+      let init0 = n.arg(0)
+      let init-v = if lanes-of(init0, 0, 16, 6, false) != none then lanes-of(init0, 0, 16, 6, true)
+                   else ir.vlanes8!(mut graph, if init0.bits < 64 then ir.zext!(mut graph, ir.T-U64, init0) else init0)
+      let brought = ir.block-param!(mut graph, ir.T-V128, n.in(0))
+      grow-nodes()
+      pass-arg(brought, 0, init-v)
+      for k in 1..n.ways { pass-arg(brought, k, loop-mask-expr(n.arg(k), n, brought, 6, true)) }
+      return signs-as(n, brought)
+    }
+    if any x in arguments(n): signs-of(x) == none { return none }
     let brought = ir.block-param!(mut graph, ir.T-V128, n.in(0))
     grow-nodes()
     for k in 0..n.ways { pass-arg(brought, k, signs-of(n.arg(k)).in(0)) }
@@ -442,7 +529,9 @@ fn signs-together(n: Node) -> Node {
 }
 fn signs-as(n: Node, v: Node) -> Node {
   let signs = ir.vsigns8!(mut graph, v)
-  if signs.type == n.type then signs else ir.bitcast!(mut graph, n.type, signs)
+  if signs.type == n.type then signs
+  else if n.bits < 64 then ir.trunc!(mut graph, n.type, signs)
+  else ir.bitcast!(mut graph, n.type, signs)
 }
 
 # What `n` asks of each lane whether it is less than nothing, which is what its sign says; or none.
