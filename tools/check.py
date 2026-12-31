@@ -760,6 +760,35 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     if bad_lat:
         fail(f"targets/a64/*.isa `sched >0` ops with non-positive latency in m2.uarch: {bad_lat}")
     print(f"ok   isa/uarch audit: all {len(isa_ops)} a64 instructions and sched entries consistent with m2.uarch")
+    # x86-64 opcodes <-> zen5.uarch consistency audit: every opcode in x64.opcodes maps to a valid class
+    # in zen5.uarch, and every alias references a declared class and known opcode.
+    x64_dir = SOURCES / "targets" / "x64"
+    x64_op_names = {
+        line.split("#", 1)[0].strip().split()[0]
+        for line in (x64_dir / "x64.opcodes").read_text().splitlines()
+        if line.split("#", 1)[0].strip() and not line.split("#", 1)[0].strip().startswith(("def ", "flag ", "prefix "))
+    }
+    zen5_text = (x64_dir / "zen5.uarch").read_text()
+    zen5_classes = set(re.findall(r"^class\s+(\S+)\s+", zen5_text, re.M))
+    zen5_mapped: dict[str, str] = {}
+    for m in re.finditer(r"^map\s+(\S+)\s*=\s*(.+)$", zen5_text, re.M):
+        if m.group(1) not in zen5_classes:
+            fail(f"targets/x64/zen5.uarch maps to unknown class {m.group(1)!r}")
+        for op in m.group(2).split():
+            zen5_mapped[op] = m.group(1)
+    bad_alias_ops = []
+    for m in re.finditer(r"^alias\s+(\S+)\s*=\s*(.+?)\s+when\s+", zen5_text, re.M):
+        if m.group(1) not in zen5_classes:
+            fail(f"targets/x64/zen5.uarch alias targets unknown class {m.group(1)!r}")
+        for op in m.group(2).split():
+            if op not in x64_op_names:
+                bad_alias_ops.append(op)
+    unmapped_x64 = sorted(x64_op_names - set(zen5_mapped))
+    if unmapped_x64:
+        fail(f"targets/x64/x64.opcodes ops unmapped in zen5.uarch: {unmapped_x64}")
+    if bad_alias_ops:
+        fail(f"targets/x64/zen5.uarch aliases reference unknown x64.opcodes ops: {sorted(set(bad_alias_ops))}")
+    print(f"ok   x64/uarch audit: all {len(x64_op_names)} x64 opcodes and aliases consistent with zen5.uarch")
     # Target isolation audit: ALL shared backend/ and direct/ passes must stay free of target names
     # and target-specific CPU feature flags (use semantic capability hooks in backend/machine.needs).
     arch_pat = re.compile(r"\b(a64|x64|riscv64|aarch64|x86_64|arm64|amd64)\b")
