@@ -7,7 +7,9 @@ use cfg as cfg
 use mach as mach
 use room as room
 use frames as frames
+use said as variables
 import target as isa
+import native-backend.rt.graph as rt-graph
 import native-backend.rt.lists as rt-lists
 
 # A window can move register arithmetic past ordinary memory operations.
@@ -53,8 +55,13 @@ state peak-simd: Int
 state peak-wide: Int
 state wait-cost: Int
 state reg-cost: Int
-state fixed-at: [Word]
+persist fixed-at: [Word]
 state general-mask: Word
+state base-free: Word
+state base-cheap-g: Int
+state base-cheap-f: Int
+state base-free-w: Int
+state has-obs-ord: Bool
 state pressure-changed: Bool
 tally windows-ordered: Int
 column may-reorder: Block -> Bool
@@ -174,8 +181,10 @@ inline fn span-check-fast(at: Int, limit: Int, is-def: Bool, is-mod: Bool, a: In
 # scheduling unit. No intermediate value can escape that pair.
 fn span(at: Int, limit: Int) -> Int {
   let i: Inst = id(at)
+  if i.kind != 0 or i.exact or i.has-extra { return 0 }
   let op = i.inst-op
-  if i.kind != 0 or constrained?(i) or room.issue-latency(op, i.a0) < 0 { return 0 }
+  if room.issue-latency(op, i.a0) < 0 { return 0 }
+  if (isa.implicit-reads(op) | isa.implicit-writes(op)) != word(0) { return 0 }
   let info = isa.operand-info(op)
   let rmask = info & 31
   let um = (info >> 6) & 31
@@ -355,7 +364,8 @@ fn relocate-notes() {
   for b in order {
     for sk in b.seq-start..b.seq-end {
       let n = seq-flat[sk]
-      if n.after >= b.first-inst and n.after <= b.last-inst { n.after = scheduled-to[n.after] }
+      let na = variables.after-of(n)
+      if na >= b.first-inst and na <= b.last-inst { variables.set-after(n, scheduled-to[na]) }
     }
   }
   scheduled-to.clear()
@@ -470,6 +480,7 @@ fn reverse-order(from: Int, stop: Int) {
 # once in position order, even for functions with thousands of calls.
 fn capacities(free: Word) {
   general-mask = word(0)
+  base-free = free
   fixed-at.clear()
   rt-lists.zeros-u64!(mut fixed-at, Inst.count + 2)
   for r in 0..isa.REGISTERS {
@@ -491,8 +502,12 @@ fn capacities(free: Word) {
       }
     }
   }
+  let cheap = free & (word(-1) ^ frames.preserved())
+  base-cheap-g = bit-count(cheap & general-mask)
+  base-cheap-f = bit-count(cheap) - base-cheap-g
+  base-free-w = bit-count(free & (word(-1) ^ isa.CALLEE-SAVED) & (word(-1) ^ general-mask))
   var available = free
-  for at in 0..fixed-at.len {
+  for at in 0..Inst.count + 2 {
     available = available ^ fixed-at[at]
     fixed-at[at] = available
   }
@@ -516,6 +531,7 @@ fn window(b: Block, start: Int, end: Int) {
   peak-simd = live-simd
   peak-wide = live-wide
   var movable = false
+  var had-spill = false
   if not scheduling-again {
     let hw = pressure-has-wide
     for at in reverse start..end + 1 {
@@ -527,13 +543,8 @@ fn window(b: Block, start: Int, end: Int) {
       if hw and live-wide > peak-wide { peak-wide = live-wide }
     }
     if not movable { return }
-    # A tied operand or a fixed use just outside the window can make
-    # even an apparent fit spill. Remember such blocks before allocation.
-    if (peak-general > free-general) or (peak-simd > free-simd) or (peak-wide > free-wide) {
-      b.may-reorder = true
-      may-retry = true
-    }
-    if peak-general <= cheap-general and peak-simd <= cheap-simd { return }
+    had-spill = (peak-general > free-general) or (peak-simd > free-simd) or (peak-wide > free-wide)
+    if peak-general <= cheap-general and peak-simd <= cheap-simd and not had-spill { return }
     # Slow path (~5% of windows): reconstruct live-out state at `end` so note-op sees exact live-after.
     live-out(b)
     for j in reverse end + 1..b.last-inst + 1 { backwards(id(j)) }
@@ -618,7 +629,14 @@ fn window(b: Block, start: Int, end: Int) {
             int(b), start, end, old-g, old-f, cheap-general, cheap-simd, peak-general, peak-simd,
             old, fresh, old-wait, wait-cost)
     }
-    if fresh < old or (fresh == old and reg-cost < old-over and wait-cost <= old-wait) { install(start) }
+    if fresh < old or (fresh == old and reg-cost < old-over and wait-cost <= old-wait) {
+      install(start)
+      had-spill = (peak-general > free-general) or (peak-simd > free-simd) or (peak-wide > free-wide)
+    }
+  }
+  if had-spill {
+    b.may-reorder = true
+    may-retry = true
   }
   live-general = g
   live-simd = f
@@ -628,7 +646,8 @@ fn window(b: Block, start: Int, end: Int) {
 # The ready search is quadratic only within this bounded window. A
 # function may have many such windows. Never cut a destructive pair.
 fn block-order(b: Block) {
-  if b.cold or b.last-inst - b.first-inst < 7 or (any sk in b.seq-start..b.seq-end: seq-flat[sk] is OBSERVE or seq-flat[sk] is ORDER) { return }
+  let min-span = if not scheduling-again and base-cheap-g >= 16 and b.loop-depth == 0 then 14 else 7
+  if b.cold or b.last-inst - b.first-inst < min-span or (has-obs-ord and (any sk in b.seq-start..b.seq-end: seq-flat[sk] is OBSERVE or seq-flat[sk] is ORDER)) { return }
   live-out(b)
   var end = b.last-inst
   while end - b.first-inst >= 7 {
@@ -649,7 +668,17 @@ fn block-order(b: Block) {
 
 fn run(free: Word) -> Bool {
   pressure-changed = false
-  if not (any b in order: not b.cold and b.last-inst - b.first-inst >= 7) { return false }
+  var gm = word(0)
+  for r in 0..isa.REGISTERS {
+    if isa.in-set?(free, r) and isa.reg-class(r) == 0 { gm = set-bit(gm, r) }
+  }
+  let cheap = free & (word(-1) ^ frames.preserved())
+  let cg = bit-count(cheap & gm)
+  let cf = bit-count(cheap) - cg
+  if Vreg.count <= min(cg, cf) { return false }
+  let min-nl = if cg >= 16 then 14 else 7
+  if not (any b in order: not b.cold and b.last-inst - b.first-inst >= (if b.loop-depth == 0 then min-nl else 7)) { return false }
+  has-obs-ord = rt-graph.op-seen?(graph, ir.OBSERVE) or rt-graph.op-seen?(graph, ir.ORDER)
   ensure-live-block()
   fill-vreg-kinds()
   capacities(free)
