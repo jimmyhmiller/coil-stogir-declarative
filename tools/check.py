@@ -558,6 +558,7 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         ("a64/a64.machine", "native darwin\n", "native plan9\n", "a native target OS is linux, darwin or none"),
         ("a64/a64.machine", "conventions PreserveNone Tail\n", "conventions Tail Tail\n", "convention declared already: Tail"),
         ("a64/a64.machine", "conventions PreserveNone Tail\n", "conventions\n", "say which calling conventions the machine accepts"),
+        ("a64/a64.machine", "func-flag no-updates from !lse\n", "func-flag no-updates from !bogus\n", "feature not declared in this machine: bogus"),
         ("arm/arm.machine", "", "", None),
         ("a64/a64.isa", "", "", None),
         ("a64/a64.isa", "align 16 fill 0\n", "align 16\n", "expected `fill`"),
