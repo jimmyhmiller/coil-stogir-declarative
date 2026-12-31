@@ -721,6 +721,40 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         elif res.returncode == 0 or diag not in res.stdout:
             fail(f"invalid peephole/table was not refused with {diag!r}:\n{res.stdout[-3000:]}")
     print("ok   peephole/table boundary: static ISA opcode, arity and register-class validation verified")
+    # `.isa` <-> `.uarch` scheduling audit: every instruction in targets/a64/*.isa is mapped in m2.uarch,
+    # every `sched mem` opcode maps to a memory uarch class, and every `sched >0` opcode has positive uarch latency.
+    isa_text = "\n".join(p.read_text() for p in sorted((SOURCES / "targets" / "a64").glob("a64*.isa")))
+    uarch_text = (SOURCES / "targets" / "a64" / "m2.uarch").read_text()
+    isa_ops = set(re.findall(r"^inst\s+([a-zA-Z0-9_-]+)\s*\(", isa_text, re.M))
+    sched_mem: set[str] = set()
+    sched_lat: dict[str, int] = {}
+    for m in re.finditer(r"^sched\s+(\S+)\s+(.+)$", isa_text, re.M):
+        val = m.group(1)
+        for op in m.group(2).split():
+            if val == "mem":
+                sched_mem.add(op)
+            else:
+                sched_lat[op] = int(val)
+    classes: dict[str, tuple[int, bool]] = {}
+    for m in re.finditer(r"^class\s+(\S+)\s+(.+)$", uarch_text, re.M):
+        rest = m.group(2)
+        lat = int(re.search(r"latency\s+(\d+)", rest).group(1))
+        is_mem = " mem" in (" " + rest) or "pair-load" in rest or "pair-store" in rest
+        classes[m.group(1)] = (lat, is_mem)
+    mapped: dict[str, str] = {}
+    for m in re.finditer(r"^map\s+(\S+)\s*=\s*(.+)$", uarch_text, re.M):
+        for op in m.group(2).split():
+            mapped[op] = m.group(1)
+    unmapped = sorted(isa_ops - set(mapped))
+    if unmapped:
+        fail(f"targets/a64/*.isa instructions unmapped in m2.uarch: {unmapped}")
+    bad_mem = [op for op in sorted(sched_mem) if op not in mapped or not classes[mapped[op]][1]]
+    if bad_mem:
+        fail(f"targets/a64/*.isa `sched mem` ops not in a memory class in m2.uarch: {bad_mem}")
+    bad_lat = [op for op, lat in sorted(sched_lat.items()) if lat > 0 and (op not in mapped or classes[mapped[op]][0] <= 0)]
+    if bad_lat:
+        fail(f"targets/a64/*.isa `sched >0` ops with non-positive latency in m2.uarch: {bad_lat}")
+    print(f"ok   isa/uarch audit: all {len(isa_ops)} a64 instructions and sched entries consistent with m2.uarch")
 
 
 def refusals(coil: str, work: Path, name: str, source: str, cases: list, beside: tuple = ()) -> int:

@@ -70,13 +70,13 @@ smallest to start from. What is written for each:
 
 | File | What it says |
 | --- | --- |
-| `M.machine` | The triples it is for, its object format, its CPU `feature`s, its target `setting`s, its default backend (`default llvm` if optional), and the host it runs on, if Coil runs there. |
-| `M.isa`, `M.abi` | Its registers and instructions, and its C calling convention. |
+| `M.machine` | The triples it is for, its object format, its CPU `feature`s, `func-flag`/`asm-flag` mappings, target `setting`s, `native` OS, LLVM `layout`, calling `conventions`, result capacities, its default backend (`default llvm` if optional), and the host it runs on, if Coil runs there. |
+| `M.isa`, `M.abi` | Its registers, instructions, and `sched` latencies (composable across `include` / `part` files such as `x64-simd.isa` and `a64-simd.isa`), and its C calling convention (with named `variant`s). |
 | `M.lower` | The instructions for each graph node, and the templates the passes ask for by name. |
 | `direct/M.select` | The instructions for each CIR operation, at `-O0` and `-O1`. |
 | `elf.layout` or another | Its object file. |
 | `M.asm` | Its assembly, for programs that have some: names, constraints, and each instruction as it is written and the bits it is ([`lang/asm.coil`](lang/asm.coil)). `refuse "why"` alone is a start. |
-| `room.pass`, `peephole.pass`, `simd.pass` | The passes that are the machine's own (optional when `.needs` gives defaults: e.g. a target without vectors needs no `simd.pass`, and local instruction rewrites can be written with declarative `peephole` rules). |
+| `room.pass`, `peephole.pass`, `simd.pass` | The passes that are the machine's own, composable via `include` / `part` (e.g. `x64/simd-{convert,wide,masks}.pass`, `a64/simd-order.pass`) and optional when `.needs` gives defaults: a target without vectors needs no `simd.pass`, local instruction rewrites can be written with statically validated `peephole` rules, and dense opcode predicates/maps use O(1) `table` declarations. |
 
 A machine can begin with the compile straight from CIR alone: `only quick` in its `.machine`
 says so, as [`targets/arm/arm.machine`](targets/arm/arm.machine) does. It then needs of
@@ -221,21 +221,21 @@ are generated from the same [operation declarations](cir/cir.ops).
 
 | File | What you describe |
 | --- | --- |
-| [`.ir`](backend/nodes.ir) | Graph node types, operands, results, and semantics, composable across dialect files via `include` / `dialect` (e.g. [`simd.ir`](backend/simd.ir), [`wide-simd.ir`](backend/wide-simd.ir), [`x86.ir`](backend/x86.ir)). The node definitions give the optimizer and rule tests a shared definition of what an operation means. |
+| [`.ir`](backend/nodes.ir) | Graph node types, operands, results, and semantics, composable across dialect files via `include` / `dialect` with `requires CONST` auto-gating (e.g. [`simd.ir`](backend/simd.ir), [`wide-simd.ir`](backend/wide-simd.ir), [`x86.ir`](backend/x86.ir)). The node definitions give the optimizer and rule tests a shared definition of what an operation means. |
 | [`.ops`](cir/cir.ops) | CIR types, operations, operand and result constraints, named immediates and semantics. These declarations also drive the clients, text reader, printer and reference interpreter. |
 | [`.syntax`](cir/cir.syntax) | LangKit grammars for the flat and [S-expression](cir/scir.syntax) spellings of CIR. |
-| [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions. |
+| [`.rewrite`](backend/simplify.rewrite) | Graph patterns and their replacements, with guards for rules that only apply under certain conditions (auto-gated on dialect requirements). |
 | [`.flow`](backend/facts.flow) | Facts about values and how to derive them from inputs. Rewrite guards can use facts such as a value’s upper bound on bit width. Facts can also be [of blocks and nodes](backend/block-facts.flow), found for all blocks and kept, or [solved for what is asked](backend/known-divisors.flow). |
-| [`.pass`](backend/alloc.pass) | Compiler algorithms that work over entities such as nodes and blocks, plus declarative `peephole` instruction-window rewrite blocks. A pass declares typed columns for its data (including private target-owned state in `targets/M/*.pass`), while the language implementation handles storage. |
-| [`.isa`](targets/a64/a64.isa) | Registers, register classes, instruction operands, and the bits or bytes that encode each instruction. For a machine with no registers, [WebAssembly](targets/wasm/wasm.isa), what each instruction takes from its stack and leaves there. |
-| [`.abi`](targets/a64/a64.abi) | Calling convention details such as argument and result registers, stack placement, and frame conventions. Or, for a machine without registers, what C's types are on its stack: [WebAssembly](targets/wasm/wasm.abi). |
+| [`.pass`](backend/alloc.pass) | Compiler algorithms that work over entities such as nodes and blocks, composable via `include` / `part`, plus statically validated N-instruction `peephole` rewrite blocks and O(1) `table` lookups. A pass declares typed columns for its data (including private target-owned state in `targets/M/*.pass`), while the modular pass compiler (`lang/{decls,needs,unit,pass-expr,peephole,pass}.coil`) handles storage and code generation. |
+| [`.isa`](targets/a64/a64.isa) | Registers, register classes, instruction operands, `sched` issue latencies, and the bits or bytes that encode each instruction, composable across `include` / `part` files. For a machine with no registers, [WebAssembly](targets/wasm/wasm.isa), what each instruction takes from its stack and leaves there. |
+| [`.abi`](targets/a64/a64.abi) | Calling convention details such as argument and result registers, stack placement, frame conventions, and named `variant`s. Or, for a machine without registers, what C's types are on its stack: [WebAssembly](targets/wasm/wasm.abi). |
 | [`.lower`](targets/a64/a64.lower) | Rules that match graph nodes and emit target instructions, plus reusable instruction templates. For a machine with no registers, [WebAssembly](targets/wasm/wasm.lower), the rules are of CIR operations, and write for a stack. |
 | [`.select`](targets/a64/direct/a64.select) | Rules that select instructions directly from CIR during the `-O0` and `-O1` walk. |
 | [`.layout`](targets/a64/macho.layout) | The ordered blocks and fields that make up an object file, including headers and relocation records. Also how the file writes a C name, and whether another image may replace a definition it exports. Or a file of a program's own records, with lengths and counts that come before what they are of: [WebAssembly](targets/wasm/module.layout). |
-| [`.machine`](targets/a64/a64.machine), [`.machines`](targets/all.machines) | What a machine is chosen by, and the list of them. |
-| [`.needs`](direct/machine.needs) | What passes that are written once for any machine ask of one: registers, conventions, instruction templates and selection. |
+| [`.machine`](targets/a64/a64.machine), [`.machines`](targets/all.machines) | Target triples, object formats, CPU `feature`s, `func-flag`/`asm-flag` mappings, `setting`s, LLVM `layout`, calling `conventions`, result capacities, and the list of machines. |
+| [`.needs`](direct/machine.needs) | What passes that are written once for any machine ask of one: registers, conventions, instruction templates, and selection, with `= default` for optional capabilities and hooks. |
 | [`.unit`](backend/optimizer.unit) | The set of schemas, target descriptions, rules, and passes that make up a compiler. |
-| [`.pipeline`](backend/plans.pipeline) | Named plans and composable `inline plan`s that order passes, repeat steps until stable, and statically enforce `analysis` / `contract` / `ensure` freshness invariants. |
+| [`.pipeline`](backend/plans.pipeline) | Named plans and composable `inline plan`s that order passes, repeat steps until stable, gate steps at compile time with `when target.CONST`, and statically enforce `analysis ... owns COL...` / `contract` / `ensure` freshness invariants. |
 
 The [calculator in `tests/toy/`](tests/toy/) is a small example you can read end to end. Its rewrite file contains this rule:
 
