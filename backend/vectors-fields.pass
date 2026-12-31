@@ -1,0 +1,1937 @@
+part vectors-fields
+
+# ---------------------------------------------------------------- interleaved fields
+#
+# A single instruction transfers one vector of each field. A herd must fit
+# in one record. Loads can be brought to the first of them, stores delayed
+# to the last of them. Never fill holes between writes with read-back data.
+column fields: Node -> Int32             # on each herd's first access
+state leave-one: Bool                    # a partial last record could end at its last field read
+
+fn field-count(m: Node) -> Int = if m is STORE and jumps?(m) then 0 else herds[m.herd-of].fields
+fn field-index(m: Node) -> Int = (m.herd-off - herd-low[m.herd-of]) / size-of(m)
+# Factor a row into wider pairs or groups of four. Deinterleave
+# the wider elements first, then split each element into its fields.
+fn bundles(count: Int, c: Int) -> Int {
+  if count > 4 and count <= 8 and count % 2 == 0 and simd.fields-price(count / 2, c + 1) >= 0 and simd.pairs-price(c) >= 0 { return 1 }
+  if count > 8 and count <= 16 and count % 4 == 0 and simd.fields-price(count / 4, c + 2) >= 0 and simd.pairs-price(c + 1) >= 0 and simd.pairs-price(c) >= 0 { return 2 }
+  0
+}
+
+fn narrow-rows?(count: Int, c: Int) -> Bool =
+  c < 2 and count > 4 and count <= 16 and (simd.has-permute?(c) or
+    bundles(count, c) > 0 or (not simd.split-fields?() and simd.fields-price(4, c) >= 0 and count <= 8))
+
+fn field-stride?(m: Node) -> Bool {
+  let by = goes(m.in(1))
+  let size = size-of(m)
+  size > 0 and by >= 2 * size and by % size == 0 and
+    ((by <= 4 * size and simd.fields-price(by / size, touched-class(m)) >= 0) or narrow-rows?(by / size, touched-class(m)))
+}
+
+# A complete integer row can be reduced in its original memory
+# order. No column may also feed a different value, and no partial
+# sum can escape. Return the fields covered, or zero on a mismatch.
+fn added-fields(n: Node, g: Int, c: Int, depth: Int) -> Int {
+  if n.float or depth == 0 { return 0 }
+  if n is TRUNC or n is ZEXT or n is SEXT {
+    if c >= 2 or n.in(0).float or n.in(0).bits < (8 << c) or n.uses != 1 { return 0 }
+    return added-fields(n.in(0), g, c, depth)
+  }
+  if n is LOAD {
+    if n.bits != (8 << c) or n.touched-at >= memory-nodes.len or memory-nodes[n.touched-at] != n or
+       goes(n.in(1)) == 0 or n.herd-of != g or n.uses != 2 or
+       not (any u in users(n): cfg.control?(u) and u.in(0) == n) { return 0 }
+    return 1 << field-index(n)
+  }
+  if not (n is ADD) or n.uses != 1 or (c >= 2 and n.bits != (8 << c)) or n.bits < (8 << c) { return 0 }
+  let a = added-fields(n.in(0), g, c, depth - 1)
+  if a == 0 { return 0 }
+  let b = added-fields(n.in(1), g, c, depth - 1)
+  if b == 0 or (a & b) != 0 then 0 else a | b
+}
+
+state field-sums: [Node]                # by herd, if a single sum consumes all of its reads
+state plain-fields: Bool                # all fields perform identical elementwise ops; bypass transpose
+
+fn same-field-expr?(a: Node, b: Node, fa: Int, fb: Int, depth: Int) -> Bool {
+  if depth == 0 or a.op != b.op or a.type != b.type or a.payload != b.payload or a.arity != b.arity { return false }
+  if a == b and (still?(a) or a is CONST) { return true }
+  if a is CONST { return true }
+  if a is LOAD {
+    return goes(a.in(1)) != 0 and goes(b.in(1)) != 0 and
+           a.herd-of == b.herd-of and field-index(a) == fa and field-index(b) == fb
+  }
+  if cfg.control?(a) or a is BLOCK-PARAM or a is RESULT { return false }
+  for i in 0..a.arity {
+    if not same-field-expr?(a.in(i), b.in(i), fa, fb, depth - 1) { return false }
+  }
+  true
+}
+
+# Detect multi-field loops where every field k (0..count-1) performs the
+# exact same elementwise operation on matching fields of every herd. Such
+# loops are pointwise on the flat element stream and need no LD4/ST4 transpose.
+fn detect-plain-fields() -> Bool {
+  if within != none or down or changed-order or sum-params.len != 0 or lane-params.len != 0 or
+     bringers.len != 0 or some-rounds.len != 0 or field-sums.len != 0 or herds.len < 2 { return false }
+  var count = 0
+  var cls = -1
+  var any-store = false
+  for g in 0..herds.len {
+    let m = herds[g]
+    if m.fields < 2 or m.fields > 4 { return false }
+    if count == 0 { count = m.fields  cls = touched-class(m) }
+    else if m.fields != count or touched-class(m) != cls { return false }
+    if herd-writes[g] { any-store = true }
+  }
+  if not any-store { return false }
+  for m in memory-nodes {
+    if goes(m.in(1)) == 0 or when(m) != none or field-count(m) != count or touched-class(m) != cls { return false }
+  }
+  for g in 0..herds.len {
+    var rmask = 0
+    var wmask = 0
+    var first-write = memory-nodes.len
+    var last-read = -1
+    var s0: Node = none
+    for m in memory-nodes {
+      if m.herd-of == g {
+        let fi = field-index(m)
+        if m is LOAD { rmask = rmask | (1 << fi)  if m.touched-at > last-read { last-read = m.touched-at } }
+        else { wmask = wmask | (1 << fi)  if m.touched-at < first-write { first-write = m.touched-at }  if fi == 0 { s0 = m } }
+      }
+    }
+    if wmask != 0 and wmask != (1 << count) - 1 { return false }
+    if rmask != 0 and rmask != (1 << count) - 1 { return false }
+    if wmask != 0 and last-read > first-write { return false }
+    if wmask != 0 {
+      if s0 == none { return false }
+      for m in memory-nodes {
+        if m is STORE and m.herd-of == g and m != s0 {
+          if not same-field-expr?(s0.in(2), m.in(2), 0, field-index(m), 8) { return false }
+        }
+      }
+    }
+  }
+  true
+}
+
+fn find-field-sum(g: Int, c: Int, count: Int) {
+  if simd.pairs-price(c) < 0 or count < 4 { return }
+  if simd.split-fields?() {
+    # The boundary between each pair of rows must land on a
+    # register boundary. Within a pair the rows may share a load.
+    if c < 2 or count % (8 >> c) != 0 { return }
+    # For odd rows, the full-width transpose avoids crossing
+    # a row boundary in the middle of a pair.
+    if count % 2 != 0 and block-columns?(count, c) { return }
+  } else if (count & (count - 1)) != 0 { return }
+  for s in memory-nodes {
+    if s is STORE and when(s) == none and goes(s.in(1)) == size-of(s) and touched-class(s) == c and
+       added-fields(s.in(2), g, c, count) == (1 << count) - 1 {
+      while field-sums.len <= g { field-sums.push(none) }
+      field-sums[g] = s.in(2)
+      return
+    }
+  }
+}
+
+fn take-fields(g: Int, retain: Bool) {
+  let m = herds[g]
+  if within != none or down or changed-order { return }
+  let by = goes(m.in(1))
+  let size = size-of(m)
+  # Beyond the structure instructions, transpose a small block of
+  # complete rows. The last partial block still fits in each row.
+  let wide = by > 4 * size and by <= 16 * size and by % size == 0 and
+    (size == 4 or size == 8 or narrow-rows?(by / size, touched-class(m)))
+  if not wide and not field-stride?(m) { return }
+  let count = by / size
+  if herd-high[g] - herd-low[g] > by { return }
+  var covered = 0
+  var reads = 0
+  var writes = 0
+  for o in memory-nodes {
+    if goes(o.in(1)) != 0 and o.herd-of == g {
+      if when(o) != none or size-of(o) != size-of(m) or (o.herd-off - herd-low[g]) % size-of(m) != 0 { return }
+      if o is STORE {
+        let bit = 1 << field-index(o)
+        if (writes & bit) != 0 { return }
+        writes = writes | bit
+      } else {
+        if writes != 0 { return }
+        reads = reads + 1
+        covered = covered | (1 << field-index(o))
+      }
+    }
+  }
+  if writes == 0 and reads == count and covered == (1 << count) - 1 {
+    find-field-sum(g, touched-class(m), count)
+  }
+  if wide {
+    # On AArch64, non-power-of-two 16-bit row sums (e.g. 7 halfwords per row)
+    # require 2*count TBL instructions across 8 rows plus callee-saved vector
+    # spills, losing to straight.pass's within-row horizontal reduction at all
+    # lengths. Keep power-of-two rows and narrow byte rows (16 rows/group).
+    var row-sum-tbl = false
+    if not simd.split-fields?() and touched-class(m) == 1 and
+       (count & (count - 1)) != 0 and count >= 5 and count <= 8 {
+      var stores = 0
+      var sum-store = false
+      for s in memory-nodes {
+        if s is STORE {
+          stores = stores + 1
+          if when(s) == none and goes(s.in(1)) == size-of(s) and
+             touched-class(s) == 1 and added-fields(s.in(2), g, 1, count) == (1 << count) - 1 {
+            sum-store = true
+          }
+        }
+      }
+      row-sum-tbl = stores == 1 and sum-store
+    }
+    if writes == 0 and covered == (1 << count) - 1 and not row-sum-tbl { m.fields = count }
+    return
+  }
+  let partial = writes != 0 and writes != (1 << count) - 1
+  if partial and reads == 0 { return }
+  # On AArch64, updating a single 16-bit field of a 4-field record via LD4
+  # wastes 3/4 of the loaded registers and still scatters individual lanes.
+  if partial and not simd.split-fields?() and count == 4 and reads == 1 and
+     (writes & (writes - 1)) == 0 and touched-class(m) == 1 { return }
+  # Two doublewords can fill a register with a load and one
+  # insertion. Avoid fetching an unused doubleword alongside each.
+  if reads == 1 and touched-class(m) == 3 and simd.reads-lanes?() and (writes == 0 or partial) { return }
+  # Sparse records need fewer transfers when loaded lane by lane.
+  # Charge for bandwidth spent bringing in whole unused vectors.
+  let c = touched-class(m)
+  if not retain and count > 2 and writes == 0 and reads < count and field-parts(c) == 1 and may-jump?(m) {
+    let width = transfer-parts(count, c)
+    let align = if width == 2 then many(c) / 2 else 0
+    # Both AVX2 blends for a single column of triples can read
+    # memory directly. The three wide loads replace four scattered
+    # doubleword loads, so there is no extra load to charge for.
+    let folded = width == 2 and count == 3 and reads == 1 and c == 3
+    let unused = if folded then 0 else (count - reads) * many(c) / width
+    let packed = selected-cost(count, c, covered)
+    # Loading the high doubleword of a pair also needs to merge it
+    # with the low doubleword. That costs a shuffle as well as a load.
+    let merges = if c == 3 and width == 2 then many(c) else 0
+    if reads * (many(c) * simd.lanes-price(c, false) + align + merges) < packed + unused { return }
+  }
+  # The next record bounds the padding after this one. In its absence the
+  # last field need not be accessible. Include the padding in alias checks.
+  if herd-high[g] - herd-low[g] < by {
+    leave-one = true
+    herd-high[g] = herd-low[g] + by
+  }
+  # An in-place update of some fields can still read a whole
+  # record. Write just the selected fields in their original order.
+  if partial {
+    for o in memory-nodes {
+      if o is STORE and goes(o.in(1)) != 0 and o.herd-of == g { jumpers.push(o) }
+    }
+  }
+  m.fields = count
+}
+
+fn field-place(g: Int, k: Int) -> Node = windows.plus(herd-at[g], 16 * herds[g].fields * k)
+
+# A structure load of wider elements gives a row of adjacent
+# fields in each register. Unzip one level at a time, from the
+# widest units down, to preserve lane order across registers.
+fn bundled-columns(g: Int, c: Int, count: Int, at: Int, levels: Int) {
+  let groups = 1 << levels
+  let fields = count / groups
+  let parts = many(c)
+  cost = cost + parts * (groups * simd.fields-price(fields, c + levels) + count * levels)
+  if not making { return }
+  var reads: [Node] = []
+  for k in 0..parts {
+    reads.clear()
+    for i in 0..groups {
+      chain = ir.read-fields!(mut graph, word(4 * fields + c + levels), chain, windows.plus(field-place(g, k), 16 * fields * i), 0)
+      grow-nodes()
+      if simd.split-fields?() {
+        chain.field-run = groups - i
+        field-reads.push(chain)
+      }
+      reads.push(chain)
+    }
+    for f in 0..fields {
+      var cells: [Node] = []
+      for r in reads { cells.push(ir.result!(mut graph, ir.T-V128, word(f), r)) }
+      for i in 0..groups {
+        var lo = cells[0]
+        var hi = cells[1]
+        if levels == 2 {
+          lo = simd.of-pairs(c + 1, i >= 2, cells[0], cells[1])
+          hi = simd.of-pairs(c + 1, i >= 2, cells[2], cells[3])
+        }
+        vecs[at + (groups * f + i) * parts + k] = simd.of-pairs(c, i % 2 != 0, lo, hi)
+      }
+    }
+    grow-nodes()
+  }
+}
+
+# The index of each lane in a 64-byte portion of the rows. When
+# the last portion is short, end its load exactly at the end of the
+# rows. Overlap is harmless because each field was proved readable.
+# An indexed structure read counts bytes and clears missing positions.
+# A two-vector table counts elements and keeps the preceding selection.
+fn row-indices(count: Int, field: Int, c: Int, start: Int, portion: Int, pair: Bool) -> Word {
+  let width = if pair then c else 0
+  let lanes = 64 >> width
+  let last = min(portion * lanes, (16 * count >> width) - lanes)
+  var indices = word(0)
+  for k in 0..(8 >> width) {
+    let i = (start >> width) + k
+    let src = if pair then i * count + field else ((i >> c) * count + field) * (1 << c) + (i & ((1 << c) - 1))
+    let index = if src / lanes == portion then src - last + (if pair then lanes else 0)
+                else if not pair then 255 else if portion == 1 then src % lanes else i
+    indices = indices | (word(index) << word(k << (3 + width)))
+  }
+  indices
+}
+
+fn row-order(count: Int, field: Int, c: Int, portion: Int, pair: Bool) -> Node =
+  masks.constant-lanes(row-indices(count, field, c, 0, portion, pair), row-indices(count, field, c, 8, portion, pair))
+
+fn table-columns(g: Int, c: Int, count: Int, at: Int) {
+  let parts = many(c)
+  let chunks = (count + 3) / 4
+  let pair = simd.has-permute?(c)
+  cost = cost + parts * (4 * chunks + count * (if pair then (chunks - 1) * 2 else chunks * 3 - 1))
+  if not making { return }
+  for k in 0..parts {
+    let start = field-place(g, k)
+    var pieces: [Node] = []
+    for j in 0..chunks {
+      let address = windows.plus(start, 16 * min(4 * j, count - 4))
+      if pair { chain = ir.load-node!(mut graph, ir.T-V512, word(0), chain, address) }
+      else {
+        chain = ir.read-fields!(mut graph, word(16 + c), chain, address, count)
+        grow-nodes()
+        for i in 0..count { set-input(chain, i + 2, row-order(count, i, c, j, false)) }
+      }
+      pieces.push(chain)
+    }
+    for i in 0..count {
+      var selected = if pair then pieces[0] else ir.result!(mut graph, ir.T-V128, word(i), pieces[0])
+      for j in 1..chunks {
+        if pair {
+          let order = ir.zsplat!(mut graph, ir.wsplat!(mut graph, row-order(count, i, c, j, true)))
+          selected = ir.ztable!(mut graph, word(c), selected, order, pieces[j])
+        } else {
+          selected = simd.two(vop.ORS(), c, selected, ir.result!(mut graph, ir.T-V128, word(i), pieces[j]))
+        }
+      }
+      vecs[at + i * parts + k] = if pair then ir.wlow!(mut graph, ir.zlow!(mut graph, selected)) else selected
+    }
+    grow-nodes()
+  }
+}
+
+# Group a register of complete records into four sets of rows.
+# A table permutation puts one field from the set into each
+# 128-bit block. Block shuffles then join sets without more indices.
+fn block-columns?(count: Int, c: Int) -> Bool =
+  count > 4 and count <= 8 and simd.has-permute?(c) and
+  many(c) == 4
+
+fn column-order(count: Int, c: Int, first: Int, skip: Int) -> Node {
+  let at = vecs.len
+  let halfway = (8 * count + (if count == 7 then 16 else 0)) >> c
+  for i in 0..4 {
+    # No output uses a block beyond the last field.
+    let field = min(first + i, count - 1)
+    var left = word(0)
+    var right = word(0)
+    for j in 0..(8 >> c) {
+      let offset = word(j << (c + 3))
+      let lane = j * count + field + skip
+      left = left | (word(lane) << offset)
+      right = right | (word(lane + halfway) << offset)
+    }
+    vecs.push(masks.constant-lanes(left, right))
+  }
+  join-parts(at, 4)
+}
+
+# For a single remaining field it takes fewer permutations to
+# combine two pairs of registers and then the final register.
+fn fifth-order(c: Int, last: Bool) -> Node {
+  let at = vecs.len
+  let lanes = 64 >> c
+  for k in 0..4 {
+    var parts: [Word] = []
+    for h in 0..2 {
+      var v = word(0)
+      for j in 0..(8 >> c) {
+        let i = ((16 * k + 8 * h) >> c) + j
+        let src = 5 * i + 4
+        let index = if last then (if src < 4 * lanes then i else src - 3 * lanes)
+                    else if src < 2 * lanes then i else i + lanes
+        v = v | (word(index) << word(j << (c + 3)))
+      }
+      parts.push(v)
+    }
+    vecs.push(masks.constant-lanes(parts[0], parts[1]))
+  }
+  join-parts(at, 4)
+}
+
+fn store-column(at: Int, column: Int, output: Node) {
+  let temp = vecs.len
+  split-parts(output, 4)
+  for j in 0..4 { vecs[at + column * 4 + j] = vecs[temp + j] }
+}
+
+fn block-columns(g: Int, c: Int, count: Int, at: Int) {
+  let columns = if count == 5 then 4 else count
+  let loads = if count == 7 then 8 else count
+  cost = cost + loads + 12 + 2 * ((columns + 1) / 2) + columns
+  if not making { return }
+  var pieces: [Node] = []
+  for k in 0..loads {
+    # A quarter of seven-field rows can span three registers.
+    # Overlap the two loads by 16 bytes to keep it in two.
+    let bytes = if count == 7 then 112 * (k / 2) + 48 * (k % 2) else 64 * k
+    chain = ir.load-node!(mut graph, ir.T-V512, word(0), chain, windows.plus(field-place(g, 0), bytes))
+    pieces.push(chain)
+  }
+  var pairs: [Node] = []
+  for k in 0..4 {
+    let start = if count == 7 then 2 * k else count * k / 4
+    let skip = if count == 7 then 0 else (count * k % 4) * (16 >> c)
+    for h in 0..(columns + 3) / 4 {
+      let order = column-order(count, c, 4 * h, skip)
+      pairs.push(ir.ztable!(mut graph, word(c), pieces[start], order, pieces[start + 1]))
+    }
+  }
+  if count == 5 {
+    let a = field-table(c, 4, 5, 4, false, pieces[0], pieces[1], false)
+    let b = field-table(c, 4, 5, 4, false, pieces[2], pieces[3], false)
+    let both = ir.ztable!(mut graph, word(c), a, fifth-order(c, false), b)
+    store-column(at, 4, ir.ztable!(mut graph, word(c), both, fifth-order(c, true), pieces[4]))
+  }
+  let step = (columns + 3) / 4
+  for p in 0..(columns + 1) / 2 {
+    let i = p / 2
+    let order = if p % 2 == 0 then word(0x44) else word(0xEE)
+    let a = ir.zblocks!(mut graph, order, pairs[i], pairs[i + step])
+    let b = ir.zblocks!(mut graph, order, pairs[i + 2 * step], pairs[i + 3 * step])
+    for which in 0..min(2, count - 2 * p) {
+      let output = ir.zblocks!(mut graph, if which == 0 then word(0x88) else word(0xDD), a, b)
+      store-column(at, 2 * p + which, output)
+    }
+  }
+  grow-nodes()
+}
+
+fn paired-columns?(count: Int, c: Int) -> Bool =
+  c == 3 and count > 4 and count <= 8 and paired-fields?(c) and many(c) >= 2
+
+# Read the same two fields in four rows. Joining rows 0 and 2,
+# then 1 and 3, places the two results of an unpack in row order.
+# For odd lengths the last half of one row shares a load with
+# the first half of the next, just as for a 128-bit transpose.
+fn paired-columns(g: Int, count: Int, at: Int) {
+  let parts = many(3)
+  cost = cost + 3 * count * (parts / 2)
+  if not making { return }
+  var loaded: [Node] = []
+  for k in 0..parts / 2 {
+    loaded.clear()
+    let start = field-place(g, 2 * k)
+    for i in 0..count {
+      chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, 16 * i))
+      let lo = chain
+      chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, 16 * (i + count)))
+      loaded.push(ir.wjoin!(mut graph, lo, chain))
+    }
+    for i in 0..count {
+      let value = simd.halves-of(i % 2, (i + count) % 2, loaded[i / 2], loaded[(i + count) / 2])
+      vecs[at + i * parts + 2 * k] = ir.wlow!(mut graph, value)
+      vecs[at + i * parts + 2 * k + 1] = ir.whigh!(mut graph, value)
+    }
+  }
+}
+
+# Keep each operation in its original column, even for ordered sums.
+fn columns(g: Int, c: Int, count: Int, at: Int) {
+  if paired-columns?(count, c) { paired-columns(g, count, at) return }
+  let parts = many(c)
+  cost = cost + parts * (if c == 3 then 2 * count else 8 * ((count + 3) / 4) + count)
+  if not making { return }
+  var loads: [Node] = []
+  for k in 0..parts {
+    let start = field-place(g, k)
+    if c == 3 {
+      # A record of odd length shares its last register with the next one.
+      loads.clear()
+      for i in 0..count {
+        chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, 16 * i))
+        loads.push(chain)
+      }
+      for i in 0..count {
+        vecs[at + i * parts + k] = simd.halves-of(i % 2, (i + count) % 2, loads[i / 2], loads[(i + count) / 2])
+      }
+    } else {
+      # Zip adjacent rows, then zip the resulting pairs. The final
+      # four-word window ends exactly at the last word of its row.
+      for b in 0..(count + 3) / 4 {
+        let first = min(4 * b, count - 4)
+        loads.clear()
+        for r in 0..4 {
+          chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, 4 * (r * count + first)))
+          loads.push(chain)
+        }
+        for h in 0..2 {
+          if first + 2 * h + 1 >= 4 * b {
+            let left = simd.in-pairs(2, h != 0, loads[0], loads[1])
+            let right = simd.in-pairs(2, h != 0, loads[2], loads[3])
+            for j in 0..2 {
+              let i = first + 2 * h + j
+              if i >= 4 * b { vecs[at + i * parts + k] = simd.in-pairs(3, j != 0, left, right) }
+            }
+          }
+        }
+      }
+    }
+    grow-nodes()
+  }
+}
+
+state field-reads: [Node]
+column field-run: Node -> Int32
+
+# A full-width two-register table can select lanes across 128-bit
+# boundaries. The byte form needs VBMI, the others are in x86-64-v4.
+fn field-parts(c: Int) -> Int {
+  if not simd.has-permute?(c) { return 1 }
+  if many(c) >= 4 then 4 else if many(c) >= 2 then 2 else 1
+}
+
+fn paired-fields?(c: Int) -> Bool =
+  simd.has-wide-32?() and not simd.has-permute?(c)
+
+# Keep the number of live registers and the sparse-load decision
+# in step with the width at which the transfer will be split.
+fn transfer-parts(count: Int, c: Int) -> Int =
+  if paired-columns?(count, c) or (count >= 2 and count <= 4 and paired-fields?(c) and many(c) >= 2) then 2 else field-parts(c)
+
+# Large transposes can keep only one narrow register per field
+# unless the transfer itself already combines several parts.
+fn field-registers(m: Node) -> Int {
+  if m.fields == 0 or plain-fields { return 0 }
+  let c = touched-class(m)
+  let narrow = m.fields > 4 and not block-columns?(m.fields, c) and not paired-columns?(m.fields, c)
+  m.fields * many(c) / (if narrow then 1 else transfer-parts(m.fields, c))
+}
+
+fn transfer-cost(count: Int, c: Int, price: Int) -> Int {
+  let width = field-parts(c)
+  if paired-fields?(c) and many(c) >= 2 {
+    let pairs = if c >= 2 then 4 else 6
+    let operations = if count == 2 then pairs else if count == 3 then (if c >= 2 then 9 else if c == 1 then 12 else 18)
+                     else if c == 3 then 8 else if c == 2 then 12 else if c == 0 then 16 else 4 * pairs
+    return (many(c) / 2) * (count + operations)
+  }
+  if width == 1 { return many(c) * price }
+  let shuffles = if count == 2 then 2 else if count == 3 then 6 else 8
+  (many(c) / width) * (count + shuffles)
+}
+
+# Unused outputs of a structure load need no permutations. For
+# four doublewords two adjacent outputs share both quarter moves.
+fn selected-cost(count: Int, c: Int, mask: Int) -> Int {
+  if c == 1 and (count == 3 or count == 4) and simd.split-fields?() and field-parts(c) == 1 {
+    let width = transfer-parts(count, c)
+    var used = 0
+    for i in 0..count { if mask & (1 << i) != 0 { used = used + 1 } }
+    if count == 3 {
+      let crossings = if width == 2 then 3 else 0
+      return (count + crossings + used * 3) * many(c) / width
+    }
+    # Two shuffles of pairs and two byte shuffles are shared
+    # between adjacent columns. Each live field needs one unpack.
+    let pairs = if mask & 3 == 0 or mask & 12 == 0 then 1 else 2
+    return (4 + 4 * pairs + used * width) * many(c) / width
+  }
+  if paired-fields?(c) and many(c) >= 2 and (c >= 2 or (c == 0 and count == 4)) {
+    var used = 0
+    for i in 0..count { if mask & (1 << i) != 0 { used = used + 1 } }
+    if count == 3 { return (3 + 3 * used) * many(c) / 2 }
+    if count == 4 {
+      # Four loads. Each pair of neighbouring columns shares
+      # two unpacks or two lane moves. Four byte shuffles group
+      # byte fields into words. The final permutation of words
+      # restores row order after the last unpack.
+      let moves = if mask & 3 == 0 or mask & 12 == 0 then 2 else 4
+      let reads = if c == 0 then 8 else 4
+      return (reads + moves + used * (if c == 3 then 1 else 2)) * many(c) / 2
+    }
+  }
+  transfer-cost(count, c, simd.fields-price(count, c))
+}
+
+# Accumulate the whole vectors on one side of a pair of rows.
+fn add-row(start: Node, length: Int, width: Int, c: Int) -> Node {
+  var x: Node = none
+  for i in 0..length / width {
+    chain = ir.load-node!(mut graph, if width == 2 then ir.T-V256 else ir.T-V128,
+                          word(0), chain, windows.plus(start, 16 * width * i))
+    x = if i == 0 then chain else simd.packed(width, vop.ADDS(), c, x, chain)
+  }
+  x
+}
+
+# Each row of a pair contributes length whole 16-byte chunks.
+# The optional shared middle vector already has one half per row.
+# Fold full vectors first. Two shuffles suffice within each 128-bit
+# lane regardless of length. Add across the lanes only at the end.
+fn add-two-rows(start: Node, span: Int, c: Int, width: Int) -> Node {
+  let length = span / 2
+  let a = add-row(start, length, width, c)
+  if span % 2 == 1 {
+    chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, 16 * length))
+  }
+  let middle = chain
+  let b = add-row(windows.plus(start, 16 * (span - length)), length, width, c)
+  let partial = simd.packed(width, vop.ADDS(), c, simd.in-pairs(3, false, a, b), simd.in-pairs(3, true, a, b))
+  let both = if width == 1 then partial else
+    simd.two(vop.ADDS(), c, ir.wlow!(mut graph, partial), ir.whigh!(mut graph, partial))
+  if span % 2 == 0 then both else simd.two(vop.ADDS(), c, both, middle)
+}
+
+# Four words per row fill a 128-bit lane. Add opposite halves of
+# two rows, then adjacent words in the two partial sums. All six
+# shuffles stay inside lanes. Each lane ends up with the same row
+# from four registers, so one final permutation restores row order.
+fn add-row-parts(width: Int, halves: Int, a: Node, b: Node) -> Node =
+  simd.packed(width, vop.ADDS(), 2, simd.of-pairs(halves, false, a, b), simd.of-pairs(halves, true, a, b))
+
+fn row-pair(width: Int, i: Int) -> Word =
+  word(i % width * 4 + i / width) | (word((i + 1) % width * 4 + (i + 1) / width) << word(32))
+
+fn sum-word-rows(g: Int, width: Int) -> Int {
+  let parts = many(2)
+  cost = cost + 14 * (parts / width)
+  if not making {
+    let at = vecs.len
+    for _ in 0..parts { vecs.push(none) }
+    return at
+  }
+  let from = vecs.len
+  for k in 0..width {
+    vecs.push(masks.constant-lanes(row-pair(width, 4 * k), row-pair(width, 4 * k + 2)))
+  }
+  let order = join-parts(from, width)
+  let at = vecs.len
+  var inputs: [Node] = []
+  for k in 0..parts / width {
+    inputs.clear()
+    let start = field-place(g, k * width)
+    for j in 0..4 {
+      chain = ir.load-node!(mut graph, if width == 4 then ir.T-V512 else ir.T-V256,
+                            word(0), chain, windows.plus(start, 16 * j * width))
+      inputs.push(chain)
+    }
+    let a = add-row-parts(width, 3, inputs[0], inputs[1])
+    let b = add-row-parts(width, 3, inputs[2], inputs[3])
+    let total = add-row-parts(width, 2, a, b)
+    let rows = if width == 4 then ir.ztable!(mut graph, word(2), total, order, total)
+               else ir.wtable!(mut graph, word(2), total, order, total)
+    split-parts(rows, width)
+  }
+  at
+}
+
+# Add vectors within a row first. Once each row fits in one vector,
+# add adjacent pairs, halving the lanes per row on each level. On
+# NEON the addition of the even and odd lanes is a single ADDP.
+fn read-field-sums(g: Int, c: Int, sum: Node) {
+  let was = have(sum, c)
+  if was >= vecs-from and was < vecs.len { return }
+  let count = herds[g].fields
+  if c == 2 and count == 4 and simd.split-fields?() {
+    let parts = register-parts(many(c))
+    if parts > 1 and many(c) % parts == 0 {
+      known-as(sum, c, sum-word-rows(g, parts))
+      return
+    }
+  }
+  let at = vecs.len
+  let pairs = 8 >> c
+  let span = count / pairs
+  # Count the loads and additions in 16-byte chunks. A 32-byte
+  # fold halves both counts on each side, then pays for extracting
+  # and adding its high lane. A shared middle chunk stays narrow.
+  let length = span / 2
+  let width = if simd.has-wide-32?() and length % 2 == 0 then 2 else 1
+  let moves = if simd.split-fields?() then 2 * (2 * pairs - 1) else 0
+  let saved = if width == 2 then 2 * pairs * (length - 1) else 0
+  cost = cost + many(c) * (2 * count - 1 + moves - saved)
+  var row: [Node] = []
+  for k in 0..many(c) {
+    if making {
+      row.clear()
+      let start = field-place(g, k)
+      if simd.split-fields?() {
+        for i in 0..pairs { row.push(add-two-rows(windows.plus(start, 16 * span * i), span, c, width)) }
+      } else {
+        for i in 0..count {
+          chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(start, i * 16))
+          row.push(chain)
+        }
+      }
+      var left = row.len
+      while left > 1 {
+        for i in 0..left / 2 {
+          let a = row[2 * i]
+          let b = row[2 * i + 1]
+          row[i] = if left <= (16 >> c) then simd.adjacent(c, false, a, b) else simd.two(vop.ADDS(), c, a, b)
+        }
+        left = left / 2
+      }
+      vecs.push(row[0])
+    } else { vecs.push(none) }
+  }
+  known-as(sum, c, at)
+}
+
+fn read-fields(m: Node, c: Int) -> Int {
+  let g = m.herd-of
+  let count = field-count(m)
+  if count == 2 and c == 1 and simd.split-fields?() {
+    let sum = adjacent-sum(m)
+    if sum != none { return read-pairs(m, c, sum) }
+  }
+  # When only one side of a pair is needed, two contiguous reads and
+  # one unzip avoid defining a second register the structure load needs.
+  if count == 2 and field-parts(c) == 1 and not (paired-fields?(c) and c >= 2 and many(c) >= 2) and
+     not (any o in memory-nodes: o is LOAD and goes(o.in(1)) != 0 and o.herd-of == g and o.herd-off != m.herd-off) and
+     simd.pairs-price(c) >= 0 {
+    return read-pairs(m, c, none)
+  }
+  let at = vecs.len
+  for _ in 0..count * many(c) { vecs.push(none) }
+  if count > 4 {
+    if block-columns?(count, c) { block-columns(g, c, count, at) }
+    else if c >= 2 { columns(g, c, count, at) }
+    else if simd.has-permute?(c) { table-columns(g, c, count, at) }
+    else if bundles(count, c) > 0 { bundled-columns(g, c, count, at, bundles(count, c)) }
+    else { table-columns(g, c, count, at) }
+  } else if plain-fields {
+    cost = cost + many(c) * count
+    if making {
+      for k in 0..many(c) {
+        let base = field-place(g, k)
+        for i in 0..count {
+          chain = ir.load-node!(mut graph, ir.T-V128, word(0), chain, windows.plus(base, i * 16))
+          vecs[at + i * many(c) + k] = chain
+        }
+      }
+    }
+  } else {
+    var mask = (1 << count) - 1
+    if count > 2 and (c >= 1 or (count == 4 and paired-fields?(c))) and simd.split-fields?() and field-parts(c) == 1 {
+      mask = 0
+      for o in memory-nodes {
+        if o is LOAD and goes(o.in(1)) != 0 and o.herd-of == g { mask = mask | (1 << field-index(o)) }
+      }
+    }
+    cost = cost + selected-cost(count, c, mask)
+    if making {
+      for k in 0..many(c) {
+        chain = ir.read-fields!(mut graph, word(4 * count + c), chain, field-place(g, k), 0)
+        if simd.split-fields?() {
+          grow-nodes()
+          chain.field-run = many(c) - k
+          field-reads.push(chain)
+        }
+        for i in 0..count { vecs[at + i * many(c) + k] = ir.result!(mut graph, ir.T-V128, word(i), chain) }
+      }
+    }
+  }
+  for o in memory-nodes {
+    if o is LOAD and goes(o.in(1)) != 0 and o.herd-of == g { known-as(o, c, at + field-index(o) * many(c)) }
+  }
+  at + field-index(m) * many(c)
+}
+
+state field-stores: [Node]
+
+# A write fed directly by a complete record read replaces both
+# transfers. Only discount that read when every projection is used
+# here alone. Loads have a control use in addition to the store.
+fn record-copy?(g: Int, count: Int, x: Node) -> Bool {
+  if not (x is LOAD) or x.touched-at >= memory-nodes.len or memory-nodes[x.touched-at] != x or
+     goes(x.in(1)) == 0 or field-count(x) != count { return false }
+  var used = 0
+  for m in memory-nodes {
+    if m is STORE and m.herd-of == g {
+      let y = m.in(2)
+      if not (y is LOAD) or y.touched-at >= memory-nodes.len or memory-nodes[y.touched-at] != y or
+         goes(y.in(1)) == 0 or y.herd-of != x.herd-of or y.uses != 2 or size-of(y) != size-of(m) or
+         not (any u in users(y): cfg.control?(u) and u.in(0) == y) { return false }
+      used = used | (1 << field-index(y))
+    } else if m is LOAD and m.herd-of == x.herd-of and goes(m.in(1)) != 0 and
+              not (any u in users(m): u is STORE and u.herd-of == g and u.in(2) == m) { return false }
+  }
+  used == (1 << count) - 1
+}
+
+fn writing-cost(m: Node, c: Int, count: Int) -> Int {
+  let transfer = transfer-cost(count, c, simd.fields-price(count, c))
+  if not simd.split-fields?() { return transfer }
+  let g = m.herd-of
+  let x = m.in(2)
+  let width = transfer-parts(count, c)
+  if all o in memory-nodes: not (o is STORE and o.herd-of == g) or o.in(2) == x {
+    # One shuffle and one write per output. With lane-local byte
+    # shuffles, align the two halves of the source first.
+    let align = if width == 2 and c < 2 and field-parts(c) == 1 then (if count == 2 then 1 else 2) else 0
+    return many(c) / width * (2 * count + align)
+  }
+  if field-parts(c) > 1 { return transfer }
+  if record-copy?(g, count, x) {
+    if count != 3 { return many(c) / width * 3 * count - transfer }
+    # Each of three results draws from at most two neighbours:
+    # seven shuffles and four merges. Subtract the original read.
+    let work = if c == 3 and width == 1 then 9 else if c < 2 and width == 2 then 23 else 17
+    return (many(c) / width) * work - transfer
+  }
+  # The two input streams of a mixed record need not be transposed
+  # into column order. Three inverse permutations disappear, and a
+  # field copied in place can come directly from the same input row.
+  if count == 3 and width == 2 and c >= 2 and herds.len == 3 and
+     (all o in memory-nodes: goes(o.in(1)) != 0 and field-count(o) == 3 and touched-class(o) == c and
+       ((o is STORE and o.herd-of == g) or (o is LOAD and o.herd-of != g))) {
+    for o in memory-nodes {
+      if o is STORE {
+        let y = o.in(2)
+        if y is LOAD and y.uses == 2 and (any r in memory-nodes: r == y) and field-index(y) == field-index(o) {
+          return transfer - many(c) / width * 6
+        }
+      }
+    }
+  }
+  if count != 3 and width == 1 { return many(c) * (if count == 2 then 4 else 12) }
+  transfer
+}
+
+fn write-fields(m: Node, c: Int) {
+  let g = m.herd-of
+  let count = field-count(m)
+  vec(m.in(2), c)
+  if failed or (any o in memory-nodes: o is STORE and o.herd-of == g and o.touched-at > m.touched-at) { return }
+  if plain-fields {
+    cost = cost + many(c) * count
+    if making {
+      for k in 0..many(c) {
+        let base = field-place(g, k)
+        for i in 0..count {
+          let o = first s in memory-nodes: s is STORE and s.herd-of == g and field-index(s) == i
+          chain = ir.store-node!(mut graph, word(0), chain, windows.plus(base, i * 16), vecs[vec(o.in(2), c) + k])
+        }
+      }
+    }
+    return
+  }
+  cost = cost + writing-cost(m, c, count)
+  if making {
+    for k in 0..many(c) {
+      chain = ir.write-fields!(mut graph, word(4 * count + c), chain, field-place(g, k), count)
+      field-stores.push(chain)
+      grow-nodes()
+      chain.field-run = many(c) - k
+      for o in memory-nodes {
+        if o is STORE and o.herd-of == g { set-input(chain, 2 + field-index(o), vecs[vec(o.in(2), c) + k]) }
+      }
+    }
+  }
+}
+
+# Up to four fields, with two bits per source position. A negative
+# order stands for ordinary interleaving, without a permutation.
+fn field-order(s: Node) -> Int {
+  var order = 0
+  for i in 0..(int(s.payload) >> 2) {
+    let r = s.in(2 + i)
+    order = order | (int(r.payload) << (2 * i))
+  }
+  order
+}
+
+fn source-field(s: Int, count: Int, i: Int) -> Int =
+  i / count * count + ((s >> (2 * (i % count))) & 3)
+
+fn source-byte(s: Int, count: Int, c: Int, i: Int) -> Int =
+  (source-field(s, count, i >> c) << c) + (i & ((1 << c) - 1))
+
+# Eight source byte positions, in increasing order of destination.
+fn positions(s: Int, count: Int, c: Int, first: Int) -> Word {
+  var bytes = word(0)
+  for i in 0..8 { bytes = bytes | (word(source-byte(s, count, c, first + i)) << word(8 * i)) }
+  bytes
+}
+
+# A permutation of whole records can avoid deinterleaving. Keep
+# transfers at their places in the chain. Wait until all uses of
+# the projections are known, so we can retire the original load.
+fn permute-records(s: Node) {
+  let count = int(s.payload) >> 2
+  let c = int(s.payload) & 3
+  if not (s.in(2) is RESULT) { return }
+  let l = s.in(2).in(0)
+  if not (l is READ-FIELDS) or l.arity != 2 or l.payload != s.payload { return }
+  var reverse = count != 3
+  var ordered = true
+  for i in 0..count {
+    let r = s.in(2 + i)
+    if not (r is RESULT) or r.in(0) != l { return }
+    if int(r.payload) != count - 1 - i { reverse = false }
+    if int(r.payload) != i { ordered = false }
+  }
+  let order = field-order(s)
+  var values: [Node] = []
+  var results: [Node] = []
+  # A field may appear more than once in the destination. Retire
+  # each projection once, only if this is its sole consumer.
+  for r in users(l) {
+    if r is RESULT {
+      if any x in users(r): x != s { return }
+      results.push(r)
+    }
+  }
+  from(l)
+  var read = l.in(0)
+  # Four 64-bit fields fill one 256-bit register. A permutation
+  # within each record can read its input directly from memory.
+  let width = if count == 4 and c == 3 then register-parts(4) else 1
+  if width > 1 {
+    for i in 0..(count / width) {
+      read = ir.load-node!(mut graph, if width == 4 then ir.T-V512 else ir.T-V256, word(0), read, windows.plus(l.in(1), 16 * width * i))
+      values.push(if ordered then read else simd.four-fields(order, read))
+    }
+  } else if count == 3 and c < 3 and not ordered and not simd.split-fields?() {
+    # The middle vector can draw on all three registers. Keep them
+    # together and index the original bytes without splitting fields.
+    read = ir.read-fields!(mut graph, l.payload, read, l.in(1), count)
+    grow-nodes()
+    for i in 0..count {
+      let indices = masks.constant-lanes(positions(order, count, c, 16 * i), positions(order, count, c, 16 * i + 8))
+      values.push(ir.result!(mut graph, ir.T-V128, word(i), read))
+      grow-nodes()
+      set-input(read, 2 + i, indices)
+    }
+  } else {
+    for i in 0..count {
+      read = ir.load-node!(mut graph, ir.T-V128, word(0), read, windows.plus(l.in(1), 16 * i))
+      if reverse { values.push(simd.reverse-fields(count, c, read)) }
+      else if ordered or c == 3 or count == 3 { values.push(read) }
+      else {
+        # Every record fits in one register and has the same byte map.
+        picked.clear()
+        for j in 0..16 { picked.push(source-byte(order, count, c, j)) }
+        picked-from = read
+        picked-then = read
+        values.push(simd.put-picked())
+      }
+    }
+  }
+  grow-nodes()
+  from(s)
+  var write = s.in(0)
+  for i in 0..(count / width) {
+    var v = values[i]
+    if reverse and width == 1 {
+      if count << c == 32 { v = values[i ^ 1] }
+    } else if count == 3 and c < 3 and not ordered and simd.split-fields?() {
+      v = shuffle-three(order, values, c, i, false)
+    } else if c == 3 and not ordered and width == 1 {
+      # Each register holds two lanes. Even when a three-field record
+      # straddles registers, one half of each of two loads suffices.
+      let a = source-field(order, count, 2 * i)
+      let b = source-field(order, count, 2 * i + 1)
+      v = simd.halves-of(a % 2, b % 2, values[a / 2], values[b / 2])
+    }
+    write = ir.store-node!(mut graph, word(0), write, windows.plus(s.in(1), 16 * width * i), v)
+  }
+  grow-nodes()
+  replace-uses(s, write)
+  drop(s)
+  for r in results { drop(r) }
+  replace-uses(l, read)
+  drop(l)
+  from(none)
+}
+
+# Structure operations on machines without native multi-register
+# transfers. Keep them intact until direct record permutations have
+# been recognized, then expose ordinary reads and writes to pairs.
+#
+# Three streams can all contribute to the same output register.
+# Take their bytes separately with zero in the other positions and
+# combine disjoint pieces. An explicit permutation keeps records
+# together, otherwise split or merge the three independent streams.
+fn shuffle-three(s: Int, parts: [Node], c: Int, out: Int, write: Bool) -> Node {
+  let lanes = 16 >> c
+  if c == 3 {
+    if write { return simd.halves-of(2 * out / 3, (2 * out + 1) / 3, parts[2 * out % 3], parts[(2 * out + 1) % 3]) }
+    return simd.halves-of(out % 2, (out + 3) % 2, parts[out / 2], parts[(out + 3) / 2])
+  }
+  if c == 1 and s < 0 { return triple-column(parts, c, out, write) }
+  var result: Node = none
+  for j in 0..3 {
+    picked.clear()
+    var used = false
+    for i in 0..16 {
+      let lane = out * lanes + (i >> c)
+      let from = if s >= 0 then source-field(s, 3, lane)
+                 else if write then lane % 3 * lanes + lane / 3
+                 else (i >> c) * 3 + out
+      if from / lanes == j {
+        picked.push(((from % lanes) << c) + (i & ((1 << c) - 1)))
+        used = true
+      } else { picked.push(-1) }
+    }
+    if used {
+      picked-from = parts[j]
+      picked-then = parts[j]
+      if parts[j].type == ir.T-V256 {
+        for i in 0..16 { picked.push(if picked[i] < 0 then -1 else 16 + picked[i]) }
+      }
+      let part = simd.put-picked()
+      result = if result == none then part else simd.two(vop.ORS(), c, result, part)
+    }
+  }
+  result
+}
+
+fn separate-field(parts: [Node], c: Int, which: Int) -> Node {
+  if parts.len == 2 { return simd.of-pairs(c, which == 1, parts[0], parts[1]) }
+  if parts.len == 3 { return shuffle-three(-1, parts, c, which, false) }
+  if c == 1 {
+    let a = simd.of-pairs(2, which >= 2, parts[0], parts[1])
+    let b = simd.of-pairs(2, which >= 2, parts[2], parts[3])
+    return simd.of-pairs(1, which % 2 == 1, a, b)
+  }
+  let a = simd.of-pairs(c, which % 2 == 1, parts[0], parts[1])
+  let b = simd.of-pairs(c, which % 2 == 1, parts[2], parts[3])
+  simd.of-pairs(c, which >= 2, a, b)
+}
+
+fn interleave-field(parts: [Node], c: Int, which: Int) -> Node {
+  if parts.len == 2 { return simd.in-pairs(c, which == 1, parts[0], parts[1]) }
+  if parts.len == 3 { return shuffle-three(-1, parts, c, which, true) }
+  let a = simd.in-pairs(c, which >= 2, parts[0], parts[2])
+  let b = simd.in-pairs(c, which >= 2, parts[1], parts[3])
+  simd.in-pairs(c, which % 2 == 1, a, b)
+}
+
+# Build eight bytes of indices into two consecutive vectors.
+# In a three-way shuffle take from the first two inputs, then
+# replace just the positions belonging to the third.
+fn field-indices(permute: Int, start: Int, c: Int, lanes: Int, count: Int, out: Int, writing: Bool, third: Bool, byte: Int) -> Word {
+  var result = word(0)
+  for k in 0..(8 >> c) {
+    let i = (byte >> c) + k
+    let j = out * lanes + i
+    let src = if permute >= 0 then source-field(permute, count, j) - start * lanes
+              else if writing then (j % count) * lanes + j / count else count * i + out
+    let index = if not third then src % (lanes * 2) else if src >= lanes * 2 then src - lanes else i
+    result = result | (word(index) << word(k << (3 + c)))
+  }
+  result
+}
+
+fn table-of(permute: Int, start: Int, c: Int, width: Int, count: Int, out: Int, writing: Bool, a: Node, b: Node, third: Bool) -> Node {
+  let lanes = (width * 16) >> c
+  let at = vecs.len
+  for i in 0..width {
+    let low = field-indices(permute, start, c, lanes, count, out, writing, third, 16 * i)
+    let high = field-indices(permute, start, c, lanes, count, out, writing, third, 16 * i + 8)
+    vecs.push(masks.constant-lanes(low, high))
+  }
+  let order = join-parts(at, width)
+  if width == 4 then ir.ztable!(mut graph, word(c), a, order, b)
+  else ir.wtable!(mut graph, word(c), a, order, b)
+}
+
+fn field-table(c: Int, width: Int, count: Int, out: Int, writing: Bool, a: Node, b: Node, third: Bool) -> Node =
+  table-of(-1, 0, c, width, count, out, writing, a, b, third)
+
+# Consecutive copies of each input lane can be selected from one
+# register, even when a record crosses the boundary between outputs.
+fn replicated-field(a: Node, c: Int, width: Int, count: Int, out: Int) -> Node {
+  if width == 2 and c == 3 {
+    var order = 0
+    for i in 0..4 { order = order | ((4 * out + i) / count << (2 * i)) }
+    return simd.four-fields(order, a)
+  }
+  if width > 1 and (c >= 2 or simd.has-permute?(c)) {
+    return field-table(c, width, count, out, true, a, a, false)
+  }
+  if count == 2 { return simd.in-pairs(c, out == 1, a, a) }
+  picked-from = a
+  picked-then = a
+  picked.clear()
+  for i in 0..16 * width {
+    let lane = ((out * 16 * width + i) >> c) / count
+    picked.push((lane << c) + (i & ((1 << c) - 1)))
+  }
+  simd.put-picked()
+}
+
+fn replicating?(n: Node) -> Bool =
+  n is WRITE-FIELDS and (all j in 3..n.arity: n.in(j) == n.in(2))
+
+# Each run was emitted by a single field read or write. A direct
+# record permutation may already have replaced some members of it.
+# Check the control chain again before combining the remaining ones.
+fn can-combine?(ops: [Node], at: Int, width: Int) -> Bool {
+  if at + width > ops.len or ops[at].field-run < width { return false }
+  for i in 1..width {
+    let x = ops[at + i - 1]
+    let y = ops[at + i]
+    if y.dead or y.in(0) != x or (any u in users(x): u != y and not (u is RESULT)) { return false }
+  }
+  true
+}
+
+fn merge-lanes(c: Int, take: Int, a: Node, b: Node) -> Node {
+  if a == b { return a }
+  picked-from = a
+  picked-then = b
+  picked.clear()
+  let width = if a.type == ir.T-V256 then 32 else 16
+  for i in 0..width { picked.push(if (take & (1 << (i >> c))) != 0 then i + width else i) }
+  simd.put-picked()
+}
+
+# Each 128-bit half of the result comes from one of the inputs.
+fn combine-halves(a: Node, high: Bool, b: Node, upper: Bool) -> Node =
+  ir.wsimd2!(mut graph, word(simd.crossing-code(high, upper)), a, b)
+
+# Byte shuffles are local to each 128-bit half. Put like positions
+# in two groups of three halves side by side. Interleaving needs
+# the inverse transform. A permutation of whole records needs both.
+fn local-triples(parts: [Node], c: Int, order: Int, writing: Bool) -> Int {
+  var aligned: [Node] = []
+  for i in 0..3 {
+    if writing { aligned.push(parts[i]) }
+    else { aligned.push(combine-halves(parts[i / 2], i % 2 == 1, parts[(i + 3) / 2], i % 2 == 0)) }
+  }
+  var outputs: [Node] = []
+  for i in 0..3 { outputs.push(shuffle-three(order, aligned, c, i, writing)) }
+  let start = vecs.len
+  for i in 0..3 {
+    if writing or order >= 0 { vecs.push(combine-halves(outputs[2 * i % 3], i >= 2, outputs[(2 * i + 1) % 3], i >= 1)) }
+    else { vecs.push(outputs[i]) }
+  }
+  start
+}
+
+# The lane count is a power of two, so 3*i+field visits each
+# position exactly once modulo the lane count. On a read, blend
+# the three inputs in place and permute once. On a write, invert
+# the permutation on each input before blending the outputs.
+fn triple-permutation(a: Node, c: Int, field: Int, writing: Bool) -> Node {
+  # Three is its own inverse modulo four and eight. VPERMD uses
+  # only the low three bits of each index.
+  let start = if writing then (8 - field) % 8 else field * 3
+  if c == 1 {
+    # PSHUFB addresses the two halves of a YMM separately.
+    let width = if a.type == ir.T-V256 then 32 else 16
+    picked-from = a
+    picked-then = a
+    picked.clear()
+    for i in 0..width {
+      let from = (((i >> 1) + start) * 3) & 7
+      picked.push((i & 17) | (from << 1))
+    }
+    return simd.put-picked()
+  }
+  if c == 2 { return ir.wtable!(mut graph, word(2), a, offsets(2, 2, 3, start), a) }
+  var order = 0
+  for i in 0..4 { order = order | (((i + start) * 3 % 4) << (2 * i)) }
+  simd.four-fields(order, a)
+}
+
+# For halfwords the same immediate controls both halves of the
+# register. local-triples has already lined up their inputs.
+fn triple-mask(c: Int, reg: Int, field: Int) -> Int {
+  let lanes = if c == 1 then 8 else 32 >> c
+  var take = 0
+  for k in 0..lanes {
+    if (reg * lanes + k) % 3 == field { take = take | (1 << k) }
+  }
+  if c == 1 then take | (take << 8) else take
+}
+
+fn triple-column(parts: [Node], c: Int, i: Int, writing: Bool) -> Node {
+  var a = if writing then triple-permutation(parts[0], c, 0, true) else parts[0]
+  for j in 1..3 {
+    let mask = if writing then triple-mask(c, i, j) else triple-mask(c, j, i)
+    let b = if writing then triple-permutation(parts[j], c, j, true) else parts[j]
+    a = merge-lanes(c, mask, a, b)
+  }
+  if writing then a else triple-permutation(a, c, i, false)
+}
+
+# Unpacking inside the halves leaves the middle two doublewords
+# exchanged. Align before the unpacks on a write, after on a read.
+fn paired-field(c: Int, second: Bool, a: Node, b: Node, writing: Bool) -> Node {
+  if writing { return simd.in-pairs(c, second, simd.four-fields(0xD8, a), simd.four-fields(0xD8, b)) }
+  simd.four-fields(0xD8, simd.of-pairs(c, second, a, b))
+}
+
+# Within each half, transpose four rows of four bytes. Each field
+# becomes a 32-bit word, so all fields share a single byte shuffle.
+# The same permutation inverts the operation after interleaving.
+fn byte-columns(a: Node) -> Node {
+  picked.clear()
+  for i in 0..32 { picked.push((i & 16) + (i % 4) * 4 + (i % 16) / 4) }
+  picked-from = a
+  picked-then = a
+  simd.put-picked()
+}
+
+# Transpose four rows. For 32-bit lanes the halves hold alternate
+# rows of each pair. The final permutation orders them on reads,
+# and its inverse separates them before a write.
+fn four-columns(parts: [Node], c: Int, writing: Bool) -> Int {
+  var inputs: [Node] = []
+  var indices: Node = none
+  if c != 3 {
+    let lo = if writing then masks.constant-lanes(word(0x200000000), word(0x600000004))
+             else masks.constant-lanes(word(0x400000000), word(0x500000001))
+    let hi = if writing then masks.constant-lanes(word(0x300000001), word(0x700000005))
+             else masks.constant-lanes(word(0x600000002), word(0x700000003))
+    indices = ir.wjoin!(mut graph, lo, hi)
+  }
+  for x in parts {
+    inputs.push(if c != 3 and writing then ir.wtable!(mut graph, word(2), x, indices, x)
+                else if c == 0 then byte-columns(x) else x)
+  }
+  var pairs: [Node] = []
+  for i in 0..4 {
+    let j = 2 * (i / 2)
+    if c == 3 {
+      pairs.push(combine-halves(inputs[i % 2], i >= 2, inputs[2 + i % 2], i >= 2))
+    } else { pairs.push(simd.in-pairs(2, i % 2 == 1, inputs[j], inputs[j + 1])) }
+  }
+  let at = vecs.len
+  for i in 0..4 {
+    if c == 3 {
+      let j = 2 * (i / 2)
+      vecs.push(simd.in-pairs(c, i % 2 == 1, pairs[j], pairs[j + 1]))
+    }
+    else {
+      let x = simd.in-pairs(3, i % 2 == 1, pairs[i / 2], pairs[2 + i / 2])
+      vecs.push(if not writing then ir.wtable!(mut graph, word(2), x, indices, x) else if c == 0 then byte-columns(x) else x)
+    }
+  }
+  at
+}
+
+fn wide-field-pair(c: Int, width: Int, out: Int, writing: Bool, a: Node, b: Node) -> Node {
+  if paired-fields?(c) { return paired-field(c, out == 1, a, b, writing) }
+  field-table(c, width, 2, out, writing, a, b, false)
+}
+
+fn wide-fields(parts: [Node], c: Int, width: Int, writing: Bool) -> Int {
+  if paired-fields?(c) {
+    if parts.len == 3 {
+      if c < 2 { return local-triples(parts, c, -1, writing) }
+      let at = vecs.len
+      for i in 0..3 { vecs.push(triple-column(parts, c, i, writing)) }
+      return at
+    }
+    if parts.len == 4 and c != 1 { return four-columns(parts, c, writing) }
+    if parts.len == 4 and c == 1 and not writing {
+      # A pair of halfword records contributes one 32-bit lane
+      # to each half. Interleave these pairs into record order.
+      let lo = masks.constant-lanes(word(0x400000000), word(0x500000001))
+      let hi = masks.constant-lanes(word(0x600000002), word(0x700000003))
+      let indices = ir.wjoin!(mut graph, lo, hi)
+      let at = vecs.len
+      for i in 0..4 {
+        let x = separate-field(parts, c, i)
+        vecs.push(ir.wtable!(mut graph, word(2), x, indices, x))
+      }
+      return at
+    }
+  }
+  var values: [Node] = []
+  for i in 0..parts.len {
+    if parts.len == 2 {
+      values.push(wide-field-pair(c, width, i, writing, parts[0], parts[1]))
+    } else if parts.len == 3 {
+      let first = field-table(c, width, 3, i, writing, parts[0], parts[1], false)
+      values.push(field-table(c, width, 3, i, writing, first, parts[2], true))
+    } else {
+      # Factor a four-way permutation into two stages of pairs.
+      let u = if writing then i / 2 else i % 2
+      let v = if writing then i % 2 else i / 2
+      let a = wide-field-pair(c, width, u, writing, parts[0], parts[if writing then 2 else 1])
+      let b = wide-field-pair(c, width, u, writing, parts[if writing then 1 else 2], parts[3])
+      values.push(wide-field-pair(c, width, v, writing, a, b))
+    }
+  }
+  let start = vecs.len
+  for x in values { vecs.push(x) }
+  start
+}
+
+# With one-table permutations, select the contributing lanes of
+# each source separately. Use an immediate blend only for those
+# destinations that actually straddle a register boundary.
+fn rearrange-parts(s: Int, inputs: [Node], c: Int, out: Int) -> Node {
+  let lanes = 32 >> c
+  var result: Node = none
+  for j in 0..3 {
+    var take = 0
+    var order = 0
+    var same = true
+    for i in 0..lanes {
+      let src = source-field(s, 3, out * lanes + i)
+      if src / lanes == j {
+        take = take | (1 << i)
+        if src % lanes != i { same = false }
+        order = order | ((src % lanes) << (2 * i))
+      }
+    }
+    if take != 0 {
+      let a = inputs[j]
+      let part = if same then a else if c == 3 then simd.four-fields(order, a)
+                 else table-of(s, 0, c, 2, 3, out, false, a, a, false)
+      result = if result == none then part else merge-lanes(c, take, result, part)
+    }
+  }
+  result
+}
+
+# Three-field records cross register boundaries. Select each
+# destination directly from the original registers, including when
+# some fields are duplicated. Only the middle result can need all
+# three inputs, and only in that case do we need two permutations.
+fn rearrange(s: Int, inputs: [Node], c: Int, width: Int, out: Int) -> Node {
+  let lanes = (16 * width) >> c
+  var start = 2
+  var stop = 0
+  var ordered = true
+  for i in 0..lanes {
+    let j = lanes * out + i
+    let src = source-field(s, 3, j)
+    if src != j { ordered = false }
+    if src / lanes < start { start = src / lanes }
+    if src / lanes > stop { stop = src / lanes }
+  }
+  if ordered { return inputs[out] }
+  if not simd.has-wide-64?() { return rearrange-parts(s, inputs, c, out) }
+  let b = if stop > start then start + 1 else start
+  let first = table-of(s, start, c, width, 3, out, false, inputs[start], inputs[b], false)
+  if stop == b { return first }
+  table-of(s, start, c, width, 3, out, false, first, inputs[stop], true)
+}
+
+fn wide-records(ops: [Node], at: Int, width: Int) -> Bool {
+  if not can-combine?(ops, at, width) { return false }
+  let s = ops[at]
+  let c = int(s.payload) & 3
+  var loads: [Node] = []
+  var results: [Node] = []
+  for i in 0..width {
+    let write = ops[at + i]
+    if not (write.in(2) is RESULT) { return false }
+    let read = write.in(2).in(0)
+    if not (read is READ-FIELDS) or read.arity != 2 or read.payload != s.payload { return false }
+    for j in 2..5 {
+      let r = write.in(j)
+      if not (r is RESULT) or r.in(0) != read or r.payload != s.in(j).payload { return false }
+    }
+    for r in users(read) {
+      if r is RESULT {
+        if any x in users(r): x != write { return false }
+        results.push(r)
+      }
+    }
+    loads.push(read)
+  }
+  if not can-combine?(loads, 0, width) { return false }
+  var inputs: [Node] = []
+  var next = loads[0].in(0)
+  from(loads[0])
+  for i in 0..3 {
+    next = ir.load-node!(mut graph, if width == 4 then ir.T-V512 else ir.T-V256, word(0), next, windows.plus(loads[0].in(1), 16 * width * i))
+    inputs.push(next)
+  }
+  grow-nodes()
+  from(s)
+  var chain = s.in(0)
+  let order = field-order(s)
+  let local = if c < 2 and paired-fields?(c) then local-triples(inputs, c, order, false) else -1
+  for i in 0..3 {
+    let v = if local >= 0 then vecs[local + i] else rearrange(order, inputs, c, width, i)
+    chain = ir.store-node!(mut graph, word(0), chain, windows.plus(s.in(1), 16 * width * i), v)
+  }
+  grow-nodes()
+  replace-uses(ops[at + width - 1], chain)
+  for i in reverse 0..width { drop(ops[at + i]) }
+  for r in results { drop(r) }
+  replace-uses(loads[width - 1], next)
+  for i in reverse 0..width { drop(loads[i]) }
+  from(none)
+  true
+}
+
+fn rearrange-records(ops: [Node]) {
+  var i = 0
+  while i < ops.len {
+    let n = ops[i]
+    var width = 1
+    if simd.has-wide-32?() and int(n.payload) >> 2 == 3 {
+      if simd.has-permute?(int(n.payload) & 3) and wide-records(ops, i, 4) { width = 4 }
+      else if wide-records(ops, i, 2) { width = 2 }
+    }
+    if width == 1 { permute-records(n) }
+    i = i + width
+  }
+}
+
+# Both columns are used only once by the same horizontal operation.
+# The unpacks and the arithmetic may then be replaced together.
+fn pair-result(read: Node, c: Int) -> Node {
+  var op: Node = none
+  for r in users(read) {
+    if r is RESULT {
+      if r.uses != 1 { return none }
+      for u in users(r) {
+        if op != none and u != op { return none }
+        op = u
+      }
+    }
+  }
+  if op == none { return none }
+  let kind = per-field(op, c)
+  if kind != vop.ADDS() and kind != vop.SUBS() { return none }
+  let x = op.in(0)
+  let y = op.in(1)
+  if not (x is RESULT and y is RESULT) or x.in(0) != read or y.in(0) != read or x.payload == y.payload { return none }
+  if kind == vop.SUBS() and x.payload != word(0) then none else op
+}
+
+fn replace-pair(op: Node, value: Node) {
+  let x = op.in(0)
+  let y = op.in(1)
+  replace-uses(op, value)
+  drop(op)
+  drop(x)
+  drop(y)
+}
+
+fn sum-field-pairs(ops: [Node], at: Int, inputs: [Node], c: Int) -> Bool {
+  let lo = pair-result(ops[at], c)
+  if lo == none { return false }
+  let hi = pair-result(ops[at + 1], c)
+  if hi == none or hi.op != lo.op { return false }
+  let sums = simd.adjacent(c, per-field(lo, c) == vop.SUBS(), inputs[0], inputs[1])
+  let lower = ir.wlow!(mut graph, sums)
+  let upper = ir.whigh!(mut graph, sums)
+  grow-nodes()
+  replace-pair(lo, lower)
+  replace-pair(hi, upper)
+  true
+}
+
+fn wide-transfer(ops: [Node], at: Int, width: Int) {
+  let n = ops[at]
+  let count = int(n.payload) >> 2
+  let c = int(n.payload) & 3
+  var inputs: [Node] = []
+  var results: [Node] = []
+  var next = n.in(0)
+  from(n)
+  if n is READ-FIELDS {
+    for i in 0..count {
+      next = ir.load-node!(mut graph, if width == 4 then ir.T-V512 else ir.T-V256, word(0), next, windows.plus(n.in(1), 16 * width * i))
+      inputs.push(next)
+    }
+    let together = count == 2 and width == 2 and (c == 1 or c == 2) and sum-field-pairs(ops, at, inputs, c)
+    if not together {
+      let start = wide-fields(inputs, c, width, false)
+      for i in 0..count {
+        let first = vecs.len
+        split-parts(vecs[start + i], width)
+        grow-nodes()
+        for j in 0..width {
+          for u in users(ops[at + j]) {
+            if u is RESULT and int(u.payload) == i {
+              if u.uses > 0 { replace-uses(u, vecs[first + j]) }
+              results.push(u)
+            }
+          }
+        }
+      }
+      for r in results { drop(r) }
+    }
+  } else if all j in 0..width: replicating?(ops[at + j]) {
+    let first = vecs.len
+    for j in 0..width { vecs.push(ops[at + j].in(2)) }
+    let value = join-parts(first, width)
+    let pairs = width == 2 and count == 2 and c < 2 and not simd.has-permute?(c)
+    let a = if pairs then simd.four-fields(0xD8, value) else value
+    for i in 0..count {
+      let v = replicated-field(a, c, width, count, i)
+      next = ir.store-node!(mut graph, word(0), next, windows.plus(n.in(1), 16 * width * i), v)
+    }
+  } else {
+    for i in 0..count {
+      let first = vecs.len
+      for j in 0..width { vecs.push(ops[at + j].in(2 + i)) }
+      inputs.push(join-parts(first, width))
+    }
+    let start = wide-fields(inputs, c, width, true)
+    for i in 0..count {
+      let value = vecs[start + i]
+      next = ir.store-node!(mut graph, word(0), next, windows.plus(n.in(1), 16 * width * i), value)
+    }
+  }
+  grow-nodes()
+  replace-uses(ops[at + width - 1], next)
+  for i in reverse 0..width { drop(ops[at + i]) }
+  from(none)
+}
+
+# If the same calculation consumes corresponding fields of two
+# records, perform it before separating the fields. In particular
+# (ax-bx, ay-by, az-bz) needs one set of permutations instead of two.
+# An instruction crossing a field boundary would not commute with it.
+fn per-field(n: Node, c: Int) -> Int {
+  if n is VAND { return vop.ANDS() }
+  if n is VOR { return vop.ORS() }
+  if n is VXOR { return vop.XORS() }
+  if (c == 0 and n is VADD8) or (c == 1 and n is VADD16) or (c == 2 and n is VADD32) or (c == 3 and n is VADD64) { return vop.ADDS() }
+  if (c == 0 and n is VSUB8) or (c == 1 and n is VSUB16) or (c == 2 and n is VSUB32) or (c == 3 and n is VSUB64) { return vop.SUBS() }
+  if (c == 1 and n is VMUL16) or (c == 2 and n is VMUL32) { return vop.MULS() }
+  if (c == 2 and n is VFADD32) or (c == 3 and n is VFADD64) { return vop.FADDS() }
+  if (c == 2 and n is VFSUB32) or (c == 3 and n is VFSUB64) { return vop.FSUBS() }
+  if (c == 2 and n is VFMUL32) or (c == 3 and n is VFMUL64) { return vop.FMULS() }
+  -1
+}
+
+# Follow the control chain only where the next effect is unambiguous.
+fn next-fields(n: Node) -> Node {
+  var write: Node = none
+  for u in users(n) {
+    if not (u is RESULT) {
+      if write != none or not (u is WRITE-FIELDS) or u.in(0) != n { return none }
+      write = u
+    }
+  }
+  write
+}
+
+# Match the arithmetic for every field. Unless each column will be
+# computed separately, the streams and operators must agree
+# throughout the record. Further records must always have the
+# same lane order too. Count every leaf so an unrelated user of a
+# field, for example a store to a second destination, prevents fusion.
+fn record-tree(x: Node, like: Node, left: Node, right: Node, a: Node, b: Node,
+               c: Int, same-field: Bool, deep: Int) -> Int {
+  if x.op != like.op { return -1 }
+  if x is RESULT {
+    if same-field and x.payload != like.payload { return -1 }
+    if (x.in(0) == left and like.in(0) == a) or (x.in(0) == right and like.in(0) == b) { return 1 }
+    return -1
+  }
+  if deep == 0 or x.uses != 1 or per-field(x, c) < 0 { return -1 }
+  var total = 0
+  for i in 0..2 {
+    let leaves = record-tree(x.in(i), like.in(i), left, right, a, b, c, same-field, deep - 1)
+    if leaves < 0 { return -1 }
+    total = total + leaves
+  }
+  total
+}
+
+# When only a run of whole-record stores uses the calculations,
+# apply the field permutations directly to the input vectors.
+fn record-output(ops: [Node], at: Int, run: Int, count: Int, c: Int, mixed: Bool) -> Node {
+  let a = ops[at]
+  let b = ops[at + run]
+  var link = ops[at + 2 * run - 1]
+  var first: Node = none
+  for k in 0..run {
+    let write = next-fields(link)
+    if write == none or write.payload != a.payload or write.field-run != run - k { return none }
+    if k == 0 { first = write }
+    let left = ops[at + k]
+    let right = ops[at + run + k]
+    var used = 0
+    for r in users(left) { if r is RESULT { used = used + r.uses } }
+    for r in users(right) { if r is RESULT { used = used + r.uses } }
+    for i in 0..count {
+      let like = first.in(if k == 0 and not mixed then 2 else 2 + i)
+      let leaves = record-tree(write.in(2 + i), like, left, right, a, b, c, k != 0, 3)
+      if leaves <= 0 { return none }
+      used = used - leaves
+    }
+    if used != 0 { return none }
+    link = write
+  }
+  first
+}
+
+# Record orders fit in two bits per field. Each group of three can
+# cross a vector boundary. Use a full-width table where available.
+fn map-records(order: Int, c: Int, width: Int, count: Int, reads: [Node], at: Int) -> Int {
+  let start = vecs.len
+  if all i in 0..count: source-field(order, count, i) == i {
+    for i in 0..count * width { vecs.push(reads[at + i]) }
+    return start
+  }
+  if count == 3 and width > 1 {
+    var parts: [Node] = []
+    for i in 0..count {
+      let begin = vecs.len
+      for j in 0..width { vecs.push(reads[at + width * i + j]) }
+      parts.push(join-parts(begin, width))
+    }
+    var selected: [Node] = []
+    let local = if c < 2 and paired-fields?(c) then local-triples(parts, c, order, false) else -1
+    for i in 0..count {
+      selected.push(if local >= 0 then vecs[local + i] else rearrange(order, parts, c, width, i))
+    }
+    let first = vecs.len
+    for v in selected { split-parts(v, width) }
+    return first
+  }
+  if count == 4 and c == 3 and width >= 2 {
+    for i in 0..count * width / 2 {
+      let a = ir.wjoin!(mut graph, reads[at + 2 * i], reads[at + 2 * i + 1])
+      split-parts(simd.four-fields(order, a), 2)
+    }
+  } else if count == 3 and c != 3 {
+    var parts: [Node] = []
+    for i in 0..count { parts.push(reads[at + i]) }
+    for i in 0..count { vecs.push(shuffle-three(order, parts, c, i, false)) }
+  } else if c == 3 {
+    for i in 0..count * width {
+      let a = source-field(order, count, 2 * i)
+      let b = source-field(order, count, 2 * i + 1)
+      vecs.push(simd.halves-of(a % 2, b % 2, reads[at + a / 2], reads[at + b / 2]))
+    }
+  } else {
+    let flip = all i in 0..count: source-field(order, count, i) == count - 1 - i
+    if not flip {
+      picked.clear()
+      for i in 0..16 { picked.push(source-byte(order, count, c, i)) }
+    }
+    for i in 0..count * width {
+      let x = reads[at + i]
+      if flip { vecs.push(simd.reverse-fields(count, c, x)) }
+      else {
+        picked-from = x
+        picked-then = x
+        vecs.push(simd.put-picked())
+      }
+    }
+  }
+  start
+}
+
+fn record-values(fields: [Node], a: Node, reads: [Node], half: Int, offset: Int, c: Int, width: Int) -> Int {
+  let sample = fields[0]
+  if sample is RESULT {
+    var order = 0
+    for i in 0..fields.len { order = order | (int(fields[i].payload) << (2 * i)) }
+    let begin = if sample.in(0) == a then offset else offset + half
+    return map-records(order, c, width, fields.len, reads, begin)
+  }
+  var left: [Node] = []
+  var right: [Node] = []
+  for x in fields { left.push(x.in(0))  right.push(x.in(1)) }
+  let u = record-values(left, a, reads, half, offset, c, width)
+  let v = record-values(right, a, reads, half, offset, c, width)
+  let at = vecs.len
+  let kind = per-field(sample, c)
+  for i in 0..fields.len * width { vecs.push(simd.two(kind, c, vecs[u + i], vecs[v + i])) }
+  at
+}
+
+fn retire-tree(n: Node) {
+  if n is RESULT { return }
+  let a = n.in(0)
+  let b = n.in(1)
+  drop(n)
+  retire-tree(a)
+  retire-tree(b)
+}
+
+# Each field of a triple visits every lane exactly once. Keep
+# row i in position (3*i+out) modulo the lane count throughout
+# its calculation. Copies of the same field then need no shuffle.
+fn column-value(x: Node, a: Node, inputs: [Node], c: Int, out: Int) -> Node {
+  if not (x is RESULT) {
+    let u = column-value(x.in(0), a, inputs, c, out)
+    let v = column-value(x.in(1), a, inputs, c, out)
+    return simd.packed(2, per-field(x, c), c, u, v)
+  }
+  let base = if x.in(0) == a then 0 else 3
+  let field = int(x.payload)
+  var value = inputs[base]
+  for i in 1..3 { value = merge-lanes(c, triple-mask(c, i, field), value, inputs[base + i]) }
+  rotate-column(value, c, field - out)
+}
+
+fn rotate-column(value: Node, c: Int, by: Int) -> Node {
+  if by == 0 { return value }
+  let shift = (32 >> c) + by
+  if c == 2 { return ir.wtable!(mut graph, word(2), value, offsets(2, 2, 1, shift), value) }
+  var order = 0
+  for i in 0..4 { order = order | ((i + shift) % 4 << (2 * i)) }
+  simd.four-fields(order, value)
+}
+
+# Count distinct nonidentity permutations of the two input streams.
+# A full AVX2 rearrangement of triples needs a permutation per input
+# and a blend per boundary. Once the same record appears in several
+# orders it is cheaper to reuse a single lane order for every column.
+# There are 27 maps of three fields per input, including repeated
+# fields. Record order itself needs no permutations.
+fn column-orders(a: Node, x: Node, y: Node, z: Node) -> Word {
+  if x is RESULT {
+    if x.payload == word(0) and y.payload == word(1) and z.payload == word(2) { return word(0) }
+    let order = x.payload + word(3) * (y.payload + word(3) * z.payload)
+    let base = if x.in(0) == a then word(0) else word(27)
+    return word(1) << (base + order)
+  }
+  column-orders(a, x.in(0), y.in(0), z.in(0)) | column-orders(a, x.in(1), y.in(1), z.in(1))
+}
+
+fn column-results(fields: [Node], a: Node, reads: [Node], half: Int, offset: Int, c: Int, shared: Bool) -> Int {
+  var inputs: [Node] = []
+  for i in 0..6 {
+    let pos = offset + (i / 3) * half + 2 * (i % 3)
+    inputs.push(ir.wjoin!(mut graph, reads[pos], reads[pos + 1]))
+  }
+  var values: [Node] = []
+  for i in 0..3 {
+    let x = fields[i]
+    if x is RESULT and int(x.payload) == i { values.push(none) }
+    else if shared { values.push(rotate-column(column-value(x, a, inputs, c, 0), c, 0 - i)) }
+    else { values.push(column-value(x, a, inputs, c, i)) }
+  }
+  let at = vecs.len
+  for i in 0..3 {
+    var value: Node = none
+    for j in 0..3 {
+      let base = if fields[j] is RESULT and fields[j].in(0) == a then 0 else 3
+      let x = if values[j] == none then inputs[base + i] else values[j]
+      value = if j == 0 then x else merge-lanes(c, triple-mask(c, i, j), value, x)
+    }
+    split-parts(value, 2)
+  }
+  at
+}
+
+fn write-corresponding(first: Node, a: Node, reads: [Node], run: Int, count: Int, c: Int, width: Int, next: Node, mixed: Bool) {
+  var chain = next
+  from(first)
+  var fields: [Node] = []
+  for i in 0..count { fields.push(first.in(2 + i)) }
+  let shared = not mixed and width == 2 and c >= 2 and count == 3 and paired-fields?(c) and
+    bit-count(column-orders(a, fields[0], fields[1], fields[2])) > 2
+  for start in 0..run / width {
+    let offset = start * count * width
+    let values = if mixed or shared then column-results(fields, a, reads, count * run, offset, c, shared)
+                 else record-values(fields, a, reads, count * run, offset, c, width)
+    for i in 0..count * width {
+      chain = ir.store-node!(mut graph, word(0), chain, windows.plus(first.in(1), 16 * (offset + i)), vecs[values + i])
+    }
+  }
+  grow-nodes()
+  var last = first
+  for j in 1..run { last = next-fields(last) }
+  replace-uses(last, chain)
+  for i in 0..run {
+    let previous = last.in(0)
+    fields.clear()
+    for j in 0..count { fields.push(last.in(2 + j)) }
+    drop(last)
+    for f in fields { retire-tree(f) }
+    last = previous
+  }
+}
+
+fn corresponding(ops: [Node], at: Int, width: Int) -> Bool {
+  let a = ops[at]
+  let run = a.field-run
+  if run < width or run % width != 0 or at + 2 * run > ops.len or not can-combine?(ops, at, run) { return false }
+  let b = ops[at + run]
+  let middle = ops[at + run - 1]
+  if a.arity != 2 or b.dead or b.arity != 2 or b.in(0) != middle or b.payload != a.payload or b.field-run != run or not can-combine?(ops, at + run, run) { return false }
+  if any u in users(middle): u != b and not (u is RESULT) { return false }
+  let count = int(a.payload) >> 2
+  let c = int(a.payload) & 3
+  var calculations: [Node] = []
+  var kind = -1
+  var side = 0
+  var direct = record-output(ops, at, run, count, c, false)
+  let mixed = direct == none and width == 2 and c >= 2 and count == 3 and paired-fields?(c)
+  if mixed { direct = record-output(ops, at, run, count, c, true) }
+  if direct == none {
+    for k in 0..run {
+      let left = ops[at + k]
+      let right = ops[at + run + k]
+      var seen = 0
+      for r in users(left) {
+        if r is RESULT {
+          if r.uses != 1 or int(r.payload) >= count or (seen & (1 << int(r.payload))) != 0 { return false }
+          seen = seen | (1 << int(r.payload))
+          for x in users(r) {
+            let op = per-field(x, c)
+            if op < 0 { return false }
+            let first = if x.in(0) == r then 0 else 1
+            let other = x.in(1 - first)
+            if not (other is RESULT) or other.in(0) != right or other.payload != r.payload or other.uses != 1 { return false }
+            if kind < 0 { kind = op  side = first }
+            if op != kind or first != side { return false }
+            calculations.push(x)
+          }
+        }
+      }
+      if seen != (1 << count) - 1 { return false }
+      var n = 0
+      for r in users(right) { if r is RESULT { n = n + 1 } }
+      if n != count { return false }
+    }
+  }
+  # Retain the memory order. Each input run covers exactly the
+  # original bytes. Group adjacent operations for the pairing pass.
+  var reads: [Node] = []
+  var next = a.in(0)
+  for r in 0..2 {
+    let base = ops[at + r * run]
+    from(base)
+    for i in 0..count * run {
+      next = ir.load-node!(mut graph, ir.T-V128, word(0), next, windows.plus(base.in(1), 16 * i))
+      reads.push(next)
+    }
+  }
+  if direct != none {
+    write-corresponding(direct, a, reads, run, count, c, width, next, mixed)
+    var results: [Node] = []
+    for k in reverse 0..2 * run {
+      let read = ops[at + k]
+      results.clear()
+      for r in users(read) { if r is RESULT { results.push(r) } }
+      for r in results { drop(r) }
+      drop(read)
+    }
+    from(none)
+    return true
+  }
+  from(calculations[0])
+  for start in 0..run / width {
+    var parts: [Node] = []
+    for i in 0..count {
+      let begin = vecs.len
+      for j in 0..width {
+        let n = (start * count + i) * width + j
+        vecs.push(simd.two(kind, c, reads[side * count * run + n], reads[(1 - side) * count * run + n]))
+      }
+      parts.push(join-parts(begin, width))
+    }
+    let values = if width > 1 then wide-fields(parts, c, width, false) else -1
+    let first = vecs.len
+    for i in 0..count {
+      let v = if width == 1 then separate-field(parts, c, i) else vecs[values + i]
+      split-parts(v, width)
+    }
+    grow-nodes()
+    for k in 0..width {
+      for j in 0..count {
+        let x = calculations[(start * width + k) * count + j]
+        let u = x.in(0)
+        let v = x.in(1)
+        replace-uses(x, vecs[first + int(u.payload) * width + k])
+        drop(x)
+        drop(u)
+        drop(v)
+      }
+    }
+  }
+  replace-uses(ops[at + 2 * run - 1], next)
+  for k in reverse 0..2 * run { drop(ops[at + k]) }
+  from(none)
+  true
+}
+
+fn split-transfers(ops: [Node]) {
+  var i = 0
+  while i < ops.len {
+    let n = ops[i]
+    var width = 1
+    if not n.dead {
+      if simd.has-permute?(int(n.payload) & 3) {
+        if can-combine?(ops, i, 4) { width = 4 }
+        else if can-combine?(ops, i, 2) { width = 2 }
+      }
+      if paired-fields?(int(n.payload) & 3) and can-combine?(ops, i, 2) { width = 2 }
+      let run = n.field-run
+      if n is READ-FIELDS and corresponding(ops, i, width) { width = 2 * run }
+      else if width == 1 { split-transfer(n) } else { wide-transfer(ops, i, width) }
+    }
+    i = i + width
+  }
+}
+
+fn split-transfer(n: Node) {
+  if n.dead { return }
+  let count = int(n.payload) >> 2
+  let c = int(n.payload) & 3
+  var parts: [Node] = []
+  var results: [Node] = []
+  var next = n.in(0)
+  from(n)
+  if n is READ-FIELDS {
+    for i in 0..count {
+      next = ir.load-node!(mut graph, ir.T-V128, word(0), next, windows.plus(n.in(1), 16 * i))
+      parts.push(next)
+    }
+    let op = if count == 2 and (c == 1 or c == 2) then pair-result(n, c) else none
+    if op != none {
+      let together = simd.adjacent(c, per-field(op, c) == vop.SUBS(), parts[0], parts[1])
+      grow-nodes()
+      replace-pair(op, together)
+    }
+    for u in users(n) { if u is RESULT { results.push(u) } }
+    for r in results {
+      if r.uses > 0 {
+        let value = separate-field(parts, c, int(r.payload))
+        grow-nodes()
+        replace-uses(r, value)
+      }
+      drop(r)
+    }
+  } else {
+    for i in 0..count { parts.push(n.in(i + 2)) }
+    let repeat = replicating?(n)
+    for i in 0..count {
+      let value = if repeat then replicated-field(parts[0], c, 1, count, i) else interleave-field(parts, c, i)
+      next = ir.store-node!(mut graph, word(0), next, windows.plus(n.in(1), 16 * i), value)
+    }
+  }
+  grow-nodes()
+  replace-uses(n, next)
+  drop(n)
+  from(none)
+}
+
