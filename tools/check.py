@@ -757,6 +757,38 @@ def check_machine_boundary(coil: str, work: Path) -> None:
     if bad_lat:
         fail(f"targets/a64/*.isa `sched >0` ops with non-positive latency in m2.uarch: {bad_lat}")
     print(f"ok   isa/uarch audit: all {len(isa_ops)} a64 instructions and sched entries consistent with m2.uarch")
+    # Target isolation audit: shared direct/ and vector backend/ passes must stay free of target names
+    # and target-specific CPU feature flags (use semantic capability hooks in backend/machine.needs).
+    arch_pat = re.compile(r"\b(a64|x64|riscv64|aarch64|x86_64|arm64|amd64)\b")
+    feat_pat = re.compile(
+        r"\b(avx|avx2|avx512|avx512vl|avx512vbmi|avx512vbmi2|avx512bitalg|avx512vpopcntdq|avx512vnni|"
+        r"sse41|gfni|bmi2|has-fma|no-lzcnt|no-tzcnt|no-popcnt|no-rounding|arm-crc|arm-dot|arm-i8mm|arm-sha3|no-updates)\b"
+    )
+    leaks: list[str] = []
+    for folder in (SOURCES / "backend", SOURCES / "direct"):
+        for f in sorted(folder.glob("*.pass")):
+            for idx, line in enumerate(f.read_text().splitlines(), 1):
+                code = line.split("#", 1)[0]
+                if arch_pat.search(code):
+                    leaks.append(f"{f.relative_to(SOURCES)}:{idx}: target name leak: {code.strip()}")
+    clean_passes = [
+        *(SOURCES / "direct").glob("*.pass"),
+        *(SOURCES / "backend").glob("vectors*.pass"),
+        SOURCES / "backend" / "vec-scans.pass",
+        SOURCES / "backend" / "rounds.pass",
+        SOURCES / "backend" / "vec-plan.pass",
+        SOURCES / "backend" / "pairs.pass",
+        SOURCES / "backend" / "searches.pass",
+        SOURCES / "backend" / "masks.pass",
+    ]
+    for f in sorted(set(clean_passes)):
+        for idx, line in enumerate(f.read_text().splitlines(), 1):
+            code = line.split("#", 1)[0]
+            if feat_pat.search(code):
+                leaks.append(f"{f.relative_to(SOURCES)}:{idx}: target feature leak: {code.strip()}")
+    if leaks:
+        fail("target isolation audit failed:\n" + "\n".join(leaks[:20]))
+    print(f"ok   target isolation audit: {len(set(clean_passes))} shared passes free of target names and CPU feature leaks")
 
 
 def refusals(coil: str, work: Path, name: str, source: str, cases: list, beside: tuple = ()) -> int:
@@ -863,9 +895,12 @@ def check_stack_rules(coil: str, work: Path) -> None:
         ("rule ATOMIC-LOAD(p): I64 when bytes == 3 => place(3) load-word(1, 0, at)", "", "reaches memory at an offset"),
         (load.replace("at)", "0)"), expanded, "nothing here uses `at`"),
         ("rule ATOMIC-LOAD(p): I64 when bytes == 3 => address(p) i64-atomic-load(3, 0)", "", "ask for shared"),
+        ('include "missing.lower"\n', "", "cannot read included lower fragment"),
     ]
 
-    refused = refusals(coil, work, "stack-rules", source, cases)
+    wasm_dir = SOURCES / "targets" / "wasm"
+    beside = tuple(f for f in wasm_dir.glob("*.lower") if f.name != "wasm.lower")
+    refused = refusals(coil, work, "stack-rules", source, cases, beside)
     print(f"ok   stack rules: {refused} rules that are wrong for an operand stack are refused where they are written")
 
 
