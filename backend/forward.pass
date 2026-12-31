@@ -27,12 +27,14 @@ persist lane-in-arr: [Node]
 persist lane-at-arr: [Int32]
 column known-first: Block -> Int32    # at a block's end: slice in saved-facts
 column known-len: Block -> Int32
-column known-mask: Block -> Word      # 64-bit bloom mask of saved fact base IDs
-column known-non-priv: Block -> Bool  # whether any saved fact is non-private
+column known-priv: Block -> Int32     # number of leading private facts in saved-facts slice
+column known-priv-mask: Block -> Word # 64-bit bloom mask of saved private fact base IDs
+column known-pub-mask: Block -> Word  # 64-bit bloom mask of saved non-private fact base IDs
 state saved-facts: [Fact]
-state cur-facts: [Fact]               # the same for the block being walked
-state at-mask: Word                   # 64-bit bloom mask of fact base IDs
-state cur-has-non-priv: Bool          # whether cur-facts contains any non-private fact
+state cur-facts: [Fact]               # partitioned: [0..cur-priv-len) private, [cur-priv-len..) non-private
+state cur-priv-len: Int
+state priv-mask: Word                 # 64-bit bloom mask of private fact base IDs
+state pub-mask: Word                  # 64-bit bloom mask of non-private fact base IDs
 state fact-dirty: Bool                # whether facts diverged from inherited predecessor
 state origin-low: Int                # where the address last looked into (origin) is from what it is counted from:
 state origin-span: Int               # this far at least, and at most this much further
@@ -1080,22 +1082,45 @@ noinline fn note-left(s: Node, bytes: Int, i: Int) {
 }
 
 # Store `s`: what is known of memory it may have written is known no longer.
+inline fn push-fact(f: Fact) {
+  let bb = base-bit(f.base)
+  if f.priv {
+    priv-mask = priv-mask | bb
+    let n = cur-facts.len
+    if cur-priv-len == n {
+      cur-facts.push(f)
+    } else {
+      cur-facts.push(cur-facts[n - 1])
+      var j = n - 1
+      while j > cur-priv-len {
+        cur-facts[j] = cur-facts[j - 1]
+        j = j - 1
+      }
+      cur-facts[cur-priv-len] = f
+    }
+    cur-priv-len = cur-priv-len + 1
+  } else {
+    pub-mask = pub-mask | bb
+    cur-facts.push(f)
+  }
+}
+
 fn written(s: Node, b: Block, address: Node, addr-base: Node, addr-off: Int, bytes: Int) {
   if cur-facts.len == 0 { return }
   let x-priv = private?(addr-base)
   if x-priv {
-    if (at-mask & base-bit(addr-base)) == word(0) { return }
-  } else if not cur-has-non-priv { return }
+    if cur-priv-len == 0 or (priv-mask & base-bit(addr-base)) == word(0) { return }
+  } else if cur-priv-len == cur-facts.len { return }
   let plain = s is ATOMIC-STORE or s.payload == 0
   let lb = lies-before(s)
   let of = kind-of(s)
   let on61 = cfg.on?(61)
-  var kept = 0
   still-at.clear()
   still-as.clear()
   still-kind.clear()
   if x-priv {
-    for i in 0..cur-facts.len {
+    var kept = 0
+    for i in 0..cur-priv-len {
       let f = cur-facts[i]
       let y = f.base
       if y != addr-base {
@@ -1112,13 +1137,20 @@ fn written(s: Node, b: Block, address: Node, addr-base: Node, addr-off: Int, byt
         if guard >= 0 {
           if guard != 0 {
             fact-dirty = true
-            cur-facts[kept] = Fact(at: f.at, base: y, as: f.as, bytes: f.bytes, flags: f.flags, is-read: f.is-read, priv: f.priv, off: f.off, fkind: ki | guard)
+            cur-facts[kept] = Fact(at: f.at, base: y, as: f.as, bytes: f.bytes, flags: f.flags, is-read: f.is-read, priv: true, off: f.off, fkind: ki | guard)
           } else if kept != i {
             cur-facts[kept] = f
           }
           kept = kept + 1
         } else if plain and not f.is-read { note-left(s, bytes, i) }
       }
+    }
+    if kept < cur-priv-len {
+      fact-dirty = true
+      let pub-n = cur-facts.len - cur-priv-len
+      for k in 0..pub-n { cur-facts[kept + k] = cur-facts[cur-priv-len + k] }
+      cur-priv-len = kept
+      rt-lists.set-len!(mut cur-facts, kept + pub-n)
     }
   } else {
     let xf = base-flags(addr-base)
@@ -1127,43 +1159,36 @@ fn written(s: Node, b: Block, address: Node, addr-base: Node, addr-off: Int, byt
     let from-a = if x-add then origin-only(address) else addr-base
     let from-a-sole = only-way?(from-a) or (from-a is SYMBOL and by-name(from-a.payload))
     store-ra-done = false
-    var has-np = false
-    for i in 0..cur-facts.len {
+    var kept = cur-priv-len
+    for i in cur-priv-len..cur-facts.len {
       let f = cur-facts[i]
-      if f.priv {
-        if kept != i { cur-facts[kept] = f }
+      let y = f.base
+      let yf = int(f.flags)
+      let ki = f.fkind
+      let aid = ki >> 6
+      let whole = (aid != 0 and lasting?(aid)) or ((yf & 2) != 0 and y != addr-base and confined?(y, b)) or
+        (if y == addr-base then disjoint?(addr-off, bytes, f.off, int(f.bytes))
+         else (x-own and (yf & 25) != 0) or ((yf & 1) != 0 and (x-own or (xf & 24) != 0)) or
+              apart-store?(address, addr-base, addr-off, bytes, xf, x-own, x-add, from-a, from-a-sole, f.at, y, f.off, int(f.bytes), yf)) or
+        (lb > 0 and (yf & 49) != 0 and has-no-room?(y, lb + bytes))
+      let as-kind = ki & 15
+      let guard = if whole then 0
+        else if plain and of != 0 and as-kind != 0 and of != as-kind and on61 and not same-address?(y, addr-base) then BY-KIND()
+        else if aid != 0 and excludes?(s, aid, f.at) then BY-ACCESS() else -1
+      if guard >= 0 {
+        if guard != 0 {
+          fact-dirty = true
+          cur-facts[kept] = Fact(at: f.at, base: y, as: f.as, bytes: f.bytes, flags: f.flags, is-read: f.is-read, priv: false, off: f.off, fkind: ki | guard)
+        } else if kept != i {
+          cur-facts[kept] = f
+        }
         kept = kept + 1
-      } else {
-        let y = f.base
-        let yf = int(f.flags)
-        let ki = f.fkind
-        let aid = ki >> 6
-        let whole = (aid != 0 and lasting?(aid)) or ((yf & 2) != 0 and y != addr-base and confined?(y, b)) or
-          (if y == addr-base then disjoint?(addr-off, bytes, f.off, int(f.bytes))
-           else (x-own and (yf & 25) != 0) or ((yf & 1) != 0 and (x-own or (xf & 24) != 0)) or
-                apart-store?(address, addr-base, addr-off, bytes, xf, x-own, x-add, from-a, from-a-sole, f.at, y, f.off, int(f.bytes), yf)) or
-          (lb > 0 and (yf & 49) != 0 and has-no-room?(y, lb + bytes))
-        let as-kind = ki & 15
-        let guard = if whole then 0
-          else if plain and of != 0 and as-kind != 0 and of != as-kind and on61 and not same-address?(y, addr-base) then BY-KIND()
-          else if aid != 0 and excludes?(s, aid, f.at) then BY-ACCESS() else -1
-        if guard >= 0 {
-          if guard != 0 {
-            fact-dirty = true
-            cur-facts[kept] = Fact(at: f.at, base: y, as: f.as, bytes: f.bytes, flags: f.flags, is-read: f.is-read, priv: false, off: f.off, fkind: ki | guard)
-          } else if kept != i {
-            cur-facts[kept] = f
-          }
-          has-np = true
-          kept = kept + 1
-        } else if plain and y == addr-base and not f.is-read { note-left(s, bytes, i) }
-      }
+      } else if plain and y == addr-base and not f.is-read { note-left(s, bytes, i) }
     }
-    cur-has-non-priv = has-np
-  }
-  if kept < cur-facts.len {
-    fact-dirty = true
-    rt-lists.set-len!(mut cur-facts, kept)
+    if kept < cur-facts.len {
+      fact-dirty = true
+      rt-lists.set-len!(mut cur-facts, kept)
+    }
   }
   if still-at.len > 0 { fact-dirty = true }
   for i in 0..still-at.len {
@@ -1171,10 +1196,8 @@ fn written(s: Node, b: Block, address: Node, addr-base: Node, addr-off: Int, byt
     let sb = base(sa)
     let sv = still-as[i]
     let sp = private?(sb)
-    if not sp { cur-has-non-priv = true }
-    at-mask = at-mask | base-bit(sb)
-    cur-facts.push(Fact(at: sa, base: sb, as: sv, bytes: byte(type-bytes(sv.type)), flags: byte(base-flags(sb)),
-                        is-read: sv is LOAD and same-address?(sv.in(1), sa), priv: sp, off: offset(sa), fkind: still-kind[i]))
+    push-fact(Fact(at: sa, base: sb, as: sv, bytes: byte(type-bytes(sv.type)), flags: byte(base-flags(sb)),
+                   is-read: sv is LOAD and same-address?(sv.in(1), sa), priv: sp, off: offset(sa), fkind: still-kind[i]))
   }
 }
 
@@ -1398,12 +1421,14 @@ noinline fn common(b: Block) {
   var p = b.preds[0]
   var p-len = p.known-len
   if p-len == 0 { return }
-  var mask = p.known-mask
+  var pmask = p.known-priv-mask
+  var umask = p.known-pub-mask
   for q in b.preds {
     let qn = q.known-len
     if qn == 0 { return }
-    mask = mask & q.known-mask
-    if mask == word(0) { return }
+    pmask = pmask & q.known-priv-mask
+    umask = umask & q.known-pub-mask
+    if (pmask | umask) == word(0) { return }
     if qn < p-len {
       p = q
       p-len = qn
@@ -1416,17 +1441,34 @@ noinline fn common(b: Block) {
     rt-lists.set-len-i32!(mut fact-place-arr, sz)
   }
   let pf = p.known-first
-  var out-mask = word(0)
-  for i in 0..p-len {
-    let sf = saved-facts[pf + i]
-    let bb = base-bit(sf.base)
-    if (bb & mask) != word(0) {
-      cur-facts.push(sf)
-      out-mask = out-mask | bb
+  let p-priv = p.known-priv
+  var out-pmask = word(0)
+  var out-umask = word(0)
+  if pmask != word(0) {
+    for i in 0..p-priv {
+      let sf = saved-facts[pf + i]
+      let bb = base-bit(sf.base)
+      if (bb & pmask) != word(0) {
+        cur-facts.push(sf)
+        out-pmask = out-pmask | bb
+      }
+    }
+  }
+  cur-priv-len = cur-facts.len
+  if umask != word(0) {
+    for i in p-priv..p-len {
+      let sf = saved-facts[pf + i]
+      let bb = base-bit(sf.base)
+      if (bb & umask) != word(0) {
+        cur-facts.push(sf)
+        out-umask = out-umask | bb
+      }
     }
   }
   if cur-facts.len == 0 { return }
-  at-mask = out-mask
+  priv-mask = out-pmask
+  pub-mask = out-umask
+  var out-mask = out-pmask | out-umask
   for q in b.preds {
     if q != p {
       let qf = q.known-first
@@ -1441,7 +1483,9 @@ noinline fn common(b: Block) {
         }
       }
       var kept = 0
-      var next-mask = word(0)
+      var kept-priv = 0
+      var next-pmask = word(0)
+      var next-umask = word(0)
       for i in 0..cur-facts.len {
         let f = cur-facts[i]
         let ai = int(f.at)
@@ -1455,21 +1499,24 @@ noinline fn common(b: Block) {
             } else if kept != i {
               cur-facts[kept] = f
             }
-            if not f.priv { cur-has-non-priv = true }
-            next-mask = next-mask | base-bit(f.base)
+            if f.priv {
+              kept-priv = kept-priv + 1
+              next-pmask = next-pmask | base-bit(f.base)
+            } else {
+              next-umask = next-umask | base-bit(f.base)
+            }
             kept = kept + 1
           }
         }
       }
       if kept < cur-facts.len { rt-lists.set-len!(mut cur-facts, kept) }
-      out-mask = next-mask
-      at-mask = next-mask
-      if kept == 0 { cur-has-non-priv = false  return }
+      cur-priv-len = kept-priv
+      priv-mask = next-pmask
+      pub-mask = next-umask
+      out-mask = next-pmask | next-umask
+      if kept == 0 { return }
     }
   }
-  var has-np = false
-  for f in cur-facts { if not f.priv { has-np = true  break } }
-  cur-has-non-priv = has-np
 }
 
 fn integer?(n: Node) -> Bool = not n.float and n.bits > 1 and n.bits <= 64
@@ -1586,16 +1633,19 @@ noinline fn note-ends(c: Node) {
 noinline fn forget-ended() {
   for o in ending {
     var kept = 0
+    var kept-priv = 0
     for i in 0..cur-facts.len {
       let f = cur-facts[i]
       let from = origin(f.at)
       if from != o and (from is SLOT or from is PARAM or from is SYMBOL or from is EXTERN) {
         if kept != i { cur-facts[kept] = f }
+        if f.priv { kept-priv = kept-priv + 1 }
         kept = kept + 1
       }
     }
     if kept < cur-facts.len {
       fact-dirty = true
+      cur-priv-len = kept-priv
       rt-lists.set-len!(mut cur-facts, kept)
     }
   }
@@ -2040,6 +2090,7 @@ noinline fn room-for-more?() -> Bool {
   let spare = first-spare()
   if spare < 0 { return false }
   fact-dirty = true
+  if spare < cur-priv-len { cur-priv-len = cur-priv-len - 1 }
   for i in spare..(cur-facts.len - 1) {
     cur-facts[i] = cur-facts[i + 1]
   }
@@ -2088,21 +2139,24 @@ fn walk(b: Block) {
   if p != none and p != b and not any-ends and chain-now.len == 0 {
     b.known-first = p.known-first
     b.known-len = p.known-len
-    b.known-mask = p.known-mask
-    b.known-non-priv = p.known-non-priv
+    b.known-priv = p.known-priv
+    b.known-priv-mask = p.known-priv-mask
+    b.known-pub-mask = p.known-pub-mask
     return
   }
   cur-facts.clear()
-  at-mask = word(0)
-  cur-has-non-priv = false
+  cur-priv-len = 0
+  priv-mask = word(0)
+  pub-mask = word(0)
   open-facts.clear()
   open-mask = word(0)
   fact-dirty = false
   if p != none and p != b {
     let pf = p.known-first
     let plen = p.known-len
-    at-mask = p.known-mask
-    cur-has-non-priv = p.known-non-priv
+    cur-priv-len = p.known-priv
+    priv-mask = p.known-priv-mask
+    pub-mask = p.known-pub-mask
     if plen > 0 {
       rt-lists.copy-slice-into!(mut cur-facts, saved-facts, pf, plen)
     }
@@ -2116,9 +2170,7 @@ fn walk(b: Block) {
         let sf = saved-facts[i]
         let x = sf.base
         if constant?(x) and sf.as is LOAD and unrestricted?(sf.fkind) {
-          cur-facts.push(sf)
-          at-mask = at-mask | base-bit(x)
-          if not sf.priv { cur-has-non-priv = true }
+          push-fact(sf)
         }
       }
     } else { common(b) }
@@ -2162,10 +2214,11 @@ fn walk(b: Block) {
       var has-wider = false
       var has-narrower = false
       var has-v128 = false
+      let rp = private?(root)
       if found == none {
-        if not compound-addr?(root) {
-          if (at-mask & base-bit(root)) != word(0) {
-            for i in reverse 0..cur-facts.len {
+        if rp {
+          if cur-priv-len > 0 and (priv-mask & base-bit(root)) != word(0) {
+            for i in reverse 0..cur-priv-len {
               let f = cur-facts[i]
               if f.base == root {
                 let av = f.as
@@ -2202,42 +2255,79 @@ fn walk(b: Block) {
               }
             }
           }
-        } else if cur-has-non-priv {
-          for i in reverse 0..cur-facts.len {
-            let f = cur-facts[i]
-            if not f.priv {
-              let av = f.as
-              let same-root = f.base == root
-              if av.type == ctype and (f.at == addr or same-address?(f.at, addr)) and tells?(i, c) {
-                found = av
-                break
-              }
-              if f.at == addr and av.bits == cbits and not av.float and not c.float and tells?(i, c) {
-                found = ir.bitcast!(mut graph, ctype, av)
-                grow-nodes()
-                break
-              }
-              if same-root and av is CONST and not av.float and not c.float and tells?(i, c) {
-                let skip = off - f.off
+        } else if not compound-addr?(root) {
+          if cur-priv-len < cur-facts.len and (pub-mask & base-bit(root)) != word(0) {
+            for i in reverse cur-priv-len..cur-facts.len {
+              let f = cur-facts[i]
+              if f.base == root {
+                let av = f.as
+                let aoff = f.off
+                if aoff == off {
+                  if av.type == ctype and tells?(i, c) {
+                    found = av
+                    break
+                  }
+                  if f.at == addr and av.bits == cbits and not av.float and not c.float and tells?(i, c) {
+                    found = ir.bitcast!(mut graph, ctype, av)
+                    grow-nodes()
+                    break
+                  }
+                }
+                let skip = off - aoff
                 let width = int(f.bytes)
-                if skip >= 0 and skip <= width - csize and width <= 8 and csize > 0 {
+                if skip >= 0 and skip <= width - csize and width <= 8 and csize > 0 and
+                   av is CONST and not av.float and not c.float and tells?(i, c) {
                   let bits = av.payload >> word(8 * skip)
                   let mask = if csize == 8 then word(-1) else (word(1) << word(8 * csize)) - word(1)
                   found = ir.make-const!(mut graph, ctype, bits & mask)
                   break
                 }
-              }
-              if same-root {
                 has-root = true
                 if unrestricted?(f.fkind) {
                   let ab = av.bits
-                  let aoff = f.off
                   let aw = int(f.bytes)
                   if off >= aoff and off < aoff + aw { has-cover = true }
                   if ab > cbits and word(off) - word(aoff) <= word(aw - csize) { has-wider = true }
                   if ab < cbits and not av.float and word(aoff) - word(off) <= word((cbits - ab) / 8) { has-narrower = true }
                   if av.type == ir.T-V128 { has-v128 = true }
                 }
+              }
+            }
+          }
+        } else if cur-priv-len < cur-facts.len {
+          for i in reverse cur-priv-len..cur-facts.len {
+            let f = cur-facts[i]
+            let av = f.as
+            let same-root = f.base == root
+            if av.type == ctype and (f.at == addr or same-address?(f.at, addr)) and tells?(i, c) {
+              found = av
+              break
+            }
+            if f.at == addr and av.bits == cbits and not av.float and not c.float and tells?(i, c) {
+              found = ir.bitcast!(mut graph, ctype, av)
+              grow-nodes()
+              break
+            }
+            if same-root and av is CONST and not av.float and not c.float and tells?(i, c) {
+              let skip = off - f.off
+              let width = int(f.bytes)
+              if skip >= 0 and skip <= width - csize and width <= 8 and csize > 0 {
+                let bits = av.payload >> word(8 * skip)
+                let mask = if csize == 8 then word(-1) else (word(1) << word(8 * csize)) - word(1)
+                found = ir.make-const!(mut graph, ctype, bits & mask)
+                break
+              }
+            }
+            if same-root {
+              has-root = true
+              if unrestricted?(f.fkind) {
+                let ab = av.bits
+                let aoff = f.off
+                let aw = int(f.bytes)
+                if off >= aoff and off < aoff + aw { has-cover = true }
+                if ab > cbits and word(off) - word(aoff) <= word(aw - csize) { has-wider = true }
+                if ab < cbits and not av.float and word(aoff) - word(off) <= word((cbits - ab) / 8) { has-narrower = true }
+                if av.type == ir.T-V128 { has-v128 = true }
               }
             }
           }
@@ -2259,23 +2349,21 @@ fn walk(b: Block) {
         replace(c, found)
       }
       else {
-        let rp = private?(root)
         if open-facts.len > 0 and (not rp or (open-mask & base-bit(root)) != word(0)) {
           reads(c, addr, root, off, csize, rp)
         }
         if has-v128 { note-lane(c) }
         if room-for-more?() {
           fact-dirty = true
-          if not rp { cur-has-non-priv = true }
-          at-mask = at-mask | base-bit(root)
-          cur-facts.push(Fact(at: addr, base: root, as: c, bytes: byte(csize), flags: byte(base-flags(root)), is-read: true, priv: rp, off: off, fkind: fact(c)))
+          push-fact(Fact(at: addr, base: root, as: c, bytes: byte(csize), flags: byte(base-flags(root)), is-read: true, priv: rp, off: off, fkind: fact(c)))
         }
       }
     } else if c is FRESH {
       if cur-facts.len > 0 { fact-dirty = true }
       cur-facts.clear()
-      at-mask = word(0)
-      cur-has-non-priv = false
+      cur-priv-len = 0
+      priv-mask = word(0)
+      pub-mask = word(0)
       open-facts.clear()
       open-mask = word(0)
     } else if c is XDIV {
@@ -2284,8 +2372,9 @@ fn walk(b: Block) {
       let saddr = c.in(1)
       let sbase = base(saddr)
       let sbit = base-bit(sbase)
+      let sp = private?(sbase)
       if c.payload == 0 and not debugging and cfg.on?(50) and cur-facts.len > 0 and
-         (at-mask & sbit) != word(0) and unchanged?(c, saddr) {
+         ((if sp then priv-mask else pub-mask) & sbit) != word(0) and unchanged?(c, saddr) {
         if b.last == c { b.last = c.in(0) }
         unwrite(c)
       } else {
@@ -2329,11 +2418,8 @@ fn walk(b: Block) {
         if (c.payload == 0 or c.payload == 2) and room-for-more?() {
           fact-dirty = true
           let sv = c.in(2)
-          let sp = private?(sbase)
-          if not sp { cur-has-non-priv = true }
-          at-mask = at-mask | sbit
-          cur-facts.push(Fact(at: saddr, base: sbase, as: sv, bytes: byte(sbytes), flags: byte(base-flags(sbase)),
-                              is-read: sv is LOAD and same-address?(sv.in(1), saddr), priv: sp, off: soff, fkind: fact(c)))
+          push-fact(Fact(at: saddr, base: sbase, as: sv, bytes: byte(sbytes), flags: byte(base-flags(sbase)),
+                         is-read: sv is LOAD and same-address?(sv.in(1), saddr), priv: sp, off: soff, fkind: fact(c)))
         }
       }
     } else {
@@ -2351,71 +2437,53 @@ fn walk(b: Block) {
         if cur-facts.len < MOST-KNOWN() {
           fact-dirty = true
           let sp = private?(sbase)
-          if not sp { cur-has-non-priv = true }
-          at-mask = at-mask | base-bit(sbase)
-          cur-facts.push(Fact(at: saddr, base: sbase, as: sv, bytes: byte(sbytes), flags: byte(base-flags(sbase)),
-                              is-read: sv is LOAD and same-address?(sv.in(1), saddr), priv: sp, off: soff, fkind: fact(c)))
+          push-fact(Fact(at: saddr, base: sbase, as: sv, bytes: byte(sbytes), flags: byte(base-flags(sbase)),
+                         is-read: sv is LOAD and same-address?(sv.in(1), saddr), priv: sp, off: soff, fkind: fact(c)))
         }
       } else if c is CALL {
-        if cur-facts.len > 0 and cur-has-non-priv {
+        if cur-priv-len < cur-facts.len {
           let csym = c.in(1) is SYMBOL
           let rk = if csym then routine-kind(c.in(1).payload) else 0
           if rk != 1 and rk != 10 and rk != 11 and rk != 17 {
             let cwrites = if csym then written-by(c.in(1).payload) else -1
             let caid = access-id(c)
             let on61 = cfg.on?(61)
-            var kept = 0
-            var has-np = false
-            for i in 0..cur-facts.len {
+            var kept = cur-priv-len
+            for i in cur-priv-len..cur-facts.len {
               let f = cur-facts[i]
-              if f.priv {
-                if kept != i { cur-facts[kept] = f }
-                kept = kept + 1
-              } else {
-                let aid = f.fkind >> 6
-                let whole = (aid != 0 and lasting?(aid)) or spares-with?(c, f.at, cwrites)
-                # What a call has written may be promised to be of no use to some.
-                let guard = if whole then 0 else if on61 and aid != 0 and cannot-supply?(caid, aid) then BY-ACCESS() else -1
-                if guard >= 0 {
-                  if guard != 0 {
-                    fact-dirty = true
-                    cur-facts[kept] = Fact(at: f.at, base: f.base, as: f.as, bytes: f.bytes, flags: f.flags, is-read: f.is-read, priv: false, off: f.off, fkind: f.fkind | guard)
-                  } else if kept != i {
-                    cur-facts[kept] = f
-                  }
-                  has-np = true
-                  kept = kept + 1
+              let aid = f.fkind >> 6
+              let whole = (aid != 0 and lasting?(aid)) or spares-with?(c, f.at, cwrites)
+              # What a call has written may be promised to be of no use to some.
+              let guard = if whole then 0 else if on61 and aid != 0 and cannot-supply?(caid, aid) then BY-ACCESS() else -1
+              if guard >= 0 {
+                if guard != 0 {
+                  fact-dirty = true
+                  cur-facts[kept] = Fact(at: f.at, base: f.base, as: f.as, bytes: f.bytes, flags: f.flags, is-read: f.is-read, priv: false, off: f.off, fkind: f.fkind | guard)
+                } else if kept != i {
+                  cur-facts[kept] = f
                 }
+                kept = kept + 1
               }
             }
-            cur-has-non-priv = has-np
             if kept < cur-facts.len {
               fact-dirty = true
               rt-lists.set-len!(mut cur-facts, kept)
             }
           }
         }
-      } else if (c is LOAD or cfg.clobbers-memory?(c)) and cur-has-non-priv {
-        var kept = 0
-        var has-np = false
-        for i in 0..cur-facts.len {
+      } else if (c is LOAD or cfg.clobbers-memory?(c)) and cur-priv-len < cur-facts.len {
+        var kept = cur-priv-len
+        for i in cur-priv-len..cur-facts.len {
           let f = cur-facts[i]
-          if f.priv {
+          let aid = f.fkind >> 6
+          let whole = (aid != 0 and lasting?(aid)) or constant?(origin-only(f.at)) or (not (c is LOAD) and not may-write?(c, f.at, f.as)) or
+              (cfg.on?(52) and c is LOAD and distinct?(f.base, f.off, int(f.bytes),
+                                                        base(c.in(1)), offset(c.in(1)), type-bytes(c.type)))
+          if whole {
             if kept != i { cur-facts[kept] = f }
             kept = kept + 1
-          } else {
-            let aid = f.fkind >> 6
-            let whole = (aid != 0 and lasting?(aid)) or constant?(origin-only(f.at)) or (not (c is LOAD) and not may-write?(c, f.at, f.as)) or
-                (cfg.on?(52) and c is LOAD and distinct?(f.base, f.off, int(f.bytes),
-                                                          base(c.in(1)), offset(c.in(1)), type-bytes(c.type)))
-            if whole {
-              if kept != i { cur-facts[kept] = f }
-              has-np = true
-              kept = kept + 1
-            }
           }
         }
-        cur-has-non-priv = has-np
         if kept < cur-facts.len {
           fact-dirty = true
           rt-lists.set-len!(mut cur-facts, kept)
@@ -2428,19 +2496,24 @@ fn walk(b: Block) {
   if p != none and p != b and not fact-dirty {
     b.known-first = p.known-first
     b.known-len = p.known-len
-    b.known-mask = p.known-mask
-    b.known-non-priv = p.known-non-priv
+    b.known-priv = p.known-priv
+    b.known-priv-mask = p.known-priv-mask
+    b.known-pub-mask = p.known-pub-mask
   } else {
     b.known-first = saved-facts.len
     b.known-len = cur-facts.len
-    b.known-non-priv = cur-has-non-priv
+    b.known-priv = cur-priv-len
     if cur-facts.len > 0 {
       rt-lists.append-all!(mut saved-facts, cur-facts)
-      var m = word(0)
-      for f in cur-facts { m = m | base-bit(f.base) }
-      b.known-mask = m
+      var pm = word(0)
+      for i in 0..cur-priv-len { pm = pm | base-bit(cur-facts[i].base) }
+      var um = word(0)
+      for i in cur-priv-len..cur-facts.len { um = um | base-bit(cur-facts[i].base) }
+      b.known-priv-mask = pm
+      b.known-pub-mask = um
     } else {
-      b.known-mask = word(0)
+      b.known-priv-mask = word(0)
+      b.known-pub-mask = word(0)
     }
   }
 }
@@ -2471,8 +2544,9 @@ fn run() {
           let p = b.preds[0]
           b.known-first = p.known-first
           b.known-len = p.known-len
-          b.known-mask = p.known-mask
-          b.known-non-priv = p.known-non-priv
+          b.known-priv = p.known-priv
+          b.known-priv-mask = p.known-priv-mask
+          b.known-pub-mask = p.known-pub-mask
         } else {
           walk(b)
         }
