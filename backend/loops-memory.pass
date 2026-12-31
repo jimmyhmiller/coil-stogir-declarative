@@ -1,0 +1,719 @@
+part in unit
+
+# ---------------------------------------------------------------- loads made once
+
+# Whether `n` is the same every time round the loop in hand.
+# (What it says of a node it says for as long as the loop is worked on, wherever loads are
+# moved to since. So all of what is asked together is asked, with `count`.)
+fn steady?(n: Node) -> Bool {
+  if n.steady == loop-serial { return true }
+  if n.varies == loop-serial { return false }
+  var same = true
+  if n is BLOCK-PARAM or n is RESULT { same = n.in(0).block-of != none and n.in(0).block-of.member != loop-serial }
+  else if cfg.control?(n) {
+    # By the block its chain now hangs from: a load moved this round is where it was moved to.
+    var top = n
+    while cfg.chain?(top) { top = top.in(0) }
+    same = top.block-of != none and top.block-of.member != loop-serial
+  }
+  else if not (n is PARAM) {
+    for i in inputs(n) { if i != none and same and not steady?(i) { same = false } }
+  }
+  if same { n.steady = loop-serial } else { n.varies = loop-serial }
+  same
+}
+
+# What an address is an offset from, and the offset.
+fn base(a: Node) -> Node =
+  if a is ADD and a.in(1) is CONST then a.in(0) else if a is ADD and a.in(0) is CONST then a.in(1) else a
+
+fn offset(a: Node) -> Int =
+  if a is ADD and a.in(1) is CONST then int(a.in(1).payload) else if a is ADD and a.in(0) is CONST then int(a.in(0).payload) else 0
+
+# The immutable bytes supplied by the front end can also cover a
+# whole vector. No store through an unknown pointer can change them.
+# Nor what the front end promised will last once it is read.
+fn immutable?(l: Node) -> Bool {
+  if lasting?(access-id(l)) { return true }
+  let y = base(l.in(1))
+  cfg.on?(49) and (y is SYMBOL or y is EXTERN) and
+    literal-at(y.payload, offset(l.in(1)), type-bytes(l.type)) >= 0
+}
+
+# Whether store `s` surely writes none of what `l` would read at `from`: offsets from
+# one base that do not overlap, or two different frame objects.
+fn misses?(s: Node, from: Node, l: Node) -> Bool =
+  (base(s.in(1)) != base(from) and forward.confined?(base(from), s.block-of)) or
+  forward.apart?(s.in(1), type-bytes(s.in(2).type), from, l)
+
+# And of what it does read.
+fn apart?(s: Node, l: Node) -> Bool = misses?(s, l.in(1), l) or forward.kinds-apart?(s, l)
+
+# Look up a load on the single path entering a loop, including the
+# test that guards its first iteration. Stop at joins and memory effects.
+fn on-entry(at: Node, load: Node) -> Node {
+  var p = at
+  var left = 16
+  while left > 0 {
+    if p is LOAD and p.payload == 0 {
+      if p.in(1) == load.in(1) and p.type == load.type { return p }
+      p = p.in(0)
+    } else if p is TRUE or p is FALSE or p is CASE or p is DEFAULT {
+      p = p.in(0).in(0)
+    } else { return none }
+    left = left - 1
+  }
+  none
+}
+
+# A bounds check immediately inside a rotated loop can duplicate the
+# entry test and the continuation test. Prove it on *each* edge, with
+# that edge's incoming value for every block parameter, including the first one.
+fn matches-input?(l: Node, x: Node, i: Int, v: Node) -> Bool {
+  if x is BLOCK-PARAM and x.in(0) == l { return x.arg(i) == v }
+  x == v and steady?(x)
+}
+
+tally folded-guards: Int
+fn folded-guard?() -> Bool = folded-guards > 0
+
+fn check-entry(l: Node, test: Node) {
+  if test == none or not (test is IF) or l.arity != 2 { return }
+  let c = test.in(1)
+  if not (c is LT or c is ULT or c is LE or c is ULE) { return }
+  var yes = false
+  for i in 0..2 {
+    var edge = l.in(i)
+    while edge is LOAD { edge = edge.in(0) }
+    if not (edge is TRUE or edge is FALSE) { return }
+    if i == 0 { yes = edge is TRUE }
+    if (edge is TRUE) != yes { return }
+    let guard = edge.in(0).in(1)
+    if not ((c is LT and guard is LT) or (c is ULT and guard is ULT) or
+            (c is LE and guard is LE) or (c is ULE and guard is ULE)) { return }
+    if not matches-input?(l, c.in(0), i, guard.in(0)) or
+       not matches-input?(l, c.in(1), i, guard.in(1)) { return }
+  }
+  let k = ir.make-const!(mut graph, c.type, if yes then word(1) else word(0))
+  grow-nodes()
+  set-input(test, 1, k)
+  folded-guards = folded-guards + 1
+}
+
+fn READS() -> Int = 1                     # (as graph.coil has it)
+
+# Whether call `c` writes nothing, and nothing leaves by way of it.
+fn only-reads?(c: Node) -> Bool =
+  c.in(1) is SYMBOL and shape-invoke(int(c.payload)) == 0 and routine-kind(c.in(1).payload) == READS()
+
+# Whether nothing in the loop in hand but a store could write what is at `a`: a frame object that is
+# only ever read and written where it is, or one that every call spares where there is nothing
+# else that writes.
+fn only-stores-write?(a: Node) -> Bool =
+  forward.private?(base(a)) or (not unknown and (not orders or forward.out-of-reach?(forward.origin(a))) and (all k in calls-inside: forward.spares?(k, a)))
+
+# A strided scatter writes one instance of the same scalar store per
+# lane. A certificate for that store has the exact size of a lane.
+# Never attach it to the vector operation. Track just the proof that
+# none of its lanes can supply a particular read in a later round.
+# Keep this mapping until the end of the function. Vectorization
+# rebuilds the control flow graph before the loop scheduler runs.
+tally scatter-writes: [Node]
+tally scatter-writers: [Int]
+
+fn note-scatter(s: Node, m: Node) {
+  let id = access-id(m)
+  if id == 0 or scatter-writes.len >= 32 { return }
+  scatter-writes.push(s)
+  scatter-writers.push(id)
+}
+
+# The directional writer proof is valid here only for a load before
+# the first store on its path. Every writer it crosses was earlier.
+fn spares-read?(s: Node, l: Node, first-read: Bool) -> Bool {
+  if s is STORE {
+    return apart?(s, l) or (first-read and forward.excludes?(s, access-id(l), l.in(1)))
+  }
+  if not first-read or not (s is ZSCATTER) or access-id(l) == 0 { return false }
+  any i in 0..scatter-writes.len: scatter-writes[i] == s and
+    forward.excludes-writer?(s, scatter-writers[i], access-id(l), l.in(1))
+}
+
+fn hoist(h: Block) {
+  let l = h.head
+  if h.touched or not one-way-in?(h) { return }
+  let before = h.preds[0]
+  if before.succs.len != 1 or before.touched { return }
+  mark-members(h)
+  if before.member == loop-serial { return }
+  stores.clear()
+  calls-inside.clear()
+  unknown = false
+  orders = false
+  for b in h.loop-blocks {
+    var c = cfg.follower(b.head)
+    while c != none {
+      if c is STORE or c is ZSCATTER { stores.push(c) }
+      else if c is CALL { calls-inside.push(c) }
+      else if c is ORDER or c is FENCE { orders = true }
+      else if c is TAILCALL or cfg.clobbers-memory?(c) { unknown = true }
+      c = if cfg.chain?(c) then cfg.follower(c) else none
+    }
+  }
+  # The loads at the head of the loop are made every time the loop is entered; and so are the
+  # calls of what only reads, which give the same each round if nothing is written in one.
+  var c = cfg.follower(l)
+  while c != none and (c is LOAD or (cfg.on?(49) and c is STORE and c.payload == 0) or (c is CALL and stores.len == 0 and not unknown and not orders)) {
+    let next = cfg.follower(c)
+    if c is CALL {
+      if not (all k in calls-inside: only-reads?(k)) or (count i in 1..c.arity: not steady?(c.in(i)) or not ahead?(c.in(i), h)) > 0 { return }
+      follow(c, c.in(0))
+      set-input(c, 0, l.in(0))
+      set-input(l, 0, c)
+      c.block-of = before
+      c.steady = loop-serial
+      for r in users(c) { if r is RESULT {
+        r.block-of = before
+        r.steady = loop-serial
+      } }
+      hoisted = hoisted + 1
+    }
+    let vec-across-call = (c.type == ir.T-V128 or c.type == ir.T-V256 or c.type == ir.T-V512) and
+                          (any k in calls-inside: k.block-of != none and not k.block-of.cold)
+    if c is LOAD and c.payload == 0 and not vec-across-call and steady?(c.in(1)) and (immutable?(c) or
+       ((all s in stores: spares-read?(s, c, c.in(0) == l)) and only-stores-write?(c.in(1)))) {
+      let prior = if cfg.on?(54) then on-entry(l.in(0), c) else none
+      if prior != none {
+        forward.replace(c, prior)
+      } else {
+        follow(c, c.in(0))
+        set-input(c, 0, l.in(0))
+        set-input(l, 0, c)
+        c.block-of = before
+        c.steady = loop-serial
+      }
+      hoisted = hoisted + 1
+    }
+    c = next
+  }
+  if cfg.on?(54) and not unknown and not orders { check-entry(l, c) }
+}
+
+# Whether loop `h`, which writes nothing, begins each round with a call that gives the same
+# each time: after the test at its top, if there is one.
+fn opens-with-call?(h: Block) -> Bool {
+  if h.head.arity != 2 or not one-way-in?(h) { return false }
+  mark-members(h)
+  for b in h.loop-blocks {
+    var c = cfg.follower(b.head)
+    while c != none and cfg.chain?(c) {
+      if not (c is LOAD and c.payload == 0 or c is CALL and only-reads?(c)) { return false }
+      c = cfg.follower(c)
+    }
+  }
+  var c = cfg.follower(h.head)
+  while c is LOAD { c = cfg.follower(c) }
+  if c is IF {
+    let stay = first s in h.succs: s.member == loop-serial
+    if stay == none or (all s in h.succs: s.member == loop-serial) { return false }
+    c = cfg.follower(stay.head)
+    while c != none and c is LOAD { c = cfg.follower(c) }
+  }
+  c != none and c is CALL and (count i in 1..c.arity: not steady?(c.in(i)) or not ahead?(c.in(i), h)) == 0
+}
+
+# What is called once for all rounds is taken out of a loop while it is a call still: put in
+# place of it, what it does may be a loop of its own, or go one of two ways.
+tally calls-asked: Bool                  # it was looked for already
+fn lift-calls() {
+  if calls-asked or debugging or not cfg.on?(1) or not rt-graph.op-seen?(graph, ir.LOOP) or not rt-graph.op-seen?(graph, ir.CALL) or
+     not (any n in Node: n is LOOP) or not (any n in Node: n is CALL and only-reads?(n)) { return }
+  calls-asked = true
+  var rounds = 0
+  var changed = true
+  var any-changed = false
+  while changed and rounds < 8 {
+    if rounds > 0 or not cfg.fresh?() {
+      start-over()
+      cfg.build()
+    }
+    rounds = rounds + 1
+    let was = turned + hoisted
+    note-said()
+    for i in reverse 0..order.len {
+      let h = order[i]
+      if h.head is LOOP and not (any b in h.loop-blocks: b.touched) and opens-with-call?(h) {
+        if cfg.follower(h.head) is IF { turn(h) } else { hoist(h) }
+      }
+    }
+    changed = turned + hoisted > was
+    if changed { any-changed = true }
+  }
+  if any-changed { start-over() }
+}
+
+# A store anywhere on the way to the loop's only exit can be made
+# on that exit instead if its address never changes and no other
+# access can observe or overwrite it. Dominating the exit matters:
+# the entry test may skip every store, even in a one-exit loop.
+tally sunk: Int
+state loop-accesses: [Node]
+
+fn separate?(s: Node, c: Node) -> Bool {
+  let a = s.in(1)
+  let b = c.in(1)
+  let v = if c is LOAD then c else c.in(2)
+  let bytes = type-bytes(s.in(2).type)
+  if forward.apart?(a, bytes, b, v) or forward.rooms-apart?(s, c) { return true }
+  let x = base(a)
+  let y = base(b)
+  x != y and ((forward.confined?(x, c.block-of) and forward.within-object?(x.in(1), offset(a), bytes)) or
+              (forward.confined?(y, s.block-of) and forward.within-object?(y.in(1), offset(b), type-bytes(v.type))))
+}
+
+# Gather ordinary accesses and find a dedicated exit edge. A call,
+# barrier, volatile or atomic access would make the stores observable.
+# Only a caller which checks each scatter separately may accept one.
+fn ordinary-exit(h: Block) -> Node = gather-exit(h, false)
+
+fn gather-exit(h: Block, scatters: Bool) -> Node {
+  if h.touched or not one-way-in?(h) { return none }
+  mark-members(h)
+  loop-accesses.clear()
+  var done: Node = none
+  for b in h.loop-blocks {
+    if b.touched or b.succs.len == 0 { return none }
+    for next in b.succs {
+      if next.member != loop-serial {
+        if done != none or next.touched or not (next.head is TRUE or next.head is FALSE) { return none }
+        done = next.head
+      }
+    }
+    var c = cfg.follower(b.head)
+    while c != none {
+      if c is IF or c is SWITCH { break }
+      let ordinary = (c is LOAD or c is STORE) and c.payload == 0
+      if not (ordinary or (scatters and c is ZSCATTER)) or loop-accesses.len >= 64 { return none }
+      loop-accesses.push(c)
+      c = cfg.follower(c)
+    }
+  }
+  done
+}
+
+fn move-store(s: Node, done: Node) {
+  follow(s, s.in(0))
+  follow(done, s)
+  set-input(s, 0, done)
+  sunk = sunk + 1
+}
+
+fn sink(h: Block) {
+  let done = ordinary-exit(h)
+  if done == none { return }
+  for s in loop-accesses {
+    if s is STORE and cfg.dominates(s.block-of, done.block-of) and steady?(s.in(1)) and ahead?(s.in(1), h) and
+        (all c in loop-accesses: c == s or separate?(s, c)) {
+      s.block-of.touched = true
+      move-store(s, done)
+      s.block-of = done.block-of
+      done.block-of.touched = true
+      h.touched = true
+    }
+  }
+}
+
+# ---------------------------------------------------------------- loads made of what was written the round before
+
+# A store may use an unsigned word where a later load interprets the
+# same bits as signed. Retype that word only when installing it at a use.
+fn compatible?(a: Node, b: Node) -> Bool =
+  a.type == b.type or (not a.float and not b.float and a.bits >= 8 and a.bits == b.bits)
+
+fn read-as(v: Node, read: Node) -> Node {
+  if v.type == read.type { return v }
+  if v is TRUNC and v.in(0).type == read.type { return v.in(0) }
+  ir.trunc!(mut graph, read.type, v)
+}
+
+# What load `c`, in the loop with head `l`, would read if it were made where
+# the loop comes round: what the last store or load of its whole address left
+# or found there, `c` itself if nothing on the way round wrote any of it. Where
+# the ways that a test parted meet on the way, what each left there, chosen by a
+# block parameter where they meet; nothing on the way may write what this knows
+# nothing of or be seen by another thread; else `none`. Block parameters are made
+# only `while-making`: else what one would be is told by the region it would be at.
+state while-making: Bool
+# How much further it may look, all ways together: also what ends it in a ring of control entered at
+# several places, which has no loop's head in it to stop at.
+state held-steps: Int
+
+fn held(c: Node, l: Node, back: Bool) -> Node = held-at(c.in(1), c, l, back)
+
+fn made-held(c: Node, l: Node, back: Bool) -> Node {
+  while-making = true
+  let v = held(c, l, back)
+  while-making = false
+  v
+}
+
+# The same of what `c` would find at `from`, another address it may have had.
+fn held-at(from: Node, c: Node, l: Node, back: Bool) -> Node {
+  held-steps = 200
+  let v = held-up(from, c, if back then l.in(1) else l.in(0), l)
+  if v != l then v else if back and from == c.in(1) then c else none
+}
+
+# The same from control `x` up to `stop`: `stop` itself if nothing on the way reads or
+# writes there.
+fn held-up(from: Node, c: Node, start: Node, stop: Node) -> Node {
+  var x = start
+  while x != stop and held-steps > 0 {
+    held-steps = held-steps - 1
+    if x is TRUE or x is FALSE or x is CASE or x is DEFAULT {
+      if x.in(0) == stop { return stop }
+      x = x.in(0).in(0)
+    }
+    else if cfg.pure-choice?(x) { x = x.in(0).in(0).in(0) }
+    else if x is REGION and x.arity >= 2 and x.arity <= 8 and x.block-of != none and x.block-of.idom != none and x.block-of.idom.last is IF and cfg.on?(53) {
+      # Ways that tests parted: what each finds, and above the first test what some do not.
+      let test = x.block-of.idom.last
+      var found: [Node] = []
+      for i in 0..x.arity {
+        let v = held-up(from, c, x.in(i), test)
+        if v == none { return none }
+        found.push(v)
+      }
+      if all v in found: v == test { x = test.in(0) }
+      else {
+        let short = any v in found: v == test
+        let above = if short then held-up(from, c, test.in(0), stop) else none
+        if short and (above == none or above == stop) { return none }
+        if not while-making { return x }
+        let p = ir.block-param!(mut graph, c.type, x)
+        grow-nodes()
+        for i in 0..found.len { pass-arg(p, i, read-as(if found[i] == test then above else found[i], c)) }
+        return p
+      }
+    }
+    else if x is STORE and x.payload == 0 {
+      if x.in(1) == from and compatible?(x.in(2), c) { return x.in(2) }
+      if not misses?(x, from, c) { return none }
+      x = x.in(0)
+    } else if x is LOAD and x.payload == 0 {
+      if x.in(1) == from and compatible?(x, c) { return x }
+      x = x.in(0)
+    } else if x is LOAD and cfg.on?(52) and
+        forward.distinct?(base(x.in(1)), offset(x.in(1)), type-bytes(x.type),
+                          base(from), offset(from), type-bytes(c.type)) {
+      # This volatile read remains on every iteration. It cannot change
+      # the ordinary memory of a different local object.
+      x = x.in(0)
+    } else if x is CALL and forward.spares?(x, from) { x = x.in(0) }
+    else { return none }
+  }
+  if x == stop then stop else none
+}
+
+# Whether the loop in hand, turned so that it begins at `stay`, begins with a
+# load that need not be made every round.
+fn opens?(stay: Node, l: Node) -> Bool {
+  let c = cfg.follower(stay)
+  cfg.on?(20) and c != none and c is LOAD and c.payload == 0 and steady?(c.in(1)) and held(c, l, true) != none
+}
+
+# The loads at the head of the loop are made every time the loop is entered,
+# so each may be made before it; and every round after the first, where what
+# they read is known as the loop comes round, they are that. What is stored is
+# stored as it was: the loop may be left before its first store.
+fn carry(h: Block) {
+  let l = h.head
+  if l.arity != 2 or h.touched or not one-way-in?(h) { return }
+  let before = h.preds[0]
+  if before.touched { return }
+  mark-members(h)
+  if before.member == loop-serial { return }
+  var room = 12
+  var float-room = isa.FLOAT-ROOM
+  for u in block-params(l) { if u.float { float-room = float-room - 1 } else { room = room - 1 } }
+  stores.clear()
+  var c = cfg.follower(l)
+  while c != none and (c is LOAD or (cfg.on?(52) and c is STORE and c.payload == 0 and stores.len < 16)) {
+    let next = cfg.follower(c)
+    if c is STORE { stores.push(c) }
+    # A first load moved ahead of a prefix of stores must see the same
+    # bytes. The backedge value is subject to the same condition.
+    let v = if c is LOAD and (if c.float then float-room else room) > 0 and c.payload == 0 and steady?(c.in(1)) and
+      (all s in stores: apart?(s, c)) then held(c, l, true) else none
+    # The entry test may skip the loop entirely. Reuse a dominating
+    # store or read on that path, but never speculate a new read there.
+    let seen = if v != none then held(c, l, false) else none
+    if v != none and (seen != none or before.succs.len == 1) {
+      let initial = if seen != none then made-held(c, l, false) else none
+      let first = if initial != none then read-as(initial, c) else ir.load-node!(mut graph, c.type, word(0), l.in(0), c.in(1))
+      let last = read-as(made-held(c, l, true), c)
+      let p = ir.block-param!(mut graph, c.type, l)
+      grow-nodes()
+      if initial == none {
+        set-input(l, 0, first)
+        first.block-of = before
+      }
+      pass-arg(p, 0, first)
+      pass-arg(p, 1, last)
+      # What followed the load follows what it followed; what read it reads the block parameter.
+      var users: [Node] = []
+      var slots: [Int] = []
+      for e in edges(c) {
+        users.push(edge-user(e))
+        slots.push(edge-slot(e))
+      }
+      for i in 0..users.len {
+        let u = users[i]
+        if u is REGION or u is LOOP or (slots[i] == 0 and cfg.control?(u)) { set-input(u, slots[i], c.in(0)) } else { set-dependency(u, slots[i], p) }
+      }
+      becomes(c, p)
+      drop(c)
+      if p.float { float-room = float-room - 1 } else { room = room - 1 }
+      carried = carried + 1
+      h.touched = true
+    }
+    c = next
+  }
+}
+
+# ---------------------------------------------------------------- loads of what the round before wrote a step back
+state further: Int                     # how much more the value in hand is each round than the one before
+state behind: [Node]                   # the loads that read where the round before read or wrote,
+state behind-there: [Node]             # and where that is, as that round has it
+tally passed-on: Int
+
+fn passed-on?() -> Bool = passed-on > 0
+
+# Whether `n` is the same amount more each round of the loop with head `h`, and made of
+# what is known before it.
+fn advances?(n: Node, h: Block, deep: Int) -> Bool {
+  if n.bits != 64 or n.float or deep == 0 { return false }
+  if steady?(n) {
+    further = 0
+    return ahead?(n, h)
+  }
+  if of-loop?(n) {
+    let next = n.arg(1)
+    if n.ways != 2 or not (next is ADD) or next.in(0) != n or not (next.in(1) is CONST) { return false }
+    further = int(next.in(1).payload)
+    return further < 4096 and further > -4096
+  }
+  if n is ADD {
+    if not advances?(n.in(0), h, deep - 1) { return false }
+    let one = further
+    if not advances?(n.in(1), h, deep - 1) { return false }
+    further = further + one
+    return true
+  }
+  if not (n is SHL or n is MUL) or not (n.in(1) is CONST) or n.in(1).payload > word(if n is SHL then 20 else 1048576) or
+     not advances?(n.in(0), h, deep - 1) { return false }
+  further = if n is SHL then further << int(n.in(1).payload) else further * int(n.in(1).payload)
+  further < (1 << 30) and further > 0 - (1 << 30)
+}
+
+# Whether `n` is made of what is known before the loop with head `h` and its block
+# parameters, by sums, shifts and products, as `at-first` makes it anew.
+fn firstable?(n: Node, h: Block, deep: Int) -> Bool {
+  if n.bits != 64 or n.float or deep == 0 { return false }
+  if steady?(n) { return ahead?(n, h) }
+  if of-loop?(n) { return n.ways == 2 }
+  if n is ADD { return firstable?(n.in(0), h, deep - 1) and firstable?(n.in(1), h, deep - 1) }
+  (n is SHL or n is MUL) and n.in(1) is CONST and firstable?(n.in(0), h, deep - 1)
+}
+
+state moved-varies: Bool                # what was summed has a part of its own that is not the same each round
+
+# What address `x` adds up the round after, in the loop at `l`, as `forward.sum-of` counts it:
+# each block parameter of the loop that it adds is what it is given for that round. Any other
+# part must be the same in every round.
+fn moved-sum(x: Node, by: Int, deep: Int, l: Node) -> Int {
+  if x is BLOCK-PARAM and x.in(0) == l and x.ways == 2 { return forward.sum-of(x.arg(1), by, deep) }
+  if x is ADD and x.bits == 64 and deep > 0 { return moved-sum(x.in(0), by, deep - 1, l) + moved-sum(x.in(1), by, deep - 1, l) }
+  if not (x is CONST) and not steady?(x) { moved-varies = true }
+  forward.sum-of(x, by, 0)
+}
+
+# Whether address `a`, the round after, is address `b` of the round in hand, in the loop at `l`.
+fn moves-onto?(a: Node, b: Node, l: Node) -> Bool {
+  address-terms.clear()
+  address-times.clear()
+  moved-varies = false
+  let from = moved-sum(a, 1, 6, l)
+  let to = forward.sum-of(b, 0 - 1, 6)
+  not moved-varies and from + to == 0 and (all t in address-times: t == 0)
+}
+
+# How many bytes address `b` is on from address `a`, the two adding up the same values but for
+# constants; no-such-distance() if they do not.
+fn no-such-distance() -> Int = 0 - 2147483648
+fn apart-by(a: Node, b: Node) -> Int {
+  address-terms.clear()
+  address-times.clear()
+  let from = forward.sum-of(a, 0 - 1, 6)
+  let to = forward.sum-of(b, 1, 6)
+  if all t in address-times: t == 0 { return from + to }
+  no-such-distance()
+}
+
+# Load `l` is `x`, which reads nothing itself.
+fn instead(l: Node, x: Node) { forward.replace(l, x) }
+
+# The address another load or store of the loop at `l`, following its head as `c` does, has
+# where `c`'s address will be the round after; `none` if there is none.
+fn later-there(c: Node, l: Node) -> Node {
+  var d = cfg.follower(l)
+  while d != none and (d is LOAD or d is STORE) and d.payload == 0 {
+    if d != c and moves-onto?(c.in(1), d.in(1), l) { return d.in(1) }
+    d = cfg.follower(d)
+  }
+  none
+}
+
+# What such a value is in the first round.
+fn at-first(n: Node) -> Node {
+  if of-loop?(n) { return n.arg(0) }
+  if steady?(n) { return n }
+  let x = at-first(n.in(0))
+  let y = at-first(n.in(1))
+  if n is ADD {
+    if y is CONST and y.payload == word(0) { return x }
+    if x is CONST and x.payload == word(0) { return y }
+    return ir.add!(mut graph, n.type, x, y)
+  }
+  # By a constant, as `advances?` and `firstable?` have seen.
+  if x is CONST { return ir.make-const!(mut graph, n.type, if n is SHL then x.payload << y.payload else x.payload * y.payload) }
+  if n is SHL { ir.shl!(mut graph, n.type, x, y) } else { ir.mul!(mut graph, n.type, x, y) }
+}
+
+# Load `one`, which reads where the round before had address `there`, becomes a block parameter of the
+# loop at `l`: what is there in the first round, and what the round before leaves there. A load for the
+# first round is made in block `before`; or with that `none`, there must be no need of one.
+fn hand-on(one: Node, there: Node, l: Node, before: Block) -> Bool {
+  let start = at-first(one.in(1))
+  grow-nodes()
+  if before == none and (held-at(start, one, l, false) == none or held-at(there, one, l, true) == none) { return false }
+  while-making = true
+  let v = held-at(there, one, l, true)
+  let known = if v != none then held-at(start, one, l, false) else none
+  while-making = false
+  if v == none { return false }
+  let first = if known != none then read-as(known, one) else ir.load-node!(mut graph, one.type, word(0), l.in(0), start)
+  let last = read-as(v, one)
+  let p = ir.block-param!(mut graph, one.type, l)
+  grow-nodes()
+  if known == none {
+    set-input(l, 0, first)
+    first.block-of = before
+  }
+  pass-arg(p, 0, first)
+  pass-arg(p, 1, last)
+  forward.replace(one, p)
+  passed-on = passed-on + 1
+  true
+}
+
+# The address there is a round on from that of load `c` in the loop in hand, where that is an offset
+# from the same base or that itself, and something reads or writes at it; else `none`.
+fn stepped-onto(c: Node, h: Block) -> Node {
+  if not advances?(c.in(1), h, 6) or further == 0 { return none }
+  let on = offset(c.in(1)) + further
+  let from-base = base(c.in(1))
+  let there = if on == 0 then from-base else ir.add!(mut graph, c.in(1).type, from-base, ir.make-const!(mut graph, c.in(1).type, word(on)))
+  grow-nodes()
+  # Nothing has that address unless something reads or writes there.
+  if any u in users(there): (u is LOAD or (u is STORE and u.in(1) == there)) and u.payload == 0 { return there }
+  if there.uses == 0 { drop(there) }
+  none
+}
+
+# A load at the head of the loop whose address steps on by as much each round as it is
+# behind another read or written in the round before, a[i - 1] where that had a[i]: the first
+# is made before the loop, and every one after is what the round before has in a register.
+# (After what makes vectors of loops has looked, which goes by the loads.)
+fn pass-on(h: Block) {
+  let l = h.head
+  if l.arity != 2 or not one-way-in?(h) { return }
+  let before = h.preds[0]
+  mark-members(h)
+  if before.succs.len != 1 or before.member == loop-serial { return }
+  loop-node = l
+  var room = 12
+  room = room - l.param-count
+  stores.clear()
+  behind.clear()
+  behind-there.clear()
+  var c = cfg.follower(l)
+  while c != none and (c is LOAD or c is STORE) and c.payload == 0 and stores.len < 16 and behind.len < 16 {
+    if c is STORE { stores.push(c) }
+    else if not (all s in stores: apart?(s, c)) { }
+    else if firstable?(c.in(1), h, 6) and not steady?(c.in(1)) and later-there(c, l) != none {
+      # Where the address is what another of the round's is, a round on.
+      behind.push(c)
+      behind-there.push(later-there(c, l))
+    } else {
+      let there = stepped-onto(c, h)
+      if there != none {
+        behind.push(c)
+        behind-there.push(there)
+      }
+    }
+    c = cfg.follower(c)
+  }
+  # One that is what another finds a round later is replaced after that other.
+  var left = behind.len
+  while left > 0 and room > 0 {
+    var i = 0
+    for j in 0..behind.len {
+      if behind[j] != none and not (any k in 0..behind.len: k != j and behind[k] != none and behind-there[k] == behind[j].in(1)) { i = j + 1 }
+    }
+    if i == 0 { return }
+    let one = behind[i - 1]
+    # A vector that takes no instruction to read again is worth no register, unless it was just written: that is waited for.
+    if one.type == ir.T-V128 and simd.reads-in-place?() and not (any s in stores: s.in(1) == behind-there[i - 1]) { }
+    else if hand-on(one, behind-there[i - 1], l, before) { room = room - 1 }
+    behind[i - 1] = none
+    left = left - 1
+  }
+}
+
+# The same of a load that is made only after a test, as that of whether it is inside: made ahead of the
+# loop it could read what is not there, so what it finds in the first round has to be known already.
+# Nothing between the start of the round and the load may write there.
+fn pass-on-inside(h: Block) {
+  let l = h.head
+  if l.arity != 2 or not one-way-in?(h) or h.loop-blocks.len > 48 or (any b in h.loop-blocks: b != h and b.head is LOOP) { return }
+  mark-members(h)
+  loop-node = l
+  var room = 12
+  room = room - l.param-count
+  for b in h.loop-blocks {
+    var c = if b == h then none else cfg.follower(b.head)
+    while c != none and cfg.chain?(c) and room > 0 {
+      let next = cfg.follower(c)
+      if c is LOAD and c.payload == 0 {
+        let there = stepped-onto(c, h)
+        if there != none {
+          held-steps = 200
+          if held-up(c.in(1), c, c.in(0), l) == l and hand-on(c, there, l, none) { room = room - 1 }
+        }
+      }
+      c = next
+    }
+  }
+}
+
+fn pass-all-on() {
+  if cfg.on?(20) and not debugging {
+    grow-nodes()
+    for h in loop-heads {
+      pass-on(h)
+      pass-on-inside(h)
+    }
+  }
+}
+
