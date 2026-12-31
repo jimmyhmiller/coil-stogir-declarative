@@ -812,7 +812,9 @@ fn either-order?(code: Int) -> Bool {
 
 # The register that `p` brings a whole value to from memory; or 0.
 fn brings(p: Inst) -> Int =
-  if p.inst-op == isa.LOADV or p.inst-op == isa.LOADV-NEAR or p.inst-op == isa.WLOAD then p.a0 else if p.inst-op == isa.LOAD and p.a0 == 1 then p.a1 else 0
+  if p.inst-op == isa.LOADV or p.inst-op == isa.LOADV-NEAR or p.inst-op == isa.WLOAD or
+     p.inst-op == isa.WLOAD-NEAR or p.inst-op == isa.WSPLAT-NEAR then p.a0
+  else if p.inst-op == isa.LOAD and p.a0 == 1 then p.a1 else 0
 
 peephole fold-read-in-place(p: Inst, i: Inst) {
   rule load-fma [Ld Op Out in WLOAD WSIMD-ON WSIMD-ON-MEM, LOADV SIMD-VEX SIMD-ON-MEM] :
@@ -822,6 +824,8 @@ peephole fold-read-in-place(p: Inst, i: Inst) {
     Ld(r, base, disp) ; Mv(dst, r) => COMPILER-BARRIER() ; Ld(dst, base, disp)
   rule loadv-near-move :
     LOADV-NEAR(r, from) ; MOVAPS(dst, r) => COMPILER-BARRIER() ; LOADV-NEAR(dst, from)
+  rule wload-near-move [Ld in WLOAD-NEAR, WSPLAT-NEAR] :
+    Ld(r, from) ; WMOVE(dst, r) => COMPILER-BARRIER() ; Ld(dst, from)
   rule loadf-arith [Op Out in ADDF ADDF-MEM, SUBF SUBF-MEM, MULF MULF-MEM, DIVF DIVF-MEM] :
     LOADF(ty, r, base, disp) ; Op(ty, dst, r) when dst != r
       => COMPILER-BARRIER() ; Out(ty, dst, base, disp)
@@ -882,6 +886,29 @@ fn read-in-place(p: Inst, i: Inst) -> Bool {
     p.inst-op = isa.COMPILER-BARRIER
     return true
   }
+  if load == isa.WLOAD-NEAR or load == isa.WSPLAT-NEAR {
+    let r = p.a0
+    let code = i.a0
+    let byte = code & 255
+    if op != isa.WSIMD-OF or i.a2 == i.a3 or not reads-memory?(code) or (code >> 12) & 1 == 1 { return false }
+    # Packed shifts by a 128-bit count take a 16-byte memory operand, not 32.
+    if (code >> 10) & 3 == 0 and
+       (byte == 0xD1 or byte == 0xD2 or byte == 0xD3 or byte == 0xE1 or byte == 0xE2 or
+        byte == 0xF1 or byte == 0xF2 or byte == 0xF3) { return false }
+    if (i.a1 < 0 - 48 or i.a2 < 0 - 48 or i.a3 < 0 - 48) and
+       (simd.packed-evex(code, false) & (1 << 29)) != 0 { return false }
+    if i.a2 == r and either-order?(code) {
+      i.a2 = i.a3
+      i.a3 = r
+    }
+    if i.a3 != r { return false }
+    if i.a1 < 0 - 48 or i.a2 < 0 - 48 { return false }
+    let from = if load == isa.WLOAD-NEAR then p.a1 else mach.repeat-beside(p.a1)
+    i.inst-op = isa.WNEAR
+    i.a3 = from
+    p.inst-op = isa.COMPILER-BARRIER
+    return true
+  }
   if load == isa.LOADV or load == isa.LOADV-NEAR {
     let r = p.a0
     if not avx { return false }
@@ -901,6 +928,7 @@ fn read-in-place(p: Inst, i: Inst) -> Bool {
       y = r
     }
     if y != r { return false }
+    if load == isa.LOADV-NEAR and (to < 0 - 48 or x < 0 - 48) { return false }
     i.a0 = code
     i.a1 = to
     i.a2 = x
@@ -956,6 +984,35 @@ fn fold-load-in-place(at: Int, first: Int, outgoing: Block) {
         if ok and (overwrites-r or dead-after?(r, at, outgoing)) and read-in-place(p, i) { return }
       }
       if not pure-reg-op?(pop) and not (pop == isa.LOAD and p.a0 == 1 and p.a2 == sp) { return }
+      k = k - 1
+      steps = steps + 1
+    }
+  }
+}
+
+# Fold a nearby single-use RIP-relative vector literal load into a packed vector
+# operation when the loaded register is overwritten or dead after the consumer.
+fn fold-near-in-place(at: Int, first: Int, outgoing: Block) {
+  let i = id(at)
+  let op = i.inst-op
+  if (op != isa.WSIMD-OF and op != isa.SIMD-OF) or not independent?(i) { return }
+  var k = at - 1
+  var steps = 0
+  while k >= first and steps < 4 {
+    let p = id(k)
+    let pop = p.inst-op
+    if pop == isa.COMPILER-BARRIER { k = k - 1 }
+    else {
+      if p.calling or p.kind == 3 or mach.label-of(p) != 0 { return }
+      if independent?(p) and (pop == isa.WLOAD-NEAR or pop == isa.WSPLAT-NEAR or pop == isa.LOADV-NEAR) {
+        let r = p.a0
+        var ok = true
+        for m in k + 1..at {
+          let mid = id(m)
+          if mid.inst-op != isa.COMPILER-BARRIER and (reads?(mid, r) or writes?(mid, r)) { ok = false }
+        }
+        if ok and (i.a1 == r or dead-after?(r, at, outgoing)) and read-in-place(p, i) { return }
+      }
       k = k - 1
       steps = steps + 1
     }
@@ -1438,6 +1495,7 @@ fn run(first: Int, follow: Bool, outgoing: Block) {
     copy-as-wide(at, first)
     read-there(at, first)
     fold-load-in-place(at, first, outgoing)
+    fold-near-in-place(at, first, outgoing)
     if avx { join-copy(at, first) }
     if bmi2 { join-turn(at, first) }
     if avx512 {
