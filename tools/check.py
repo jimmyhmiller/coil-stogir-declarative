@@ -691,7 +691,9 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         dest = "m.isa" if isa_part.name == "a64.isa" else isa_part.name
         shutil.copy(isa_part, pb / "m" / dest)
     shutil.copy(SOURCES / "targets/a64/a64.abi", pb / "m/m.abi")
-    shutil.copy(SOURCES / "targets/a64/a64.lower", pb / "m/m.lower")
+    for lf in (SOURCES / "targets/a64").glob("*.lower"):
+        dest = "m.lower" if lf.name == "a64.lower" else lf.name
+        shutil.copy(lf, pb / "m" / dest)
     shutil.copy(SOURCES / "targets/a64/room.pass", pb / "m/room.pass")
     for sp in (SOURCES / "targets/a64").glob("simd*.pass"):
         shutil.copy(sp, pb / "m" / sp.name)
@@ -889,8 +891,10 @@ def check_parts(coil: str, work: Path) -> None:
         (any_too + "part two SUB(x, y) => nothing is x, y", "", "those come last"),
         (any_too + "rule two t => move(out, t)", "", "cannot start at a part that matches anything"),
         ("part two ADD(x, y) => nothing is $a, y", "", "a temporary first named after `is`"),
+        ('include "missing.lower"\n', "", "cannot read included lower fragment"),
     ]
-    refused = refusals(coil, work, "parts", source, cases, tuple((machine).glob("*.isa")))
+    beside = tuple(machine.glob("*.isa")) + tuple(f for f in machine.glob("*.lower") if f.name != "x64.lower")
+    refused = refusals(coil, work, "parts", source, cases, beside)
     print(f"ok   parts: {refused} parts of rules that are wrong are refused where they are written")
 
 

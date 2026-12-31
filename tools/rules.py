@@ -38,11 +38,19 @@ class Rule:
         return f"{self.path.name}:{self.line}"
 
 
-def read(path: Path) -> list[Rule]:
+def read(path: Path, _included: bool = False) -> list[Rule]:
     out: list[Rule] = []
-    for number, line in enumerate(path.read_text().split("\n"), 1):
+    lines = path.read_text().split("\n")
+    if not _included and lines and lines[0].startswith("fragment "):
+        return out
+    for number, line in enumerate(lines, 1):
         code = re.sub(r'^((?:[^"#]|"(?:\\.|[^"\\])*")*)#.*$', r"\1", line).rstrip()
         if not code:
+            continue
+        if code.startswith('include "') and code.endswith('"'):
+            out.extend(read(path.parent / code[9:-1], _included=True))
+            continue
+        if _included and number == 1 and code.startswith("fragment "):
             continue
         if code[0] not in " \t":
             out.append(Rule(path, number))
