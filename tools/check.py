@@ -679,6 +679,45 @@ def check_machine_boundary(coil: str, work: Path) -> None:
         elif res.returncode == 0 or diag not in res.stdout:
             fail(f"missing required .needs item was not refused with {diag!r}:\n{res.stdout[-3000:]}")
     print("ok   needs defaults: optional machine parts, constants and templates default cleanly; missing required items refused")
+    # Peephole & table static `.isa` validation: bad opcodes, missing RHS operands, and register-class mismatches are refused.
+    pb = work / "peephole-boundary"
+    pb.mkdir()
+    (pb / "m").mkdir()
+    (pb / "Coil.toml").write_text(
+        '[package]\nname = "pb"\nsource-roots = ["."]\n'
+        f'[dependencies]\nnative-backend = {{ path = {json.dumps(os.path.relpath(SOURCES, pb.resolve()))} }}\n'
+        '[modules]\n"pb.m.isa" = "m/m.isa"\n"pb.m.abi" = "m/m.abi"\n"pb.m.lower" = "m/m.lower"\n"pb.m.room" = "m/room.pass"\n"pb.m.simd" = "m/simd.pass"\n"pb.m.peephole" = "m/peephole.pass"\n')
+    for isa_part in (SOURCES / "targets/a64").glob("*.isa"):
+        dest = "m.isa" if isa_part.name == "a64.isa" else isa_part.name
+        shutil.copy(isa_part, pb / "m" / dest)
+    shutil.copy(SOURCES / "targets/a64/a64.abi", pb / "m/m.abi")
+    shutil.copy(SOURCES / "targets/a64/a64.lower", pb / "m/m.lower")
+    shutil.copy(SOURCES / "targets/a64/room.pass", pb / "m/room.pass")
+    shutil.copy(SOURCES / "targets/a64/simd.pass", pb / "m/simd.pass")
+    (pb / "check.coil").write_text('(module pb.check)\n(import "pb.m.peephole" :as p)\n')
+    peep_base = (SOURCES / "targets/a64/peephole.pass").read_text() + "\n"
+    peep_cases = [
+        (peep_base + "peephole ok-peep(i: Inst) {\n  rule r : ADD(w, d, a, b) => SUB(w, d, a, b)\n}\n"
+                     "table ok-tbl(op: Int) -> Bool default false { ADD SUB }\n", None),
+        (peep_base + "peephole bad-op(i: Inst) {\n  rule r : BOGUS(a) => keep\n}\n",
+         "no instruction named BOGUS"),
+        (peep_base + "peephole bad-arity(i: Inst) {\n  rule r : ADD(w, d, a, b) => SUB(w, d)\n}\n",
+         "instruction SUB expects 4 operands, got 2"),
+        (peep_base + "peephole bad-cls(i: Inst) {\n  rule r : ADD(w, d, a, b) => FADD(w, d, a, b)\n}\n",
+         "has register class gpr, expected simd in FADD"),
+        (peep_base + "table bad-tbl(op: Int) -> Bool default false { BOGUS }\n",
+         "no instruction named bogus"),
+    ]
+    for src, diag in peep_cases:
+        (pb / "m/peephole.pass").write_text(src)
+        res = subprocess.run([coil, "check", str(pb / "check.coil")], cwd=pb,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if diag is None:
+            if res.returncode != 0:
+                fail(f"valid peephole/table was refused:\n{res.stdout[-3000:]}")
+        elif res.returncode == 0 or diag not in res.stdout:
+            fail(f"invalid peephole/table was not refused with {diag!r}:\n{res.stdout[-3000:]}")
+    print("ok   peephole/table boundary: static ISA opcode, arity and register-class validation verified")
 
 
 def refusals(coil: str, work: Path, name: str, source: str, cases: list, beside: tuple = ()) -> int:
