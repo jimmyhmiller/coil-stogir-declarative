@@ -483,6 +483,9 @@ def check_nodes_boundary(coil: str, work: Path) -> None:
         '[modules]\n"boundary.nodes" = "nodes.ir"\n')
     driver = boundary / "check.coil"
     driver.write_text('(module boundary.check)\n(import "boundary.nodes" :as nodes)\n')
+    for dialect in (SOURCES / "backend").glob("*.ir"):
+        if dialect.name != "nodes.ir":
+            shutil.copy(dialect, boundary / dialect.name)
     source = (SOURCES / "backend" / "nodes.ir").read_text()
     first = "node BLOCK-PARAM(region: ctrl) : T              role block-param\n"
     if source.count(first) != 1:
@@ -491,6 +494,7 @@ def check_nodes_boundary(coil: str, work: Path) -> None:
         (source, None),
         (source.replace(first, "") + first, "node BLOCK-PARAM is a block parameter, so it must be the first node declared"),
         (source.replace(first, "node PAIR(a: T, b: T) : T\n"), "node PAIR is the first one declared, so it can have one input at most"),
+        (source + '\ninclude "missing.ir"\n', "cannot read included dialect"),
     ]
     for text, diagnostic in cases:
         (boundary / "nodes.ir").write_text(text)
